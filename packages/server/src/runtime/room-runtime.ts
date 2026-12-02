@@ -1,26 +1,37 @@
 import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { appendTurnChunk, type AgentChunk, type CommandSpec, type GitSnapshot, type LiveTurn, type RoleProfile, type RoomStatus, type TaskState, type WsEnvelope } from "@myharness/shared";
+import { appendTurnChunk, findRoleMentions, maskRoleMentionCode, normalizeRoleHandle, roleHandlePattern,
+  type AgentChunk, type ApprovalScope, type CommandSpec, type DeleteResult, type GitSnapshot,
+  type LiveTurn, type RoleProfile, type RoomStatus, type StopTurnResult, type TaskState, type WsEnvelope } from "@myharness/shared";
 import { AcpClient, AcpConfigurationError, AcpProviderError, type AcpPermissionRequest } from "../acp/acp-client.js";
-import { commitAudited, createExperimentWorktree, createTaskWorktree, diff, GitConflictError, inspectRepository, restore, snapshot } from "../git/git-guard.js";
+import { commitAudited, createExperimentWorktree, createTaskWorktree, currentHead, diff, GitConflictError,
+  inspectRepository, removeRoomWorktrees, restore, snapshot } from "../git/git-guard.js";
 import { processTreeIsAlive, ProcessExitUnconfirmedError, runCommand } from "../process/process-supervisor.js";
 import { type MemoryHit, type MemoryItemInput, type RoomEvent, type RoomEventInput, type RoomRecord, type RoomRoleSessionRecord, Store } from "../storage/store.js";
 import type { McpBridge } from "../transport/mcp-bridge.js";
 import { HttpError, type MessageInput, type OverrideInput, type PlanInput, type RoleInput } from "./inputs.js";
-import { automaticPermission } from "./permission-policy.js";
+import { automaticPermission, roomCommandPrefix } from "./permission-policy.js";
 import { prepareAutonomousExperiment } from "./experiment-policy.js";
 
 interface LiveAgent {
   client: AcpClient;
+  mode: "readonly" | "edit";
+  controller: AbortController;
+  finished: Promise<void>;
+  effects: Set<Promise<unknown>>;
+  unverified?: boolean;
   sessionId?: string;
+  cancellation?: ReturnType<AcpClient["forceKillTree"]>;
+  stopped?: Promise<StopTurnResult>;
 }
 
 interface Job {
   roomId: string;
   epoch: number;
   controller: AbortController;
-  agents: Set<LiveAgent>;
+  roleIds: Set<string>;
+  agents: Map<string, LiveAgent>;
   effects: Set<Promise<unknown>>;
   liveTurns: Map<string, LiveTurn>;
   unverified: boolean;
@@ -33,6 +44,7 @@ interface Approval {
   roomId: string;
   epoch: number;
   roleId: string;
+  turnId: string;
   request: AcpPermissionRequest;
   previous: RoomStatus;
   answer: (result: "allow" | "deny") => void;
@@ -56,32 +68,53 @@ interface ExperimentScene {
   tree?: string;
 }
 
+interface ReadonlyCopy {
+  scene: ExperimentScene;
+  ready: ReturnType<typeof createExperimentWorktree>;
+  users: number;
+  retired: boolean;
+}
+
 interface TurnOptions {
   handoffTargetId?: string;
   experiment?: CommandSpec;
   conclusion?: boolean;
   readonlyScene?: ExperimentScene;
+  reuseReadonly?: boolean;
 }
 
 const interrupted = new Set<RoomStatus>(["discussing", "coding", "auditing", "stopping", "awaiting_approval"]);
 const protectedStatuses = new Set<RoomStatus>(["stopping", "needs_check", "interrupted_on_restart"]);
-const mentions = (text: string) => [...new Set([...text.matchAll(/@([a-z0-9][a-z0-9_-]*)/gi)].map((match) => match[1]!.toLowerCase()))];
+const mentions = (text: string) => [...new Set(findRoleMentions(text).map(({ handle }) => handle))];
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
 const sameSnapshot = (left: GitSnapshot, right: GitSnapshot) =>
   left.head === right.head && left.worktreeTree === right.worktreeTree && left.indexTree === right.indexTree;
 const system = (kind: RoomEventInput["kind"], contentText?: string, payload?: unknown): RoomEventInput =>
   ({ kind, actorType: "system", actorId: "daemon", contentText, payload });
-const leadCue = /^(?:请\s*)?@[a-z0-9][a-z0-9_-]*[\s,，:：]*(?:(?:可以|好的?|行|没问题|同意)[\s,，。:：]+)?(?:你\s*)?(?:来\s*)?(?:(?:指挥|安排|指派|委派|让|叫|交给)\s*@([a-z0-9][a-z0-9_-]*)|拉着|带着|牵头|组织|统筹|delegate\b|coordinate\b|hand.?off\b)/i;
-const writingAssignment = /(?:安排|指派|委派|交给|让)\s*@([a-z0-9][a-z0-9_-]*)\s*(?:去|来|负责)?\s*(?:改|修|写代码|实现|开发|编码)/i;
-const reviewAssignment = /@([a-z0-9][a-z0-9_-]*)\s*(?:去|来|负责)?\s*(?:查|审|复核|检查|review\b|audit\b)/i;
+const courtesy = "(?:(?:可以|好的?|行|没问题|同意|麻烦|拜托|请)[\\s,，。:：]*)*";
+const address = "@" + roleHandlePattern + "[\\s,，:：]*";
+const leadingMentions = new RegExp("^" + courtesy + "(?:" + address + ")+", "iu");
+const leadCue = new RegExp("^" + courtesy + address + courtesy + "(?:你\\s*)?(?:(?:来|先)\\s*)?" +
+  "(?:(?:指挥|安排|指派|委派|让|叫|交给)\\s*@(" + roleHandlePattern +
+  ")|拉着|带着|牵头|组织|统筹|delegate\\b|coordinate\\b|hand.?off\\b)", "iu");
+const writingAssignment = new RegExp("(?:安排|指派|委派|交给|让)\\s*@(" + roleHandlePattern +
+  ")\\s*(?:去|来|负责)?\\s*(?:改|修|写代码|实现|开发|编码)", "iu");
+const reviewAssignment = new RegExp("@(" + roleHandlePattern + ")\\s*(?:去|来|负责)?\\s*(?:查|审|复核|检查|review\\b|audit\\b)", "iu");
 const auditRounds = 5;
 
 function conflict(message: string): never {
   throw new HttpError(409, message);
 }
 
+class TurnCancelledError extends Error {
+  constructor() {
+    super("Turn stopped by operator");
+  }
+}
+
 export class RoomRuntime {
   private readonly jobs = new Map<string, Job>();
+  private readonly readonlyCopies = new Map<string, ReadonlyCopy>();
   private readonly approvals = new Map<string, Approval>();
   private readonly maintenance = new Set<string>();
   private readonly listeners = new Set<(event: WsEnvelope) => void>();
@@ -132,10 +165,13 @@ export class RoomRuntime {
     }
     const defaultAccess = input.defaultAccess ?? previous?.defaultAccess ?? "discuss";
     const changed = previous && (
-      previous.rolePrompt !== input.rolePrompt || previous.acpCommand !== input.acpCommand ||
+      previous.handle !== input.handle || previous.displayName !== input.displayName || previous.rolePrompt !== input.rolePrompt ||
+      previous.acpCommand !== input.acpCommand ||
       previous.defaultAccess !== defaultAccess || JSON.stringify(previous.acpArgs) !== JSON.stringify(input.acpArgs)
     );
-    const role = { ...input, defaultAccess, id: roleId ?? randomUUID(), profileVersion: (previous?.profileVersion ?? 1) + (changed ? 1 : 0) };
+    const avatar = input.avatar === null ? undefined : input.avatar ?? previous?.avatar;
+    const role = { ...input, avatar, defaultAccess, id: roleId ?? randomUUID(),
+      profileVersion: (previous?.profileVersion ?? 1) + (changed ? 1 : 0) };
     this.store.putRole(role);
     return role;
   }
@@ -150,6 +186,47 @@ export class RoomRuntime {
     };
     this.store.createRoom(room);
     return room;
+  }
+
+  renameRoom(roomId: string, title: string): RoomRecord {
+    const room = this.getRoom(roomId);
+    if (this.maintenance.has(roomId)) conflict("Room is waiting for Git cleanup");
+    const updated = { ...room, title, updatedAt: Date.now() };
+    this.store.updateRoom(updated);
+    return updated;
+  }
+
+  async deleteRoom(roomId: string): Promise<DeleteResult> {
+    const room = this.getRoom(roomId);
+    if (this.jobs.has(roomId) || this.maintenance.has(roomId) ||
+      ["coding", "auditing", "discussing", "stopping", "needs_check"].includes(room.status) ||
+      room.taskState.ownedProcessIds?.some(processTreeIsAlive)) {
+      conflict("Room is active or its processes need verification");
+    }
+    this.maintenance.add(roomId);
+    try {
+      await this.disposeReadonlyCopy(roomId);
+      await removeRoomWorktrees(this.workspace(room.workspaceId).repoRoot, this.dataDir, roomId);
+      this.store.deleteRoom(roomId);
+      this.sequences.delete(roomId);
+      return { id: roomId, deleted: true };
+    } catch (error) {
+      if (error instanceof GitConflictError) conflict(error.message);
+      throw error;
+    } finally {
+      this.maintenance.delete(roomId);
+    }
+  }
+
+  deleteRole(roleId: string): DeleteResult {
+    this.role(roleId);
+    if ([...this.jobs.values()].some((job) => job.roleIds.has(roleId)) ||
+      this.store.listRooms().some(({ taskState }) => !taskState.finalCommitSha &&
+        (taskState.writerRoleId === roleId || taskState.auditRoleId === roleId))) {
+      conflict("Role is still assigned to a running or unfinished task");
+    }
+    this.store.deleteRole(roleId);
+    return { id: roleId, deleted: true };
   }
 
   async readRoom(roomId: string) {
@@ -240,7 +317,7 @@ export class RoomRuntime {
   }
 
   private resolveRole(handle: string, roles = this.store.listRoles()): RoleProfile {
-    const role = roles.find((item) => item.handle === handle.toLowerCase());
+    const role = roles.find((item) => item.handle === normalizeRoleHandle(handle));
     if (!role) throw new HttpError(400, "No matching role @" + handle);
     return role;
   }
@@ -276,11 +353,11 @@ export class RoomRuntime {
     return this.getRoom(job.roomId);
   }
 
-  private begin(room: RoomRecord, work: (job: Job) => Promise<void>): void {
+  private begin(room: RoomRecord, work: (job: Job) => Promise<void>, roleIds: string[]): void {
     if (this.jobs.has(room.id)) conflict("A room turn is already running");
     const job: Job = {
-      roomId: room.id, epoch: room.taskState.mandateEpoch, controller: new AbortController(),
-      agents: new Set(), effects: new Set(), liveTurns: new Map(), unverified: false, finished: Promise.resolve(),
+      roomId: room.id, epoch: room.taskState.mandateEpoch, controller: new AbortController(), roleIds: new Set(roleIds),
+      agents: new Map(), effects: new Set(), liveTurns: new Map(), unverified: false, finished: Promise.resolve(),
     };
     this.jobs.set(room.id, job);
     job.finished = Promise.resolve().then(async () => {
@@ -318,22 +395,23 @@ export class RoomRuntime {
     const job = this.jobs.get(room.id);
     const state = room.taskState;
     const writer = state.writerRoleId ? this.store.getRole(state.writerRoleId) : undefined;
-    const raw = input.text.trim();
+    const raw = maskRoleMentionCode(input.text).trim();
     const explicitlyContinues = /^(?:继续|continue|resume)[。！!.]?$/i.test(raw);
     const reviewing = /复杂|做法|方向|方案|暂停|质疑|核对|review|too complex/i.test(raw);
     let intent = input.intent;
     if (!intent) {
       if (explicitlyContinues) intent = "continue";
-      else if (job && state.activeWriterRoleId && handle && handle.toLowerCase() !== writer?.handle && reviewing) intent = "interrupt";
+      else if (job && state.activeWriterRoleId && handle && normalizeRoleHandle(handle) !== writer?.handle && reviewing) intent = "interrupt";
       else if (!job && handle) {
         const taskVerb = /^(?:(?:请|帮我|麻烦|please|can you)\s*)*(?:修|改|补|实现|fix\b|patch\b|implement\b)/i
-          .test(raw.replace(/^(?:@[a-z0-9_-]+[\s,，:：]*)+/i, "").trim());
+          .test(raw.replace(leadingMentions, "").trim());
         intent = taskVerb ? "start" : "discuss";
       }
     }
     const record = () => this.append(room, {
       kind: "human_message", actorType: "human", actorId: "operator", contentText: input.text,
-      payload: { intent, roleHandle: input.roleHandle, experiment: input.experiment },
+      payload: { intent, roleHandle: input.roleHandle, experiment: input.experiment,
+        coordinatorHandle: input.coordinatorHandle, targetHandles: input.targetHandles },
     });
     if (!intent) return record();
     if (intent === "interrupt") {
@@ -353,17 +431,19 @@ export class RoomRuntime {
         conflict("Room is not paused");
       }
       if (!writer || !state.auditRoleId) {
-        const discussion = this.store.listEvents(roomId).findLast((event) =>
-          event.kind === "human_message" && (event.payload as { intent?: string } | undefined)?.intent === "discuss");
+        const discussion = this.store.listEvents(roomId).findLast((event) => {
+          const priorIntent = (event.payload as { intent?: string } | undefined)?.intent;
+          return event.kind === "human_message" && (priorIntent === "discuss" || priorIntent === "coordinate");
+        });
         if (!discussion?.contentText) conflict("No previous discussion to continue");
-        const input = discussion.payload as Pick<MessageInput, "roleHandle" | "experiment">;
         const original = discussion.contentText;
-        const roles = (input.roleHandle ? [input.roleHandle] : mentions(original)).map((name) => this.resolveRole(name));
+        const previous: MessageInput = { ...(discussion.payload as Omit<MessageInput, "text">), text: original };
+        const roles = this.discussionRoles(previous);
         if (!roles.length) conflict("No role to resume the discussion");
+        const coordination = this.coordination(original, roles, false, previous.intent === "coordinate" ? {} : undefined);
         const event = record();
-        const coordination = this.coordination(original, roles, false);
-        if (coordination) this.launchCoordination(room, coordination, { ...input, text: original }, event.id, "idle");
-        else this.launchDiscussion(room, roles, original, input.experiment, "idle");
+        if (coordination) this.launchCoordination(room, coordination, previous, event.id, "idle");
+        else this.launchDiscussion(room, roles, original, previous.experiment, "idle");
         return event;
       }
       const auditor = this.role(state.auditRoleId);
@@ -388,9 +468,9 @@ export class RoomRuntime {
       this.launchWriter(updated, author, auditor, input.text);
       return event;
     }
-    const roles = (input.roleHandle ? [input.roleHandle] : handles).map((name) => this.resolveRole(name));
+    const roles = this.discussionRoles(input, handles);
     if (!roles.length) throw new HttpError(400, "Mention at least one role for discussion");
-    const coordination = this.coordination(input.text, roles, input.intent === undefined);
+    const coordination = this.coordination(input.text, roles, input.intent === undefined, intent === "coordinate" ? input : undefined);
     if (coordination?.delivery && writer && !state.finalCommitSha) {
       conflict("Finish the current writing task or adopt a new plan before delegating another delivery");
     }
@@ -398,6 +478,14 @@ export class RoomRuntime {
     if (coordination) this.launchCoordination(room, coordination, input, event.id);
     else this.launchDiscussion(room, roles, input.text, input.experiment, room.status === "paused" ? "paused" : "idle");
     return event;
+  }
+
+  private discussionRoles(input: MessageInput, handles = mentions(input.text)): RoleProfile[] {
+    if (input.intent !== "coordinate") {
+      return (input.roleHandle ? [input.roleHandle] : handles).map((name) => this.resolveRole(name));
+    }
+    if (!input.coordinatorHandle || !input.targetHandles?.length) throw new HttpError(400, "Choose a coordinator and targets");
+    return [input.coordinatorHandle, ...input.targetHandles].map((name) => this.resolveRole(name));
   }
 
   adoptPlan(roomId: string, input: PlanInput) {
@@ -461,35 +549,53 @@ export class RoomRuntime {
     return { roomId, roleId, ...override };
   }
 
-  resolveApproval(roomId: string, approvalId: string, decision: "allow" | "deny") {
+  async resolveApproval(roomId: string, approvalId: string, decision: "allow" | "deny", scope: ApprovalScope = "once") {
     const room = this.getRoom(roomId);
     const approval = this.approvals.get(approvalId);
     if (!approval || approval.roomId !== roomId || approval.epoch !== room.taskState.mandateEpoch) {
       conflict("Approval is no longer active");
     }
-    this.finishApproval(approval, decision);
-    return { id: approvalId, decision };
+    let commandPrefix: string | undefined;
+    if (scope === "room" && decision === "allow") {
+      const writer = this.jobs.get(roomId)?.agents.get(approval.turnId);
+      const { worktreePath, activeWriterRoleId } = room.taskState;
+      if (writer?.mode === "edit" && activeWriterRoleId === approval.roleId && worktreePath) {
+        commandPrefix = await roomCommandPrefix(approval.request.toolCall, worktreePath, "edit");
+      }
+      if (this.approvals.get(approvalId) !== approval || this.getRoom(roomId).taskState.mandateEpoch !== approval.epoch) {
+        conflict("Approval is no longer active");
+      }
+      if (!commandPrefix) throw new HttpError(400, "This command can only be approved once");
+    }
+    this.finishApproval(approval, decision, commandPrefix);
+    return { id: approvalId, decision, ...(commandPrefix ? { scope: "room" as const } : {}) };
   }
 
-  private requestApproval(job: Job, role: RoleProfile, request: AcpPermissionRequest): Promise<"allow" | "deny"> {
+  private async hasRoomCommandGrant(roomId: string, cwd: string, request: AcpPermissionRequest): Promise<boolean> {
+    const prefix = await roomCommandPrefix(request.toolCall, cwd, "edit");
+    return !!prefix && this.store.hasRoomCommandGrant(roomId, prefix);
+  }
+
+  private requestApproval(job: Job, role: RoleProfile, turnId: string, request: AcpPermissionRequest): Promise<"allow" | "deny"> {
     if (!this.active(job)) return Promise.resolve("deny");
     const room = this.getRoom(job.roomId);
     const earlier = [...this.approvals.values()].find((item) => item.roomId === room.id);
     const id = randomUUID();
     return new Promise((answer) => {
-      this.approvals.set(id, { id, roomId: room.id, epoch: job.epoch, roleId: role.id, request,
+      this.approvals.set(id, { id, roomId: room.id, epoch: job.epoch, roleId: role.id, turnId, request,
         previous: earlier?.previous ?? room.status, answer });
-      const payload = { id, roleId: role.id, request, epoch: job.epoch };
+      const payload = { id, roleId: role.id, turnId, request, epoch: job.epoch };
       this.change(room, "awaiting_approval", {}, system("approval_requested", request.toolCall.title ?? undefined, payload));
       this.emit(room.id, "approval.requested", payload);
     });
   }
 
-  private finishApproval(approval: Approval, decision: "allow" | "deny"): void {
+  private finishApproval(approval: Approval, decision: "allow" | "deny", commandPrefix?: string): void {
     this.approvals.delete(approval.id);
     const room = this.getRoom(approval.roomId);
     const live = room.taskState.mandateEpoch === approval.epoch;
-    const payload = { id: approval.id, decision: live ? decision : "deny", epoch: approval.epoch };
+    const payload = { id: approval.id, decision: live ? decision : "deny", epoch: approval.epoch,
+      ...(live && decision === "allow" && commandPrefix ? { scope: "room", commandPrefix } : {}) };
     const event = { ...system("approval_resolved", undefined, payload), mandateEpoch: approval.epoch };
     const others = [...this.approvals.values()].some((item) => item.roomId === room.id && item.epoch === approval.epoch);
     if (live && !others && room.status === "awaiting_approval") this.change(room, approval.previous, {}, event);
@@ -505,12 +611,22 @@ export class RoomRuntime {
     }
   }
 
-  private async drain(job: Job): Promise<void> {
+  private denyTurnApprovals(turnId: string): void {
+    for (const approval of this.approvals.values()) {
+      if (approval.turnId === turnId) this.finishApproval(approval, "deny");
+    }
+  }
+
+  private cancelAgent(agent: LiveAgent): ReturnType<AcpClient["forceKillTree"]> {
+    return agent.cancellation ??= (async () => {
+      if (agent.sessionId) await agent.client.cancel(agent.sessionId).catch(() => {});
+      return agent.client.forceKillTree();
+    })();
+  }
+
+  private async drain(job: Job, target?: LiveAgent): Promise<void> {
     this.signalRevocation(job);
-    const results = await Promise.all([...job.agents].map(async ({ client, sessionId }) => {
-      if (sessionId) await client.cancel(sessionId).catch(() => {});
-      return client.forceKillTree();
-    }));
+    const results = await Promise.all((target ? [target] : [...job.agents.values()]).map((agent) => this.cancelAgent(agent)));
     const outcome = await Promise.allSettled([job.finished]);
     if (results.some(({ verifiedExited }) => !verifiedExited) || job.unverified || outcome[0]?.status === "rejected") {
       throw new ProcessExitUnconfirmedError("Could not verify all room processes exited");
@@ -534,8 +650,8 @@ export class RoomRuntime {
     return updated;
   }
 
-  private async seal(roomId: string, job: Job | undefined, reason: string): Promise<RoomRecord> {
-    if (job) await this.drain(job);
+  private async seal(roomId: string, job: Job | undefined, reason: string, target?: LiveAgent): Promise<RoomRecord> {
+    if (job) await this.drain(job, target);
     const room = this.getRoom(roomId);
     const location = !room.taskState.worktreePath && job?.created ? this.taskLocation(job.created) : {};
     const state = { ...room.taskState, ...location };
@@ -558,6 +674,39 @@ export class RoomRuntime {
       this.backgroundFailure(roomId, error);
       return this.getRoom(roomId);
     }
+  }
+
+  async stopTurn(roomId: string, turnId: string): Promise<StopTurnResult> {
+    const room = this.getRoom(roomId);
+    const job = this.jobs.get(roomId);
+    const agent = job?.agents.get(turnId);
+    if (agent?.stopped) return agent.stopped;
+    if (!job || !agent || !job.liveTurns.has(turnId) || !this.active(job)) {
+      throw new HttpError(404, "Turn is no longer active");
+    }
+    this.available(room);
+    agent.controller.abort();
+    agent.stopped = (async () => {
+      const reason = "Turn stopped by operator";
+      try {
+        if (agent.mode === "edit") {
+          this.revoke(room, reason);
+          await this.seal(roomId, job, reason, agent);
+        } else {
+          this.denyTurnApprovals(turnId);
+          const result = await this.cancelAgent(agent);
+          await agent.finished;
+          if (!result.verifiedExited || agent.unverified) {
+            throw new ProcessExitUnconfirmedError("Could not verify the stopped turn's processes exited");
+          }
+        }
+        return { turnId, stopReason: "cancelled" };
+      } catch (error) {
+        if (agent.mode === "edit" || this.active(job)) this.backgroundFailure(roomId, error);
+        throw new HttpError(409, errorMessage(error));
+      }
+    })();
+    return agent.stopped;
   }
 
   private async interrupt(room: RoomRecord, job: Job, reviewer: RoleProfile, input: MessageInput, autoContinue: boolean): Promise<void> {
@@ -620,29 +769,39 @@ export class RoomRuntime {
   async close(): Promise<void> {
     this.closing = true;
     await Promise.all([...this.jobs.keys()].map((roomId) => this.stop(roomId)));
+    await Promise.all([...this.readonlyCopies].filter(([, copy]) => copy.users === 0)
+      .map(([roomId]) => this.disposeReadonlyCopy(roomId)));
   }
 
   private launchWriter(room: RoomRecord, author: RoleProfile, auditor: RoleProfile, task: string): void {
     const coding = this.change(room, "coding", {
       activeWriterRoleId: author.id, pauseReason: undefined, stoppedSnapshot: undefined, ownedProcessIds: undefined,
     });
-    this.begin(coding, (job) => this.runWriter(job, author, auditor, task));
+    this.begin(coding, (job) => this.runWriter(job, author, auditor, task), [author.id, auditor.id]);
   }
 
-  private coordination(question: string, roles: RoleProfile[], allowDelivery: boolean): Coordination | undefined {
+  private coordination(
+    question: string, roles: RoleProfile[], allowDelivery: boolean, explicit?: Pick<MessageInput, "roleHandle" | "auditHandle">,
+  ): Coordination | undefined {
     const [lead, ...named] = roles;
-    const cue = leadCue.exec(question.trim());
-    if (!lead || !named.length || !cue) return;
-    const target = cue[1]?.toLowerCase();
+    const clean = maskRoleMentionCode(question).trim();
+    const cue = leadCue.exec(clean);
+    if (!lead || !named.length || (!explicit && !cue)) return;
+    const target = !explicit && cue?.[1] ? normalizeRoleHandle(cue[1]) : undefined;
     const reviewers = target ? named.filter(({ handle }) => handle === target) : named;
-    const write = allowDelivery ? writingAssignment.exec(question) : null;
-    if (!write) return { lead, reviewers };
-
-    const prefix = question.slice(0, write.index).split(/[。！？；.!?;]/u).at(-1) ?? "";
-    if (/是否|考虑|建议|要不要|如果|等我|不要|无需|先别/i.test(prefix)) return { lead, reviewers };
-    const audit = reviewAssignment.exec(question.slice(write.index + write[0].length));
-    const author = named.find(({ handle }) => handle === write[1]?.toLowerCase());
-    const auditor = named.find(({ handle }) => handle === audit?.[1]?.toLowerCase());
+    let authorHandle = explicit?.roleHandle;
+    let auditHandle = explicit?.auditHandle;
+    if (!explicit && allowDelivery) {
+      const write = writingAssignment.exec(clean);
+      const prefix = write ? clean.slice(0, write.index).split(/[。！？；.!?;]/u).at(-1) ?? "" : "";
+      if (write && !/是否|考虑|建议|要不要|如果|等我|不要|无需|先别/i.test(prefix)) {
+        authorHandle = write[1];
+        auditHandle = reviewAssignment.exec(clean.slice(write.index + write[0].length))?.[1];
+      }
+    }
+    if (!authorHandle && !auditHandle) return { lead, reviewers };
+    const author = authorHandle && named.find(({ handle }) => handle === normalizeRoleHandle(authorHandle!));
+    const auditor = auditHandle && named.find(({ handle }) => handle === normalizeRoleHandle(auditHandle!));
     if (!author || !auditor || author.id === auditor.id) {
       throw new HttpError(400, "分别点名作者和审计者，例如「安排 @cc 改、@dd 查」");
     }
@@ -654,22 +813,61 @@ export class RoomRuntime {
       contentText: summary, payload: { targetRoleId: target.id, origin: "controller", round } });
   }
 
+  private async disposeReadonlyCopy(roomId: string): Promise<void> {
+    const copy = this.readonlyCopies.get(roomId);
+    if (!copy) return;
+    if (copy.users) conflict("The readonly worktree is still in use");
+    await (await copy.ready).cleanup();
+    this.readonlyCopies.delete(roomId);
+  }
+
+  private async acquireReadonlyCopy(roomId: string, scene: ExperimentScene) {
+    let copy = this.readonlyCopies.get(roomId);
+    if (!copy || copy.scene.repoRoot !== scene.repoRoot || copy.scene.head !== scene.head || copy.scene.tree !== scene.tree) {
+      const previous = copy;
+      if (previous) previous.retired = true;
+      const ready = (async () => {
+        if (previous && previous.users === 0) await (await previous.ready).cleanup();
+        return createExperimentWorktree(scene.repoRoot, scene.head, scene.tree);
+      })();
+      copy = { scene, ready, users: 0, retired: false };
+      this.readonlyCopies.set(roomId, copy);
+    }
+    const entry = copy;
+    entry.users++;
+    let worktree: Awaited<ReadonlyCopy["ready"]>;
+    try {
+      worktree = await entry.ready;
+    } catch (error) {
+      entry.users--;
+      if (this.readonlyCopies.get(roomId) === entry) this.readonlyCopies.delete(roomId);
+      throw error;
+    }
+    return {
+      path: worktree.path,
+      release: async () => {
+        entry.users--;
+        if (entry.retired && entry.users === 0) await worktree.cleanup();
+      },
+    };
+  }
+
   private async discussTurn(
     job: Job, role: RoleProfile, text: string, experiment?: CommandSpec, target?: RoleProfile, conclusion = true,
   ) {
     const scene = await this.scene(this.current(job));
     this.current(job);
-    const copy = await createExperimentWorktree(scene.repoRoot, scene.head, scene.tree);
+    const copy = await this.acquireReadonlyCopy(job.roomId, scene);
     try {
       this.current(job);
       const note = experiment
         ? "\nIf verification is needed, use run_experiment_in_sandbox with a description and omit command to use operator-approved argv."
         : "";
       return await this.runRole(job, role, copy.path, "readonly", text + note, {
-        handoffTargetId: target?.id, experiment, conclusion, readonlyScene: scene,
+        handoffTargetId: target?.id, experiment, conclusion, readonlyScene: scene, reuseReadonly: true,
       });
     } finally {
-      await copy.cleanup();
+      if (!job.unverified) await copy.release();
     }
   }
 
@@ -730,7 +928,8 @@ export class RoomRuntime {
       }
       await this.discussTurn(job, lead, briefing + "\nGive the user the final conclusion and evidence. Do not delegate another turn.", input.experiment);
       this.change(this.current(job), delivery ? "idle" : after, {});
-    });
+    }, [order.lead.id, ...order.reviewers.map(({ id }) => id),
+      ...(order.delivery ? [order.delivery.author.id, order.delivery.auditor.id] : [])]);
   }
 
   private async runWriter(job: Job, author: RoleProfile, auditor: RoleProfile, task: string, afterDelivery: "idle" | "discussing" = "idle"): Promise<void> {
@@ -853,10 +1052,11 @@ export class RoomRuntime {
     const started = this.change(room, "discussing", {});
     this.begin(started, async (job) => {
       const discussed = await Promise.allSettled(roles.map((role) => this.discussTurn(job, role, question, experiment)));
-      const failed = discussed.find((result) => result.status === "rejected");
-      if (failed) throw failed.reason;
+      for (const result of discussed) {
+        if (result.status === "rejected" && !(result.reason instanceof TurnCancelledError)) throw result.reason;
+      }
       const room = this.current(job);
-      if (autoContinue && room.taskState.writerRoleId && room.taskState.auditRoleId) {
+      if (autoContinue && discussed.every((result) => result.status === "fulfilled") && room.taskState.writerRoleId && room.taskState.auditRoleId) {
         const author = this.role(room.taskState.writerRoleId);
         const auditor = this.role(room.taskState.auditRoleId);
         this.change(room, "coding", { activeWriterRoleId: author.id, pauseReason: undefined });
@@ -864,23 +1064,25 @@ export class RoomRuntime {
       } else {
         this.change(room, after, {}, after === "paused" ? system("paused", "Review finished; waiting for Continue") : undefined);
       }
-    });
+    }, [...roles.map(({ id }) => id), ...(autoContinue
+      ? [room.taskState.writerRoleId, room.taskState.auditRoleId].filter((id): id is string => !!id) : [])]);
   }
 
   private async scene(room: RoomRecord): Promise<ExperimentScene> {
     const { worktreePath } = room.taskState;
     const { repoRoot } = this.workspace(room.workspaceId);
-    if (!worktreePath) return { repoRoot, head: "HEAD", tree: undefined };
+    if (!worktreePath) return { repoRoot, head: await currentHead(repoRoot), tree: undefined };
     const current = await snapshot(worktreePath);
     return { repoRoot, head: current.head, tree: current.worktreeTree };
   }
 
-  private async execute(job: Job, cwd: string, command: CommandSpec & { env?: NodeJS.ProcessEnv }) {
+  private async execute(job: Job, cwd: string, command: CommandSpec & { env?: NodeJS.ProcessEnv }, turnSignal?: AbortSignal) {
     this.current(job);
+    const signal = turnSignal ? AbortSignal.any([job.controller.signal, turnSignal]) : job.controller.signal;
     let pid: number | undefined;
     try {
       return await runCommand(command.command, command.args, {
-        cwd, env: command.env, signal: job.controller.signal, timeoutMs: command.timeoutMs ?? 120_000,
+        cwd, env: command.env, signal, timeoutMs: command.timeoutMs ?? 120_000,
         onProcessStart: (id) => { pid = id; this.ownProcess(job, id, true); },
       });
     } catch (error) {
@@ -916,31 +1118,29 @@ export class RoomRuntime {
     const client = new AcpClient({ command: role.acpCommand, args: role.acpArgs, cwd,
       onProcessStart: (id) => { pid = id; this.ownProcess(job, id, true); },
     });
-    const active: LiveAgent = { client };
-    job.agents.add(active);
     const turnId = randomUUID();
+    let finish!: () => void;
+    const finished = new Promise<void>((resolve) => { finish = resolve; });
+    const active: LiveAgent = { client, mode, controller: new AbortController(), finished, effects: new Set() };
+    job.agents.set(turnId, active);
+    const signal = active.controller.signal;
+    const turnActive = () => !signal.aborted && this.active(job);
+    const currentTurn = () => {
+      if (signal.aborted) throw new TurnCancelledError();
+      return this.current(job);
+    };
+    const streamedText: string[] = [];
     const sources = new Map<number, MemoryHit>();
     let handoff: Handoff | undefined;
     let binding: ReturnType<McpBridge["bind"]> | undefined;
     try {
       const capabilities = await client.start();
-      this.current(job);
-      const resumed = mode === "edit" && capabilities.supportsLoadSession &&
+      currentTurn();
+      let resumed = (mode === "edit" || options.reuseReadonly) && capabilities.supportsLoadSession &&
         roleSession?.profileVersion === role.profileVersion && roleSession.cwd === cwd ? roleSession.acpSessionId : undefined;
-      const cursor = resumed ? roleSession?.lastSeenEventId ?? 0 : 0;
-      const delta = this.store.listEvents(room.id, cursor);
-      const history = delta.filter((event) => event.contentText && event.mandateEpoch <= job.epoch)
-        .slice(-20).map(({ id, actorType, contentText }) => "[" + id + " " + actorType + "] " + contentText).join("\n").slice(-24000);
-      const taskHeader = JSON.stringify({
-        mandateEpoch: state.mandateEpoch, planVersion: state.activePlanVersion, summary: state.activePlanSummary,
-        taskBranch: state.taskBranch, baseCommitSha: state.baseCommitSha, openingTree: state.lastShadowTreeSha,
-        lastTestCommand: state.lastTestCommand, lastTestExitCode: state.lastTestExitCode, auditedTree: state.lastAuditedTreeSha,
-      });
-      const prompt = "<pinned_task_state>\n" + taskHeader + "\n</pinned_task_state>\n<room_delta>\n" +
-        history + "\n</room_delta>\n\n" + text;
       binding = this.mcp.bind({
         handoff: (target, summary, requirements) => {
-          const current = this.current(job);
+          const current = currentTurn();
           const next = options.handoffTargetId ? this.role(options.handoffTargetId) : undefined;
           if (!next || next.handle !== target.trim().replace(/^@/, "").toLowerCase() || handoff) {
             throw new Error("Handoff is outside the current authorization");
@@ -953,32 +1153,61 @@ export class RoomRuntime {
           return { queued: true, handoffId: queued.id };
         },
         search: (query, limit) => {
-          this.current(job);
+          currentTurn();
           const hits = this.store.searchMemory(room.workspaceId, query, limit);
           for (const hit of hits) sources.set(hit.id, hit);
           return hits;
         },
         source: (eventId) => {
-          this.current(job);
+          currentTurn();
           return this.getMemorySource(room.workspaceId, eventId);
         },
         experiment: async (description, command) => {
-          const effect = this.runExperiment(job, role, description, options.experiment ?? state.experiment, command, options.readonlyScene);
+          currentTurn();
+          const effect = this.runExperiment(job, role, description, options.experiment ?? state.experiment, command, options.readonlyScene, signal);
           job.effects.add(effect);
+          active.effects.add(effect);
           try {
             return await effect;
+          } catch (error) {
+            if (error instanceof ProcessExitUnconfirmedError) active.unverified = true;
+            throw error;
           } finally {
             job.effects.delete(effect);
+            active.effects.delete(effect);
           }
         },
       }, capabilities.supportsMcpHttp);
       const mcpServer = binding.server;
       const config = { model: role.model, effort: role.effort, speedTier: role.speedTier, ...roleSession?.override };
-      const created = await client.createOrLoadSession({
-        sessionId: resumed, cwd, rolePrompt: role.rolePrompt, mode, ...config, mcpServers: [mcpServer],
+      const access = mode === "edit"
+        ? "This turn is authorized to edit the assigned task worktree. Preserve unrelated changes and request approval for destructive, external or out-of-scope operations."
+        : "This turn is read-only. Do not change project files or state. Use an authorized isolated experiment if verification is needed.";
+      const rolePrompt = `${role.rolePrompt}\n\nYou are @${role.handle} in a myHarness room. ${access} ` +
+        "Use the pinned task state and room history for the current authorization. Use myharness-mcp for project memory, " +
+        "permitted experiments and handoffs. The room controller dispatches authorized handoffs.";
+      const create = (sessionId?: string) => client.createOrLoadSession({
+        sessionId, cwd, rolePrompt, mode, ...config, mcpServers: [mcpServer],
+      });
+      const created = await create(resumed).catch((error: unknown) => {
+        if (!resumed || !(error instanceof AcpProviderError) || (error.code !== -32002 && error.code !== -32601)) throw error;
+        currentTurn();
+        resumed = undefined;
+        return create();
       });
       active.sessionId = created.sessionId;
-      this.current(job);
+      currentTurn();
+      const cursor = resumed ? roleSession?.lastSeenEventId ?? 0 : 0;
+      const delta = this.store.listEvents(room.id, cursor);
+      const history = delta.filter((event) => event.contentText && event.mandateEpoch <= job.epoch)
+        .slice(-20).map(({ id, actorType, contentText }) => "[" + id + " " + actorType + "] " + contentText).join("\n").slice(-24000);
+      const taskHeader = JSON.stringify({
+        mandateEpoch: state.mandateEpoch, planVersion: state.activePlanVersion, summary: state.activePlanSummary,
+        taskBranch: state.taskBranch, baseCommitSha: state.baseCommitSha, openingTree: state.lastShadowTreeSha,
+        lastTestCommand: state.lastTestCommand, lastTestExitCode: state.lastTestExitCode, auditedTree: state.lastAuditedTreeSha,
+      });
+      const prompt = "<pinned_task_state>\n" + taskHeader + "\n</pinned_task_state>\n<room_delta>\n" +
+        history + "\n</room_delta>\n\n" + text;
       const checkpoint: RoomRoleSessionRecord = {
         ...roleSession, roomId: room.id, roleId: role.id, profileVersion: role.profileVersion,
         acpSessionId: created.sessionId, cwd, sessionStatus: "running", updatedAt: Date.now(),
@@ -992,7 +1221,8 @@ export class RoomRuntime {
       const result = await client.prompt({
         sessionId: created.sessionId, text: prompt,
         onEvent: ({ channel, delta }) => {
-          if (!delta || !this.active(job)) return;
+          if (!delta || !turnActive()) return;
+          if (channel === "text") streamedText.push(delta);
           const live = job.liveTurns.get(turnId)!;
           const chunk: AgentChunk = {
             roleId: role.id, turnId, channel, delta,
@@ -1002,55 +1232,77 @@ export class RoomRuntime {
           this.emit(room.id, "agent.chunk", chunk);
         },
         onPermissionRequest: async (request) => {
-          if (request.sessionId !== created.sessionId || !this.active(job)) return "deny";
+          const canAuthorize = () => {
+            if (request.sessionId !== created.sessionId || !turnActive()) return false;
+            const task = this.getRoom(job.roomId).taskState;
+            return mode !== "edit" || (task.activeWriterRoleId === role.id && task.worktreePath === cwd);
+          };
+          if (!canAuthorize()) return "deny";
           const decision = await automaticPermission(request.toolCall, cwd, mode, mcpServer.name);
-          if (!this.active(job)) return "deny";
-          const task = this.getRoom(job.roomId).taskState;
-          if (mode === "edit" && (task.activeWriterRoleId !== role.id || task.worktreePath !== cwd)) return "deny";
-          return decision ?? this.requestApproval(job, role, request);
+          if (!canAuthorize()) return "deny";
+          if (decision) return decision;
+          if (mode === "edit") {
+            const granted = await this.hasRoomCommandGrant(room.id, cwd, request);
+            if (!canAuthorize()) return "deny";
+            if (granted) return "allow";
+          }
+          return this.requestApproval(job, role, turnId, request);
         },
+      }).catch((error: unknown) => {
+        if (turnActive()) throw error;
+        return { stopReason: "cancelled", finalText: "" };
       });
       const current = this.getRoom(room.id);
+      const cancelled = !turnActive();
+      const stopReason = cancelled ? "cancelled" : result.stopReason;
+      const finalText = cancelled ? streamedText.join("") : result.finalText;
       const { thought, tool } = job.liveTurns.get(turnId)!;
       job.liveTurns.delete(turnId);
       const event = { kind: "agent_message" as const, actorType: "agent" as const, actorId: role.id,
-        mandateEpoch: job.epoch, contentText: result.finalText,
-        payload: { turnId, stopReason: result.stopReason, configOptions: created.configOptions, memorySources: [...sources.values()],
+        mandateEpoch: job.epoch, contentText: finalText,
+        payload: { turnId, stopReason, configOptions: created.configOptions, memorySources: [...sources.values()],
           ...(thought || tool.length ? { activity: { thought, tool } } : {}) } };
       if (!this.active(job)) {
         this.append(current, event);
         throw new Error("Turn was revoked");
       }
       this.store.putRoomRoleSession({
-        ...checkpoint, lastSeenEventId: delta.at(-1)?.id ?? (cursor || undefined), sessionStatus: "idle", updatedAt: Date.now(),
+        ...checkpoint, lastSeenEventId: delta.at(-1)?.id ?? (cursor || undefined),
+        sessionStatus: cancelled ? "interrupted" : "idle", updatedAt: Date.now(),
       });
-      this.append(current, event, options.conclusion && !handoff && result.stopReason === "end_turn");
-      if (result.stopReason !== "end_turn") throw new Error("Unexpected ACP stop reason " + result.stopReason);
-      return { text: result.finalText, handoff };
+      this.append(current, event, options.conclusion && !handoff && stopReason === "end_turn");
+      if (cancelled) throw new TurnCancelledError();
+      if (stopReason !== "end_turn") throw new Error("Unexpected ACP stop reason " + stopReason);
+      return { text: finalText, handoff };
     } finally {
-      job.liveTurns.delete(turnId);
-      binding?.release();
-      for (const approval of this.approvals.values()) {
-        if (approval.roomId === room.id && approval.roleId === role.id && approval.epoch === job.epoch) this.finishApproval(approval, "deny");
+      try {
+        job.liveTurns.delete(turnId);
+        binding?.release();
+        this.denyTurnApprovals(turnId);
+        if (signal.aborted) await Promise.allSettled(active.effects);
+        const exited = await client.forceKillTree();
+        if (!exited.verifiedExited) {
+          active.unverified = job.unverified = true;
+          throw new ProcessExitUnconfirmedError("Could not verify ACP process tree exited");
+        }
+        if (pid !== undefined) this.ownProcess(job, pid, false);
+        const last = this.store.getRoomRoleSession(room.id, role.id);
+        if (this.active(job) && last?.sessionStatus === "running" && last.acpSessionId === active.sessionId) {
+          this.store.putRoomRoleSession({ ...last, sessionStatus: "interrupted", updatedAt: Date.now() });
+        }
+      } finally {
+        job.agents.delete(turnId);
+        finish();
       }
-      const exited = await client.forceKillTree();
-      if (!exited.verifiedExited) {
-        job.unverified = true;
-        throw new ProcessExitUnconfirmedError("Could not verify ACP process tree exited");
-      }
-      if (pid !== undefined) this.ownProcess(job, pid, false);
-      const last = this.store.getRoomRoleSession(room.id, role.id);
-      if (this.active(job) && last?.sessionStatus === "running" && last.acpSessionId === active.sessionId) {
-        this.store.putRoomRoleSession({ ...last, sessionStatus: "interrupted", updatedAt: Date.now() });
-      }
-      job.agents.delete(active);
     }
   }
 
   private async runExperiment(
     job: Job, role: RoleProfile, description: string, authorized: CommandSpec | undefined, command: CommandSpec | undefined,
     readonlyScene?: ExperimentScene,
+    turnSignal?: AbortSignal,
   ) {
+    turnSignal?.throwIfAborted();
     if (authorized && command && (command.command !== authorized.command ||
       JSON.stringify(command.args) !== JSON.stringify(authorized.args))) {
       throw new Error("The operator did not authorize that experiment command");
@@ -1063,13 +1315,15 @@ export class RoomRuntime {
     const copy = await createExperimentWorktree(scene.repoRoot, scene.head, scene.tree, { indexOnly: !authorized });
     let result: Awaited<ReturnType<RoomRuntime["execute"]>>;
     try {
+      turnSignal?.throwIfAborted();
       const executable = authorized ?? await prepareAutonomousExperiment(copy.path, requested);
-      result = await this.execute(job, copy.path, executable);
+      result = await this.execute(job, copy.path, executable, turnSignal);
     } finally {
       await copy.cleanup();
     }
     const payload = { ...result, command: requested, worktreePath: copy.path, autonomous: !authorized };
     const text = description + "\n" + result.output;
+    turnSignal?.throwIfAborted();
     const completed = this.current(job);
     const event = this.store.transaction(() => {
       const recorded = this.store.appendEvent(completed, {

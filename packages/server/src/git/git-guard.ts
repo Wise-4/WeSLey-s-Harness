@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
-import { copyFile, mkdir, mkdtemp, open, readFile, realpath, rename, rm } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm } from "node:fs/promises";
 import { devNull, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { GitSnapshot } from "@myharness/shared";
 
@@ -44,7 +44,7 @@ async function temporaryDirectory<T>(operation: (directory: string) => Promise<T
   }
 }
 
-async function currentHead(cwd: string): Promise<string> {
+export async function currentHead(cwd: string): Promise<string> {
   return (await git(cwd, ["rev-parse", "--verify", "HEAD^{commit}"])).trim();
 }
 
@@ -75,6 +75,92 @@ export async function createTaskWorktree(
     git(repoRoot, ["worktree", "add", "-b", branch, "--", target, baseCommitSha], { hooksPath }),
   );
   return { worktreePath: await realpath(target), branch, baseCommitSha };
+}
+
+interface WorktreeRegistration {
+  path: string;
+  ref?: string;
+  blocked: boolean;
+}
+
+async function registeredWorktrees(repoRoot: string): Promise<WorktreeRegistration[]> {
+  const list = await git(repoRoot, ["worktree", "list", "--porcelain", "-z"]);
+  return list.split("\0\0").filter(Boolean).map((entry) => {
+    const [root, ...attributes] = entry.split("\0");
+    if (!root?.startsWith("worktree ")) throw new GitConflictError("Git returned an invalid worktree list");
+    return {
+      path: resolve(root.slice("worktree ".length)),
+      ref: attributes.find((value) => value.startsWith("branch "))?.slice("branch ".length),
+      blocked: attributes.some((value) => /^(?:locked|prunable)(?: |$)/u.test(value)),
+    };
+  });
+}
+
+async function gitDirectory(cwd: string, field: "--show-toplevel" | "--git-common-dir"): Promise<string> {
+  return realpath((await git(cwd, ["rev-parse", "--path-format=absolute", field])).trimEnd());
+}
+
+async function verifyRemovableWorktree(entry: WorktreeRegistration, expectedPath: string, commonDir: string): Promise<void> {
+  const name = basename(expectedPath);
+  if (entry.blocked || !(await lstat(entry.path)).isDirectory() || await realpath(entry.path) !== expectedPath ||
+    !(await lstat(join(entry.path, ".git"))).isFile()) {
+    throw new GitConflictError(`Cannot verify ownership of task worktree ${name}`);
+  }
+  const [top, common, branch, status, indexFlags] = await Promise.all([
+    gitDirectory(entry.path, "--show-toplevel"),
+    gitDirectory(entry.path, "--git-common-dir"),
+    git(entry.path, ["symbolic-ref", "HEAD"]),
+    git(entry.path, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored", "--ignore-submodules=none"]),
+    git(entry.path, ["ls-files", "-v", "-z"]),
+  ]);
+  if (top !== expectedPath || common !== commonDir || branch.trim() !== entry.ref) {
+    throw new GitConflictError(`Cannot verify ownership of task worktree ${name}`);
+  }
+  // Git's standard removal check can miss ignored files and changes hidden by index flags.
+  if (status || indexFlags.split("\0").some((line) => /^[a-zS] /u.test(line))) {
+    throw new GitConflictError(`Task worktree ${name} contains uncommitted files or hidden index entries`);
+  }
+}
+
+export async function removeRoomWorktrees(repoRoot: string, dataDir: string, roomId: string): Promise<void> {
+  if (!/^[a-z0-9_-]+$/iu.test(roomId)) throw new GitConflictError("Invalid room worktree ID");
+  const roomPrefix = roomId + "-";
+  const managedRef = taskRefPrefix + "myharness-";
+  const matchesRoom = (name: string) => name.startsWith(roomPrefix) && /^\d+$/u.test(name.slice(roomPrefix.length));
+  try {
+    const configuredRoot = resolve(dataDir, "worktrees");
+    const root = join(await realpath(dataDir), "worktrees");
+    const directory = await lstat(root).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (directory && !directory.isDirectory()) throw new GitConflictError("Task worktree directory is not a real directory");
+
+    const owned = new Map<string, WorktreeRegistration>();
+    for (const entry of await registeredWorktrees(repoRoot)) {
+      const name = basename(entry.path);
+      const inside = [root, configuredRoot].includes(dirname(entry.path));
+      const refName = entry.ref?.startsWith(managedRef) ? entry.ref.slice(managedRef.length) : "";
+      if (!(inside && matchesRoom(name)) && !matchesRoom(refName)) continue;
+      if (!inside || !matchesRoom(name) || refName !== name || owned.has(name)) {
+        throw new GitConflictError(`Unsafe task worktree registration for room ${roomId}`);
+      }
+      owned.set(name, entry);
+    }
+    if (directory && (await readdir(root)).some((name) => matchesRoom(name) && !owned.has(name))) {
+      throw new GitConflictError(`Unregistered task worktree path for room ${roomId}`);
+    }
+    if (!owned.size) return;
+
+    const commonDir = await gitDirectory(repoRoot, "--git-common-dir");
+    for (const [name, entry] of owned) await verifyRemovableWorktree(entry, join(root, name), commonDir);
+    for (const [name, entry] of owned) {
+      if (owned.size > 1) await verifyRemovableWorktree(entry, join(root, name), commonDir);
+      await git(repoRoot, ["worktree", "remove", "--", entry.path]);
+    }
+  } catch (error) {
+    if (error instanceof GitConflictError) throw error;
+    throw new GitConflictError(`Could not safely remove task worktrees for room ${roomId}`, { cause: error });
+  }
 }
 
 export async function createExperimentWorktree(

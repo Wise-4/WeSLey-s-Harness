@@ -154,10 +154,18 @@ async function handleApi(
     if (request.method === "PUT" && id && parts.length === 3) {
       return respond(response, 200, await runtime.putRole(roleInput(await readJsonBody(request)), id));
     }
+    if (request.method === "DELETE" && id && parts.length === 3) return respond(response, 200, runtime.deleteRole(id));
   }
 
   if (resource === "rooms" && id) {
     if (get && parts.length === 3) return respond(response, 200, await runtime.readRoom(id));
+    if (request.method === "PATCH" && parts.length === 3) {
+      return respond(response, 200, runtime.renameRoom(id, roomInput(await readJsonBody(request)).title));
+    }
+    if (request.method === "DELETE" && parts.length === 3) return respond(response, 200, await runtime.deleteRoom(id));
+    if (post && action === "turns" && key && subAction === "stop" && parts.length === 6) {
+      return respond(response, 200, await runtime.stopTurn(id, key));
+    }
     if (post && parts.length === 4) {
       if (action === "messages") {
         return respond(response, 202, await runtime.sendMessage(id, messageInput(await readJsonBody(request))));
@@ -171,7 +179,8 @@ async function handleApi(
       return respond(response, 202, await runtime.adoptPlan(id, planInput(await readJsonBody(request))));
     }
     if (post && action === "approvals" && key && parts.length === 5) {
-      return respond(response, 200, await runtime.resolveApproval(id, key, approvalInput(await readJsonBody(request)).decision));
+      const { decision, scope } = approvalInput(await readJsonBody(request));
+      return respond(response, 200, await runtime.resolveApproval(id, key, decision, scope));
     }
     if (post && action === "roles" && key && subAction === "override" && parts.length === 6) {
       return respond(response, 200, await runtime.overrideRole(id, key, overrideInput(await readJsonBody(request))));

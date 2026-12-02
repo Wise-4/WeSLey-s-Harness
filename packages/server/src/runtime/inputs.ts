@@ -1,4 +1,5 @@
-import type { CommandSpec, GitSnapshot, RoleProfile, RoomRoleOverride, SpeedTier } from "@myharness/shared";
+import { isRoleHandle, normalizeRoleHandle, type ApprovalDecisionInput, type CommandSpec, type CoordinationFields,
+  type GitSnapshot, type MessageIntent, type RoleProfile, type RoomRenameInput, type RoomRoleOverride, type SpeedTier } from "@myharness/shared";
 
 export class HttpError extends Error {
   constructor(readonly status: number, message: string) {
@@ -6,7 +7,8 @@ export class HttpError extends Error {
   }
 }
 
-export type RoleInput = Omit<RoleProfile, "id" | "profileVersion" | "defaultAccess"> & Partial<Pick<RoleProfile, "defaultAccess">>;
+export type RoleInput = Omit<RoleProfile, "id" | "profileVersion" | "defaultAccess" | "avatar"> &
+  Partial<Pick<RoleProfile, "defaultAccess">> & { avatar?: string | null };
 export type OverrideInput = Pick<RoomRoleOverride, "model" | "effort" | "speedTier">;
 
 interface TaskInput {
@@ -16,9 +18,9 @@ interface TaskInput {
   experiment?: CommandSpec;
 }
 
-export interface MessageInput extends TaskInput {
+export interface MessageInput extends TaskInput, CoordinationFields {
   text: string;
-  intent?: "discuss" | "start" | "interrupt" | "continue";
+  intent?: MessageIntent;
 }
 
 export interface PlanInput extends TaskInput {
@@ -40,6 +42,19 @@ function required(value: unknown, field: string): string {
 
 function optional(value: unknown, field: string): string | undefined {
   return value === undefined ? undefined : required(value, field);
+}
+
+function checkedHandle(value: unknown, field: string): string {
+  const handle = normalizeRoleHandle(required(value, field));
+  if (!isRoleHandle(handle)) throw new HttpError(400, "Invalid " + field);
+  return handle;
+}
+
+function avatarInput(value: unknown): string | null | undefined {
+  if (value === null || value === undefined) return value;
+  const avatar = required(value, "avatar").trim();
+  if ([...avatar].length > 24 || /\p{Cc}/u.test(avatar)) throw new HttpError(400, "Invalid avatar");
+  return avatar;
 }
 
 function strings(value: unknown, field: string): string[] {
@@ -87,8 +102,7 @@ export function workspaceInput(value: unknown) {
 
 export function roleInput(value: unknown): RoleInput {
   const data = object(value);
-  const handle = required(data.handle, "handle").toLowerCase();
-  if (!/^[a-z0-9][a-z0-9_-]*$/.test(handle)) throw new HttpError(400, "Invalid role handle");
+  const handle = checkedHandle(data.handle, "role handle");
   const access = data.defaultAccess;
   if (access !== undefined && access !== "code" && access !== "discuss" && access !== "audit") {
     throw new HttpError(400, "Invalid role access");
@@ -96,6 +110,7 @@ export function roleInput(value: unknown): RoleInput {
   return {
     handle,
     displayName: required(data.displayName, "displayName"),
+    avatar: avatarInput(data.avatar),
     acpCommand: required(data.acpCommand, "acpCommand"),
     acpArgs: strings(data.acpArgs, "acpArgs"),
     model: optional(data.model, "model"),
@@ -106,17 +121,24 @@ export function roleInput(value: unknown): RoleInput {
   };
 }
 
-export function roomInput(value: unknown) {
+export function roomInput(value: unknown): RoomRenameInput {
   return { title: required(object(value).title, "title") };
 }
 
 export function messageInput(value: unknown): MessageInput {
   const data = object(value);
   const { intent } = data;
-  if (intent !== undefined && intent !== "start" && intent !== "discuss" && intent !== "interrupt" && intent !== "continue") {
+  if (intent !== undefined && intent !== "start" && intent !== "discuss" && intent !== "interrupt" && intent !== "continue" && intent !== "coordinate") {
     throw new HttpError(400, "Invalid message intent");
   }
-  return { ...task(data), text: required(data.text, "text"), intent };
+  const message: MessageInput = { ...task(data), text: required(data.text, "text"), intent };
+  if (intent !== "coordinate") return message;
+  const coordinatorHandle = checkedHandle(data.coordinatorHandle, "coordinatorHandle");
+  const targetHandles = strings(data.targetHandles, "targetHandles").map((handle) => checkedHandle(handle, "target handle"));
+  if (!targetHandles.length || targetHandles.includes(coordinatorHandle) || new Set(targetHandles).size !== targetHandles.length) {
+    throw new HttpError(400, "Choose distinct coordination targets other than the coordinator");
+  }
+  return { ...message, coordinatorHandle, targetHandles };
 }
 
 export function planInput(value: unknown): PlanInput {
@@ -143,10 +165,11 @@ export function revertInput(value: unknown): { expected: GitSnapshot } {
   return { expected: { head: tree("head"), worktreeTree: tree("worktreeTree"), indexTree: tree("indexTree") } };
 }
 
-export function approvalInput(value: unknown): { decision: "allow" | "deny" } {
-  const { decision } = object(value);
+export function approvalInput(value: unknown): ApprovalDecisionInput {
+  const { decision, scope } = object(value);
   if (decision !== "allow" && decision !== "deny") throw new HttpError(400, "Invalid approval decision");
-  return { decision };
+  if (scope !== undefined && scope !== "once" && scope !== "room") throw new HttpError(400, "Invalid approval scope");
+  return { decision, scope };
 }
 
 export function memoryInput(value: unknown) {

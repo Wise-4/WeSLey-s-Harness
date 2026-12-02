@@ -10,6 +10,7 @@ export const schema = `
     id TEXT PRIMARY KEY NOT NULL,
     handle TEXT NOT NULL UNIQUE,
     display_name TEXT NOT NULL,
+    avatar TEXT,
     acp_command TEXT NOT NULL,
     acp_args_json TEXT NOT NULL,
     model TEXT,
@@ -101,5 +102,8 @@ export const schema = `
   CREATE TRIGGER IF NOT EXISTS memory_fts_update AFTER UPDATE OF indexed_text ON memory_items BEGIN
     INSERT INTO memory_fts (memory_fts, rowid, indexed_text) VALUES ('delete', old.id, old.indexed_text);
     INSERT INTO memory_fts (rowid, indexed_text) VALUES (new.id, new.indexed_text);
+  END;
+  CREATE TRIGGER IF NOT EXISTS memory_fts_delete AFTER DELETE ON memory_items BEGIN
+    INSERT INTO memory_fts (memory_fts, rowid, indexed_text) VALUES ('delete', old.id, old.indexed_text);
   END;
 `;

@@ -6,6 +6,7 @@ export interface RoleProfile {
   id: string;
   handle: string;
   displayName: string;
+  avatar?: string;
   acpCommand: string;
   acpArgs: string[];
   model?: string;
@@ -45,6 +46,34 @@ export interface CommandSpec {
   command: string;
   args: string[];
   timeoutMs?: number;
+}
+
+export type MessageIntent = "discuss" | "start" | "interrupt" | "continue" | "coordinate";
+
+export interface CoordinationFields {
+  coordinatorHandle?: string;
+  targetHandles?: string[];
+}
+
+export type ApprovalScope = "once" | "room";
+
+export interface ApprovalDecisionInput {
+  decision: "allow" | "deny";
+  scope?: ApprovalScope;
+}
+
+export interface StopTurnResult {
+  turnId: string;
+  stopReason: "cancelled";
+}
+
+export interface RoomRenameInput {
+  title: string;
+}
+
+export interface DeleteResult {
+  id: string;
+  deleted: true;
 }
 
 export interface TaskState {
@@ -143,3 +172,5 @@ export interface WsEnvelope<T = unknown> {
   ts: number;
   payload: T;
 }
+
+export { findRoleMentions, maskRoleMentionCode, isRoleHandle, normalizeRoleHandle, roleHandlePattern, type RoleMention } from "./mentions.js";

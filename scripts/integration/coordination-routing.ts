@@ -10,7 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { agent, methods, ndJsonStream } from "@agentclientprotocol/sdk/unstable";
-import type { LiveTurn, RoleProfile } from "../../packages/shared/src/index.js";
+import { findRoleMentions, type LiveTurn, type RoleProfile } from "../../packages/shared/src/index.js";
 import { startDaemon } from "../../packages/server/src/index.js";
 import type { RoomEvent, RoomRecord, WorkspaceRecord } from "../../packages/server/src/storage/store.js";
 
@@ -73,12 +73,13 @@ async function fixture(handle: string, control: string): Promise<void> {
         await emit("Astra started coordinating. ");
         await waitGate("queue-handoff");
         assert(mcpUrl);
+        const { target } = JSON.parse(await readFile(join(control, "room.json"), "utf8")) as { target: string };
         const response = await fetch(mcpUrl, {
           method: "POST",
           headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
           body: JSON.stringify({
             jsonrpc: "2.0", id: 1, method: "tools/call",
-            params: { name: "propose_handoff", arguments: { target_handle: "sol", task_summary: "Review the listed items in read-only mode" } },
+            params: { name: "propose_handoff", arguments: { target_handle: target, task_summary: "Review the listed items in read-only mode" } },
           }),
           signal: AbortSignal.timeout(5000),
         });
@@ -131,10 +132,10 @@ async function verify(): Promise<void> {
       return JSON.parse(result) as T;
     }
     const workspace = await request<WorkspaceRecord>("/api/workspaces", { name: "Coordination fixture", repoRoot: repo }, 201);
-    const register = (handle: string) => request<RoleProfile>("/api/roles", {
+    const register = (handle: string, actor = handle) => request<RoleProfile>("/api/roles", {
       handle, displayName: handle, rolePrompt: "Coordination regression fixture",
       acpCommand: process.execPath,
-      acpArgs: ["--import", import.meta.resolve("tsx"), fileURLToPath(import.meta.url), fixtureFlag, handle, root],
+      acpArgs: ["--import", import.meta.resolve("tsx"), fileURLToPath(import.meta.url), fixtureFlag, actor, root],
     }, 201);
     const [astra, sol] = await Promise.all([register("astra"), register("sol"), register("observer")]);
     const newRoom = (title: string) => request<RoomRecord>(`/api/workspaces/${workspace.id}/rooms`, { title }, 201);
@@ -147,19 +148,21 @@ async function verify(): Promise<void> {
       return match(room) ? room : undefined;
     });
 
-    async function verifySerial(resume: boolean): Promise<void> {
+    async function verifySerial(
+      resume: boolean, lead = astra, target = sol,
+      input: { text: string } & Record<string, unknown> = { text: colloquial },
+    ): Promise<void> {
       for (const gate of ["queue-handoff", "queue-ack", "release-astra"]) {
         await rm(join(root, gate), { force: true });
       }
       const serial = await newRoom(resume ? "Resume colloquial delegation" : "Colloquial turn delegation");
       const path = roomPath(serial.id);
-      await writeFile(join(root, "room.json"), JSON.stringify({ url: base + path, astra: astra.id }));
-      const text = resume ? colloquial + "\n3. 可以参考 @observer 的旧记录。" : colloquial;
-      await request(path + "/messages", { text }, 202);
+      await writeFile(join(root, "room.json"), JSON.stringify({ url: base + path, astra: lead.id, target: target.handle }));
+      await request(path + "/messages", resume ? { ...input, text: input.text + "\n3. 可以参考 @observer 的旧记录。" } : input, 202);
       const waitLeader = () => waitRoom(serial.id, "Astra's initial prompt", (room) =>
-        room.liveTurns.some(({ roleId, text }) => roleId === astra.id && text.includes("started coordinating")));
+        room.liveTurns.some(({ roleId, text }) => roleId === lead.id && text.includes("started coordinating")));
       let before = await waitLeader();
-      assert.deepEqual(before.liveTurns.map(({ roleId }) => roleId), [astra.id]);
+      assert.deepEqual(before.liveTurns.map(({ roleId }) => roleId), [lead.id]);
       if (resume) {
         const previous = before.taskState.mandateEpoch;
         const stopped = await request<RoomRecord>(path + "/stop", {});
@@ -170,24 +173,24 @@ async function verify(): Promise<void> {
         assert(before.taskState.mandateEpoch > stopped.taskState.mandateEpoch);
       }
       const epoch = before.taskState.mandateEpoch;
-      assert.deepEqual(before.liveTurns.map(({ roleId }) => roleId), [astra.id]);
-      assert.deepEqual(before.sessions.map(({ roleId }) => roleId), [astra.id]);
+      assert.deepEqual(before.liveTurns.map(({ roleId }) => roleId), [lead.id]);
+      assert.deepEqual(before.sessions.map(({ roleId }) => roleId), [lead.id]);
       await writeFile(join(root, "queue-handoff"), "");
       const queued = await waitRoom(serial.id, "real MCP queue", (room) => existsSync(join(root, "queue-ack")) &&
         room.events.some(({ kind, mandateEpoch }) => kind === "handoff_queued" && mandateEpoch === epoch));
       const handoffId = Number(await readFile(join(root, "queue-ack"), "utf8"));
       const handoff = queued.events.find(({ id }) => id === handoffId);
-      assert.equal(handoff?.actorId, astra.id);
+      assert.equal(handoff?.actorId, lead.id);
       assert.equal(handoff?.kind, "handoff_queued");
-      assert.equal((handoff?.payload as { targetRoleId?: string }).targetRoleId, sol.id);
-      assert.deepEqual(queued.liveTurns.map(({ roleId }) => roleId), [astra.id]);
-      assert.deepEqual(queued.sessions.map(({ roleId }) => roleId), [astra.id]);
+      assert.equal((handoff?.payload as { targetRoleId?: string }).targetRoleId, target.id);
+      assert.deepEqual(queued.liveTurns.map(({ roleId }) => roleId), [lead.id]);
+      assert.deepEqual(queued.sessions.map(({ roleId }) => roleId), [lead.id]);
       assert(!queued.events.some(({ kind, mandateEpoch }) => kind === "agent_message" && mandateEpoch === epoch));
 
       await writeFile(join(root, "release-astra"), "");
       const settled = await waitRoom(serial.id, "delegated Sol review and Astra summary", (room) => room.status === "idle");
       assert.deepEqual(settled.events.filter(({ kind, mandateEpoch }) => kind === "agent_message" && mandateEpoch === epoch)
-        .map(({ actorId }) => actorId), [astra.id, sol.id, astra.id]);
+        .map(({ actorId }) => actorId), [lead.id, target.id, lead.id]);
       assert(!settled.events.some(({ kind }) => kind === "direct_start" || kind === "commit_created"));
       assert.equal(settled.taskState.worktreePath, undefined);
       assert.equal(settled.taskState.writerRoleId, undefined);
@@ -195,6 +198,21 @@ async function verify(): Promise<void> {
 
     await verifySerial(false);
     await verifySerial(true);
+
+    const [lead, target] = await Promise.all([register("指挥官", "astra"), register("执行者", "sol")]);
+    const quoted = ["\x60\x60\x60text", "@代码-1", "\x60\x60\x60", "\x60@行内_代码\x60", "me@company.test 中文@邮箱.test"].join("\n");
+    const unicode = "可以，@指挥官 好的，交给 @执行者 做。\n" + quoted;
+    assert.deepEqual(findRoleMentions(unicode).map(({ handle }) => handle), ["指挥官", "执行者"]);
+    await verifySerial(false, lead, target, { text: unicode });
+    await verifySerial(false, lead, target, {
+      text: "只读检查导出逻辑", intent: "coordinate", coordinatorHandle: lead.handle, targetHandles: [target.handle],
+    });
+    const rejected = await newRoom("Ambiguous explicit coordination");
+    await request(roomPath(rejected.id) + "/messages", {
+      text: "检查导出逻辑", intent: "coordinate", coordinatorHandle: lead.handle, targetHandles: [target.handle],
+      roleHandle: target.handle, auditHandle: target.handle,
+    }, 400);
+    assert.deepEqual((await get(rejected.id)).events, []);
 
     const parallel = await newRoom("Explicit independent investigation");
     await request(roomPath(parallel.id) + "/messages", { text: independent }, 202);
@@ -208,7 +226,7 @@ async function verify(): Promise<void> {
       [astra.id, sol.id].sort());
     assert.equal(await git("rev-parse", "HEAD"), head);
     assert.equal(await git("status", "--porcelain"), "");
-    console.log("Coordination routing: only Astra started, actual MCP handoff waited for ACP completion, then Sol ran read-only. Stop/Continue rebuilt the serial turn in a new epoch, and explicit independent prompts overlapped.");
+    console.log("Coordination routing: colloquial, Chinese, and explicit coordination wait for a real MCP handoff and ACP completion. Stop/Continue preserves the serial route, and explicit independent prompts overlap.");
   } finally {
     try {
       await daemon?.close();

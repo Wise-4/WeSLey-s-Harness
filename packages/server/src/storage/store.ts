@@ -85,7 +85,7 @@ export interface MemoryHit {
 }
 
 const workspaceColumns = "id, name, repo_root AS repoRoot, default_branch AS defaultBranch, created_at AS createdAt";
-const roleColumns = `id, handle, display_name AS displayName, acp_command AS acpCommand, acp_args_json AS acpArgsJson,
+const roleColumns = `id, handle, display_name AS displayName, avatar, acp_command AS acpCommand, acp_args_json AS acpArgsJson,
   model, effort, speed_tier AS speedTier, role_prompt AS rolePrompt, profile_version AS profileVersion,
   default_access AS defaultAccess`;
 const roomColumns = `id, workspace_id AS workspaceId, title, status, task_state_json AS taskStateJson,
@@ -99,7 +99,8 @@ const sessionColumns = `room_id AS roomId, role_id AS roleId, acp_session_id AS 
   profile_version AS profileVersion, override_json AS overrideJson, last_seen_event_id AS lastSeenEventId,
   session_status AS sessionStatus, updated_at AS updatedAt`;
 
-type RoleRow = Omit<RoleProfile, "acpArgs" | "model" | "effort" | "speedTier"> & {
+type RoleRow = Omit<RoleProfile, "avatar" | "acpArgs" | "model" | "effort" | "speedTier"> & {
+  avatar: string | null;
   acpArgsJson: string;
   model: string | null;
   effort: NonNullable<RoleProfile["effort"]> | null;
@@ -116,9 +117,10 @@ type SessionRow = Omit<RoomRoleSessionRecord, "acpSessionId" | "cwd" | "override
 };
 type MemoryHitRow = Omit<MemoryHit, "roomId" | "sourceEventId"> & { roomId: string | null; sourceEventId: number | null };
 
-function decodeRole({ acpArgsJson, model, effort, speedTier, ...fields }: RoleRow): RoleProfile {
+function decodeRole({ avatar, acpArgsJson, model, effort, speedTier, ...fields }: RoleRow): RoleProfile {
   return {
     ...fields,
+    ...(avatar !== null && { avatar }),
     acpArgs: JSON.parse(acpArgsJson) as string[],
     ...(model !== null && { model }),
     ...(effort !== null && { effort }),
@@ -158,7 +160,12 @@ export class Store {
     this.db = new DatabaseSync(dbPath);
     try {
       this.db.exec("PRAGMA busy_timeout = 3000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
-      this.transaction(() => this.db.exec(schema));
+      this.transaction(() => {
+        this.db.exec(schema);
+        if (!this.db.prepare("PRAGMA table_info(roles)").all().some(({ name }) => name === "avatar")) {
+          this.db.exec("ALTER TABLE roles ADD COLUMN avatar TEXT");
+        }
+      });
     } catch (error) {
       this.db.close();
       throw error;
@@ -228,14 +235,21 @@ export class Store {
   }
 
   putRole(role: RoleProfile): void {
-    this.statement(`INSERT INTO roles (id, handle, display_name, acp_command, acp_args_json, model, effort, speed_tier,
-      role_prompt, profile_version, default_access, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    this.statement(`INSERT INTO roles (id, handle, display_name, avatar, acp_command, acp_args_json, model, effort, speed_tier,
+      role_prompt, profile_version, default_access, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (id) DO UPDATE SET handle = excluded.handle, display_name = excluded.display_name,
-        acp_command = excluded.acp_command, acp_args_json = excluded.acp_args_json, model = excluded.model,
+        avatar = excluded.avatar, acp_command = excluded.acp_command, acp_args_json = excluded.acp_args_json, model = excluded.model,
         effort = excluded.effort, speed_tier = excluded.speed_tier, role_prompt = excluded.role_prompt,
         profile_version = excluded.profile_version, default_access = excluded.default_access, updated_at = excluded.updated_at`)
-      .run(role.id, role.handle, role.displayName, role.acpCommand, JSON.stringify(role.acpArgs), role.model ?? null,
+      .run(role.id, role.handle, role.displayName, role.avatar ?? null, role.acpCommand, JSON.stringify(role.acpArgs), role.model ?? null,
         role.effort ?? null, role.speedTier ?? null, role.rolePrompt, role.profileVersion, role.defaultAccess, Date.now());
+  }
+
+  deleteRole(roleId: string): void {
+    this.transaction(() => {
+      this.statement("DELETE FROM room_role_sessions WHERE role_id = ?").run(roleId);
+      this.statement("DELETE FROM roles WHERE id = ?").run(roleId);
+    });
   }
 
   listRooms(workspaceId?: string): RoomRecord[] {
@@ -265,6 +279,16 @@ export class Store {
         taskState.worktreePath ?? null, taskState.baseCommitSha ?? null, JSON.stringify(taskState), updatedAt, id);
   }
 
+  deleteRoom(roomId: string): void {
+    this.transaction(() => {
+      this.statement("DELETE FROM memory_items WHERE room_id = ?").run(roomId);
+      this.statement("DELETE FROM plans WHERE room_id = ?").run(roomId);
+      this.statement("DELETE FROM room_role_sessions WHERE room_id = ?").run(roomId);
+      this.statement("DELETE FROM events WHERE room_id = ?").run(roomId);
+      this.statement("DELETE FROM rooms WHERE id = ?").run(roomId);
+    });
+  }
+
   appendEvent(room: RoomRecord, event: RoomEventInput): RoomEvent {
     const row = this.statement(`INSERT INTO events (room_id, workspace_id, seq, kind, actor_type, actor_id, mandate_epoch,
       content_text, payload_json, created_at)
@@ -283,6 +307,12 @@ export class Store {
   getEvent(workspaceId: string, eventId: number): RoomEvent | undefined {
     const row = this.get<EventRow>(`SELECT ${eventColumns} FROM events WHERE workspace_id = ? AND id = ?`, workspaceId, eventId);
     return row && decodeEvent(row);
+  }
+
+  hasRoomCommandGrant(roomId: string, prefix: string): boolean {
+    return this.statement(`SELECT 1 FROM events WHERE room_id = ? AND kind = 'approval_resolved'
+      AND json_extract(payload_json, '$.decision') = 'allow' AND json_extract(payload_json, '$.scope') = 'room'
+      AND json_extract(payload_json, '$.commandPrefix') = ? LIMIT 1`).get(roomId, prefix) !== undefined;
   }
 
   getPlan(roomId: string): PlanRecord | undefined {

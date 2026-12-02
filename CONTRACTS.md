@@ -13,8 +13,9 @@ export type RoleAccess = "discuss" | "code" | "audit";
 
 export interface RoleProfile {
   id: string;                     // 全局稳定 ID，如 "astra-backend"
-  handle: string;                 // 聊天中 @ 名称（唯一，不含 @），如 "astra"
+  handle: string;                 // 聊天中 @ 名称（唯一，不含 @），如 "astra"、"审计员"
   displayName: string;
+  avatar?: string;                // 头像预设 ID 或短字符
   acpCommand: string;             // ACP 可执行命令或入口路径
   acpArgs: string[];              // 启动参数
   model?: string;                 // 默认模型
@@ -92,7 +93,7 @@ M1 将任务的作者、审核者、验证命令以及回退所需的 `turnSnaps
 
 ### 核心表结构
 1. **`workspaces`**：`(id PK, name, repo_root UNIQUE, default_branch, created_at)`
-2. **`roles`**：全局角色配置表（对应 `RoleProfile` 字段 + `updated_at`）
+2. **`roles`**：全局角色配置表（对应 `RoleProfile` 字段 + `updated_at`）。旧库缺少 `avatar` 时增补可空 TEXT 列。
 3. **`rooms`**：`(id PK, workspace_id FK, title, status, mandate_epoch, active_plan_version, task_branch, worktree_path, base_commit_sha, task_state_json, created_at, updated_at)`
 4. **`room_role_sessions`**：`(room_id, role_id, acp_session_id, cwd, profile_version, override_json, last_seen_event_id, session_status, updated_at, PRIMARY KEY(room_id, role_id))`，其中 `cwd` 用于识别可恢复的 ACP 会话。
 5. **`events`**（Append-only 真相源）：
@@ -125,6 +126,7 @@ M1 将任务的作者、审核者、验证命令以及回退所需的 `turnSnaps
 5. **交付闭环**：`DD` 审计时控制面强制把真实 `git diff --stat`、文件清单、测试命令与退出码注入 `DD`；`DD` 标明“存在既定要求漏项”时自动交回 `CC` 补齐再复审（连续 2 轮同一问题无进展则熔断停在 `awaiting_approval`）；`DD` 通过后校验当前树哈希与 `lastAuditedTreeSha` 一致，再由 `CC` 在任务分支打本地 `git commit`，默认不执行 `git push`。
 6. **关网页与重启**：WebSocket 断开不改变 `RoomStatus`（后台照常运行）；进程重启启动时将所有处于 `discussing / coding / auditing / stopping` 的房间批量置为 `interrupted_on_restart`，写入 `restart_detected` 现场核对摘要，等待人类发“继续”。
 7. **牵头与熔断**：以 `@aa 拉着 @bb…`、`@aa 牵头…` 或 `@aa 可以，你指挥 @bb 去做吧` 发起接力。直接指挥句只咨询其明确点名的目标，后文的其他点名不会自动加入咨询。`@aa @bb 各自独立分析` 仍并行。写入须由人类在同一条消息明确安排不同的作者和审计者，例如 `安排 @cc 改、@dd 查`。指挥官须通过交棒派出下一位咨询角色或已授权的作者。咨询结束后回到指挥官，交付通过后由指挥官汇总。ACP 工具调用只登记当轮实例的下一棒，调度器在该回合结束后重新核对 epoch 再执行。继续只读接力时重新从指挥官起步，使用新的 epoch。审计以 `AUDIT_MISSING: 问题标识 | 详情` 标明可返工缺项。相同问题连续两轮工作树无变化，或收到第五轮未通过审计时进入待确认。不能识别的结论也等待确认。
+8. **停止单回合**：按当前任务的 turnId 停止目标 ACP 回合，撤销该回合的审批和交棒，归档 `stopReason: "cancelled"`。并行讨论其他回合继续。停止写手后保留工作树并进入暂停，可人工继续。全部停止仍撤销当前房间的 epoch。
 
 ---
 
@@ -199,6 +201,8 @@ Codex 的关联 MCP 审批可能只发送调用 ID、类型和状态。客户端
 
 只有通过 session/load 复用已保存的 ACP 会话时，房间上下文才从角色上次已读事件继续。新建会话从零游标构造同一长度上限的房间历史窗口，包含该角色自己之前的回复。
 
+同一房间的 HEAD 和工作区快照一致时，讨论复用其只读副本。角色在该副本上且 profileVersion 一致时使用 session/load。写入和审计交付继续按各自工作目录与快照启动。角色追加指令声明 myHarness 房间内的角色身份、授权和 MCP 协作范围。
+
 ### 内置 MCP 工具（`myharness-mcp`，通过 ACP `mcpServers` 注入）
 - `propose_handoff({ target_handle, task_summary, check_requirements? })` → **非阻塞返回 `{ queued: true, handoffId }`**，调用方随即结束本轮 Turn，由顶层状态机拉起目标角色。入队事件记录来源、目标与 epoch，一轮最多接受一棒。
 - `search_project_memory({ query, limit? })` → 走 `memory_fts`（限定当前 `workspaceId`），返回 `{ id, roomId, sourceEventId, sourceKind, title, snippet, createdAt }[]`。
@@ -213,13 +217,17 @@ Codex 的关联 MCP 审批可能只发送调用 ID、类型和状态。客户端
 - `GET/POST /api/workspaces`：列出/注册本地 Git 仓库工作区
 - `GET /api/workspaces/directories?path=<绝对路径>`：工作区选择器列出当前目录的可见子目录和 Git 标识，默认浏览用户主目录。返回 `{path, name, parent?, isRepository, entries:[{name,path,isRepository}], shortcuts:[{label,path}]}`，选择结果仍由注册接口验证。
 - `GET/POST/PUT /api/roles`：全局角色增删改查（含 Agent、模型、effort、速度、Prompt）
+- `DELETE /api/roles/:roleId`：删除未被运行任务或待续写任务使用的角色及其会话配置。历史事件保留原 actorId。
 - `GET /api/roles/presets`：返回本机角色预设 `[{id, label, acpCommand, acpArgs}]`。可用 ID 为 `agy`、`codex-acp`、`claude-agent-acp`，npm 适配器使用已安装的 Node 入口。
 - `GET /api/roles/presets/:presetId/options?model=<模型 ID>`：返回 `{configOptions}`，通过所选预设的临时 ACP 会话读取模型、思考深度和速度选项。传模型 ID 时先切换该屏选中的模型，再返回其可用选项。探测只连接预设，不发送模型消息或接触项目目录。成功结果按预设和模型短期缓存，`refresh=1` 强制重拉。
 - `GET/POST /api/workspaces/:wsId/rooms`：列出/新建任务房间
 - `GET /api/rooms/:roomId`：获取房间完整状态（`TaskState`、活跃方案、事件流、角色会话状态、当前 Diff 摘要）
+- `PATCH /api/rooms/:roomId`：用 `{title}` 修改房间标题。
+- `DELETE /api/rooms/:roomId`：删除房间及关联事件、记忆与会话。运行中、清理状态无法确认或存在未提交工作区变更时拒绝，已提交分支仍可访问。
 - `POST /api/rooms/:roomId/messages`：发送人类消息（支持 `@handle`、直接开工、暂停质疑或回复“继续”）
 - `POST /api/rooms/:roomId/plans/adopt`：一键采纳某条消息为 `Plan vN`（可附补充硬约束）
 - `POST /api/rooms/:roomId/stop`：触发 0ms 撤权 + 三段式停止
+- `POST /api/rooms/:roomId/turns/:turnId/stop`：请求停止单个运行回合。成功返回 `{turnId, stopReason: "cancelled"}`，目标不存在或已结束时返回 404。
 - `POST /api/rooms/:roomId/revert-turn`：将当前任务目录安全退回至本轮编码前影子快照（先校验是否有人类手改冲突）
 - `POST /api/rooms/:roomId/roles/:roleId/override`：本聊天临时切换模型/effort/速度（不改全局默认）
 - `POST /api/rooms/:roomId/approvals/:approvalId`：批准或拒绝高危操作确认条
@@ -234,6 +242,10 @@ M2 新创建的本地提交事件在 `payload.branch` 记录提交发生的任�
 没有写入任务的房间在暂停、重启中断或切模后发送「继续」时，用原先的讨论指令和角色继续只读讨论。
 
 角色创建和更新可省略 `defaultAccess`，新角色缺省为 `discuss`，更新保留旧值。明确开工、采纳方案和只读复核可点名任意角色，自动分派仍参考旧角色偏好。讨论与审计回合按只读启动，编码回合在既有开工授权与单写者门禁下取得写权限。作者与审核者仍须分别指定或由系统选取不同角色。
+
+V1 消息可显式传入 `intent: "coordinate"`、`coordinatorHandle` 和有序的 `targetHandles`。需在本次接力中写入时，可同时用 `roleHandle` 和 `auditHandle` 指定目标名单中不同的作者和审计者。识别支持「可以，@aa 你指挥 @bb」「@aa 交给 @bb 做」和「@aa 好的，让 @bb 负责」。角色 handle 允许汉字、英文字母、数字、下划线和连字符，首字符为汉字、字母或数字。点名跳过邮箱和代码区域。
+
+角色更新省略 `avatar` 时保留原值，传 `null` 清除。审批体支持 `{decision, scope?: "once" | "room"}`，默认 `once`。`room` 只接受可安全复查的命令前缀，在同房间后续受控写手回合重新校验命令和路径。项目声明的本地脚本及常规只读 Git / rg 检查可以自动放行，shell 拼接、外部动作和越界路径仍走审批门禁。
 
 ### WebSocket 推送事件（`/ws?roomId=...`）
 统一包络：`{ type: string, roomId: string, seq: number, ts: number, payload: unknown }`
