@@ -1,0 +1,12 @@
+{
+  "name": "@myharness/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "echo \"web UI starts at M2\""
+  },
+  "dependencies": {
+    "@myharness/shared": "workspace:*"
+  }
+}

@@ -1,0 +1,169 @@
+# myHarness 核心接口与数据契约（CONTRACTS.md）
+
+本文档锁定模块之间的硬边界。`packages/shared` 的 TypeScript 类型、`packages/server` 的实现与 `packages/web` 的界面必须与本文档保持一致。
+
+---
+
+## 1. 核心领域类型（对应 `packages/shared`）
+
+```ts
+export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
+export type SpeedTier = "standard" | "fast";
+export type RoleAccess = "discuss" | "code" | "audit";
+
+export interface RoleProfile {
+  id: string;                     // 全局稳定 ID，如 "astra-backend"
+  handle: string;                 // 聊天中 @ 名称（唯一，不含 @），如 "astra"
+  displayName: string;
+  acpCommand: string;             // ACP 可执行命令或入口路径
+  acpArgs: string[];              // 启动参数
+  model?: string;                 // 默认模型
+  effort?: EffortLevel;           // 默认思考深度
+  speedTier?: SpeedTier;          // 默认速度档位
+  rolePrompt: string;             // 角色定位与行事习惯（append 注入）
+  profileVersion: number;         // rolePrompt 变更时 +1，触发新开 ACP 会话
+  defaultAccess: RoleAccess;
+}
+
+export interface RoomRoleOverride {
+  roomId: string;
+  roleId: string;
+  model?: string;                 // 仅对当前 Room 生效，不修改全局 RoleProfile
+  effort?: EffortLevel;
+  speedTier?: SpeedTier;
+}
+
+export type RoomStatus =
+  | "idle"
+  | "discussing"                  // 一个或多个只读/实验角色运行中
+  | "coding"                      // 单个受控写者在任务 worktree 编码/测试中
+  | "auditing"                    // 审计角色基于只读快照检查 diff
+  | "awaiting_approval"           // 等待人类确认高危操作 / 方案变更 / 额度切模
+  | "paused"                      // 人类质疑插话或主动暂停，保留现场等说“继续”
+  | "interrupted_on_restart"      // 守护进程异常重启后，汇报现场等人类说“继续”
+  | "stopping"                    // 正在执行 L1/L2 停止
+  | "needs_check";                // 极端情况下子进程退出状态无法确认，锁定写权
+
+export interface TaskState {
+  roomId: string;
+  mandateEpoch: number;           // 每次 Stop / 暂停插话 / 修改方案 +1
+  activePlanVersion: number;      // 0 表示直接口头开工（如“修这个 bug”）
+  activePlanSummary: string;      // 当前生效方案与人类补充硬约束
+  taskBranch?: string;            // 如 "feat/fix-empty-export"
+  worktreePath?: string;          // 独立任务工作目录路径（基于 HEAD 创建）
+  baseCommitSha?: string;         // 拉出任务分支时的 HEAD commit
+  lastShadowTreeSha?: string;     // 本轮编码前的零侵入无损快照 tree sha
+  lastTestCommand?: string;
+  lastTestExitCode?: number;
+  lastAuditedTreeSha?: string;    // DD 最近一次通过审计时对应的代码树 sha
+  finalCommitSha?: string;        // DD 验收通过后 CC 打出的本地 commit
+  consecutiveStallCount: number;  // 连续无新进展返工计数（>=2 触发熔断）
+  activeWriterRoleId?: string;
+  pauseReason?: string;
+}
+```
+
+---
+
+## 2. SQLite 存储契约（使用 Node 内置 `node:sqlite`）
+
+数据目录默认位于用户主目录 `~/.myharness/data.sqlite`（支持环境变量 `MYHARNESS_DATA_DIR` 覆盖，方便测试隔离）。
+
+### 核心表结构
+1. **`workspaces`**：`(id PK, name, repo_root UNIQUE, default_branch, created_at)`
+2. **`roles`**：全局角色配置表（对应 `RoleProfile` 字段 + `updated_at`）
+3. **`rooms`**：`(id PK, workspace_id FK, title, status, mandate_epoch, active_plan_version, task_branch, worktree_path, base_commit_sha, task_state_json, created_at, updated_at)`
+4. **`room_role_sessions`**：`(room_id, role_id, acp_session_id, profile_version, override_json, last_seen_event_id, session_status, updated_at, PRIMARY KEY(room_id, role_id))`
+5. **`events`**（Append-only 真相源）：
+   `(id INTEGER PK AUTOINCREMENT, room_id FK, workspace_id FK, seq, kind, actor_type, actor_id, mandate_epoch, content_text, payload_json, created_at)`
+   - `kind` 枚举：`human_message` | `agent_message` | `plan_adopted` | `direct_start` | `experiment_result` | `handoff_queued` | `code_snapshot` | `audit_verdict` | `commit_created` | `approval_requested` | `approval_resolved` | `paused` | `stopped` | `quota_exhausted` | `model_switched` | `restart_detected`
+6. **`plans`**：`(id PK, room_id FK, version, source_event_id, summary_md, constraints_json, status, created_at)`
+   - `status`: `draft` | `active` | `superseded`
+7. **`memory_items`** + **`memory_fts`**（项目级跨聊天检索）：
+   - `memory_items`: `(id INTEGER PK AUTOINCREMENT, workspace_id FK, room_id, source_event_id, source_kind, title, raw_text, indexed_text, file_refs_json, created_at)`
+     - `source_kind`: `plan` | `experiment` | `audit` | `conclusion` | `imported`
+   - `memory_fts`: `CREATE VIRTUAL TABLE memory_fts USING fts5(indexed_text, content='memory_items', content_rowid='id', tokenize='unicode61');`
+   - **中文检索强制规则（已实测）**：写入 `indexed_text` 与构造查询词前，必须经过统一的 `tokenizeForMemory(text)` 函数：
+     - 保留所有 ASCII 标识符/报错词（转小写）；
+     - 对连续 CJK 汉字串同时输出 **1-gram（单字）与 2-gram（双字滑动窗口）**（例如 `"导出空表时会报错"` → 含 `"导出 出空 空表 表时 时会 会报 报错"`）；
+     - 检索时严格带上 `workspace_id = ?` 过滤，返回命中的 `memory_items` 连同 `room_id` 与 `source_event_id` 供 UI 点击跳回原话。
+
+---
+
+## 3. 房间状态机与关键硬规则
+
+### 状态流转不变量
+1. **Epoch 防诈尸**：任何派单、权限响应、子角色完成回调均携带发起时的 `mandateEpoch`。回调到达时若 `callbackEpoch !== room.mandateEpoch`，**只写入 `events` 归档，严禁修改 `room.status` 或触发下一棒**。
+2. **单写者互斥**：同一 `worktreePath` 同一时刻最多 1 个角色处于可写 `coding` 状态；多个 `discuss` 角色可并发只读或各自在独立的临时实验 worktree 运行。
+3. **两种开工授权**：
+   - 路径 A：人类点气泡 `[采纳为方案]` 或明确批复方案 → 生成 `Plan vN` 并置为 `active`，解锁 `coding`。
+   - 路径 B：人类直接下达明确修复指令（如 `@CC 修掉导出空表报错，补个测试`）→ 写入 `direct_start` 事件，直接创建任务分支与 worktree 解锁 `coding`。
+4. **精准暂停**：处于 `coding` 时，若人类发出明确质疑当前做法的 `@其他角色` 消息（或点击暂停），服务端立刻 `mandateEpoch + 1` → 软取消 `CC` 当前 Turn（保留已写代码）→ 调度被点名角色审阅 → 审阅结束后默认停在 `paused` 等人类说“继续”（除非人类该条指令显式携带“没问题就让 CC 继续”）。
+5. **交付闭环**：`DD` 审计时控制面强制把真实 `git diff --stat`、文件清单、测试命令与退出码注入 `DD`；`DD` 标明“存在既定要求漏项”时自动交回 `CC` 补齐再复审（连续 2 轮同一问题无进展则熔断停在 `awaiting_approval`）；`DD` 通过后校验当前树哈希与 `lastAuditedTreeSha` 一致，再由 `CC` 在任务分支打本地 `git commit`，默认不执行 `git push`。
+6. **关网页与重启**：WebSocket 断开不改变 `RoomStatus`（后台照常运行）；进程重启启动时将所有处于 `discussing / coding / auditing / stopping` 的房间批量置为 `interrupted_on_restart`，写入 `restart_detected` 现场核对摘要，等待人类发“继续”。
+
+---
+
+## 4. ACP 统一适配器接口（`packages/server/src/acp`）
+
+```ts
+export interface AcpCapabilitiesNormalized {
+  supportsLoadSession: boolean;
+  systemPromptStrategy: "standard_session" | "antigravity_meta" | "first_turn_block";
+  supportsModes: boolean;
+  supportedConfigKeys: string[]; // 如 ["model", "effort", "speed"]
+}
+
+export interface AcpAdapter {
+  start(): Promise<AcpCapabilitiesNormalized>;
+  createOrLoadSession(opts: {
+    sessionId?: string;
+    cwd: string;
+    rolePrompt: string;
+    mode?: "readonly" | "edit";
+    model?: string;
+    effort?: EffortLevel;
+    speedTier?: SpeedTier;
+    mcpServers?: Array<{ name: string; command: string; args: string[]; env?: Record<string, string> }>;
+  }): Promise<{ sessionId: string }>;
+  prompt(opts: {
+    sessionId: string;
+    text: string;
+    onEvent: (ev: AcpStreamEvent) => void;
+    onPermissionRequest: (req: AcpPermissionRequest) => Promise<"allow" | "deny">;
+  }): Promise<{ stopReason: string; finalText: string }>;
+  cancel(sessionId: string): Promise<void>;
+  forceKillTree(): Promise<{ verifiedExited: boolean }>;
+}
+```
+
+### 内置 MCP 工具（`myharness-mcp`，通过 ACP `mcpServers` 注入）
+- `propose_handoff({ target_handle, task_summary, check_requirements? })` → **非阻塞，<10ms 入队返回 `{ queued: true, handoffId }`**，调用方随即结束本轮 Turn，由顶层状态机拉起目标角色。
+- `search_project_memory({ query, limit? })` → 走 `memory_fts`（限定当前 `workspaceId`），返回 `{ id, roomId, sourceEventId, title, snippet, createdAt }[]`。
+- `get_memory_source({ event_id })` → 返回对应原始消息上下文。
+- `run_experiment_in_sandbox({ description, command })` → 在隔离临时 `git worktree` 中执行并返回退出码与截断输出，结束后自动清理副本并写入 `experiment_result` 事件与项目记忆库。
+
+---
+
+## 5. 前后端通信契约（HTTP + WebSocket）
+
+### REST API（前缀 `/api`）
+- `GET/POST /api/workspaces`：列出/注册本地 Git 仓库工作区
+- `GET/POST/PUT /api/roles`：全局角色增删改查（含 Agent、模型、effort、速度、Prompt）
+- `GET/POST /api/workspaces/:wsId/rooms`：列出/新建任务房间
+- `GET /api/rooms/:roomId`：获取房间完整状态（`TaskState`、活跃方案、事件流、角色会话状态、当前 Diff 摘要）
+- `POST /api/rooms/:roomId/messages`：发送人类消息（支持 `@handle`、直接开工、暂停质疑或回复“继续”）
+- `POST /api/rooms/:roomId/plans/adopt`：一键采纳某条消息为 `Plan vN`（可附补充硬约束）
+- `POST /api/rooms/:roomId/stop`：触发 0ms 撤权 + 三段式停止
+- `POST /api/rooms/:roomId/revert-turn`：将当前任务目录安全退回至本轮编码前影子快照（先校验是否有人类手改冲突）
+- `POST /api/rooms/:roomId/roles/:roleId/override`：本聊天临时切换模型/effort/速度（不改全局默认）
+- `POST /api/rooms/:roomId/approvals/:approvalId`：批准或拒绝高危操作确认条
+- `POST /api/workspaces/:wsId/memory/import`：手动导入外部旧对话片段
+
+### WebSocket 推送事件（`/ws?roomId=...`）
+统一包络：`{ type: string, roomId: string, seq: number, ts: number, payload: unknown }`
+- `room.state_changed`：`TaskState` 与 `RoomStatus` 快照更新
+- `event.appended`：新增持久化事件（聊天消息、采纳方案、实验结果、commit 等）
+- `agent.chunk`：流式增量输出（`{ roleId, turnId, channel: "text" | "thought" | "tool", delta }`）
+- `diff.updated`：任务工作区最新变更文件列表与统计
+- `approval.requested` / `approval.resolved`：高危权限、越界变更或额度耗尽待切换提示

@@ -1,0 +1,50 @@
+# myHarness 垂直里程碑施工清单（MILESTONES.md）
+
+原则：**先拆雷（M0）→ 再跑通无 UI 内核剧本（M1）→ 再出能自用的极简界面（M2）→ 再补自治与跨会话记忆闭环（M3）→ 最后打磨导入与 Windows 实机回归（M4）**。上一关未跑通验收命令前，不进入下一关。
+
+---
+
+## M0：底层三大高风险点独立探路（不写业务代码）
+目标：用独立脚本把最容易卡死的底层机制在本机真机跑通，避免后续大面积返工。
+- [ ] **Probe 1（ACP 真机直连）**：在 `scripts/probes/probe-acp.ts` 用 `@agentclientprotocol/sdk` 真连本机 `agy acp` 与 `@agentclientprotocol/codex-acp`（如已登录亦测 `claude-agent-acp`），跑通：`initialize` 能力识别 → `session/new` 追加角色 Prompt（含 `model` / `effort` / `speed` 透传探测）→ `session/prompt` 流式输出 → 运行中 `session/cancel` 取消 → `session/load` 恢复续聊。
+- [ ] **Probe 2（Git Worktree + 零侵入无损快照 + 进程树清理）**：在 `scripts/probes/probe-git-proc.ts` 用临时 Git 仓库实测：① 主目录留 2 处未提交修改 + 1 个未跟踪文件时，从 `HEAD` 拉独立 `feat/test` worktree，确认主目录零污染、任务目录干净；② 任务目录内做临时 `GIT_INDEX_FILE` + `git write-tree` 影子快照，改完再还原，确认开工前文件完好；③ 拉起带孙子进程的 sleep/测试命令，实测跨平台 `ProcessSupervisor` 强清后孙子进程确实消失。
+- [ ] **Probe 3（中文记忆检索）**：在 `scripts/probes/probe-memory.ts` 用 Node 内置 `node:sqlite` 建 `memory_items` + `memory_fts`，写入中文测试句（如 `"导出空表时会报错，函数 exportEmptySheet 返回 null"`），实测搜 `"空表"`、`"导出"`、`"exportEmptySheet"` 全部命中且支持 `workspace_id` 隔离。
+
+**M0 验收命令**：`pnpm probe:all` 全部退出码为 0，且实测结果记录回填至 `CONTRACTS.md`（如有实际 ACP 字段微调）。
+
+---
+
+## M1：无 UI 守护内核跑通“一镜到底”核心剧本
+目标：实现 `packages/shared` + `packages/server` 核心内核（SQLite 持久化、ACP 会话池、房间状态机、`mandate_epoch`、Git Guard、非阻塞交棒基础、重启状态恢复），通过 CLI/HTTP 剧本端到端跑通。
+- [ ] 实现全局角色存储、房间状态机、单写者互斥锁与 `mandate_epoch` 门禁。
+- [ ] 实现 `Pinned TaskState` 权威状态头拼装 + `<room_delta>` 增量同步 + 审计真实 Diff 注入。
+- [ ] 实现两种开工入口（一键采纳方案 `Plan vN` + 直接口头修 bug 开工）与质疑插话精准暂停。
+- [ ] 实现讨论期隔离临时实验 worktree（`run_experiment_in_sandbox`）与 `DD` 验完后 `CC` 本地 `git commit`。
+- [ ] 实现 0ms 撤权停止、进程树强清、无损影子快照回退、本聊天临时切模、以及进程重启后停留在 `interrupted_on_restart` 等“继续”。
+- [ ] **M1 验收**：编写自动化集成脚本跑通 `DESIGN.md` 第 5 节的 5 条验收项（真实临时仓库 + 真实 ACP 进程）。
+
+---
+
+## M2：能日常自用的极简本地 Web UI
+目标：实现 `packages/web`（React + Vite）并接入 `packages/server` HTTP + WebSocket，达到“可关闭网页后台继续跑、重开自动续接”的日常主力可用态。
+- [ ] 左侧栏：本地工作区选择、房间列表（带运行/暂停/待确认状态点）、全局角色管理弹窗（Agent / 模型 / effort / 速度 / Prompt）。
+- [ ] 中间主区域：群聊时间线、`@handle` 自动补全、流式思考与正文展示、气泡一键 `[采纳为方案]`、高危权限/额度耗尽确认条、本聊天临时切模入口、全局 `Stop` 与 `继续` 按钮。
+- [ ] 右侧抽屉：置顶当前生效方案卡（`Plan vN` + 硬约束）、任务分支与实时 `git diff` 视图、本轮 `[退回修改前]` 按钮。
+- [ ] **M2 验收**：在真实项目上完整走完一次从讨论到生成本地 commit 的闭环；中途关掉浏览器标签页 10 秒后重开，后台任务持续推进无丢失。
+
+---
+
+## M3：同项目中文翻旧账 + 指挥官多轮自动接力闭环
+目标：把内置 `myharness-mcp` 全套工具接进日常闭环，消灭人肉翻旧账与手动催返工。
+- [ ] 聊天讨论结论、临时实验结果、审计记录自动提炼写入项目 `memory_items` + `memory_fts`。
+- [ ] 接入 `search_project_memory` 与 `get_memory_source` MCP 工具，前端支持点击引用跳转原聊天对应消息。
+- [ ] 打通 `propose_handoff` 非阻塞多轮编排：`DD` 查出既定要求漏项自动交回 `CC` 补齐复查；超过最大轮数或连续 2 轮同一问题无新进展自动熔断汇报人类。
+- [ ] **M3 验收**：新开第 2 条聊天只叫 `@CC`，能主动翻出第 1 条聊天 `@BB` 的中文实验结论并点回原话；故意制造一处漏测，验证 `DD -> CC -> DD` 自动补齐后打出干净 commit。
+
+---
+
+## M4：历史对话导入、并行 Worktree 与 Windows 实机验证
+- [ ] 实现“挑选外部 Codex / Gemini / Claude 历史对话片段导入当前项目记忆库”界面与解析器。
+- [ ] 支持同一工作区多 Room 并行各自绑定独立任务 Worktree，互不干扰。
+- [ ] Windows 实机回归测试：验证 ACP 子进程启动（无 `.cmd` `EINVAL`）、`taskkill /T /F` 进程树清理、Git 影子快照回退与中文 FTS5 检索全绿。
+- [ ] （可选）套一层轻量 Tauri / Electron 壳提供桌面图标与托盘管理。
