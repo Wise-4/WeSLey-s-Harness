@@ -22,7 +22,7 @@ export interface RoleProfile {
   speedTier?: SpeedTier;          // 默认速度档位
   rolePrompt: string;             // 角色定位与行事习惯（append 注入）
   profileVersion: number;         // rolePrompt 变更时 +1，触发新开 ACP 会话
-  defaultAccess: RoleAccess;
+  defaultAccess: RoleAccess;      // 兼容旧配置，作为自动分派的偏好；实际权限由当前回合决定
 }
 
 export interface RoomRoleOverride {
@@ -212,6 +212,7 @@ Codex 的关联 MCP 审批可能只发送调用 ID、类型和状态。客户端
 - `GET /api/workspaces/directories?path=<绝对路径>`：工作区选择器列出当前目录的可见子目录和 Git 标识，默认浏览用户主目录。返回 `{path, name, parent?, isRepository, entries:[{name,path,isRepository}], shortcuts:[{label,path}]}`，选择结果仍由注册接口验证。
 - `GET/POST/PUT /api/roles`：全局角色增删改查（含 Agent、模型、effort、速度、Prompt）
 - `GET /api/roles/presets`：返回本机角色预设 `[{id, label, acpCommand, acpArgs}]`。可用 ID 为 `agy`、`codex-acp`、`claude-agent-acp`，npm 适配器使用已安装的 Node 入口。
+- `GET /api/roles/presets/:presetId/options?model=<模型 ID>`：返回 `{configOptions}`，通过所选预设的临时 ACP 会话读取模型、思考深度和速度选项。传模型 ID 时先切换该屏选中的模型，再返回其可用选项。探测只连接预设，不发送模型消息或接触项目目录。
 - `GET/POST /api/workspaces/:wsId/rooms`：列出/新建任务房间
 - `GET /api/rooms/:roomId`：获取房间完整状态（`TaskState`、活跃方案、事件流、角色会话状态、当前 Diff 摘要）
 - `POST /api/rooms/:roomId/messages`：发送人类消息（支持 `@handle`、直接开工、暂停质疑或回复“继续”）
@@ -229,6 +230,8 @@ M2 的房间详情包含 `streamSeq` 和 `liveTurns`。前者是此次快照所�
 M2 新创建的本地提交事件在 `payload.branch` 记录提交发生的任务分支，`contentText` 仍为完整 commit SHA。
 
 没有写入任务的房间在暂停、重启中断或切模后发送「继续」时，用原先的讨论指令和角色继续只读讨论。
+
+角色创建和更新可省略 `defaultAccess`，新角色缺省为 `discuss`，更新保留旧值。明确开工、采纳方案和只读复核可点名任意角色，自动分派仍参考旧角色偏好。讨论与审计回合按只读启动，编码回合在既有开工授权与单写者门禁下取得写权限。作者与审核者仍须分别指定或由系统选取不同角色。
 
 ### WebSocket 推送事件（`/ws?roomId=...`）
 统一包络：`{ type: string, roomId: string, seq: number, ts: number, payload: unknown }`

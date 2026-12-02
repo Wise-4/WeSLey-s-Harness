@@ -3,7 +3,7 @@ import type { LiveTurn } from "@myharness/shared";
 
 export type { LiveTurn };
 export type ConfigOption = AcpConfigOptionView;
-export type RoleInput = Omit<RoleProfile, "id" | "profileVersion">;
+export type RoleInput = Omit<RoleProfile, "id" | "profileVersion" | "defaultAccess"> & Partial<Pick<RoleProfile, "defaultAccess">>;
 export type OverrideInput = Pick<RoomRoleOverride, "model" | "effort" | "speedTier">;
 export interface RolePreset {
   id: "agy" | "codex-acp" | "claude-agent-acp";

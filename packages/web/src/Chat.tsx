@@ -1,6 +1,6 @@
 import {
-  AtSign, ArrowDown, ArrowUp, Bot, Check, ChevronDown, ClipboardCheck, Code2, FlaskConical, GitCommitHorizontal,
-  ListChecks, MessageSquare, RotateCcw, Search, ShieldCheck, SlidersHorizontal, Terminal, UserRound,
+  AtSign, ArrowDown, ArrowUp, Bot, Check, ChevronDown, ClipboardCheck, FlaskConical, GitCommitHorizontal,
+  ListChecks, MessageSquare, RotateCcw, ShieldCheck, SlidersHorizontal, Terminal, UserRound,
 } from "lucide-react";
 import {
   memo, useId, useLayoutEffect, useRef, useState,
@@ -13,7 +13,6 @@ import type { ConfigOption, LiveTurn, MessageDraft, RoomDetail, RoomEvent } from
 import "./chat.css";
 
 const timeFormat = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
-const roleLabels = { discuss: "讨论", code: "编码", audit: "审计" };
 const visibleEvents = new Set<RoomEvent["kind"]>([
   "human_message", "agent_message", "experiment_result", "test_result",
   "audit_verdict", "commit_created", "plan_adopted", "restart_detected",
@@ -37,10 +36,9 @@ function Timestamp({ at }: { at: number }) {
   return <time dateTime={date.toISOString()} title={date.toLocaleString("zh-CN")}>{timeFormat.format(date)}</time>;
 }
 
-function RoleAvatar({ role, human = false }: { role?: RoleProfile; human?: boolean }) {
-  const Icon = human ? UserRound : role?.defaultAccess === "code" ? Code2
-    : role?.defaultAccess === "audit" ? ShieldCheck : role?.defaultAccess === "discuss" ? Search : Bot;
-  return <span className={`mh-avatar mh-avatar--${human ? "human" : role?.defaultAccess ?? "agent"}`}>
+function RoleAvatar({ human = false }: { human?: boolean }) {
+  const Icon = human ? UserRound : Bot;
+  return <span className={`mh-avatar mh-avatar--${human ? "human" : "agent"}`}>
     <Icon size={15} aria-hidden="true" />
   </span>;
 }
@@ -85,7 +83,7 @@ function ThoughtAndTools({ activity }: { activity: Activity }) {
 
 function LiveMessage({ turn, role }: { turn: LiveTurn; role?: RoleProfile }) {
   return <article className="mh-message mh-message--agent">
-    <RoleAvatar role={role} />
+    <RoleAvatar />
     <div className="mh-message-content">
       <MessageHeading role={role} at={turn.startedAt} options={turn.configOptions} live />
       <ThoughtAndTools activity={turn} />
@@ -106,7 +104,7 @@ function ChatMessage({ event, role, adopted, onAdopt }: {
   if (!body && !payload?.activity?.thought && !payload?.activity?.tool.length) return null;
   const cancelled = payload?.stopReason === "cancelled";
   return <article id={`event-${event.id}`} className={`mh-message mh-message--${human ? "human" : "agent"}`}>
-    <RoleAvatar role={role} human={human} />
+    <RoleAvatar human={human} />
     <div className="mh-message-content">
       <MessageHeading role={role} human={human} at={event.createdAt} options={payload?.configOptions} />
       {payload?.activity && <ThoughtAndTools activity={payload.activity} />}
@@ -427,9 +425,8 @@ function RoomComposer({ roles, sending, onSend, onOverride }: {
         {matches.map((role, position) => <button type="button" role="option" key={role.id} id={`${listId}-${position}`}
           aria-selected={position === highlight} className="mh-mention-option"
           onMouseDown={(event) => event.preventDefault()} onClick={() => selectRole(role)}>
-          <RoleAvatar role={role} />
+          <RoleAvatar />
           <span><strong>@{role.handle}</strong><small>{role.displayName}</small></span>
-          <span className="mh-mention-access">{roleLabels[role.defaultAccess]}</span>
         </button>)}
       </div>}
       <div className="mh-composer-bar">

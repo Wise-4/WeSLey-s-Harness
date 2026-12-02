@@ -8,7 +8,7 @@ import {
   workspaceInput,
 } from "../runtime/inputs.js";
 import type { RoomRuntime } from "../runtime/room-runtime.js";
-import { rolePresets } from "./role-presets.js";
+import { rolePresetOptions, rolePresets } from "./role-presets.js";
 import { workspaceDirectories } from "./workspace-directories.js";
 
 const bindAddress = "127.0.0.1";
@@ -148,6 +148,9 @@ async function handleApi(
       if (post) return respond(response, 201, await runtime.putRole(roleInput(await readJsonBody(request))));
     }
     if (get && id === "presets" && parts.length === 3) return respond(response, 200, rolePresets());
+    if (get && id === "presets" && action && key === "options" && parts.length === 5) {
+      return respond(response, 200, await rolePresetOptions(action, url.searchParams.get("model")));
+    }
     if (request.method === "PUT" && id && parts.length === 3) {
       return respond(response, 200, await runtime.putRole(roleInput(await readJsonBody(request)), id));
     }

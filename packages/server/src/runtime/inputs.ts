@@ -6,7 +6,7 @@ export class HttpError extends Error {
   }
 }
 
-export type RoleInput = Omit<RoleProfile, "id" | "profileVersion">;
+export type RoleInput = Omit<RoleProfile, "id" | "profileVersion" | "defaultAccess"> & Partial<Pick<RoleProfile, "defaultAccess">>;
 export type OverrideInput = Pick<RoomRoleOverride, "model" | "effort" | "speedTier">;
 
 interface TaskInput {
@@ -90,7 +90,9 @@ export function roleInput(value: unknown): RoleInput {
   const handle = required(data.handle, "handle").toLowerCase();
   if (!/^[a-z0-9][a-z0-9_-]*$/.test(handle)) throw new HttpError(400, "Invalid role handle");
   const access = data.defaultAccess;
-  if (access !== "code" && access !== "discuss" && access !== "audit") throw new HttpError(400, "Invalid role access");
+  if (access !== undefined && access !== "code" && access !== "discuss" && access !== "audit") {
+    throw new HttpError(400, "Invalid role access");
+  }
   return {
     handle,
     displayName: required(data.displayName, "displayName"),

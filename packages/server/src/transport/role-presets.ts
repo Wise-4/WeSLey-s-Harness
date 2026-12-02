@@ -1,7 +1,13 @@
+import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { AcpClient, AcpConfigurationError, AcpProviderError } from "../acp/acp-client.js";
+import { HttpError } from "../runtime/inputs.js";
 
 const require = createRequire(import.meta.url);
+const presetIds = ["agy", "codex-acp", "claude-agent-acp"] as const;
+type PresetId = typeof presetIds[number];
 
 function npmPreset(id: "codex-acp" | "claude-agent-acp", label: string) {
   const manifestPath = require.resolve(`@agentclientprotocol/${id}/package.json`);
@@ -11,15 +17,56 @@ function npmPreset(id: "codex-acp" | "claude-agent-acp", label: string) {
   return { id, label, acpCommand: process.execPath, acpArgs: [join(dirname(manifestPath), entry)] };
 }
 
-export function rolePresets() {
-  return [
-    {
-      id: "agy" as const,
+function rolePreset(id: PresetId) {
+  if (id === "agy") {
+    return {
+      id,
       label: "Antigravity",
       acpCommand: process.env.MYHARNESS_AGY_EXECUTABLE ?? (process.platform === "win32" ? "agy.exe" : "agy"),
       acpArgs: ["acp", "--stdio"],
-    },
-    npmPreset("codex-acp", "Codex"),
-    npmPreset("claude-agent-acp", "Claude Code"),
-  ];
+    };
+  }
+  return npmPreset(id, id === "codex-acp" ? "Codex" : "Claude Code");
+}
+
+export function rolePresets() {
+  return presetIds.map(rolePreset);
+}
+
+export async function rolePresetOptions(presetId: string, requestedModel: string | null) {
+  const id = presetIds.find((candidate) => candidate === presetId);
+  if (!id) throw new HttpError(404, "ACP preset not found");
+  if (requestedModel !== null && (!requestedModel.trim() || requestedModel.includes("\0"))) {
+    throw new HttpError(400, "Model must be a nonempty ACP model ID");
+  }
+
+  let preset: ReturnType<typeof rolePreset>;
+  try {
+    preset = rolePreset(id);
+  } catch {
+    throw new HttpError(503, `ACP preset ${id} is unavailable. Run pnpm install and retry.`);
+  }
+
+  const cwd = await mkdtemp(join(tmpdir(), "myharness-acp-options-"));
+  const client = new AcpClient({ command: preset.acpCommand, args: preset.acpArgs, cwd });
+  try {
+    const { configOptions } = await client.createOrLoadSession({ cwd, rolePrompt: "", model: requestedModel ?? undefined });
+    return { configOptions: configOptions.filter(({ key }) => key === "model" || key === "effort" || key === "speed") };
+  } catch (error) {
+    if (error instanceof AcpConfigurationError) {
+      throw new HttpError(422, `${preset.label} does not offer the requested model. Reload its model choices and retry.`);
+    }
+    if (error instanceof AcpProviderError && error.kind === "auth_required") {
+      throw new HttpError(401, `${preset.label} requires authentication. Sign in with its local CLI and retry.`);
+    }
+    if (error instanceof AcpProviderError && error.kind === "quota_exhausted") {
+      throw new HttpError(429, `${preset.label} reached a usage limit. Retry when the limit resets.`);
+    }
+    throw new HttpError(503, `Could not load ${preset.label} options. Check the local CLI installation and login, then retry.`);
+  } finally {
+    if (!(await client.forceKillTree()).verifiedExited) {
+      throw new HttpError(503, `Could not confirm ${preset.label} discovery exited. Restart myHarness before retrying.`);
+    }
+    await rm(cwd, { recursive: true, force: true });
+  }
 }

@@ -428,7 +428,7 @@ export class AcpClient implements AcpAdapter {
     try {
       await supervisor?.terminate();
       if (supervisor?.child.pid !== undefined) {
-        await waitWithin(supervisor.closed, 3_000, "ACP process stdio did not close after termination");
+        await waitWithin(supervisor.closed.catch(() => undefined), 3_000, "ACP process stdio did not close after termination");
       }
       return { verifiedExited: true };
     } catch {

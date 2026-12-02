@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ArrowUp, ChevronRight, Folder, FolderGit2, Plus, X } from "lucide-react";
-import type { RoleAccess, RoleProfile, SpeedTier } from "@myharness/shared";
+import type { RoleProfile, SpeedTier } from "@myharness/shared";
 import { api, errorText } from "./api.js";
 import { roleOptions, type ConfigOption, type DirectoryListing, type OverrideInput, type PlanInput, type RoleInput, type RolePreset, type RoomDetail,
   type RoomEvent } from "./types.js";
@@ -33,14 +33,9 @@ interface FormActions {
   submit(action: (data: FormData) => Promise<void>): (event: FormEvent<HTMLFormElement>) => void;
 }
 
-const roleAccessLabel: Record<RoleAccess, string> = { discuss: "讨论", code: "执行", audit: "审计" };
 const speedLabel: Record<SpeedTier, string> = { standard: "标准", fast: "快速" };
-
-const roleDefaults: Record<RoleAccess, { handle: string; name: string; prompt: string }> = {
-  discuss: { handle: "bb", name: "讨论者", prompt: "独立分析问题、厘清约束。在获准的隔离目录中验证假设，汇报证据和结论。" },
-  code: { handle: "cc", name: "执行者", prompt: "在授权的任务工作树内落实需求，保持改动聚焦，并用约定的测试验证结果。" },
-  audit: { handle: "dd", name: "审计者", prompt: "独立检查改动和实际测试结果，指出缺项与风险，按房间要求给出审计结论。" },
-};
+const defaultRolePrompt = "理解当前任务与约束，按房间中的安排协作，用代码、实验或测试证据说明结论。";
+const presetHandles: Record<RolePreset["id"], string> = { agy: "agy", "codex-acp": "codex", "claude-agent-acp": "claude" };
 
 function field(data: FormData, name: string): string {
   const value = data.get(name);
@@ -306,27 +301,61 @@ function SettingFields({ values, options, inherit }: { values?: OverrideInput; o
   );
 }
 
-function availableHandle(access: RoleAccess, roles: RoleProfile[]): string {
+function availableHandle(name: string, preset: RolePreset | undefined, roles: RoleProfile[]): string {
   const handles = new Set(roles.map(({ handle }) => handle));
-  const base = roleDefaults[access].handle;
+  const slug = name.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^a-z0-9]+/gu, "-").replace(/^-|-$/gu, "");
+  const base = slug || (preset ? presetHandles[preset.id] : "agent");
   let next = base;
   for (let suffix = 2; handles.has(next); suffix++) next = base + suffix;
   return next;
 }
 
-function RoleEditor({ role, roles, presets, options, actions, onSave }: {
-  role?: RoleProfile; roles: RoleProfile[]; presets: RolePreset[]; options: ConfigOption[]; actions: FormActions; onSave: DialogsProps["onSaveRole"];
+function textChoices(options: ConfigOption[], key: "model" | "effort") {
+  const values = optionsFor(options, key).filter((option): option is { value: string; name: string } => typeof option.value === "string");
+  return [...new Map(values.map((option) => [option.value, option])).values()];
+}
+
+function RoleChoice({ label, choices, value, placeholder, disabled, onChange }: {
+  label: string; choices: Array<{ value: string; name: string }>; value?: string; placeholder: string;
+  disabled: boolean; onChange(value: string): void;
+}) {
+  return (
+    <label className="harness-field">
+      {label}
+      <select aria-label={label} value={value ?? ""} disabled={disabled} onChange={(event) => onChange(event.currentTarget.value)}>
+        <option value="">{placeholder}</option>
+        {value && !choices.some((choice) => choice.value === value) && <option value={value}>{value}（当前值）</option>}
+        {choices.map((choice) => <option key={choice.value} value={choice.value}>{choice.name}</option>)}
+      </select>
+    </label>
+  );
+}
+
+function initialSettings(role?: RoleProfile): OverrideInput {
+  return { model: role?.model, effort: role?.effort, speedTier: role?.speedTier };
+}
+
+interface RoleChoicesResult {
+  preset: string;
+  requestId: string;
+  options: ConfigOption[];
+  error?: string;
+}
+
+function RoleEditor({ role, roles, presets, actions, onSave }: {
+  role?: RoleProfile; roles: RoleProfile[]; presets: RolePreset[]; actions: FormActions; onSave: DialogsProps["onSaveRole"];
 }) {
   const savedArgs = role?.acpArgs.join("\n") ?? "";
   const [presetId, setPresetId] = useState<string>();
   const [customCommand, setCommand] = useState<string>();
   const [customArgs, setArgs] = useState<string>();
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [access, setAccess] = useState<RoleAccess>(() => role?.defaultAccess ??
-    (["discuss", "code", "audit"] as const).find((kind) => !roles.some(({ defaultAccess }) => defaultAccess === kind)) ?? "discuss");
-  const [handleOverride, setHandle] = useState(role?.handle);
   const [nameOverride, setName] = useState(role?.displayName);
-  const [promptOverride, setPrompt] = useState(role?.rolePrompt);
+  const [prompt, setPrompt] = useState(role?.rolePrompt ?? defaultRolePrompt);
+  const [manual, setManual] = useState(false);
+  const [choicesResult, setChoicesResult] = useState<RoleChoicesResult>();
+  const [values, setValues] = useState(() => ({ ...initialSettings(role), resetNotice: "" }));
+  const [probe, setProbe] = useState({ model: role?.model ?? "", version: 0, resetIncompatible: false });
 
   const defaultPreset = role
     ? presets.find((item) => item.acpCommand === role.acpCommand && item.acpArgs.join("\n") === savedArgs)
@@ -335,83 +364,154 @@ function RoleEditor({ role, roles, presets, options, actions, onSave }: {
   const preset = presets.find(({ id }) => id === selectedId);
   const command = customCommand ?? preset?.acpCommand ?? role?.acpCommand ?? "";
   const args = customArgs ?? preset?.acpArgs.join("\n") ?? savedArgs;
-  const handle = handleOverride ?? availableHandle(access, roles);
-  const defaults = roleDefaults[access];
-  const unchangedLauncher = role?.acpCommand === command && savedArgs === args;
+  const displayName = nameOverride ?? preset?.label ?? "";
+  const handle = role?.handle ?? availableHandle(displayName.trim(), preset, roles);
+  const probeKey = preset?.id;
+  const requestId = `${probeKey ?? ""}:${probe.version}:${probe.model}`;
+  const options = choicesResult?.preset === probeKey ? choicesResult?.options ?? [] : [];
+  const loading = !!probeKey && requestId !== choicesResult?.requestId;
+  const probeError = !loading && probeKey ? choicesResult?.error : undefined;
+  const editingManually = !preset || !!probeError && manual;
+  const models = textChoices(options, "model");
+  const efforts = textChoices(options, "effort");
+  const showFast = !loading && !probeError && optionsFor(options, "speed").some(({ value }) => speedTier(value) === "fast");
+  const activeSpeed = options.find(({ key }) => key === "speed")?.currentValue;
+  const fast = (values.speedTier ?? (activeSpeed === undefined ? undefined : speedTier(activeSpeed))) === "fast";
+
+  useEffect(() => {
+    if (!probeKey) return;
+    const abort = new AbortController();
+    const query = probe.model ? `?${new URLSearchParams({ model: probe.model })}` : "";
+    void api<{ configOptions: ConfigOption[] }>(`/roles/presets/${encodeURIComponent(probeKey)}/options${query}`, { signal: abort.signal })
+      .then(({ configOptions }) => {
+        if (abort.signal.aborted) return;
+        setChoicesResult({ requestId, preset: probeKey, options: configOptions });
+        if (!probe.resetIncompatible) return;
+        setValues((current) => {
+          if ((current.model ?? "") !== probe.model) return current;
+          const resetEffort = !!current.effort && !textChoices(configOptions, "effort").some(({ value }) => value === current.effort);
+          const resetSpeed = !!current.speedTier && !optionsFor(configOptions, "speed").some(({ value }) => speedTier(value) === current.speedTier);
+          const reset = [resetEffort && "思考档位", resetSpeed && "Fast 模式"].filter(Boolean).join("、");
+          return reset ? { ...current, effort: resetEffort ? undefined : current.effort, speedTier: resetSpeed ? undefined : current.speedTier,
+            resetNotice: `${reset}已恢复为所选模型的默认设置。` } : current;
+        });
+      }).catch((cause: unknown) => {
+        if (abort.signal.aborted) return;
+        setChoicesResult((previous) => ({ requestId, preset: probeKey,
+          options: previous?.preset === probeKey ? previous.options : [], error: errorText(cause) }));
+      });
+    return () => abort.abort();
+  }, [probe, probeKey, requestId]);
+
+  function selectPreset(id: string) {
+    setPresetId(id);
+    setManual(false);
+    actions.clearError();
+    if (!id) {
+      setCommand(command);
+      setArgs(args);
+      setAdvancedOpen(true);
+      return;
+    }
+    setCommand(undefined);
+    setArgs(undefined);
+    const defaults = initialSettings(id === defaultPreset?.id ? role : undefined);
+    setValues({ ...defaults, resetNotice: "" });
+    setProbe((current) => ({ model: defaults.model ?? "", version: current.version + 1, resetIncompatible: false }));
+  }
+
+  function requestModel(model: string) {
+    setValues((current) => ({ ...current, model: model || undefined, resetNotice: "" }));
+    setProbe((current) => ({ model, version: current.version + 1, resetIncompatible: current.resetIncompatible || model !== current.model }));
+  }
 
   return (
-    <form className="harness-dialog-body" onSubmit={actions.submit((data) => onSave({
-      handle: handle.trim().replace(/^@/u, "").toLowerCase(),
-      displayName: nameOverride?.trim() || defaults.name,
+    <form className="harness-dialog-body" onSubmit={actions.submit(() => onSave({
+      handle,
+      displayName: displayName.trim(),
       acpCommand: command.trim(),
       acpArgs: role && args === savedArgs ? role.acpArgs : argv(args),
-      rolePrompt: promptOverride?.trim() ? promptOverride : defaults.prompt,
-      defaultAccess: access,
-      ...settings(data),
+      rolePrompt: prompt.trim() ? prompt : defaultRolePrompt,
+      model: values.model?.trim() || undefined,
+      effort: values.effort?.trim() || undefined,
+      speedTier: values.speedTier,
     }, role?.id))}>
       <div className="harness-dialog-grid">
         <label className="harness-field">
           Agent 预设
-          <select aria-label="Agent 预设" value={selectedId} data-dialog-focus onChange={(event) => {
-            const id = event.currentTarget.value;
-            setPresetId(id);
-            if (id) {
-              setCommand(undefined);
-              setArgs(undefined);
-            } else {
-              setCommand(command);
-              setArgs(args);
-              setAdvancedOpen(true);
-            }
-          }}>
+          <select aria-label="Agent 预设" value={selectedId} data-dialog-focus onChange={(event) => selectPreset(event.currentTarget.value)}>
             {presets.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
-            <option value="">自定义</option>
+            <option value="">自定义启动</option>
           </select>
         </label>
         <label className="harness-field">
-          角色权限
-          <select name="defaultAccess" aria-label="角色权限" value={access} onChange={(event) => setAccess(event.currentTarget.value as RoleAccess)}>
-            {Object.entries(roleAccessLabel).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-          </select>
+          显示名称
+          <input name="displayName" value={displayName} onChange={(event) => setName(event.currentTarget.value)} required />
         </label>
       </div>
+      <p className="harness-dialog-hint harness-role-handle">聊天中输入 <code>@{handle}</code> 点名</p>
+      <div className="harness-dialog-grid">
+        {editingManually ? (
+          <>
+            <label className="harness-field">模型<input className="harness-mono" value={values.model ?? ""} placeholder="使用默认模型"
+              onChange={(event) => { const model = event.currentTarget.value; setValues((current) => ({ ...current, model })); }} /></label>
+            <label className="harness-field">思考深度（effort）<input className="harness-mono" value={values.effort ?? ""} placeholder="使用默认档位"
+              onChange={(event) => { const effort = event.currentTarget.value; setValues((current) => ({ ...current, effort })); }} /></label>
+          </>
+        ) : (
+          <>
+            <RoleChoice label="模型" choices={models} value={values.model} onChange={requestModel}
+              placeholder={models.length ? "使用默认模型" : loading ? "读取中…" : "使用适配器默认模型"}
+              disabled={!models.length && (!probeError || !values.model)} />
+            <RoleChoice label="思考深度（effort）" choices={efforts} value={values.effort}
+              placeholder={efforts.length ? "使用默认档位" : loading ? "读取中…" : "使用适配器默认档位"}
+              disabled={loading || !!probeError || !efforts.length}
+              onChange={(effort) => setValues((current) => ({ ...current, effort: effort || undefined, resetNotice: "" }))} />
+          </>
+        )}
+      </div>
+      {loading && <p role="status" className="harness-dialog-hint">正在读取 Agent 选项…</p>}
+      {probeError && <div className="harness-probe-error">
+        <p role="alert" className="harness-dialog-error">无法读取 Agent 选项。{probeError}</p>
+        <div className="harness-probe-actions">
+          <button className="button secondary" type="button" onClick={() => requestModel(values.model?.trim() ?? "")}>重试</button>
+          <button className="button secondary" type="button" aria-pressed={manual} onClick={() => setManual(!manual)}>手动输入</button>
+        </div>
+      </div>}
+      {showFast && <label className="harness-fast-switch">
+        <input type="checkbox" role="switch" checked={fast} onChange={(event) => {
+          const speedTier = event.currentTarget.checked ? "fast" : "standard";
+          setValues((current) => ({ ...current, speedTier, resetNotice: "" }));
+        }} />
+        Fast 模式
+      </label>}
+      {values.resetNotice && <p role="status" className="harness-dialog-hint">{values.resetNotice}</p>}
       <label className="harness-field">
-        @handle
-        <input name="handle" value={handle} onChange={(event) => setHandle(event.currentTarget.value)} className="harness-mono" required />
+        角色 Prompt
+        <textarea name="rolePrompt" rows={4} value={prompt} onChange={(event) => setPrompt(event.currentTarget.value)} />
       </label>
-      {!command.trim() && <p className="harness-dialog-hint">选择 Agent 预设，或在高级设置中填写启动命令。</p>}
-      <details className="harness-command-panel" open={advancedOpen} onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}>
+      {!preset && <details className="harness-command-panel" open={advancedOpen} onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}>
         <summary>高级设置</summary>
         <div>
           <label className="harness-field">
-            显示名称
-            <input name="displayName" value={nameOverride ?? defaults.name} onChange={(event) => setName(event.currentTarget.value)} />
-          </label>
-          <label className="harness-field">
             ACP 启动命令
             <input name="acpCommand" value={command} placeholder="可执行文件名或路径" className="harness-mono"
-              onChange={(event) => { setCommand(event.currentTarget.value); setArgs(args); setPresetId(""); }} />
+              onChange={(event) => setCommand(event.currentTarget.value)} />
           </label>
           <label className="harness-field">
             启动参数（每行一个）
             <textarea name="acpArgs" value={args} rows={2} wrap="off" placeholder="acp" className="harness-mono"
-              onChange={(event) => { setArgs(event.currentTarget.value); setCommand(command); setPresetId(""); }} />
-          </label>
-          <SettingFields key={unchangedLauncher ? "saved" : selectedId || "custom"}
-            values={unchangedLauncher ? role : undefined} options={unchangedLauncher ? options : []} />
-          <label className="harness-field">
-            角色 Prompt
-            <textarea name="rolePrompt" rows={4} value={promptOverride ?? defaults.prompt} onChange={(event) => setPrompt(event.currentTarget.value)} />
+              onChange={(event) => setArgs(event.currentTarget.value)} />
           </label>
         </div>
-      </details>
-      <Footer actions={actions} label={role ? "保存角色" : "添加角色"} disabled={!command.trim()} />
+      </details>}
+      <Footer actions={actions} label={role ? "保存角色" : "添加角色"} disabled={!command.trim() || !displayName.trim() || loading} />
     </form>
   );
 }
 
-function RoleManager({ roles, presets, room, actions, onSave }: {
-  roles: RoleProfile[]; presets: RolePreset[]; room?: RoomDetail; actions: FormActions; onSave: DialogsProps["onSaveRole"];
+function RoleManager({ roles, presets, actions, onSave }: {
+  roles: RoleProfile[]; presets: RolePreset[]; actions: FormActions; onSave: DialogsProps["onSaveRole"];
 }) {
   const [selected, setSelected] = useState(roles[0]?.id ?? "");
   const role = roles.find(({ id }) => id === selected);
@@ -431,12 +531,11 @@ function RoleManager({ roles, presets, room, actions, onSave }: {
           <button className="harness-role-item" key={item.id} type="button" aria-pressed={item.id === selected}
             onClick={() => select(item.id)} disabled={actions.pending}>
             <span>{item.displayName}</span>
-            <small>@{item.handle} · {roleAccessLabel[item.defaultAccess]}</small>
+            <small>@{item.handle}</small>
           </button>
         ))}
       </nav>}
-      <RoleEditor key={role?.id ?? "new"} role={role} roles={roles} presets={presets} options={role && room ? roleOptions(room, role.id) : []}
-        actions={actions} onSave={onSave} />
+      <RoleEditor key={role?.id ?? "new"} role={role} roles={roles} presets={presets} actions={actions} onSave={onSave} />
     </div>
   );
 }
@@ -445,7 +544,11 @@ function PlanForm({ source, roles, room, actions, onSave }: {
   source: RoomEvent; roles: RoleProfile[]; room?: RoomDetail; actions: FormActions; onSave: DialogsProps["onAdoptPlan"];
 }) {
   const test = room?.taskState.test;
-  const ready = roles.some(({ defaultAccess }) => defaultAccess === "code") && roles.some(({ defaultAccess }) => defaultAccess === "audit");
+  const [writer, setWriter] = useState(() => roles.find(({ id }) => id === room?.taskState.writerRoleId)?.handle ?? roles[0]?.handle ?? "");
+  const [auditor, setAuditor] = useState(() => (
+    roles.find(({ id, handle }) => id === room?.taskState.auditRoleId && handle !== writer) ?? roles.find(({ handle }) => handle !== writer)
+  )?.handle ?? "");
+  const ready = !!writer && !!auditor && writer !== auditor;
   return (
     <form className="harness-dialog-body" onSubmit={actions.submit((data) => {
       const command = field(data, "testCommand").trim();
@@ -453,30 +556,23 @@ function PlanForm({ source, roles, room, actions, onSave }: {
       return onSave({
         sourceEventId: source.id,
         constraints: field(data, "constraints").split(/\r?\n/u).map((line) => line.trim()).filter(Boolean),
-        roleHandle: field(data, "writer") || undefined,
-        auditHandle: field(data, "auditor") || undefined,
+        roleHandle: writer,
+        auditHandle: auditor,
         test: command ? { command, args: argv(field(data, "testArgs")), timeoutMs: timeoutMs || undefined } : undefined,
       });
     })}>
       {source.contentText && <blockquote className="harness-plan-source" aria-label="来源消息">{source.contentText}</blockquote>}
       <label className="harness-field">补充约束<textarea name="constraints" rows={3} placeholder="每行一条，可留空" data-dialog-focus /></label>
       <div className="harness-dialog-grid">
-        {(["code", "audit"] as const).map((access) => {
-          const roleId = access === "code" ? room?.taskState.writerRoleId : room?.taskState.auditRoleId;
-          const selected = roles.find(({ id, defaultAccess }) => id === roleId && defaultAccess === access);
-          return (
-            <label className="harness-field" key={access}>
-              {roleAccessLabel[access]}角色
-              <select name={access === "code" ? "writer" : "auditor"} aria-label={`${roleAccessLabel[access]}角色`}
-                defaultValue={selected?.handle ?? ""}>
-                <option value="">自动选择</option>
-                {roles.filter(({ defaultAccess }) => defaultAccess === access).map(({ id, handle, displayName }) => (
-                  <option key={id} value={handle}>{displayName}（@{handle}）</option>
-                ))}
-              </select>
-            </label>
-          );
-        })}
+        {[{ label: "执行角色", value: writer, setValue: setWriter }, { label: "审计角色", value: auditor, setValue: setAuditor }].map(({ label, value, setValue }) => (
+          <label className="harness-field" key={label}>
+            {label}
+            <select aria-label={label} value={value} onChange={(event) => setValue(event.currentTarget.value)} required>
+              <option value="" disabled>选择角色</option>
+              {roles.map(({ id, handle, displayName }) => <option key={id} value={handle}>{displayName}（@{handle}）</option>)}
+            </select>
+          </label>
+        ))}
       </div>
       <details className="harness-command-panel" open={!!test}>
         <summary>测试命令（选填）</summary>
@@ -486,7 +582,8 @@ function PlanForm({ source, roles, room, actions, onSave }: {
           <label className="harness-field">超时（毫秒）<input name="testTimeout" type="number" min="1" step="1" defaultValue={test?.timeoutMs} /></label>
         </div>
       </details>
-      {!ready && <p className="harness-dialog-hint">先在角色管理中添加执行和审计角色。</p>}
+      {roles.length < 2 ? <p className="harness-dialog-hint">先添加至少两个角色，以分别指派执行和审计。</p>
+        : !ready && <p role="status" className="harness-dialog-hint">请选择不同的角色执行和审计。</p>}
       <Footer actions={actions} label="采纳并开工" disabled={!ready} />
     </form>
   );
@@ -543,7 +640,7 @@ function DialogView({ dialog, roles, presets, room, onClose, onRegisterWorkspace
   if (dialog.kind === "roles") {
     return (
       <Modal title="角色管理" context="角色配置在所有工作区共用。" actions={actions} wide={!!roles.length}>
-        <RoleManager roles={roles} presets={presets} room={room} actions={actions} onSave={onSaveRole} />
+        <RoleManager roles={roles} presets={presets} actions={actions} onSave={onSaveRole} />
       </Modal>
     );
   }

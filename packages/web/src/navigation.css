@@ -442,6 +442,50 @@
 .harness-role-item small { color: var(--muted); font-size: 11px; }
 .harness-role-list .button { justify-content: center; margin-bottom: 5px; }
 
+.harness-role-handle { margin-top: -6px; }
+.harness-role-handle code { color: var(--accent); }
+
+.harness-probe-error { display: grid; gap: 7px; }
+.harness-probe-actions { display: flex; flex-wrap: wrap; gap: 7px; }
+.harness-probe-actions .button { min-height: 30px; }
+.harness-probe-actions [aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
+
+.harness-fast-switch {
+  display: flex;
+  align-items: center;
+  width: fit-content;
+  gap: 9px;
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.harness-fast-switch input {
+  position: relative;
+  appearance: none;
+  width: 32px;
+  height: 18px;
+  margin: 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--raised);
+  color: var(--muted);
+  cursor: inherit;
+}
+
+.harness-fast-switch input::before {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: currentColor;
+  content: "";
+}
+
+.harness-fast-switch input:checked { background: var(--accent); color: var(--bg); }
+.harness-fast-switch input:checked::before { left: 16px; }
+
 .harness-plan-source {
   max-height: 122px;
   overflow: auto;

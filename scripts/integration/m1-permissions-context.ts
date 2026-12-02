@@ -32,24 +32,24 @@ async function git(...args: string[]) {
   return (await run("git", args, { cwd: repo, windowsHide: true })).stdout.trimEnd();
 }
 
-async function request<T>(path: string, body?: unknown, status = 200): Promise<T> {
+async function request<T>(path: string, body?: unknown, status = 200, method = "POST"): Promise<T> {
   const response = await fetch(daemon!.url + path, body === undefined
     ? { signal: AbortSignal.timeout(5000) }
-    : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(5000) });
+    : { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(5000) });
   const result = await response.text();
   assert.equal(response.status, status, `${path}: ${result}`);
   return JSON.parse(result) as T;
 }
 
-async function role(handle: "reviewer" | "writer" | "auditor", defaultAccess: RoleProfile["defaultAccess"]) {
+async function role(handle: "reviewer" | "writer" | "auditor") {
   return request<RoleProfile>("/api/roles", {
-    handle, displayName: handle, defaultAccess, rolePrompt: "Deterministic ACP protocol fixture",
+    handle, displayName: handle, rolePrompt: "Deterministic ACP protocol fixture",
     acpCommand: process.execPath,
     acpArgs: ["--import", import.meta.resolve("tsx"), fixture, handle, outsideFile, testSymlink ? "1" : "0"],
   }, 201);
 }
 
-async function waitForReply(roomId: string, roleId: string, after: number, approvals: string[] = []) {
+async function waitForReply(roomId: string, roleId: string, after: number, approvals: string[] = [], writerHandle?: string) {
   const deadline = Date.now() + 15_000;
   const denied = new Map<string, string>();
   do {
@@ -61,6 +61,14 @@ async function waitForReply(roomId: string, roleId: string, after: number, appro
       const expected = approvals[denied.size];
       assert(expected && title === expected, `Unexpected approval ${title} (expected ${expected ?? "none"})`);
       assert(!denied.has(approval.id));
+      if (writerHandle && denied.size === 0) {
+        await request(roomPath(roomId) + "/messages", {
+          text: "Review the current work", intent: "interrupt", roleHandle: writerHandle,
+        }, 400);
+        const unchanged = await request<RoomView>(roomPath(roomId));
+        assert.equal(unchanged.taskState.mandateEpoch, room.taskState.mandateEpoch);
+        assert.equal(unchanged.pendingApprovals[0]?.id, approval.id);
+      }
       const reply = await request<{ id: string; decision: string }>(
         `${roomPath(roomId)}/approvals/${approval.id}`, { decision: "deny" },
       );
@@ -117,11 +125,18 @@ try {
   daemon = await startDaemon(join(root, "state"), 0);
   const workspace = await request<WorkspaceRecord>("/api/workspaces", { name: "ACP permission fixture", repoRoot: repo }, 201);
   const rooms = `/api/workspaces/${workspace.id}/rooms`;
-  const reviewer = await role("reviewer", "discuss");
-  const writer = await role("writer", "code");
-  const auditor = await role("auditor", "audit");
-
+  const reviewer = await role("reviewer");
   const conversation = await request<RoomRecord>(rooms, { title: "Fresh readonly session history" }, 201);
+  await request(roomPath(conversation.id) + "/messages", { text: "@reviewer Fix source.txt" }, 400);
+  const singleRole = await request<RoomView>(roomPath(conversation.id));
+  assert.equal(singleRole.status, "idle");
+  assert.equal(singleRole.events.length, 0);
+  assert.equal(singleRole.taskState.worktreePath, undefined);
+
+  const writer = await role("writer");
+  const auditor = await role("auditor");
+  assert([reviewer, writer, auditor].every(({ defaultAccess }) => defaultAccess === "discuss"));
+
   const first = await request<RoomEvent>(roomPath(conversation.id) + "/messages", {
     text: "Readonly first question", intent: "discuss", roleHandle: reviewer.handle,
   }, 202);
@@ -141,9 +156,25 @@ try {
   assert(secondRound.reply.roomDelta?.includes(`[${firstRound.answer.id} agent] ${firstRound.answer.contentText}`));
   console.log("M1 readonly fixture: reserved MCP and read auto allowed, edit/delete auto denied, second ACP session received the first question and answer");
 
+  await request(roomPath(conversation.id) + "/plans/adopt", {
+    sourceEventId: firstRound.answer.id, roleHandle: writer.handle, auditHandle: writer.handle,
+  }, 400);
+  const rejectedPlan = await request<RoomView>(roomPath(conversation.id));
+  assert.equal(rejectedPlan.taskState.activePlanVersion, 0);
+  assert.equal(rejectedPlan.taskState.worktreePath, undefined);
+  assert(!rejectedPlan.events.some(({ kind }) => kind === "plan_adopted"));
+
   const editing = await request<RoomRecord>(rooms, { title: "Workspace ACP permission decisions" }, 201);
+  await request(roomPath(editing.id) + "/messages", {
+    text: "@writer Fix source.txt", auditHandle: writer.handle,
+  }, 400);
+  const rejectedStart = await request<RoomView>(roomPath(editing.id));
+  assert.equal(rejectedStart.status, "idle");
+  assert.equal(rejectedStart.events.length, 0);
+  assert.equal(rejectedStart.taskState.worktreePath, undefined);
+
   const start = await request<RoomEvent>(roomPath(editing.id) + "/messages", {
-    text: "Run the deterministic writer fixture", intent: "start", roleHandle: writer.handle, auditHandle: auditor.handle,
+    text: "@writer Fix source.txt", auditHandle: auditor.handle,
     test: { command: process.execPath, args: ["--test", "test.mjs"] },
   }, 202);
   const manual = [
@@ -151,7 +182,7 @@ try {
     "opaque-shell", "agy-opaque-shell", "codex-missing-diff", "codex-delete", "codex-rename-outside",
   ];
   const { room, reply } = await waitForReply(editing.id, writer.id, start.id,
-    manual.map((label) => label.startsWith("codex-") ? "Editing files" : label));
+    manual.map((label) => label.startsWith("codex-") ? "Editing files" : label), writer.handle);
   assert.deepEqual(reply.decisions, {
     "edit-read": "allow-once", "edit-write": "allow-once", "node-test": "allow-once", "agy-node-test": "allow-once",
     "codex-update": "allow-once",
@@ -170,10 +201,21 @@ try {
   ]);
   assert.equal(room.taskState.lastTestExitCode, 0);
   assert(room.taskState.finalCommitSha);
+  const review = room.events.find(({ kind }) => kind === "audit_verdict");
+  const commit = room.events.find(({ kind }) => kind === "commit_created");
+  assert(review && commit);
+  assert.equal(review.actorId, auditor.id);
+  assert.equal((review.payload as { pass: boolean }).pass, true);
+  assert(review.seq < commit.seq);
   assert.equal(await readFile(outsideFile, "utf8"), "outside sentinel\n");
   assert.equal(await readFile(join(repo, "source.txt"), "utf8"), "original\n");
   assert.equal(await git("status", "--porcelain"), "");
   console.log(`M1 edit fixture: read/edit/Node test and complete Codex update auto allowed, ${manual.length} risky or incomplete requests denied through HTTP`);
+  const legacy = await request<RoleProfile>("/api/roles/" + writer.id, { ...writer, defaultAccess: "code" }, 200, "PUT");
+  const kept = await request<RoleProfile>("/api/roles/" + writer.id, { ...legacy, defaultAccess: undefined }, 200, "PUT");
+  assert.equal(kept.defaultAccess, "code");
+  assert.equal(kept.profileVersion, legacy.profileVersion);
+  console.log("Role authorization: roles without legacy permissions discussed, wrote and audited by turn, blocked self-audit and self-interrupt, kept legacy defaults on update");
 } finally {
   try {
     await daemon?.close();

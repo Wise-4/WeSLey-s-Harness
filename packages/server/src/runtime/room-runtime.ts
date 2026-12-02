@@ -105,11 +105,12 @@ export class RoomRuntime {
     if (this.store.listRoles().some((role) => role.handle === input.handle && role.id !== roleId)) {
       conflict("Role handle already exists");
     }
+    const defaultAccess = input.defaultAccess ?? previous?.defaultAccess ?? "discuss";
     const changed = previous && (
       previous.rolePrompt !== input.rolePrompt || previous.acpCommand !== input.acpCommand ||
-      previous.defaultAccess !== input.defaultAccess || JSON.stringify(previous.acpArgs) !== JSON.stringify(input.acpArgs)
+      previous.defaultAccess !== defaultAccess || JSON.stringify(previous.acpArgs) !== JSON.stringify(input.acpArgs)
     );
-    const role = { ...input, id: roleId ?? randomUUID(), profileVersion: (previous?.profileVersion ?? 1) + (changed ? 1 : 0) };
+    const role = { ...input, defaultAccess, id: roleId ?? randomUUID(), profileVersion: (previous?.profileVersion ?? 1) + (changed ? 1 : 0) };
     this.store.putRole(role);
     return role;
   }
@@ -195,13 +196,32 @@ export class RoomRuntime {
     }
   }
 
-  private resolveRole(handle?: string, access?: RoleProfile["defaultAccess"]): RoleProfile {
-    const options = this.store.listRoles();
-    const role = handle ? options.find((item) => item.handle === handle.toLowerCase()) : options.find((item) => item.defaultAccess === access);
-    if (!role || (access && role.defaultAccess !== access)) {
-      throw new HttpError(400, handle ? "No matching role @" + handle : "Configure a " + access + " role first");
-    }
+  private resolveRole(handle: string, roles = this.store.listRoles()): RoleProfile {
+    const role = roles.find((item) => item.handle === handle.toLowerCase());
+    if (!role) throw new HttpError(400, "No matching role @" + handle);
     return role;
+  }
+
+  private taskRoles(
+    authorHandle: string | undefined,
+    auditHandle: string | undefined,
+    previous: Pick<TaskState, "writerRoleId" | "auditRoleId">,
+    mentioned: string[] = [],
+  ): [author: RoleProfile, auditor: RoleProfile] {
+    const roles = this.store.listRoles();
+    const selectedAuditor = auditHandle ? this.resolveRole(auditHandle, roles) : undefined;
+    const writers = roles.filter(({ id }) => id !== selectedAuditor?.id);
+    const author = authorHandle ? this.resolveRole(authorHandle, roles) : (
+      writers.find(({ id }) => id === previous.writerRoleId) ??
+      writers.find(({ defaultAccess }) => defaultAccess === "code") ?? writers[0]
+    );
+    const auditors = roles.filter(({ id }) => id !== author?.id);
+    const auditor = selectedAuditor ?? auditors.find(({ id }) => id === previous.auditRoleId) ??
+      auditors.find(({ defaultAccess, handle }) => defaultAccess === "audit" && mentioned.includes(handle)) ??
+      auditors.find(({ defaultAccess }) => defaultAccess === "audit") ?? auditors[0];
+    if (!author || !auditor) throw new HttpError(400, "Configure two distinct roles first");
+    if (author.id === auditor.id) throw new HttpError(400, "Use a separate auditor");
+    return [author, auditor];
   }
 
   private active(job: Job): boolean {
@@ -261,11 +281,11 @@ export class RoomRuntime {
     let intent = input.intent;
     if (!intent) {
       if (explicitlyContinues) intent = "continue";
-      else if (job && state.activeWriterRoleId && handle && handle !== writer?.handle && reviewing) intent = "interrupt";
+      else if (job && state.activeWriterRoleId && handle && handle.toLowerCase() !== writer?.handle && reviewing) intent = "interrupt";
       else if (!job && handle) {
         const taskVerb = /^(?:(?:请|帮我|麻烦|please|can you)\s*)*(?:修|改|补|实现|fix\b|patch\b|implement\b)/i
           .test(raw.replace(/^(?:@[a-z0-9_-]+[\s,，:：]*)+/i, "").trim());
-        intent = this.resolveRole(handle).defaultAccess === "code" && taskVerb ? "start" : "discuss";
+        intent = taskVerb ? "start" : "discuss";
       }
     }
     const record = () => this.append(room, {
@@ -276,7 +296,7 @@ export class RoomRuntime {
     if (intent === "interrupt") {
       if (!job || !state.activeWriterRoleId || !handle) conflict("No active writer and reviewer to interrupt");
       const reviewer = this.resolveRole(handle);
-      if (reviewer.defaultAccess === "code") throw new HttpError(400, "Pick a discussion or audit role for the interruption");
+      if (reviewer.id === state.activeWriterRoleId) throw new HttpError(400, "Pick a different role for the interruption");
       const event = record();
       const continueAfterReview = /没问题就让.*继续|if.*(?:fine|ok).*continue/i.test(raw);
       void this.interrupt(room, job, reviewer, input, continueAfterReview).catch((error: unknown) => {
@@ -308,10 +328,8 @@ export class RoomRuntime {
     }
     if (protectedStatuses.has(room.status)) conflict("Send Continue to resume an interrupted task");
     if (intent === "start") {
-      const author = this.resolveRole(handle, "code");
-      const namedAuditor = this.store.listRoles().find((role) => role.defaultAccess === "audit" && handles.includes(role.handle));
-      const auditor = this.resolveRole(input.auditHandle ?? namedAuditor?.handle, "audit");
-      if (author.id === auditor.id) throw new HttpError(400, "Use a separate auditor");
+      const [author, auditor] = this.taskRoles(handle, input.auditHandle,
+        { auditRoleId: state.finalCommitSha ? undefined : state.auditRoleId }, handles);
       if (writer && !state.finalCommitSha && state.writerRoleId !== author.id) conflict("Continue the current writer or adopt a new plan");
       const event = record();
       const reset = state.finalCommitSha ? {
@@ -338,8 +356,7 @@ export class RoomRuntime {
     const source = this.store.getEvent(room.workspaceId, input.sourceEventId);
     if (source?.roomId !== roomId || !source.contentText) throw new HttpError(400, "Choose a message in this room");
     const state = room.taskState;
-    const author = this.resolveRole(input.roleHandle ?? (state.writerRoleId ? this.role(state.writerRoleId).handle : undefined), "code");
-    const auditor = this.resolveRole(input.auditHandle ?? (state.auditRoleId ? this.role(state.auditRoleId).handle : undefined), "audit");
+    const [author, auditor] = this.taskRoles(input.roleHandle, input.auditHandle, state);
     const version = this.store.latestPlanVersion(roomId) + 1;
     const plan = {
       id: randomUUID(), roomId, version, sourceEventId: source.id, summaryMd: source.contentText,
