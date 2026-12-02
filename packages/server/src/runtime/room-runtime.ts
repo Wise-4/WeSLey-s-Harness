@@ -94,12 +94,18 @@ const system = (kind: RoomEventInput["kind"], contentText?: string, payload?: un
   ({ kind, actorType: "system", actorId: "daemon", contentText, payload });
 const courtesy = "(?:(?:可以|好的?|行|没问题|同意|麻烦|拜托|请)[\\s,，。:：]*)*";
 const address = "@" + roleHandlePattern + "[\\s,，:：]*";
+const delegationVerb = "(?:指挥|安排|指派|委派|让|叫|交给)";
 const leadingMentions = new RegExp("^" + courtesy + "(?:" + address + ")+", "iu");
 const leadCue = new RegExp("^" + courtesy + address + courtesy + "(?:你\\s*)?(?:(?:来|先)\\s*)?" +
-  "(?:(?:指挥|安排|指派|委派|让|叫|交给)\\s*@(" + roleHandlePattern +
+  "(?:" + delegationVerb + "\\s*@(?<target>" + roleHandlePattern +
   ")|拉着|带着|牵头|组织|统筹|delegate\\b|coordinate\\b|hand.?off\\b)", "iu");
-const writingAssignment = new RegExp("(?:安排|指派|委派|交给|让)\\s*@(" + roleHandlePattern +
-  ")\\s*(?:去|来|负责)?\\s*(?:改|修|写代码|实现|开发|编码)", "iu");
+const leadDutyCue = new RegExp("^" + courtesy + address + courtesy + "(?:你\\s*)?(?:(?:来|先)\\s*)?负责" +
+  "(?<duty>[^@。！？!?\\r\\n]{1,160}?)[，,、；;]\\s*(?:(?:然后|再)\\s*)?" + delegationVerb +
+  "\\s*@(?<target>" + roleHandlePattern + ")", "iu");
+const leadAuditDuty = /(?:^|以及|并(?:且|负责)?|和|与|[、，,])\s*(?:独立\s*)?(?:code\s*|代码\s*)?(?:审计|复核|验收)(?:\s*(?:代码|改动|结果))?\s*$/iu;
+const writingAssignment = new RegExp("(?:指挥|安排|指派|委派|交给|让)\\s*@(" + roleHandlePattern +
+  ")\\s*(?:去|来|负责)?\\s*(?:改|修|写代码|落地实现|实现|开发|编码)", "iu");
+const conditionalWrite = /是否|考虑|建议|要不要|如果|等我|不要|不用|不必|无需|先别|暂不|仅讨论|只读/u;
 const reviewAssignment = new RegExp("@(" + roleHandlePattern + ")\\s*(?:去|来|负责)?\\s*(?:查|审|复核|检查|review\\b|audit\\b)", "iu");
 const auditRounds = 5;
 
@@ -409,10 +415,17 @@ export class RoomRuntime {
         intent = taskVerb ? "start" : "discuss";
       }
     }
-    const record = () => this.append(room, {
+    const record = (route?: Coordination) => this.append(room, {
       kind: "human_message", actorType: "human", actorId: "operator", contentText: input.text,
-      payload: { intent, roleHandle: input.roleHandle, experiment: input.experiment,
-        coordinatorHandle: input.coordinatorHandle, targetHandles: input.targetHandles },
+      payload: route ? {
+        intent: "coordinate", coordinatorHandle: route.lead.handle, targetHandles: input.targetHandles ?? [
+          ...route.reviewers.map(({ handle }) => handle),
+          ...(route.delivery ? [route.delivery.author.handle] : []),
+          ...(route.delivery && route.delivery.auditor.id !== route.lead.id ? [route.delivery.auditor.handle] : []),
+        ],
+        roleHandle: route.delivery?.author.handle, auditHandle: route.delivery?.auditor.handle,
+        test: input.test, experiment: input.experiment,
+      } : { intent, roleHandle: input.roleHandle, experiment: input.experiment },
     });
     if (!intent) return record();
     if (intent === "interrupt") {
@@ -441,7 +454,8 @@ export class RoomRuntime {
         const previous: MessageInput = { ...(discussion.payload as Omit<MessageInput, "text">), text: original };
         const roles = this.discussionRoles(previous);
         if (!roles.length) conflict("No role to resume the discussion");
-        const coordination = this.coordination(original, roles, false, previous.intent === "coordinate" ? {} : undefined);
+        const explicit = previous.intent === "coordinate" ? previous.roleHandle && previous.auditHandle ? previous : {} : undefined;
+        const coordination = this.coordination(original, roles, false, explicit);
         const event = record();
         if (coordination) this.launchCoordination(room, coordination, previous, event.id, "idle");
         else this.launchDiscussion(room, roles, original, previous.experiment, "idle");
@@ -475,7 +489,7 @@ export class RoomRuntime {
     if (coordination?.delivery && writer && !state.finalCommitSha) {
       conflict("Finish the current writing task or adopt a new plan before delegating another delivery");
     }
-    const event = record();
+    const event = record(coordination);
     if (coordination) this.launchCoordination(room, coordination, input, event.id);
     else this.launchDiscussion(room, roles, input.text, input.experiment, room.status === "paused" ? "paused" : "idle");
     return event;
@@ -781,23 +795,24 @@ export class RoomRuntime {
   ): Coordination | undefined {
     const [lead, ...named] = roles;
     const clean = maskRoleMentionCode(question).trim();
-    const cue = leadCue.exec(clean);
+    const cue = explicit ? undefined : (leadCue.exec(clean) ?? leadDutyCue.exec(clean))?.groups;
     if (!lead || !named.length || (!explicit && !cue)) return;
-    const target = !explicit && cue?.[1] ? normalizeRoleHandle(cue[1]) : undefined;
+    const target = cue?.target ? normalizeRoleHandle(cue.target) : undefined;
     const reviewers = target ? named.filter(({ handle }) => handle === target) : named;
     let authorHandle = explicit?.roleHandle;
     let auditHandle = explicit?.auditHandle;
     if (!explicit && allowDelivery) {
       const write = writingAssignment.exec(clean);
-      const prefix = write ? clean.slice(0, write.index).split(/[。！？；.!?;]/u).at(-1) ?? "" : "";
-      if (write && !/是否|考虑|建议|要不要|如果|等我|不要|无需|先别/i.test(prefix)) {
+      const prefix = write ? clean.slice(0, write.index).split(/[。！？.!?\n]/u).at(-1) ?? "" : "";
+      if (write && (!target || normalizeRoleHandle(write[1]!) === target) && !conditionalWrite.test(prefix)) {
+        const rest = clean.slice(write.index + write[0].length);
         authorHandle = write[1];
-        auditHandle = reviewAssignment.exec(clean.slice(write.index + write[0].length))?.[1];
+        auditHandle = reviewAssignment.exec(rest)?.[1] ?? (cue?.duty && leadAuditDuty.test(cue.duty) ? lead.handle : undefined);
       }
     }
     if (!authorHandle && !auditHandle) return { lead, reviewers };
     const author = authorHandle && named.find(({ handle }) => handle === normalizeRoleHandle(authorHandle!));
-    const auditor = auditHandle && named.find(({ handle }) => handle === normalizeRoleHandle(auditHandle!));
+    const auditor = auditHandle && roles.find(({ handle }) => handle === normalizeRoleHandle(auditHandle!));
     if (!author || !auditor || author.id === auditor.id) {
       throw new HttpError(400, "分别点名作者和审计者，例如「安排 @cc 改、@dd 查」");
     }
@@ -919,7 +934,7 @@ export class RoomRuntime {
         await this.runWriter(job, delivery.author, delivery.auditor, briefing + "\n\nAuthorized execution handoff:\n" + summary, "discussing");
         const committed = this.current(job).taskState.finalCommitSha;
         if (!committed) return;
-        this.queueControllerHandoff(job, delivery.auditor, lead, "Report reviewed local delivery " + committed);
+        if (delivery.auditor.id !== lead.id) this.queueControllerHandoff(job, delivery.auditor, lead, "Report reviewed local delivery " + committed);
         briefing += "\n\nThe independent audit passed. Local commit: " + committed;
       }
       await this.discussTurn(job, lead, briefing + "\nGive the user the final conclusion and evidence. Do not delegate another turn.", input.experiment);

@@ -14,6 +14,7 @@ import {
   type AgentToolActivity, type CommandSpec, type RoleProfile,
 } from "@myharness/shared";
 import { RoleAvatar, roleTone } from "./Avatar.js";
+import { MarkdownLink } from "./MarkdownLink.js";
 import { MemorySourceBadges, memorySources } from "./Memory.js";
 import { roleOptions, type ConfigOption, type LiveTurn, type MemoryHit, type MessageDraft, type RoomDetail, type RoomEvent } from "./types.js";
 import "./chat.css";
@@ -58,9 +59,7 @@ function CodeFrame({ children }: { children?: ReactNode }) {
 }
 
 const markdownComponents: Components = {
-  a: ({ href, title, children }) => href && /^(?:https?:\/\/|mailto:)/i.test(href) ? (
-    <a href={href} title={title} target="_blank" rel="noreferrer noopener">{children}</a>
-  ) : <span title={title}>{children}</span>,
+  a: MarkdownLink,
   img: ({ alt }) => <span>{alt}</span>,
   pre: ({ children }) => <CodeFrame>{children}</CodeFrame>,
 };
@@ -542,8 +541,9 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
     roleOptions(room, selectedRole.id).find(({ key }) => key === "model")?.currentValue ?? selectedRole.model);
   const needsRoles = mode !== "auto" && (handles.length < 2 || handles.some((handle) => !byHandle.has(handle)));
   const targets = handles.slice(1).filter((handle) => byHandle.has(handle));
+  const auditors = handles.filter((handle) => byHandle.has(handle));
   const grantsWrite = mode === "coordinate" && !!(delivery.writer || delivery.auditor);
-  const invalidDelivery = grantsWrite && (delivery.writer === delivery.auditor || !targets.includes(delivery.writer) || !targets.includes(delivery.auditor));
+  const invalidDelivery = grantsWrite && (delivery.writer === delivery.auditor || !targets.includes(delivery.writer) || !auditors.includes(delivery.auditor));
 
   function updateText(value: string, position: number) {
     draftRevision.current++;
@@ -552,8 +552,8 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
     setIndex(0);
     setDismissed(false);
     if (delivery.writer || delivery.auditor) {
-      const remaining = [...new Set(findRoleMentions(value).map(({ handle }) => handle))].slice(1);
-      setDelivery({ writer: remaining.includes(delivery.writer) ? delivery.writer : "",
+      const remaining = [...new Set(findRoleMentions(value).map(({ handle }) => handle))];
+      setDelivery({ writer: remaining.slice(1).includes(delivery.writer) ? delivery.writer : "",
         auditor: remaining.includes(delivery.auditor) ? delivery.auditor : "" });
     }
   }
@@ -735,7 +735,7 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
             : grantsWrite ? `@${handles[0]} 牵头，@${delivery.writer} 写入，@${delivery.auditor} 审计。`
             : `@${handles[0]} 牵头，${targets.length} 位角色只读参与。`}
         </p>
-        {mode === "coordinate" && targets.length >= 2 && <details className="mh-coordinate-delivery mh-command-settings">
+        {mode === "coordinate" && targets.length > 0 && <details className="mh-coordinate-delivery mh-command-settings">
           <summary><ShieldCheck size={13} aria-hidden="true" /> 授权写入</summary>
           <div className="mh-command-settings-fields">
             {([ ["writer", "写入角色"], ["auditor", "审计角色"] ] as const).map(([key, label]) => <label key={key}>
@@ -745,7 +745,7 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
                 setDelivery({ ...delivery, [key]: event.target.value });
               }}>
                 <option value="">未指定</option>
-                {targets.map((handle) => <option key={handle} value={handle}>@{handle}</option>)}
+                {(key === "writer" ? targets : auditors).map((handle) => <option key={handle} value={handle}>@{handle}</option>)}
               </select>
             </label>)}
           </div>

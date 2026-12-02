@@ -26,6 +26,10 @@ function savedSelection(): Selection {
 
 function storeSelection(selection: Selection) {
   const url = new URL(window.location.href);
+  if (url.pathname !== "/") {
+    url.pathname = "/";
+    url.hash = "";
+  }
   if (selection.workspaceId) url.searchParams.set("workspace", selection.workspaceId);
   else url.searchParams.delete("workspace");
   if (selection.roomId) url.searchParams.set("room", selection.roomId);

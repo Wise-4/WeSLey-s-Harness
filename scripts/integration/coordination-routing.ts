@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
@@ -16,10 +16,14 @@ import type { RoomEvent, RoomRecord, WorkspaceRecord } from "../../packages/serv
 
 const fixtureFlag = "--coordination-acp-fixture";
 const colloquial = "@astra 可以，你指挥 @sol 去搞吧，可以一次搞多点需求\n1. 检查导出空表的问题。\n2. 汇总结果。";
+const rsi = "@astra 你负责持续发现本 harness 产品的问题和code审计，指挥@sol 去落地实现";
 const independent = "@astra @sol 各自独立检查导出空表，先各自给结果。";
 const leaderDone = "Astra finished the coordination prompt";
+const initial = "Fixture.\n";
+const implemented = "Sol implemented the assigned fix.\n";
 
 type RoomView = RoomRecord & { events: RoomEvent[]; liveTurns: LiveTurn[]; sessions: Array<{ roleId: string }> };
+type FixtureRoom = { url: string; astra: string; target: string; delivery: boolean };
 
 async function until<T>(label: string, check: () => T | undefined | Promise<T | undefined>): Promise<T> {
   const deadline = Date.now() + 10_000;
@@ -35,6 +39,7 @@ async function fixture(handle: string, control: string): Promise<void> {
   const sessionId = randomUUID();
   let mode = "edit";
   let mcpUrl: string | undefined;
+  let cwd: string;
   const waitGate = (name: string) => until(name, () => existsSync(join(control, name)) ? true : undefined);
   const peer = agent()
     .onRequest(methods.agent.initialize, ({ params }) => ({
@@ -45,6 +50,7 @@ async function fixture(handle: string, control: string): Promise<void> {
       const mcp = params.mcpServers.find((server) => server.name === "myharness-mcp");
       assert(mcp && "url" in mcp);
       mcpUrl = mcp.url;
+      cwd = params.cwd;
       return {
         sessionId,
         modes: {
@@ -60,26 +66,29 @@ async function fixture(handle: string, control: string): Promise<void> {
     })
     .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
       assert.equal(params.sessionId, sessionId);
-      assert.equal(mode, "readonly", "This fixture authorizes no write turn");
       const prompt = params.prompt.map((block) => block.type === "text" ? block.text : "").join("");
       const emit = (text: string) => client.notify(methods.client.session.update, {
         sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
       });
 
       if (prompt.includes(independent)) {
+        assert.equal(mode, "readonly");
         await emit(handle + " started independently.");
         await waitGate("release-parallel");
       } else if (handle === "astra" && !existsSync(join(control, "queue-ack"))) {
+        assert.equal(mode, "readonly");
         await emit("Astra started coordinating. ");
         await waitGate("queue-handoff");
         assert(mcpUrl);
-        const { target } = JSON.parse(await readFile(join(control, "room.json"), "utf8")) as { target: string };
+        const { target, delivery } = JSON.parse(await readFile(join(control, "room.json"), "utf8")) as FixtureRoom;
         const response = await fetch(mcpUrl, {
           method: "POST",
           headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
           body: JSON.stringify({
             jsonrpc: "2.0", id: 1, method: "tools/call",
-            params: { name: "propose_handoff", arguments: { target_handle: target, task_summary: "Review the listed items in read-only mode" } },
+            params: { name: "propose_handoff", arguments: {
+              target_handle: target, task_summary: delivery ? "Implement the assigned sample.txt fix" : "Review the listed items in read-only mode",
+            } },
           }),
           signal: AbortSignal.timeout(5000),
         });
@@ -90,15 +99,39 @@ async function fixture(handle: string, control: string): Promise<void> {
         await writeFile(join(control, "queue-ack"), String(queued.handoffId));
         await waitGate("release-astra");
         await emit(leaderDone);
-      } else if (handle === "sol") {
-        const { url, astra } = JSON.parse(await readFile(join(control, "room.json"), "utf8")) as { url: string; astra: string };
-        const received = await fetch(url, { signal: AbortSignal.timeout(5000) }).then((response) => response.json()) as RoomView;
-        assert(received.events.some(({ kind, actorId, contentText }) =>
-          kind === "agent_message" && actorId === astra && contentText?.includes(leaderDone)),
-          "Sol's ACP prompt started before Astra's completion was recorded");
-        await emit("Sol reviewed the assigned items.");
       } else {
-        await emit("Astra summarized Sol's review.");
+        const { url, astra, delivery } = JSON.parse(await readFile(join(control, "room.json"), "utf8")) as FixtureRoom;
+        const received = await fetch(url, { signal: AbortSignal.timeout(5000) }).then((response) => response.json()) as RoomView;
+        if (handle === "sol") {
+          assert(received.events.some(({ kind, actorId, contentText }) =>
+            kind === "agent_message" && actorId === astra && contentText?.includes(leaderDone)),
+            "Sol's ACP prompt started before Astra's completion was recorded");
+          assert.equal(mode, delivery ? "edit" : "readonly");
+          if (delivery) {
+            assert(received.taskState.worktreePath);
+            assert.equal(await realpath(cwd), await realpath(received.taskState.worktreePath));
+            assert.equal(await readFile(join(cwd, "sample.txt"), "utf8"), initial);
+            await writeFile(join(cwd, "sample.txt"), implemented);
+            await emit(implemented);
+          } else {
+            await emit("Sol reviewed the assigned items.");
+          }
+        } else if (delivery && received.status === "auditing") {
+          assert.equal(mode, "readonly");
+          assert(received.taskState.worktreePath);
+          assert.notEqual(await realpath(cwd), await realpath(received.taskState.worktreePath));
+          assert.equal(await readFile(join(cwd, "sample.txt"), "utf8"), implemented);
+          assert(!received.events.some(({ kind }) => kind === "commit_created"));
+          await emit("AUDIT_PASS");
+        } else {
+          assert.equal(mode, "readonly");
+          if (delivery) {
+            assert(received.taskState.finalCommitSha);
+            assert(received.events.some(({ kind, contentText }) => kind === "commit_created" &&
+              contentText === received.taskState.finalCommitSha));
+          }
+          await emit(delivery ? "Astra summarized the audited commit." : "Astra summarized Sol's review.");
+        }
       }
       return { stopReason: "end_turn" };
     })
@@ -110,18 +143,20 @@ async function verify(): Promise<void> {
   const run = promisify(execFile);
   const root = await mkdtemp(join(tmpdir(), "myharness-coordination-routing-"));
   const repo = join(root, "repo");
-  const git = async (...args: string[]) => (await run("git", args, { cwd: repo, windowsHide: true })).stdout.trimEnd();
+  const state = join(root, "state");
+  const gitIn = async (cwd: string, ...args: string[]) => (await run("git", args, { cwd, windowsHide: true })).stdout.trimEnd();
+  const git = (...args: string[]) => gitIn(repo, ...args);
   let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
   try {
     await mkdir(repo);
     await git("init", "--initial-branch=main", "--template=");
-    await writeFile(join(repo, "sample.txt"), "Fixture.\n");
+    await writeFile(join(repo, "sample.txt"), initial);
     await git("add", "--all");
     await git("-c", "user.name=myHarness fixture", "-c", "user.email=fixture@example.invalid",
       "-c", "commit.gpgsign=false", "commit", "-m", "Fixture base");
     const head = await git("rev-parse", "HEAD");
-    daemon = await startDaemon(join(root, "state"), 0);
-    const base = daemon.url;
+    daemon = await startDaemon(state, 0);
+    let base = daemon.url;
     async function request<T>(path: string, body?: unknown, status = 200): Promise<T> {
       const signal = AbortSignal.timeout(5000);
       const response = await fetch(base + path, body === undefined ? { signal } : {
@@ -141,25 +176,29 @@ async function verify(): Promise<void> {
     const newRoom = (title: string) => request<RoomRecord>(`/api/workspaces/${workspace.id}/rooms`, { title }, 201);
     const roomPath = (roomId: string) => "/api/rooms/" + roomId;
     const get = (roomId: string) => request<RoomView>(roomPath(roomId) + "?diff=0");
-    const waitRoom = (roomId: string, label: string, match: (room: RoomView) => boolean) => until(label, async () => {
+    const waitRoom = (roomId: string, label: string, match: (room: RoomView) => boolean, delivery = false) => until(label, async () => {
       const room = await get(roomId);
-      assert(!["paused", "needs_check", "awaiting_approval", "coding", "auditing"].includes(room.status),
+      assert(!["paused", "needs_check", "awaiting_approval"].includes(room.status) &&
+        (delivery || !["coding", "auditing"].includes(room.status)),
         `${label}: ${room.status} ${room.taskState.pauseReason ?? ""}`);
       return match(room) ? room : undefined;
     });
 
-    async function verifySerial(
-      resume: boolean, lead = astra, target = sol,
-      input: { text: string } & Record<string, unknown> = { text: colloquial },
-    ): Promise<void> {
+    async function verifySerial({ title, input = { text: colloquial }, lead = astra, target = sol, resume, delivery = false }: {
+      title: string; input?: { text: string } & Record<string, unknown>; lead?: RoleProfile; target?: RoleProfile;
+      resume?: "stop" | "restart"; delivery?: boolean;
+    }): Promise<void> {
       for (const gate of ["queue-handoff", "queue-ack", "release-astra"]) {
         await rm(join(root, gate), { force: true });
       }
-      const serial = await newRoom(resume ? "Resume colloquial delegation" : "Colloquial turn delegation");
+      const serial = await newRoom(title);
       const path = roomPath(serial.id);
-      await writeFile(join(root, "room.json"), JSON.stringify({ url: base + path, astra: lead.id, target: target.handle }));
-      await request(path + "/messages", resume ? { ...input, text: input.text + "\n3. 可以参考 @observer 的旧记录。" } : input, 202);
-      const waitLeader = () => waitRoom(serial.id, "Astra's initial prompt", (room) =>
+      const writeFixtureRoom = () => writeFile(join(root, "room.json"), JSON.stringify({
+        url: base + path, astra: lead.id, target: target.handle, delivery,
+      } satisfies FixtureRoom));
+      await writeFixtureRoom();
+      await request(path + "/messages", input, 202);
+      const waitLeader = () => waitRoom(serial.id, title + " · Astra's initial prompt", (room) =>
         room.liveTurns.some(({ roleId, text }) => roleId === lead.id && text.includes("started coordinating")));
       let before = await waitLeader();
       assert.deepEqual(before.liveTurns.map(({ roleId }) => roleId), [lead.id]);
@@ -168,6 +207,16 @@ async function verify(): Promise<void> {
         const stopped = await request<RoomRecord>(path + "/stop", {});
         assert.equal(stopped.status, "paused");
         assert(stopped.taskState.mandateEpoch > previous);
+        if (resume === "restart") {
+          await daemon!.close();
+          daemon = await startDaemon(state, 0);
+          base = daemon.url;
+          const recovered = await get(serial.id);
+          assert.equal(recovered.status, "paused");
+          assert.equal(recovered.taskState.worktreePath, undefined);
+          assert.equal(recovered.liveTurns.length, 0);
+          await writeFixtureRoom();
+        }
         await request(path + "/messages", { text: "继续" }, 202);
         before = await waitLeader();
         assert(before.taskState.mandateEpoch > stopped.taskState.mandateEpoch);
@@ -188,25 +237,53 @@ async function verify(): Promise<void> {
       assert(!queued.events.some(({ kind, mandateEpoch }) => kind === "agent_message" && mandateEpoch === epoch));
 
       await writeFile(join(root, "release-astra"), "");
-      const settled = await waitRoom(serial.id, "delegated Sol review and Astra summary", (room) => room.status === "idle");
+      const settled = await waitRoom(serial.id, title + " · finish", (room) => room.status === "idle", delivery);
       assert.deepEqual(settled.events.filter(({ kind, mandateEpoch }) => kind === "agent_message" && mandateEpoch === epoch)
-        .map(({ actorId }) => actorId), [lead.id, target.id, lead.id]);
-      assert(!settled.events.some(({ kind }) => kind === "direct_start" || kind === "commit_created"));
-      assert.equal(settled.taskState.worktreePath, undefined);
-      assert.equal(settled.taskState.writerRoleId, undefined);
+        .map(({ actorId }) => actorId), delivery ? [lead.id, target.id, lead.id, lead.id] : [lead.id, target.id, lead.id]);
+      if (delivery) {
+        const { worktreePath, finalCommitSha, writerRoleId, auditRoleId } = settled.taskState;
+        assert(worktreePath && finalCommitSha);
+        assert.equal(writerRoleId, target.id);
+        assert.equal(auditRoleId, lead.id);
+        const audit = settled.events.find(({ kind }) => kind === "audit_verdict");
+        const commits = settled.events.filter(({ kind }) => kind === "commit_created");
+        assert(audit && commits.length === 1 && audit.seq < commits[0]!.seq);
+        assert.equal(audit.actorId, lead.id);
+        assert.equal((audit.payload as { pass: boolean }).pass, true);
+        assert.equal(await readFile(join(worktreePath, "sample.txt"), "utf8"), implemented);
+        assert.equal(await gitIn(worktreePath, "rev-parse", "HEAD"), finalCommitSha);
+        assert.equal(await gitIn(worktreePath, "rev-parse", "HEAD^"), head);
+        assert.equal(await gitIn(worktreePath, "status", "--porcelain"), "");
+      } else {
+        assert(!settled.events.some(({ kind }) => kind === "direct_start" || kind === "commit_created"));
+        assert.equal(settled.taskState.worktreePath, undefined);
+        assert.equal(settled.taskState.writerRoleId, undefined);
+      }
     }
 
-    await verifySerial(false);
-    await verifySerial(true);
+    await verifySerial({ title: "Colloquial read-only delegation" });
+    await verifySerial({ title: "Resume colloquial delegation", resume: "stop", input: {
+      text: colloquial + "\n3. 可以参考 @observer 的旧记录。",
+    } });
+    await verifySerial({ title: "Exact RSI delivery", delivery: true, input: { text: rsi } });
+    await verifySerial({ title: "Explicit RSI delivery survives restart", delivery: true, resume: "restart", input: {
+      text: "处理 fixture 并给出审计结论", intent: "coordinate", coordinatorHandle: "astra", targetHandles: ["sol"],
+      roleHandle: "sol", auditHandle: "astra",
+    } });
+    for (const restriction of ["考虑", "不要"]) {
+      await verifySerial({ title: "No write when " + restriction, input: {
+        text: `@astra 你指挥 @sol 先调查。${restriction}安排 @sol 改、@astra 查。`,
+      } });
+    }
 
     const [lead, target] = await Promise.all([register("指挥官", "astra"), register("执行者", "sol")]);
     const quoted = ["\x60\x60\x60text", "@代码-1", "\x60\x60\x60", "\x60@行内_代码\x60", "me@company.test 中文@邮箱.test"].join("\n");
     const unicode = "可以，@指挥官 好的，交给 @执行者 做。\n" + quoted;
     assert.deepEqual(findRoleMentions(unicode).map(({ handle }) => handle), ["指挥官", "执行者"]);
-    await verifySerial(false, lead, target, { text: unicode });
-    await verifySerial(false, lead, target, {
+    await verifySerial({ title: "Chinese handles skip quoted mentions", lead, target, input: { text: unicode } });
+    await verifySerial({ title: "Explicit read-only coordination", lead, target, input: {
       text: "只读检查导出逻辑", intent: "coordinate", coordinatorHandle: lead.handle, targetHandles: [target.handle],
-    });
+    } });
     const rejected = await newRoom("Ambiguous explicit coordination");
     await request(roomPath(rejected.id) + "/messages", {
       text: "检查导出逻辑", intent: "coordinate", coordinatorHandle: lead.handle, targetHandles: [target.handle],
@@ -226,7 +303,8 @@ async function verify(): Promise<void> {
       [astra.id, sol.id].sort());
     assert.equal(await git("rev-parse", "HEAD"), head);
     assert.equal(await git("status", "--porcelain"), "");
-    console.log("Coordination routing: colloquial, Chinese, and explicit coordination wait for a real MCP handoff and ACP completion. Stop/Continue preserves the serial route, and explicit independent prompts overlap.");
+    assert.equal(await readFile(join(repo, "sample.txt"), "utf8"), initial);
+    console.log("Coordination routing: RSI and explicit delivery queued Sol after Astra, passed Astra's readonly audit, and committed only in the task worktree. Stop/restart/Continue preserved the route. Conditional and read-only cases did not write, and independent prompts overlapped.");
   } finally {
     try {
       await daemon?.close();

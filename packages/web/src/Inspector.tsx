@@ -4,6 +4,7 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { GitSnapshot } from "@myharness/shared";
+import { MarkdownLink } from "./MarkdownLink.js";
 import { MemorySourceBadges, memorySources } from "./Memory.js";
 import { parsePatch, type PatchFile } from "./patch.js";
 import { statusLabels, type MemoryHit, type RoomDetail } from "./types.js";
@@ -139,7 +140,7 @@ function PlanPanel({ room }: { room: RoomDetail }) {
   return <div className="mh-inspector-plan">
     <strong>{plan ? `Plan v${plan.version}` : "直接开工"}</strong>
     <div className="mh-inspector-plan-copy">
-      <ReactMarkdown skipHtml remarkPlugins={[remarkGfm]} components={{ img: ({ alt }) => alt ?? null }}>{summary}</ReactMarkdown>
+      <ReactMarkdown skipHtml remarkPlugins={[remarkGfm]} components={{ a: MarkdownLink, img: ({ alt }) => alt ?? null }}>{summary}</ReactMarkdown>
     </div>
     {plan && plan.constraints.length > 0 && <div className="mh-inspector-constraints">
       <b>补充约束</b>
