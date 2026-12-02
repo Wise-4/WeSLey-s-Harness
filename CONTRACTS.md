@@ -39,7 +39,7 @@ export type RoomStatus =
   | "discussing"                  // 一个或多个只读/实验角色运行中
   | "coding"                      // 单个受控写者在任务 worktree 编码/测试中
   | "auditing"                    // 审计角色基于只读快照检查 diff
-  | "awaiting_approval"           // 等待人类确认高危操作 / 方案变更 / 额度切模
+  | "awaiting_approval"           // 等待方案确认，或兼容保留的额度、返工暂停状态
   | "paused"                      // 人类质疑插话或主动暂停，保留现场等说“继续”
   | "interrupted_on_restart"      // 守护进程异常重启后，汇报现场等人类说“继续”
   | "stopping"                    // 正在执行 L1/L2 停止
@@ -62,6 +62,8 @@ export interface TaskState {
   mandateEpoch: number;           // 每次 Stop / 暂停插话 / 修改方案 +1
   activePlanVersion: number;      // 0 表示直接口头开工（如“修这个 bug”）
   activePlanSummary: string;      // 当前生效方案与人类补充硬约束
+  pendingPlan?: PendingPlan;      // 当前 epoch 的牵头方案草稿
+  planApproval?: "confirm" | "delegated";
   taskBranch?: string;            // 如 "feat/fix-empty-export"
   worktreePath?: string;          // 独立任务工作目录路径（基于 HEAD 创建）
   baseCommitSha?: string;         // 拉出任务分支时的 HEAD commit
@@ -98,7 +100,7 @@ M1 将任务的作者、审核者、验证命令以及回退所需的 `turnSnaps
 4. **`room_role_sessions`**：`(room_id, role_id, acp_session_id, cwd, profile_version, override_json, last_seen_event_id, session_status, updated_at, PRIMARY KEY(room_id, role_id))`，其中 `cwd` 用于识别可恢复的 ACP 会话。
 5. **`events`**（Append-only 真相源）：
    `(id INTEGER PK AUTOINCREMENT, room_id FK, workspace_id FK, seq, kind, actor_type, actor_id, mandate_epoch, content_text, payload_json, created_at)`
-   - `kind` 枚举：`human_message` | `agent_message` | `plan_adopted` | `direct_start` | `experiment_result` | `handoff_queued` | `code_snapshot` | `test_result` | `audit_verdict` | `commit_created` | `approval_requested` | `approval_resolved` | `paused` | `stopped` | `quota_exhausted` | `model_switched` | `restart_detected`
+   - `kind` 枚举：`human_message` | `agent_message` | `plan_proposed` | `plan_adopted` | `tool_denied` | `direct_start` | `experiment_result` | `handoff_queued` | `code_snapshot` | `test_result` | `audit_verdict` | `commit_created` | `approval_requested` | `approval_resolved` | `paused` | `stopped` | `quota_exhausted` | `model_switched` | `restart_detected`
 6. **`plans`**：`(id PK, room_id FK, version, source_event_id, summary_md, constraints_json, status, created_at)`
    - `status`: `draft` | `active` | `superseded`
 7. **`memory_items`** + **`memory_fts`**（项目级跨聊天检索）：
@@ -197,7 +199,7 @@ export interface AcpAdapter {
 
 Codex 的关联 MCP 审批可能只发送调用 ID、类型和状态。客户端用同一回合、同一调用 ID 的早先工具事件补齐描述，操作员授权只选择一次性允许选项。
 
-权限按当前回合与实际工作目录判断。已绑定的内置 MCP 工具自动放行，工具仍自行校验工作区、交棒授权和实验命令。只读回合的文件变更直接拒绝。只有能确认路径的目录内读取、持写锁时的常规文件编辑和可明确识别的本地单测直接放行。越界、删除、外部操作和无法确认范围的命令走人工审批。ACP 权限请求可附带同回合 diff 路径和变更类型，用于核对适配器公布的完整编辑范围。
+权限按当前回合与实际工作目录判断。已绑定的内置 MCP 工具自动放行，工具仍自行校验工作区、交棒授权和实验命令。只读回合的文件变更直接拒绝。能确认范围的目录内读取、持写锁时的常规文件编辑和可识别的本地验证命令直接放行。默认直接拒绝越界、删除、外部操作和无法确认范围的命令。ACP 权限请求可附带同回合 diff 路径和变更类型，用于核对适配器公布的完整编辑范围。
 
 只有通过 session/load 复用已保存的 ACP 会话时，房间上下文才从角色上次已读事件继续。新建会话从零游标构造同一长度上限的房间历史窗口，包含该角色自己之前的回复。
 
@@ -230,7 +232,7 @@ Codex 的关联 MCP 审批可能只发送调用 ID、类型和状态。客户端
 - `POST /api/rooms/:roomId/turns/:turnId/stop`：请求停止单个运行回合。成功返回 `{turnId, stopReason: "cancelled"}`，目标不存在或已结束时返回 404。
 - `POST /api/rooms/:roomId/revert-turn`：将当前任务目录安全退回至本轮编码前影子快照（先校验是否有人类手改冲突）
 - `POST /api/rooms/:roomId/roles/:roleId/override`：本聊天临时切换模型/effort/速度（不改全局默认）
-- `POST /api/rooms/:roomId/approvals/:approvalId`：批准或拒绝高危操作确认条
+- `POST /api/rooms/:roomId/approvals/:approvalId`：仅兼容启用旧式人工工具确认的宿主。
 - `POST /api/workspaces/:wsId/memory/import`：手动导入外部旧对话片段
 
 M1 在回环地址提供 JSON API。工作区注册接收 `{name, repoRoot}`，角色创建和更新接收 `RoleProfile`（`id` 与 `profileVersion` 由服务决定，更新路径为 `/api/roles/:roleId`）。新房间接收 `{title}`。消息接收 `{text, intent?, roleHandle?, auditHandle?, test?, experiment?, coordinatorHandle?, targetHandles?}`，其中 `intent` 可为 `discuss`、`start`、`interrupt`、`continue`、`coordinate`。省略时从正文与当前房间状态识别常见称呼和指令。计划采纳接收 `{sourceEventId, summary?, constraints?, roleHandle?, auditHandle?, test?, experiment?}`。命令形状为 `{command, args, timeoutMs?}`，直接传递 argv。覆盖路径接收 `{model?, effort?, speedTier?}`，暂停或等待批准后由人工发送「继续」。回退接收 `{expected: {head, worktreeTree, indexTree}}`。批准接口接收 `{decision: "allow" | "deny", scope?}`。记忆导入接收 `{title, text}`，`GET /api/workspaces/:wsId/memory?query=…` 可检索，`GET /api/workspaces/:wsId/events/:eventId` 返回命中记录的原话。
@@ -251,10 +253,14 @@ V2 的待审批快照与 `approval.requested` 可附 `roomScopeAvailable: true`�
 
 V2 的 `agent.chunk` 可附 `toolUpdate`，包含 ACP 工具调用 `id`、`updatedAt`，以及适配器给出的 `title`、`kind`、`status` 和 `locations` 路径。以 ID 合并更新，状态可为 `pending`、`in_progress`、`completed` 或 `failed`。活跃回合的 `toolActivity` 和终态消息的 `activity.toolActivity` 保存最近 30 项工具记录。旧的 `activity.tool` 纯文本记录继续可读。工具展示字段不含 ACP 原始命令输入或输出。
 
+牵头交付在开启写权限前用指挥官交棒的摘要生成 `plan_proposed`。默认在 `TaskState.pendingPlan` 记录草稿、原始请求、作者、审计者和 epoch，等待采纳。普通「继续」无法打开写权限。消息可显式给出 `planApproval: "delegated"` 或由操作员在同一条指令中说「可放权」，让本次已授权的牵头交付自动采纳方案。对正在等待的方案，可回复「可放权」，也可同时补充「但不许……」等限制，补充内容写入方案约束。显式直接开工沿用已有入口。放权仍要求作者与审计者分别明确，原始人类要求保留在方案和角色上下文中。停止或替换任务作废待确认方案。执行中 `TaskState.planApproval` 表示方案确认方式。
+
+正常启动的守护进程自动决定工具权限。已校验的任务内动作照常执行，越界或无法确认安全范围的请求直接拒绝并记录 `tool_denied`，房间无需为此进入人工审批。Git 推送、合并、外部编排和其他原有权限边界不因方案放权而变更。
+
 ### WebSocket 推送事件（`/ws?roomId=...`）
 统一包络：`{ type: string, roomId: string, seq: number, ts: number, payload: unknown }`
 - `room.state_changed`：`TaskState` 与 `RoomStatus` 快照更新
 - `event.appended`：新增持久化事件（聊天消息、采纳方案、实验结果、commit 等）
 - `agent.chunk`：流式增量输出（`{ roleId, turnId, channel: "text" | "thought" | "tool", delta, startedAt?, configOptions? }`），首个分片携带回合开始时间与实际配置。
 - `diff.updated`：任务工作区最新变更文件列表与统计
-- `approval.requested` / `approval.resolved`：高危权限、越界变更或额度耗尽待切换提示
+- `approval.requested` / `approval.resolved`：旧式人工工具确认事件。

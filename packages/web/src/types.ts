@@ -1,5 +1,5 @@
-import type { AcpConfigOptionView, AdoptPlanInput, CommandSpec, CoordinationFields, MessageIntent, RoleProfile, RoomEventKind,
-  RoomRoleOverride, RoomStatus, TaskState } from "@myharness/shared";
+import type { AcpConfigOptionView, AdoptPlanInput, CommandSpec, CoordinationFields, MessageIntent, PlanApproval, RoleProfile,
+  RoomEventKind, RoomRoleOverride, RoomStatus, TaskState } from "@myharness/shared";
 import type { LiveTurn } from "@myharness/shared";
 
 export type { LiveTurn };
@@ -117,6 +117,7 @@ export interface RoomDetail extends RoomSummary {
 export interface MessageDraft extends CoordinationFields {
   text: string;
   intent?: MessageIntent;
+  planApproval?: PlanApproval;
   roleHandle?: string;
   auditHandle?: string;
   test?: CommandSpec;
@@ -124,6 +125,12 @@ export interface MessageDraft extends CoordinationFields {
 }
 
 export type PlanInput = AdoptPlanInput;
+
+export function currentPendingPlan(room?: Pick<RoomSummary, "status" | "taskState">) {
+  if (room?.status !== "awaiting_approval") return;
+  const { pendingPlan, mandateEpoch } = room.taskState;
+  return pendingPlan?.epoch === mandateEpoch ? pendingPlan : undefined;
+}
 
 export function roleOptions(room: RoomDetail | undefined, roleId: string): ConfigOption[] {
   const active = room?.liveTurns.find((turn) => turn.roleId === roleId);

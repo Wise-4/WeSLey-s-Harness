@@ -49,6 +49,19 @@ export interface CommandSpec {
 }
 
 export type MessageIntent = "discuss" | "start" | "interrupt" | "continue" | "coordinate";
+export type PlanApproval = "confirm" | "delegated";
+
+export interface PendingPlan {
+  epoch: number;
+  sourceEventId: number;
+  summary: string;
+  request: string;
+  coordinatorRoleId: string;
+  writerRoleId: string;
+  auditRoleId: string;
+  test?: CommandSpec;
+  experiment?: CommandSpec;
+}
 
 export interface CoordinationFields {
   coordinatorHandle?: string;
@@ -91,6 +104,8 @@ export interface TaskState {
   mandateEpoch: number;
   activePlanVersion: number;
   activePlanSummary: string;
+  pendingPlan?: PendingPlan;
+  planApproval?: PlanApproval;
   taskBranch?: string;
   worktreePath?: string;
   baseCommitSha?: string;
@@ -114,7 +129,9 @@ export interface TaskState {
 export type RoomEventKind =
   | "human_message"
   | "agent_message"
+  | "plan_proposed"
   | "plan_adopted"
+  | "tool_denied"
   | "direct_start"
   | "experiment_result"
   | "handoff_queued"

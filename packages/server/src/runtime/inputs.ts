@@ -1,5 +1,5 @@
 import { isRoleHandle, normalizeRoleHandle, type AdoptPlanInput, type ApprovalDecisionInput, type CommandSpec, type CoordinationFields,
-  type GitSnapshot, type MessageIntent, type RoleProfile, type RoomRenameInput, type RoomRoleOverride, type SpeedTier } from "@myharness/shared";
+  type GitSnapshot, type MessageIntent, type PlanApproval, type RoleProfile, type RoomRenameInput, type RoomRoleOverride, type SpeedTier } from "@myharness/shared";
 
 export class HttpError extends Error {
   constructor(readonly status: number, message: string) {
@@ -21,6 +21,7 @@ interface TaskInput {
 export interface MessageInput extends TaskInput, CoordinationFields {
   text: string;
   intent?: MessageIntent;
+  planApproval?: PlanApproval;
 }
 
 export type PlanInput = AdoptPlanInput;
@@ -124,11 +125,14 @@ export function roomInput(value: unknown): RoomRenameInput {
 
 export function messageInput(value: unknown): MessageInput {
   const data = object(value);
-  const { intent } = data;
+  const { intent, planApproval } = data;
   if (intent !== undefined && intent !== "start" && intent !== "discuss" && intent !== "interrupt" && intent !== "continue" && intent !== "coordinate") {
     throw new HttpError(400, "Invalid message intent");
   }
-  const message: MessageInput = { ...task(data), text: required(data.text, "text"), intent };
+  if (planApproval !== undefined && planApproval !== "confirm" && planApproval !== "delegated") {
+    throw new HttpError(400, "Invalid planApproval");
+  }
+  const message: MessageInput = { ...task(data), text: required(data.text, "text"), intent, planApproval };
   if (intent !== "coordinate") return message;
   const coordinatorHandle = checkedHandle(data.coordinatorHandle, "coordinatorHandle");
   const targetHandles = strings(data.targetHandles, "targetHandles").map((handle) => checkedHandle(handle, "target handle"));

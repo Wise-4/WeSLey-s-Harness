@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ArrowUp, ChevronRight, Folder, FolderGit2, Plus, Type, X } from "lucide-react";
-import type { RoleProfile, SpeedTier } from "@myharness/shared";
+import type { PendingPlan, RoleProfile, SpeedTier } from "@myharness/shared";
 import { api, errorText } from "./api.js";
 import { avatarGlyph, avatarPresets, RoleAvatar } from "./Avatar.js";
-import { roleOptions, type ConfigOption, type DirectoryListing, type OverrideInput, type PlanInput, type RoleInput, type RolePreset, type RoomDetail,
+import { currentPendingPlan, roleOptions, type ConfigOption, type DirectoryListing, type OverrideInput, type PlanInput, type RoleInput, type RolePreset, type RoomDetail,
   type RoomEvent, type RoomSummary } from "./types.js";
 import "./navigation.css";
 
@@ -12,7 +12,8 @@ export type DialogRequest =
   | { kind: "roles"; roleId?: string }
   | { kind: "renameRoom" | "deleteRoom"; room: RoomSummary }
   | { kind: "override" | "deleteRole"; roleId: string }
-  | { kind: "plan"; event: RoomEvent };
+  | { kind: "plan"; event: RoomEvent }
+  | { kind: "pendingPlan"; draft: PendingPlan };
 
 interface DialogsProps {
   dialog: DialogRequest;
@@ -580,14 +581,17 @@ function RoleManager({ roles, presets, roleId, actions, onSave, onRequestDelete 
   );
 }
 
-function PlanForm({ source, roles, room, actions, onSave }: {
-  source: RoomEvent; roles: RoleProfile[]; room?: RoomDetail; actions: FormActions; onSave: DialogsProps["onAdoptPlan"];
+function PlanForm({ sourceEventId, sourceText, draft, roles, room, actions, onSave }: {
+  sourceEventId: number; sourceText?: string; draft?: PendingPlan; roles: RoleProfile[]; room?: RoomDetail;
+  actions: FormActions; onSave: DialogsProps["onAdoptPlan"];
 }) {
-  const test = room?.taskState.test;
-  const [writer, setWriter] = useState(() => roles.find(({ id }) => id === room?.taskState.writerRoleId)?.handle ?? roles[0]?.handle ?? "");
-  const [auditor, setAuditor] = useState(() => (
-    roles.find(({ id, handle }) => id === room?.taskState.auditRoleId && handle !== writer) ?? roles.find(({ handle }) => handle !== writer)
+  const test = draft ? draft.test : room?.taskState.test;
+  const [selectedWriter, setWriter] = useState(() => roles.find(({ id }) => id === room?.taskState.writerRoleId)?.handle ?? roles[0]?.handle ?? "");
+  const [selectedAuditor, setAuditor] = useState(() => (
+    roles.find(({ id, handle }) => id === room?.taskState.auditRoleId && handle !== selectedWriter) ?? roles.find(({ handle }) => handle !== selectedWriter)
   )?.handle ?? "");
+  const writer = draft ? roles.find(({ id }) => id === draft.writerRoleId)?.handle ?? "" : selectedWriter;
+  const auditor = draft ? roles.find(({ id }) => id === draft.auditRoleId)?.handle ?? "" : selectedAuditor;
   const ready = !!writer && !!auditor && writer !== auditor;
   return (
     <form className="harness-dialog-body" onSubmit={actions.submit((data) => {
@@ -596,25 +600,26 @@ function PlanForm({ source, roles, room, actions, onSave }: {
       const summary = field(data, "summary").trim();
       if (!summary) throw new Error("请输入方案内容。");
       return onSave({
-        sourceEventId: source.id,
+        sourceEventId,
         summary,
         constraints: field(data, "constraints").split(/\r?\n/u).map((line) => line.trim()).filter(Boolean),
         roleHandle: writer,
         auditHandle: auditor,
         test: command ? { command, args: argv(field(data, "testArgs")), timeoutMs: timeoutMs || undefined } : undefined,
+        ...(draft?.experiment && { experiment: draft.experiment }),
       });
     })}>
-      <label className="harness-field">方案内容<textarea name="summary" rows={5} defaultValue={source.contentText} required data-dialog-focus /></label>
-      {source.contentText && <details className="harness-command-panel harness-plan-origin">
-        <summary>查看来源消息</summary>
-        <blockquote className="harness-plan-source" aria-label="来源消息">{source.contentText}</blockquote>
+      <label className="harness-field">方案内容<textarea name="summary" rows={5} defaultValue={draft?.summary ?? sourceText} required data-dialog-focus /></label>
+      {sourceText && <details className="harness-command-panel harness-plan-origin">
+        <summary>{draft ? "查看原始要求" : "查看来源消息"}</summary>
+        <blockquote className="harness-plan-source" aria-label={draft ? "原始要求" : "来源消息"}>{sourceText}</blockquote>
       </details>}
       <label className="harness-field">补充约束<textarea name="constraints" rows={3} placeholder="每行一条，可留空" /></label>
       <div className="harness-dialog-grid">
         {[{ label: "执行角色", value: writer, setValue: setWriter }, { label: "审计角色", value: auditor, setValue: setAuditor }].map(({ label, value, setValue }) => (
           <label className="harness-field" key={label}>
             {label}
-            <select aria-label={label} value={value} onChange={(event) => setValue(event.currentTarget.value)} required>
+            <select aria-label={label} value={value} onChange={(event) => setValue(event.currentTarget.value)} disabled={!!draft} required>
               <option value="" disabled>选择角色</option>
               {roles.map(({ id, handle, displayName }) => <option key={id} value={handle}>{displayName}（@{handle}）</option>)}
             </select>
@@ -629,8 +634,8 @@ function PlanForm({ source, roles, room, actions, onSave }: {
           <label className="harness-field">超时（毫秒）<input name="testTimeout" type="number" min="1" step="1" defaultValue={test?.timeoutMs} /></label>
         </div>
       </details>
-      {roles.length < 2 ? <p className="harness-dialog-hint">先添加至少两个角色，以分别指派执行和审计。</p>
-        : !ready && <p role="status" className="harness-dialog-hint">请选择不同的角色执行和审计。</p>}
+      {!ready && <p role="status" className="harness-dialog-hint">{draft ? "草稿中的执行角色或审计角色已不可用。"
+        : roles.length < 2 ? "先添加至少两个角色，以分别指派执行和审计。" : "请选择不同的角色执行和审计。"}</p>}
       <Footer actions={actions} label="采纳并开工" disabled={!ready} />
     </form>
   );
@@ -746,14 +751,24 @@ function DialogView({ dialog, roles, presets, room, onClose, onRegisterWorkspace
   if (dialog.kind === "plan") {
     return (
       <Modal title="采纳为当前方案" actions={actions}>
-        <PlanForm source={dialog.event} roles={roles} room={room} actions={actions} onSave={onAdoptPlan} />
+        <PlanForm sourceEventId={dialog.event.id} sourceText={dialog.event.contentText} roles={roles} room={room} actions={actions} onSave={onAdoptPlan} />
       </Modal>
     );
+  }
+
+  if (dialog.kind === "pendingPlan") {
+    const draft = currentPendingPlan(room);
+    const current = draft?.epoch === dialog.draft.epoch && draft.sourceEventId === dialog.draft.sourceEventId;
+    return <Modal title="审阅方案" actions={actions}>
+      {current ? <PlanForm sourceEventId={draft.sourceEventId} sourceText={draft.request} draft={draft} roles={roles} room={room}
+        actions={actions} onSave={onAdoptPlan} /> : <p className="harness-dialog-body harness-dialog-hint">该草稿已处理，请查看房间状态。</p>}
+    </Modal>;
   }
 }
 
 export function Dialogs(props: DialogsProps) {
   const { dialog } = props;
-  const key = "roleId" in dialog ? dialog.roleId : "room" in dialog ? dialog.room.id : dialog.kind === "plan" ? dialog.event.id : undefined;
+  const key = "roleId" in dialog ? dialog.roleId : "room" in dialog ? dialog.room.id : dialog.kind === "plan" ? dialog.event.id
+    : dialog.kind === "pendingPlan" ? `${dialog.draft.sourceEventId}:${dialog.draft.epoch}` : undefined;
   return <DialogView key={`${dialog.kind}:${key ?? ""}`} {...props} />;
 }

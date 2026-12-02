@@ -495,6 +495,8 @@
 .mh-mode-hint { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.6; }
 .mh-coordinate-delivery > summary { min-height: 23px; font-size: 11px; }
 .mh-coordinate-delivery label { display: grid; gap: 4px; min-width: 0; color: var(--muted); font-size: 12px; }
+.mh-coordinate-delivery .mh-coordinate-autonomy { display: flex; align-items: center; gap: 6px; }
+.mh-coordinate-autonomy input { margin: 0; accent-color: var(--accent); }
 
 .mh-command-settings > summary {
   min-height: 29px;

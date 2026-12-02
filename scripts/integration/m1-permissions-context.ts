@@ -122,7 +122,7 @@ try {
   await git("add", "--all");
   await git("commit", "-m", "Fixture base");
 
-  daemon = await startDaemon(join(root, "state"), 0);
+  daemon = await startDaemon(join(root, "state"), 0, { manualToolApproval: true });
   const workspace = await request<WorkspaceRecord>("/api/workspaces", { name: "ACP permission fixture", repoRoot: repo }, 201);
   const rooms = `/api/workspaces/${workspace.id}/rooms`;
   const reviewer = await role("reviewer");

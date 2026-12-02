@@ -29,7 +29,7 @@ async function approval(value: string | string[], access: "edit" | "readonly" = 
 
 async function verifyRoomGrant(prefix: string) {
   const state = join(root, "state");
-  let daemon = await startDaemon(state, 0);
+  let daemon = await startDaemon(state, 0, { manualToolApproval: true });
   type Room = RoomRecord & {
     events: RoomEvent[];
     pendingApprovals: Array<{ id: string; request: AcpPermissionRequest; roomScopeAvailable?: true }>;
@@ -98,7 +98,7 @@ async function verifyRoomGrant(prefix: string) {
       [decision, commandPrefix]), [["allow", prefix]]);
 
     await daemon.close();
-    daemon = await startDaemon(state, 0);
+    daemon = await startDaemon(state, 0, { manualToolApproval: true });
     const preserved = await turn(room.id, true, [{ title: "verify-option" }]);
     assert.deepEqual(preserved.reply, expectedAllowed, "Another writer turn in this room should inherit the persisted allowance");
     const readonly = await turn(room.id, false, [{ title: "verify-base", rejectScope: true }]);
@@ -138,15 +138,37 @@ try {
   await git("-c", "user.name=myHarness fixture", "-c", "user.email=fixture@example.invalid",
     "-c", "commit.gpgsign=false", "commit", "-m", "Fixture scripts");
 
-  const allowed = [
+  const editable = [
     "pnpm typecheck", "pnpm build", "pnpm run validate:exports", "npm run lint", "npm test", "yarn build",
     ["node", "--test", "scripts/verify.mjs"],
-    "git status -sb", ["git", "diff", "--stat", "--", "scripts/verify.mjs"], "git log --oneline -n 2",
-    "rg --files scripts", ["rg", "-n", "verified", "scripts"],
   ];
-  for (const args of allowed) {
+  const inspect = [
+    "git status -sb", ["git", "diff", "--stat", "--", "scripts/verify.mjs"], "git log --oneline -n 2",
+    "rg --no-config --files scripts", ["rg", "--no-config", "-n", "verified", "scripts"],
+  ];
+  for (const args of editable) {
     assert.equal(await approval(args), "allow", JSON.stringify(args));
     assert.equal(await approval(args, "readonly"), undefined, JSON.stringify(args));
+  }
+  for (const args of inspect) {
+    assert.equal(await approval(args), "allow", JSON.stringify(args));
+    assert.equal(await approval(args, "readonly"), "allow", JSON.stringify(args));
+  }
+  await git("config", "core.fsmonitor", "external-helper");
+  assert.equal(await approval("git status", "readonly"), undefined);
+  await git("config", "--unset", "core.fsmonitor");
+  await git("config", "diff.external", "external-helper");
+  assert.equal(await approval("git diff --stat", "readonly"), undefined);
+  await git("config", "--unset", "diff.external");
+  const previousRgConfig = process.env.RIPGREP_CONFIG_PATH;
+  try {
+    process.env.RIPGREP_CONFIG_PATH = join(cwd, "rg-config");
+    assert.equal(await approval("rg verified scripts", "readonly"), undefined);
+    assert.equal(await approval("rg --no-config verified scripts", "readonly"), "allow");
+    assert.equal(await approval("rg -- verified --no-config", "readonly"), undefined);
+  } finally {
+    if (previousRgConfig === undefined) delete process.env.RIPGREP_CONFIG_PATH;
+    else process.env.RIPGREP_CONFIG_PATH = previousRgConfig;
   }
   const agy = {
     toolCallId: "agy", kind: "execute", name: "run_command",

@@ -1,6 +1,6 @@
 import {
   AtSign, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, CircleAlert, ClipboardCheck, Code2, Copy,
-  FlaskConical, GitCommitHorizontal, ListChecks, MessageSquare, Network, RotateCcw, ShieldCheck, SlidersHorizontal,
+  FlaskConical, GitCommitHorizontal, ListChecks, MessageSquare, Network, RotateCcw, ShieldCheck, ShieldX, SlidersHorizontal,
   Sparkles, Square, Terminal, Wrench,
 } from "lucide-react";
 import {
@@ -16,13 +16,14 @@ import {
 import { RoleAvatar, roleTone } from "./Avatar.js";
 import { MarkdownLink } from "./MarkdownLink.js";
 import { MemorySourceBadges, memorySources } from "./Memory.js";
-import { roleOptions, type ConfigOption, type LiveTurn, type MemoryHit, type MessageDraft, type RoomDetail, type RoomEvent } from "./types.js";
+import { currentPendingPlan, roleOptions, type ConfigOption, type LiveTurn, type MemoryHit, type MessageDraft, type RoomDetail, type RoomEvent } from "./types.js";
 import "./chat.css";
 
 const timeFormat = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
 const visibleEvents = new Set<RoomEvent["kind"]>([
   "human_message", "agent_message", "experiment_result", "test_result",
   "audit_verdict", "commit_created", "plan_adopted", "restart_detected", "handoff_queued", "quota_exhausted", "paused",
+  "plan_proposed", "tool_denied",
 ]);
 const markdownPlugins = [remarkGfm];
 
@@ -237,7 +238,7 @@ function ChatMessage({ event, role, rolesByHandle, adopted, focused, onAdopt, on
   rolesByHandle: ReadonlyMap<string, RoleProfile>;
   adopted: boolean;
   focused: boolean;
-  onAdopt: (event: RoomEvent) => void;
+  onAdopt?: (event: RoomEvent) => void;
   onOpenSource: (hit: MemoryHit) => void;
 }) {
   const human = event.kind === "human_message";
@@ -256,10 +257,10 @@ function ChatMessage({ event, role, rolesByHandle, adopted, focused, onAdopt, on
       {body && (human ? <div className="mh-human-text"><MentionText text={body} roles={rolesByHandle} /></div> : <MessageMarkdown text={body} roles={rolesByHandle} />)}
       {payload?.activity && <ThoughtAndTools activity={payload.activity} />}
       <MemorySourceBadges hits={sources} onOpen={onOpenSource} />
-      {!human && (incomplete || adopted || (body && reason === "end_turn")) && <div className="mh-message-actions">
+      {!human && (incomplete || adopted || (onAdopt && body && reason === "end_turn")) && <div className="mh-message-actions">
         {incomplete ? <span className="mh-message-note mh-incomplete" title={reason}><CircleAlert size={13} aria-hidden="true" /> {stopLabels[reason] ?? "回复未完成"}</span>
           : adopted ? <span className="mh-message-note mh-adopted"><Check size={13} aria-hidden="true" /> 已采纳</span>
-          : <button type="button" className="mh-adopt" onClick={() => onAdopt(event)}>
+          : <button type="button" className="mh-adopt" onClick={() => onAdopt?.(event)}>
             <ClipboardCheck size={14} aria-hidden="true" /> 采纳为当前方案
           </button>}
       </div>}
@@ -315,7 +316,7 @@ function TimelineEvent({ event, roles, rolesByHandle, adopted, currentBranch, fo
   adopted: boolean;
   currentBranch?: string;
   focused: boolean;
-  onAdopt: (event: RoomEvent) => void;
+  onAdopt?: (event: RoomEvent) => void;
   onOpenSource: (hit: MemoryHit) => void;
 }) {
   const role = roles.get(event.actorId);
@@ -348,6 +349,15 @@ function TimelineEvent({ event, roles, rolesByHandle, adopted, currentBranch, fo
         {focused && event.contentText && <MessageMarkdown text={event.contentText} />}
       </EvidenceCard>;
     }
+    case "plan_proposed":
+      return <EvidenceCard event={event} focused={focused} Icon={ListChecks} title="提出方案草稿">
+        {event.contentText && <MessageMarkdown text={event.contentText} roles={rolesByHandle} />}
+      </EvidenceCard>;
+    case "tool_denied":
+      return <EvidenceCard event={event} focused={focused} Icon={ShieldX} title="工具请求已拒绝" tone="warn"
+        result={role ? `@${role.handle}` : undefined}>
+        {event.contentText && <p>{event.contentText}</p>}
+      </EvidenceCard>;
     case "restart_detected":
       return <EvidenceCard event={event} focused={focused} Icon={RotateCcw} title="守护进程重启，等待继续" tone="warn" />;
     case "paused":
@@ -384,6 +394,7 @@ export function ChatTimeline({ room, roles, focusedSource, onOpenSource, onAdopt
   const [showLatest, setShowLatest] = useState(false);
   const roleById = useMemo(() => new Map(roles.map((role) => [role.id, role])), [roles]);
   const roleByHandle = useMemo(() => new Map(roles.map((role) => [normalizeRoleHandle(role.handle), role])), [roles]);
+  const pendingPlan = currentPendingPlan(room);
 
   function jumpToLatest() {
     followTail.current = true;
@@ -435,7 +446,7 @@ export function ChatTimeline({ room, roles, focusedSource, onOpenSource, onAdopt
         </div>}
         {events.map((event) => <TimelineEvent key={event.id} event={event} roles={roleById} rolesByHandle={roleByHandle} focused={event.id === target?.id}
           currentBranch={event.kind === "commit_created" && event.contentText === room.taskState.finalCommitSha ? room.taskState.taskBranch : undefined}
-          adopted={room.plan?.sourceEventId === event.id} onAdopt={onAdopt} onOpenSource={onOpenSource} />)}
+          adopted={room.plan?.sourceEventId === event.id} onAdopt={pendingPlan ? undefined : onAdopt} onOpenSource={onOpenSource} />)}
         {room.liveTurns.map((turn) => <LiveMessage key={turn.turnId} turn={turn} role={roleById.get(turn.roleId)} rolesByHandle={roleByHandle}
           stopping={stoppingTurnIds?.has(turn.turnId) ?? false} onStop={() => onStopTurn(turn.turnId)} />)}
       </div>
@@ -515,6 +526,7 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
   const [text, setText] = useState("");
   const [mode, setMode] = useState<ComposerMode>("auto");
   const [delivery, setDelivery] = useState(emptyDelivery);
+  const [delegatedPlan, setDelegatedPlan] = useState(false);
   const [test, setTest] = useState(emptyCommand);
   const [experiment, setExperiment] = useState(emptyCommand);
   const [caret, setCaret] = useState(0);
@@ -553,8 +565,10 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
     setDismissed(false);
     if (delivery.writer || delivery.auditor) {
       const remaining = [...new Set(findRoleMentions(value).map(({ handle }) => handle))];
-      setDelivery({ writer: remaining.slice(1).includes(delivery.writer) ? delivery.writer : "",
-        auditor: remaining.includes(delivery.auditor) ? delivery.auditor : "" });
+      const writer = remaining.slice(1).includes(delivery.writer) ? delivery.writer : "";
+      const auditor = remaining.includes(delivery.auditor) ? delivery.auditor : "";
+      if (!writer || !auditor || remaining[0] !== handles[0]) setDelegatedPlan(false);
+      setDelivery({ writer, auditor });
     }
   }
 
@@ -607,7 +621,7 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
     submitting.current = true;
     const [first, second] = handles;
     const intent = mode === "coordinate" ? { intent: "coordinate" as const, coordinatorHandle: first, targetHandles: handles.slice(1),
-      ...(grantsWrite && { roleHandle: delivery.writer, auditHandle: delivery.auditor }) }
+      ...(grantsWrite && { roleHandle: delivery.writer, auditHandle: delivery.auditor, ...(delegatedPlan && { planApproval: "delegated" as const }) }) }
       : mode === "start" ? { intent: "start" as const, roleHandle: first, auditHandle: second } : {};
     try {
       await onSend({ text: trimmed, test: commandFrom(test), experiment: commandFrom(experiment), ...intent });
@@ -615,6 +629,7 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
         updateText("", 0);
         setMode("auto");
         setDelivery(emptyDelivery);
+        setDelegatedPlan(false);
         setTest(emptyCommand);
         setExperiment(emptyCommand);
         if (tools.current) tools.current.open = false;
@@ -699,7 +714,7 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
       <div className="mh-composer-bar">
         <div className="mh-composer-modes" role="group" aria-label="消息模式">
           {composerModes.map(({ id, label, Icon }) => <button type="button" key={id} aria-pressed={mode === id}
-            onClick={() => { if (mode === id) return; draftRevision.current++; setMode(id); setDelivery(emptyDelivery); }}>
+            onClick={() => { if (mode === id) return; draftRevision.current++; setMode(id); setDelivery(emptyDelivery); setDelegatedPlan(false); }}>
             <Icon size={13} aria-hidden="true" />{label}
           </button>)}
         </div>
@@ -742,12 +757,18 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
               {label}
               <select className="field" aria-label={label} value={delivery[key]} onChange={(event) => {
                 draftRevision.current++;
+                setDelegatedPlan(false);
                 setDelivery({ ...delivery, [key]: event.target.value });
               }}>
                 <option value="">未指定</option>
                 {(key === "writer" ? targets : auditors).map((handle) => <option key={handle} value={handle}>@{handle}</option>)}
               </select>
             </label>)}
+            <label className="mh-coordinate-autonomy">
+              <input type="checkbox" checked={delegatedPlan} disabled={needsRoles || !grantsWrite || invalidDelivery}
+                onChange={(event) => { draftRevision.current++; setDelegatedPlan(event.currentTarget.checked); }} />
+              允许自动采纳本轮方案
+            </label>
           </div>
         </details>}
       </div>}

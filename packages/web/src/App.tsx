@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import { AlertTriangle, Check, ChevronRight, CircleAlert, FolderGit2, Menu, MessageSquare, PanelRight, Play, RefreshCw, Search, Square, X } from "lucide-react";
-import type { ApprovalScope, DeleteResult, GitSnapshot, RoleProfile, RoomStatus, StopTurnResult } from "@myharness/shared";
+import { AlertTriangle, Check, ChevronRight, CircleAlert, ClipboardCheck, FolderGit2, Menu, MessageSquare, PanelRight, Play, RefreshCw, Search, Square, X } from "lucide-react";
+import type { ApprovalScope, DeleteResult, GitSnapshot, PendingPlan, RoleProfile, RoomStatus, StopTurnResult } from "@myharness/shared";
 import { api, ApiError, errorText, roomPath, workspaceRooms } from "./api.js";
 import { ChatTimeline, Composer, type ComposerHandle } from "./Chat.js";
 import type { DialogRequest } from "./Dialogs.js";
@@ -8,7 +8,7 @@ import { Inspector } from "./Inspector.js";
 import { MemorySearch } from "./Memory.js";
 import { Sidebar } from "./Sidebar.js";
 import { applyTheme, readTheme, type Theme } from "./themes.js";
-import { statusLabels, type MemoryHit, type MessageDraft, type OverrideInput, type PlanInput, type RoleInput, type RolePreset,
+import { currentPendingPlan, statusLabels, type MemoryHit, type MessageDraft, type OverrideInput, type PlanInput, type RoleInput, type RolePreset,
   type RoomDetail, type RoomEvent, type RoomSummary, type Workspace } from "./types.js";
 import { useRoom } from "./use-room.js";
 
@@ -38,27 +38,42 @@ function storeSelection(selection: Selection) {
   try { localStorage.setItem(selectionKey, JSON.stringify(selection)); } catch { /* URL remains usable. */ }
 }
 
-function Notices({ room, roles, busy, onContinue, onOverride, onApproval }: {
+function Notices({ room, roles, busy, onContinue, onOverride, onApproval, onReviewPlan, onDelegatePlan }: {
   room: RoomDetail;
   roles: RoleProfile[];
   busy: boolean;
   onContinue(): void;
   onOverride(role: RoleProfile): void;
   onApproval(id: string, decision: "allow" | "deny", scope?: ApprovalScope): void;
+  onReviewPlan(draft: PendingPlan): void;
+  onDelegatePlan(): void;
 }) {
   const approvals = room.pendingApprovals;
-  const paused = room.status === "paused" || room.status === "interrupted_on_restart";
-  const waiting = room.status === "awaiting_approval" && !approvals.length;
-  const quota = waiting && room.events.findLast((event) => ["quota_exhausted", "model_switched", "paused"].includes(event.kind))?.kind === "quota_exhausted";
+  const pendingPlan = currentPendingPlan(room);
+  const paused = !pendingPlan && (room.status === "paused" || room.status === "interrupted_on_restart");
+  const waiting = room.status === "awaiting_approval" && !approvals.length && !pendingPlan;
+  const quota = waiting && room.events.findLast((event) => event.mandateEpoch === room.taskState.mandateEpoch &&
+    ["quota_exhausted", "model_switched", "paused"].includes(event.kind))?.kind === "quota_exhausted";
   const restart = room.status === "interrupted_on_restart" ? room.events.findLast(({ kind }) => kind === "restart_detected")?.payload as {
     previousStatus?: RoomStatus; diff?: { files?: string[] }; testCommand?: string; testExitCode?: number;
   } | undefined : undefined;
   const role = roles.find(({ id }) => id === room.taskState.writerRoleId) ??
     roles.find(({ id }) => id === room.sessions.at(-1)?.roleId) ?? roles[0];
-  if (!approvals.length && !paused && !waiting && room.status !== "needs_check") return null;
+  if (!approvals.length && !pendingPlan && !paused && !waiting && room.status !== "needs_check") return null;
 
   return (
     <section className="room-notices" aria-label="房间状态与确认">
+      {pendingPlan && <div className="notice">
+        <ClipboardCheck size={18} aria-hidden="true" />
+        <div className="notice-content">
+          <strong>方案待采纳</strong>
+          <p>审阅后可修改方案和约束。发送「可放权」可自动采纳本轮草稿。</p>
+        </div>
+        <div className="notice-actions">
+          <button className="button primary" type="button" disabled={busy} onClick={() => onReviewPlan(pendingPlan)}>审阅方案</button>
+          <button className="button secondary" type="button" disabled={busy} onClick={onDelegatePlan}>可放权</button>
+        </div>
+      </div>}
       {approvals.map((approval) => {
         const { toolCall, options } = approval.request;
         const requestRole = roles.find(({ id }) => id === approval.roleId);
@@ -320,12 +335,14 @@ export function App() {
   const openOverride = (role: RoleProfile) => setDialog({ kind: "override", roleId: role.id });
   const send = (draft: MessageDraft) => roomAction("/messages", draft);
   const continueWork = () => { void roomAction("/messages", { text: "继续", intent: "continue" }).catch(() => {}); };
+  const delegatePlan = () => { void roomAction("/messages", { text: "可放权" }).catch(() => {}); };
   const stop = () => { void roomAction("/stop", {}).catch(() => {}); };
   const revert = (expected: GitSnapshot) => { void roomAction("/revert-turn", { expected }, "已退回本轮修改前。").catch(() => {}); };
   const approval = (id: string, decision: "allow" | "deny", scope?: ApprovalScope) => {
     void roomAction("/approvals/" + encodeURIComponent(id), { decision, scope }).catch(() => {});
   };
   const headerRoom = room ?? (selectedRoom?.id === roomId ? selectedRoom : undefined);
+  const pendingPlan = currentPendingPlan(headerRoom);
   const running = headerRoom && (["coding", "discussing", "auditing", "stopping"].includes(headerRoom.status) ||
     headerRoom.status === "awaiting_approval" && !!room?.pendingApprovals.length);
   const sidebarRooms = room && !rooms.some(({ id }) => id === room.id)
@@ -361,10 +378,12 @@ export function App() {
           </div>
           <div className="header-controls">
             <span className="connection" data-connected={connecting === "online"} role="status"><i />{connectionText}</span>
-            {headerRoom && <span className="status-badge" data-status={headerRoom.status}><i className="status-dot" />{statusLabels[headerRoom.status]}</span>}
+            {headerRoom && <span className="status-badge" data-status={headerRoom.status}><i className="status-dot" />{pendingPlan ? "待采纳" : statusLabels[headerRoom.status]}</span>}
             {workspace && <button className="button secondary mh-memory-toggle" type="button" onClick={() => setMemoryOpen(true)}
               aria-label="搜索项目记忆" title="搜索项目记忆"><Search size={16} aria-hidden="true" /><span>项目记忆</span></button>}
-            {running && <button className="button stop-button" type="button" onClick={stop} disabled={busy || headerRoom.status === "stopping"}><Square size={12} fill="currentColor" />全部停止</button>}
+            {(running || pendingPlan) && <button className="button stop-button" type="button" onClick={stop} disabled={busy || headerRoom?.status === "stopping"}>
+              <Square size={12} fill="currentColor" />{pendingPlan && !running ? "取消草稿" : "全部停止"}
+            </button>}
             {room && <button className="icon-button inspection-toggle" type="button" onClick={() => { setNav(false); setInspector(!inspector); }}
               aria-label={inspector ? "隐藏检视台" : "打开检视台"} aria-expanded={inspector} title="检视台"><PanelRight size={18} /></button>}
           </div>
@@ -383,7 +402,8 @@ export function App() {
           <button type="button" className="icon-button" aria-label="关闭提示" onClick={() => setAlert(undefined)}><X size={16} /></button>
         </div>}
         {room ? <>
-          <Notices room={room} roles={roles} busy={busy} onContinue={continueWork} onOverride={openOverride} onApproval={approval} />
+          <Notices room={room} roles={roles} busy={busy} onContinue={continueWork} onOverride={openOverride} onApproval={approval}
+            onReviewPlan={(draft) => setDialog({ kind: "pendingPlan", draft })} onDelegatePlan={delegatePlan} />
           <ChatTimeline key={"timeline-" + room.id} room={room} roles={roles} focusedSource={source} onOpenSource={openMemoryBadge}
             stoppingTurnIds={stoppingTurns} onStopTurn={(turnId) => { void stopTurn(turnId); }}
             onAdopt={(event) => setDialog({ kind: "plan", event })} />

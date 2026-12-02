@@ -31,13 +31,13 @@ async function claimDirectory(dataDir: string): Promise<() => void> {
   return () => { lock.close(); };
 }
 
-export async function startDaemon(dataDir: string, port: number) {
+export async function startDaemon(dataDir: string, port: number, { manualToolApproval = false }: { manualToolApproval?: boolean } = {}) {
   const release = await claimDirectory(dataDir);
   let store: Store | undefined;
   try {
     store = new Store(join(dataDir, "data.sqlite"));
     const mcp = new McpBridge();
-    const runtime = new RoomRuntime(store, dataDir, mcp);
+    const runtime = new RoomRuntime(store, dataDir, mcp, manualToolApproval);
     await runtime.recover();
     const server = await startHttpServer(runtime, (token, request, response) => mcp.handle(token, request, response), { port });
     mcp.setBaseUrl(server.url);

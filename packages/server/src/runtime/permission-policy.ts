@@ -132,9 +132,30 @@ function gitPaths([operation, ...args]: string[]): string[] | undefined {
   return paths;
 }
 
+async function safeGitInspection(base: string, operation: string | undefined): Promise<boolean> {
+  const passivePager = /^(?:false|no|off|0|true|yes|on|1|cat|less|more)?$/iu;
+  if (!passivePager.test(process.env.GIT_PAGER ?? process.env.PAGER ?? "") || process.env.LESSOPEN) return false;
+  if (operation !== "status" && process.env.GIT_EXTERNAL_DIFF) return false;
+  try {
+    const { stdout } = await run("git", ["--no-pager", "config", "--null", "--list"], {
+      cwd: base, windowsHide: true, timeout: 5000,
+    });
+    return !stdout.split("\0").some((entry) => {
+      const newline = entry.indexOf("\n");
+      const key = (newline === -1 ? entry : entry.slice(0, newline)).toLowerCase();
+      const value = newline === -1 ? "true" : entry.slice(newline + 1).trim();
+      if (key === "core.fsmonitor") return !/^(?:false|no|off|0)?$/iu.test(value);
+      if (key === "core.pager" || key === "pager." + operation) return !passivePager.test(value);
+      return operation !== "status" && !!value && (key === "diff.external" || /^diff\..+\.(?:command|textconv)$/u.test(key));
+    });
+  } catch {
+    return false;
+  }
+}
+
 const rgOptions = new Set([
   "-n", "-i", "-S", "-F", "-l", "-c", "-w", "--line-number", "--ignore-case", "--smart-case",
-  "--fixed-strings", "--files-with-matches", "--count", "--word-regexp", "--no-heading", "--color=never",
+  "--fixed-strings", "--files-with-matches", "--count", "--word-regexp", "--no-heading", "--color=never", "--no-config",
 ]);
 
 function rgPaths(args: string[]): string[] | undefined {
@@ -189,15 +210,21 @@ async function declaredScript(cwd: string, base: string, name: string): Promise<
   }
 }
 
-async function ordinaryCommand(call: ToolCall, cwd: string): Promise<boolean> {
+async function ordinaryCommand(call: ToolCall, cwd: string, mode: "readonly" | "edit"): Promise<boolean> {
   const command = literalCommand(call, cwd);
   if (!command) return false;
   const { argv: [program, ...args], base } = command;
   const locations = call.locations?.map(({ path }) => path) ?? [];
   if (program === "git" || program === "rg") {
+    if (program === "rg" && process.env.RIPGREP_CONFIG_PATH) {
+      const literal = args.indexOf("--");
+      if (!(literal === -1 ? args : args.slice(0, literal)).includes("--no-config")) return false;
+    }
     const paths = program === "git" ? gitPaths(args) : rgPaths(args);
-    return paths !== undefined && scopedPaths(cwd, base, [...paths, ...locations]);
+    return paths !== undefined && await scopedPaths(cwd, base, [...paths, ...locations]) &&
+      (program !== "git" || safeGitInspection(base, args[0]));
   }
+  if (mode !== "edit") return false;
   const [verb, ...files] = args;
   if (isNode(program) && verb === "--test" && files.every((path) => !path.startsWith("-"))) {
     return scopedPaths(cwd, base, [...files, ...locations]);
@@ -241,7 +268,7 @@ export async function automaticPermission(
   if (call.mcp ? call.mcp.server === mcpServer && mcpTools.has(call.mcp.tool)
     : call.name?.startsWith(prefix) && mcpTools.has(call.name.slice(prefix.length))) return "allow";
   if (mode === "readonly" && ((call.kind && mutationKinds.has(call.kind)) || call.fileChanges?.length)) return "deny";
-  if (call.kind === "execute") return mode === "edit" && await ordinaryCommand(call, cwd) ? "allow" : undefined;
+  if (call.kind === "execute") return await ordinaryCommand(call, cwd, mode) ? "allow" : undefined;
   if (call.kind !== "read" && call.kind !== "edit") return;
 
   const raw = inputOf(call.rawInput);

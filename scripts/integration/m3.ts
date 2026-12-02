@@ -199,7 +199,7 @@ try {
       "After BB reports, call propose_handoff with target_handle cc once to implement. Its task_summary must say: " + initialEdit + " " +
       "Never start the writer in the first turn. When control returns after the final audit and commit, summarize the actual result without more tools. " +
       `The independent audit requires a real empty-array regression in ${regression}.`,
-    test,
+    test, planApproval: "delegated",
   });
   const delivered = await waitRoom(first.id, "commander delivery", (room) => {
     const commit = eventOf(room, "commit_created", cc);

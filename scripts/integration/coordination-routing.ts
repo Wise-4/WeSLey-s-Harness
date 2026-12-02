@@ -21,9 +21,10 @@ const independent = "@astra @sol 各自独立检查导出空表，先各自给�
 const leaderDone = "Astra finished the coordination prompt";
 const initial = "Fixture.\n";
 const implemented = "Sol implemented the assigned fix.\n";
+const prohibition = "禁止推送或合并。";
 
-type RoomView = RoomRecord & { events: RoomEvent[]; liveTurns: LiveTurn[]; sessions: Array<{ roleId: string }> };
-type FixtureRoom = { url: string; astra: string; target: string; delivery: boolean };
+type RoomView = RoomRecord & { events: RoomEvent[]; liveTurns: LiveTurn[]; sessions: Array<{ roleId: string }>; pendingApprovals: unknown[] };
+type FixtureRoom = { url: string; astra: string; target: string; delivery: boolean; request?: string; direct?: boolean };
 
 async function until<T>(label: string, check: () => T | undefined | Promise<T | undefined>): Promise<T> {
   const deadline = Date.now() + 10_000;
@@ -98,16 +99,21 @@ async function fixture(handle: string, control: string): Promise<void> {
         assert(queued.queued && queued.handoffId);
         await writeFile(join(control, "queue-ack"), String(queued.handoffId));
         await waitGate("release-astra");
-        await emit(leaderDone);
+        await emit(leaderDone + (delivery ? "\n可放权。" : ""));
       } else {
-        const { url, astra, delivery } = JSON.parse(await readFile(join(control, "room.json"), "utf8")) as FixtureRoom;
+        const { url, astra, delivery, direct, request } = JSON.parse(await readFile(join(control, "room.json"), "utf8")) as FixtureRoom;
         const received = await fetch(url, { signal: AbortSignal.timeout(5000) }).then((response) => response.json()) as RoomView;
         if (handle === "sol") {
-          assert(received.events.some(({ kind, actorId, contentText }) =>
+          assert(direct || received.events.some(({ kind, actorId, contentText }) =>
             kind === "agent_message" && actorId === astra && contentText?.includes(leaderDone)),
             "Sol's ACP prompt started before Astra's completion was recorded");
           assert.equal(mode, delivery ? "edit" : "readonly");
           if (delivery) {
+            if (!direct) {
+              assert(received.taskState.activePlanVersion > 0 && !received.taskState.pendingPlan);
+              assert(received.events.some(({ kind }) => kind === "plan_adopted"));
+              if (request?.includes(prohibition)) assert(prompt.includes(prohibition));
+            }
             assert(received.taskState.worktreePath);
             assert.equal(await realpath(cwd), await realpath(received.taskState.worktreePath));
             assert.equal(await readFile(join(cwd, "sample.txt"), "utf8"), initial);
@@ -178,15 +184,34 @@ async function verify(): Promise<void> {
     const get = (roomId: string) => request<RoomView>(roomPath(roomId) + "?diff=0");
     const waitRoom = (roomId: string, label: string, match: (room: RoomView) => boolean, delivery = false) => until(label, async () => {
       const room = await get(roomId);
-      assert(!["paused", "needs_check", "awaiting_approval"].includes(room.status) &&
+      assert(!["paused", "needs_check"].includes(room.status) &&
+        (room.status !== "awaiting_approval" || !!room.taskState.pendingPlan && delivery) &&
         (delivery || !["coding", "auditing"].includes(room.status)),
         `${label}: ${room.status} ${room.taskState.pauseReason ?? ""}`);
       return match(room) ? room : undefined;
     });
 
-    async function verifySerial({ title, input = { text: colloquial }, lead = astra, target = sol, resume, delivery = false }: {
+    async function assertCommit(settled: RoomView, writer: RoleProfile, auditor: RoleProfile): Promise<void> {
+      const { worktreePath, finalCommitSha, writerRoleId, auditRoleId } = settled.taskState;
+      assert(worktreePath && finalCommitSha);
+      assert.equal(writerRoleId, writer.id);
+      assert.equal(auditRoleId, auditor.id);
+      assert.deepEqual(settled.pendingApprovals, []);
+      const audit = settled.events.find(({ kind }) => kind === "audit_verdict");
+      const commits = settled.events.filter(({ kind }) => kind === "commit_created");
+      assert(audit && commits.length === 1 && audit.seq < commits[0]!.seq);
+      assert.equal(audit.actorId, auditor.id);
+      assert.equal((audit.payload as { pass: boolean }).pass, true);
+      assert.equal(await readFile(join(worktreePath, "sample.txt"), "utf8"), implemented);
+      assert.equal(await gitIn(worktreePath, "rev-parse", "HEAD"), finalCommitSha);
+      assert.equal(await gitIn(worktreePath, "rev-parse", "HEAD^"), head);
+      assert.equal(await gitIn(worktreePath, "status", "--porcelain"), "");
+    }
+
+    async function verifySerial({ title, input = { text: colloquial }, lead = astra, target = sol,
+      resume, delivery = false, approval = "manual", restartPending = false }: {
       title: string; input?: { text: string } & Record<string, unknown>; lead?: RoleProfile; target?: RoleProfile;
-      resume?: "stop" | "restart"; delivery?: boolean;
+      resume?: "stop" | "restart"; delivery?: boolean; approval?: "manual" | "reply" | "automatic" | "invalidate"; restartPending?: boolean;
     }): Promise<void> {
       for (const gate of ["queue-handoff", "queue-ack", "release-astra"]) {
         await rm(join(root, gate), { force: true });
@@ -194,7 +219,7 @@ async function verify(): Promise<void> {
       const serial = await newRoom(title);
       const path = roomPath(serial.id);
       const writeFixtureRoom = () => writeFile(join(root, "room.json"), JSON.stringify({
-        url: base + path, astra: lead.id, target: target.handle, delivery,
+        url: base + path, astra: lead.id, target: target.handle, delivery, request: input.text,
       } satisfies FixtureRoom));
       await writeFixtureRoom();
       await request(path + "/messages", input, 202);
@@ -237,23 +262,65 @@ async function verify(): Promise<void> {
       assert(!queued.events.some(({ kind, mandateEpoch }) => kind === "agent_message" && mandateEpoch === epoch));
 
       await writeFile(join(root, "release-astra"), "");
+      if (delivery && approval !== "automatic") {
+        const draft = await waitRoom(serial.id, title + " · proposed plan", (room) => room.status === "awaiting_approval" &&
+          !!room.taskState.pendingPlan && !room.liveTurns.length, true);
+        const pending = draft.taskState.pendingPlan!;
+        assert.equal(pending.epoch, draft.taskState.mandateEpoch);
+        assert.equal(pending.request, input.text);
+        assert.equal(pending.coordinatorRoleId, lead.id);
+        assert.equal(pending.writerRoleId, target.id);
+        assert.equal(pending.auditRoleId, lead.id);
+        assert.match(pending.summary, /Implement the assigned sample\.txt fix/);
+        assert(draft.events.some(({ id }) => id === pending.sourceEventId));
+        assert(draft.events.some(({ kind }) => kind === "plan_proposed"));
+        assert.deepEqual(draft.pendingApprovals, []);
+        assert.equal(draft.taskState.worktreePath, undefined);
+        assert.equal(draft.taskState.activeWriterRoleId, undefined);
+        assert(!draft.events.some(({ kind }) => kind === "plan_adopted" || kind === "test_result" || kind === "commit_created"));
+        assert(!draft.sessions.some(({ roleId }) => roleId === target.id));
+        if (restartPending) {
+          await daemon!.close();
+          daemon = await startDaemon(state, 0);
+          base = daemon.url;
+          await writeFixtureRoom();
+          const recovered = await get(serial.id);
+          assert.equal(recovered.taskState.pendingPlan?.sourceEventId, pending.sourceEventId);
+          assert.equal(recovered.taskState.worktreePath, undefined);
+          assert.deepEqual(recovered.liveTurns, []);
+        }
+        await request(path + "/messages", { text: "继续", intent: "continue" }, 409);
+        if (approval === "invalidate") {
+          const stopped = await request<RoomRecord>(path + "/stop", {});
+          assert.equal(stopped.status, "paused");
+          assert.equal(stopped.taskState.pendingPlan, undefined);
+          assert(stopped.taskState.mandateEpoch > pending.epoch);
+          await request(path + "/plans/adopt", { sourceEventId: pending.sourceEventId }, 409);
+          const invalidated = await get(serial.id);
+          assert(!invalidated.events.some(({ kind }) => kind === "plan_adopted" || kind === "commit_created"));
+          assert.equal(invalidated.taskState.worktreePath, undefined);
+          return;
+        }
+        if (approval === "reply") await request(path + "/messages", { text: "可放权，但不许 `git merge` 进 main" }, 202);
+        else await request(path + "/plans/adopt", { sourceEventId: pending.sourceEventId }, 202);
+      }
       const settled = await waitRoom(serial.id, title + " · finish", (room) => room.status === "idle", delivery);
-      assert.deepEqual(settled.events.filter(({ kind, mandateEpoch }) => kind === "agent_message" && mandateEpoch === epoch)
+      assert.deepEqual(settled.events.filter(({ kind, payload }) => kind === "agent_message" &&
+        (payload as { stopReason?: string } | undefined)?.stopReason === "end_turn")
         .map(({ actorId }) => actorId), delivery ? [lead.id, target.id, lead.id, lead.id] : [lead.id, target.id, lead.id]);
       if (delivery) {
-        const { worktreePath, finalCommitSha, writerRoleId, auditRoleId } = settled.taskState;
-        assert(worktreePath && finalCommitSha);
-        assert.equal(writerRoleId, target.id);
-        assert.equal(auditRoleId, lead.id);
-        const audit = settled.events.find(({ kind }) => kind === "audit_verdict");
-        const commits = settled.events.filter(({ kind }) => kind === "commit_created");
-        assert(audit && commits.length === 1 && audit.seq < commits[0]!.seq);
-        assert.equal(audit.actorId, lead.id);
-        assert.equal((audit.payload as { pass: boolean }).pass, true);
-        assert.equal(await readFile(join(worktreePath, "sample.txt"), "utf8"), implemented);
-        assert.equal(await gitIn(worktreePath, "rev-parse", "HEAD"), finalCommitSha);
-        assert.equal(await gitIn(worktreePath, "rev-parse", "HEAD^"), head);
-        assert.equal(await gitIn(worktreePath, "status", "--porcelain"), "");
+        assert.equal(settled.taskState.pendingPlan, undefined);
+        assert.equal(settled.taskState.activePlanVersion, 1);
+        assert.equal(settled.taskState.planApproval, approval === "manual" ? "confirm" : "delegated");
+        if (input.text.includes(prohibition)) assert(settled.taskState.activePlanSummary.includes(prohibition));
+        if (approval === "reply") assert(settled.taskState.activePlanSummary.includes("但不许 `git merge` 进 main"));
+        const proposed = settled.events.filter(({ kind }) => kind === "plan_proposed");
+        const adopted = settled.events.filter(({ kind }) => kind === "plan_adopted");
+        const writer = settled.events.find(({ kind, actorId }) => kind === "agent_message" && actorId === target.id);
+        assert(proposed.length === 1 && adopted.length === 1 && writer);
+        assert(proposed[0]!.seq < adopted[0]!.seq && adopted[0]!.seq < writer.seq);
+        assert.equal(adopted[0]!.actorType, approval === "manual" ? "human" : "system");
+        await assertCommit(settled, target, lead);
       } else {
         assert(!settled.events.some(({ kind }) => kind === "direct_start" || kind === "commit_created"));
         assert.equal(settled.taskState.worktreePath, undefined);
@@ -265,11 +332,34 @@ async function verify(): Promise<void> {
     await verifySerial({ title: "Resume colloquial delegation", resume: "stop", input: {
       text: colloquial + "\n3. 可以参考 @observer 的旧记录。",
     } });
-    await verifySerial({ title: "Exact RSI delivery", delivery: true, input: { text: rsi } });
+    await verifySerial({ title: "Default RSI waits for plan adoption", delivery: true, input: { text: rsi + "。" + prohibition } });
+    await verifySerial({ title: "Operator delegates an existing draft", delivery: true, approval: "reply", input: { text: rsi + "。" + prohibition } });
+    await verifySerial({ title: "Inline RSI autonomy", delivery: true, approval: "automatic", input: { text: rsi + "。可放权。" + prohibition } });
+    await verifySerial({ title: "Inline full-process autonomy", delivery: true, approval: "automatic", input: { text: rsi + "。全程无需我的允许。" + prohibition } });
+    await verifySerial({ title: "Negated autonomy still waits", delivery: true, input: { text: rsi + "。不可放权。" + prohibition } });
+    await verifySerial({ title: "Stopped draft cannot be adopted", delivery: true, approval: "invalidate", input: { text: rsi } });
+    await verifySerial({ title: "Pending confirmation survives restart", delivery: true, restartPending: true, input: { text: rsi } });
+    await verifySerial({ title: "Structured plan delegation", delivery: true, approval: "automatic", input: {
+      text: "处理 fixture 并给出审计结论。" + prohibition, intent: "coordinate", coordinatorHandle: "astra", targetHandles: ["sol"],
+      roleHandle: "sol", auditHandle: "astra", planApproval: "delegated",
+    } });
     await verifySerial({ title: "Explicit RSI delivery survives restart", delivery: true, resume: "restart", input: {
       text: "处理 fixture 并给出审计结论", intent: "coordinate", coordinatorHandle: "astra", targetHandles: ["sol"],
       roleHandle: "sol", auditHandle: "astra",
     } });
+
+    const direct = await newRoom("Explicit direct start has no proposal gate");
+    await writeFile(join(root, "queue-ack"), "direct");
+    await writeFile(join(root, "room.json"), JSON.stringify({
+      url: base + roomPath(direct.id), astra: astra.id, target: sol.handle, delivery: true, direct: true,
+    } satisfies FixtureRoom));
+    await request(roomPath(direct.id) + "/messages", {
+      text: "@sol 修复 sample.txt", intent: "start", roleHandle: sol.handle, auditHandle: astra.handle,
+    }, 202);
+    const directDone = await waitRoom(direct.id, "direct local commit", (room) => room.status === "idle", true);
+    assert(directDone.events.some(({ kind }) => kind === "direct_start"));
+    assert(!directDone.events.some(({ kind }) => kind === "plan_proposed" || kind === "plan_adopted"));
+    await assertCommit(directDone, sol, astra);
     for (const restriction of ["考虑", "不要"]) {
       await verifySerial({ title: "No write when " + restriction, input: {
         text: `@astra 你指挥 @sol 先调查。${restriction}安排 @sol 改、@astra 查。`,
@@ -304,7 +394,7 @@ async function verify(): Promise<void> {
     assert.equal(await git("rev-parse", "HEAD"), head);
     assert.equal(await git("status", "--porcelain"), "");
     assert.equal(await readFile(join(repo, "sample.txt"), "utf8"), initial);
-    console.log("Coordination routing: RSI and explicit delivery queued Sol after Astra, passed Astra's readonly audit, and committed only in the task worktree. Stop/restart/Continue preserved the route. Conditional and read-only cases did not write, and independent prompts overlapped.");
+    console.log("Coordination routing: manual and delegated RSI plans gated the writer, Stop invalidated an unapproved draft, recovery preserved pending consent, and explicit start still committed without a draft. Read-only and conditional requests did not write; independent prompts overlapped.");
   } finally {
     try {
       await daemon?.close();
