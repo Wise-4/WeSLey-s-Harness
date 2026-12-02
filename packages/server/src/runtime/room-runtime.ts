@@ -71,7 +71,7 @@ const sameSnapshot = (left: GitSnapshot, right: GitSnapshot) =>
   left.head === right.head && left.worktreeTree === right.worktreeTree && left.indexTree === right.indexTree;
 const system = (kind: RoomEventInput["kind"], contentText?: string, payload?: unknown): RoomEventInput =>
   ({ kind, actorType: "system", actorId: "daemon", contentText, payload });
-const leadCue = /^(?:请\s*)?@[a-z0-9][a-z0-9_-]*[\s,，:：]*(?:你\s*)?(?:拉着|带着|牵头|组织|统筹|delegate\b|coordinate\b|hand.?off\b)/i;
+const leadCue = /^(?:请\s*)?@[a-z0-9][a-z0-9_-]*[\s,，:：]*(?:(?:可以|好的?|行|没问题|同意)[\s,，。:：]+)?(?:你\s*)?(?:来\s*)?(?:(?:指挥|安排|指派|委派|让|叫|交给)\s*@([a-z0-9][a-z0-9_-]*)|拉着|带着|牵头|组织|统筹|delegate\b|coordinate\b|hand.?off\b)/i;
 const writingAssignment = /(?:安排|指派|委派|交给|让)\s*@([a-z0-9][a-z0-9_-]*)\s*(?:去|来|负责)?\s*(?:改|修|写代码|实现|开发|编码)/i;
 const reviewAssignment = /@([a-z0-9][a-z0-9_-]*)\s*(?:去|来|负责)?\s*(?:查|审|复核|检查|review\b|audit\b)/i;
 const auditRounds = 5;
@@ -361,7 +361,9 @@ export class RoomRuntime {
         const roles = (input.roleHandle ? [input.roleHandle] : mentions(original)).map((name) => this.resolveRole(name));
         if (!roles.length) conflict("No role to resume the discussion");
         const event = record();
-        this.launchDiscussion(room, roles, original, input.experiment, "idle");
+        const coordination = this.coordination(original, roles, false);
+        if (coordination) this.launchCoordination(room, coordination, { ...input, text: original }, event.id, "idle");
+        else this.launchDiscussion(room, roles, original, input.experiment, "idle");
         return event;
       }
       const auditor = this.role(state.auditRoleId);
@@ -629,19 +631,22 @@ export class RoomRuntime {
 
   private coordination(question: string, roles: RoleProfile[], allowDelivery: boolean): Coordination | undefined {
     const [lead, ...named] = roles;
-    if (!lead || !named.length || !leadCue.test(question.trim())) return;
+    const cue = leadCue.exec(question.trim());
+    if (!lead || !named.length || !cue) return;
+    const target = cue[1]?.toLowerCase();
+    const reviewers = target ? named.filter(({ handle }) => handle === target) : named;
     const write = allowDelivery ? writingAssignment.exec(question) : null;
-    if (!write) return { lead, reviewers: named };
+    if (!write) return { lead, reviewers };
 
     const prefix = question.slice(0, write.index).split(/[。！？；.!?;]/u).at(-1) ?? "";
-    if (/是否|考虑|建议|要不要|如果|等我|不要|无需|先别/i.test(prefix)) return { lead, reviewers: named };
+    if (/是否|考虑|建议|要不要|如果|等我|不要|无需|先别/i.test(prefix)) return { lead, reviewers };
     const audit = reviewAssignment.exec(question.slice(write.index + write[0].length));
     const author = named.find(({ handle }) => handle === write[1]?.toLowerCase());
     const auditor = named.find(({ handle }) => handle === audit?.[1]?.toLowerCase());
     if (!author || !auditor || author.id === auditor.id) {
       throw new HttpError(400, "分别点名作者和审计者，例如「安排 @cc 改、@dd 查」");
     }
-    return { lead, reviewers: named.filter(({ id }) => id !== author.id && id !== auditor.id), delivery: { author, auditor } };
+    return { lead, reviewers: reviewers.filter(({ id }) => id !== author.id && id !== auditor.id), delivery: { author, auditor } };
   }
 
   private queueControllerHandoff(job: Job, from: RoleProfile, target: RoleProfile, summary: string, round?: number): void {
@@ -668,11 +673,13 @@ export class RoomRuntime {
     }
   }
 
-  private launchCoordination(room: RoomRecord, order: Coordination, input: MessageInput, sourceEventId: number): void {
+  private launchCoordination(
+    room: RoomRecord, order: Coordination, input: MessageInput, sourceEventId: number,
+    after: "paused" | "idle" = room.status === "paused" ? "paused" : "idle",
+  ): void {
     const started = this.change(room, "discussing", { mandateEpoch: room.taskState.mandateEpoch + 1, pauseReason: undefined });
     this.begin(started, async (job) => {
       const { lead, reviewers, delivery } = order;
-      const after = room.status === "paused" ? "paused" : "idle";
       let briefing = input.text;
       const route = async (target: RoleProfile) => {
         const result = await this.discussTurn(job, lead, briefing +

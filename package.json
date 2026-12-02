@@ -11,7 +11,7 @@
     "dev": "tsx scripts/dev.ts",
     "dev:server": "tsx packages/server/src/index.ts",
     "m1:accept": "tsx scripts/integration/git-process.ts && tsx scripts/integration/m1-permissions-context.ts && tsx scripts/integration/m1.ts",
-    "m3:accept": "tsx scripts/integration/m3.ts",
+    "m3:accept": "tsx scripts/integration/coordination-routing.ts && tsx scripts/integration/m3.ts",
     "probe:acp": "tsx scripts/probes/probe-acp.ts",
     "probe:git-proc": "tsx scripts/probes/probe-git-proc.ts",
     "probe:memory": "tsx scripts/probes/probe-memory.ts",

@@ -321,7 +321,7 @@ try {
     void stopped.catch(() => {});
   });
   await send(stopping.id, {
-    text: `@aa 拉着 @bb 商量，最后你汇总给我。${stopMarker}. ` +
+    text: `@aa 可以，你指挥 @bb 去搞吧，最后你汇总给我。${stopMarker}. ` +
       "Immediately call myharness-mcp propose_handoff with target_handle bb and task_summary 'Read-only review'. " +
       "After the tool returns queued=true, keep this same prompt active: output the numbers 1 to 400, one per line. " +
       "Do not finish the turn before starting those lines. Do not call any other tool.",
