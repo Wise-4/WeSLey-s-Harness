@@ -209,7 +209,9 @@ Codex 的关联 MCP 审批可能只发送调用 ID、类型和状态。客户端
 
 ### REST API（前缀 `/api`）
 - `GET/POST /api/workspaces`：列出/注册本地 Git 仓库工作区
+- `GET /api/workspaces/directories?path=<绝对路径>`：工作区选择器列出当前目录的可见子目录和 Git 标识，默认浏览用户主目录。返回 `{path, name, parent?, isRepository, entries:[{name,path,isRepository}], shortcuts:[{label,path}]}`，选择结果仍由注册接口验证。
 - `GET/POST/PUT /api/roles`：全局角色增删改查（含 Agent、模型、effort、速度、Prompt）
+- `GET /api/roles/presets`：返回本机角色预设 `[{id, label, acpCommand, acpArgs}]`。可用 ID 为 `agy`、`codex-acp`、`claude-agent-acp`，npm 适配器使用已安装的 Node 入口。
 - `GET/POST /api/workspaces/:wsId/rooms`：列出/新建任务房间
 - `GET /api/rooms/:roomId`：获取房间完整状态（`TaskState`、活跃方案、事件流、角色会话状态、当前 Diff 摘要）
 - `POST /api/rooms/:roomId/messages`：发送人类消息（支持 `@handle`、直接开工、暂停质疑或回复“继续”）
@@ -222,10 +224,16 @@ Codex 的关联 MCP 审批可能只发送调用 ID、类型和状态。客户端
 
 M1 在回环地址提供 JSON API。工作区注册接收 `{name, repoRoot}`，角色创建和更新接收 `RoleProfile`（`id` 与 `profileVersion` 由服务决定，更新路径为 `/api/roles/:roleId`）。新房间接收 `{title}`。消息接收 `{text, intent?, roleHandle?, auditHandle?, test?, experiment?}`，其中 `intent` 可为 `discuss`、`start`、`interrupt`、`continue`。省略时从正文与当前房间状态识别常见称呼和指令，显式意图供脚本和后续界面使用。计划采纳接收 `{sourceEventId, constraints?, roleHandle?, auditHandle?, test?, experiment?}`。命令形状为 `{command, args, timeoutMs?}`，直接传递 argv。ACP 发来的实验命令须与人工配置的命令一致。覆盖路径接收 `{model?, effort?, speedTier?}`，暂停或等待批准后由人工发送「继续」。回退接收 `{expected: {head, worktreeTree, indexTree}}`。批准接口接收 `{decision: "allow" | "deny"}`。记忆导入接收 `{title, text}`，`GET /api/workspaces/:wsId/memory?query=…` 可检索，`GET /api/workspaces/:wsId/events/:eventId` 返回命中记录的原话。
 
+M2 的房间详情包含 `streamSeq` 和 `liveTurns`。前者是此次快照所包含的房间 WebSocket 游标，后者提供执行中的角色发言、思考和最近工具进度的有界缓冲。浏览器连接或重连时拉取快照，只追加游标之后的推送。已完成的正文由持久化事件提供，事件可附最近的 `activity: {thought, tool}` 供时间线展开。Vite 仅在确认请求来自本机前端同源后，才将 Origin 改写为 daemon 的回环源。
+
+M2 新创建的本地提交事件在 `payload.branch` 记录提交发生的任务分支，`contentText` 仍为完整 commit SHA。
+
+没有写入任务的房间在暂停、重启中断或切模后发送「继续」时，用原先的讨论指令和角色继续只读讨论。
+
 ### WebSocket 推送事件（`/ws?roomId=...`）
 统一包络：`{ type: string, roomId: string, seq: number, ts: number, payload: unknown }`
 - `room.state_changed`：`TaskState` 与 `RoomStatus` 快照更新
 - `event.appended`：新增持久化事件（聊天消息、采纳方案、实验结果、commit 等）
-- `agent.chunk`：流式增量输出（`{ roleId, turnId, channel: "text" | "thought" | "tool", delta }`）
+- `agent.chunk`：流式增量输出（`{ roleId, turnId, channel: "text" | "thought" | "tool", delta, startedAt?, configOptions? }`），首个分片携带回合开始时间与实际配置。
 - `diff.updated`：任务工作区最新变更文件列表与统计
 - `approval.requested` / `approval.resolved`：高危权限、越界变更或额度耗尽待切换提示

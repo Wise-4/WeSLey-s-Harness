@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import type { CommandSpec, GitSnapshot, RoleProfile, RoomStatus, TaskState, WsEnvelope } from "@myharness/shared";
+import { appendTurnChunk, type AgentChunk, type CommandSpec, type GitSnapshot, type LiveTurn, type RoleProfile, type RoomStatus, type TaskState, type WsEnvelope } from "@myharness/shared";
 import { AcpClient, AcpConfigurationError, AcpProviderError, type AcpPermissionRequest } from "../acp/acp-client.js";
 import { commitAudited, createExperimentWorktree, createTaskWorktree, diff, GitConflictError, inspectRepository, restore, snapshot } from "../git/git-guard.js";
 import { processTreeIsAlive, ProcessExitUnconfirmedError, runCommand } from "../process/process-supervisor.js";
@@ -21,6 +21,7 @@ interface Job {
   controller: AbortController;
   agents: Set<LiveAgent>;
   effects: Set<Promise<unknown>>;
+  liveTurns: Map<string, LiveTurn>;
   unverified: boolean;
   created?: Awaited<ReturnType<typeof createTaskWorktree>>;
   finished: Promise<void>;
@@ -131,9 +132,13 @@ export class RoomRuntime {
     const currentDiff = worktreePath && baseCommitSha
       ? await diff(worktreePath, baseCommitSha).catch((error: unknown) => ({ error: errorMessage(error) }))
       : undefined;
+    const latest = this.getRoom(roomId);
+    const job = this.jobs.get(roomId);
     return {
-      ...this.getRoom(roomId), plan: this.store.getPlan(roomId), events: this.store.listEvents(roomId),
+      ...latest, plan: this.store.getPlan(roomId), events: this.store.listEvents(roomId),
       sessions: this.store.listRoomRoleSessions(roomId), diff: currentDiff,
+      streamSeq: this.sequences.get(roomId) ?? 0,
+      liveTurns: job && job.epoch === latest.taskState.mandateEpoch ? [...job.liveTurns.values()] : [],
       pendingApprovals: [...this.approvals.values()].filter((approval) => approval.roomId === roomId)
         .map(({ answer: _, ...approval }) => approval),
     };
@@ -212,7 +217,7 @@ export class RoomRuntime {
     if (this.jobs.has(room.id)) conflict("A room turn is already running");
     const job: Job = {
       roomId: room.id, epoch: room.taskState.mandateEpoch, controller: new AbortController(),
-      agents: new Set(), effects: new Set(), unverified: false, finished: Promise.resolve(),
+      agents: new Set(), effects: new Set(), liveTurns: new Map(), unverified: false, finished: Promise.resolve(),
     };
     this.jobs.set(room.id, job);
     job.finished = Promise.resolve().then(async () => {
@@ -285,7 +290,6 @@ export class RoomRuntime {
         conflict("Room is not paused");
       }
       if (!writer || !state.auditRoleId) {
-        if (room.status !== "interrupted_on_restart") conflict("No authorized writing task to continue");
         const discussion = this.store.listEvents(roomId).findLast((event) =>
           event.kind === "human_message" && (event.payload as { intent?: string } | undefined)?.intent === "discuss");
         if (!discussion?.contentText) conflict("No previous discussion to continue");
@@ -626,7 +630,8 @@ export class RoomRuntime {
           room = this.current(job);
           this.change(room, "idle", {
             lastAuditedTreeSha: reviewed.worktreeTree, finalCommitSha: sha, activeWriterRoleId: undefined,
-          }, { kind: "commit_created", actorType: "agent", actorId: author.id, contentText: sha, payload: { tree: reviewed.worktreeTree } });
+          }, { kind: "commit_created", actorType: "agent", actorId: author.id, contentText: sha,
+            payload: { tree: reviewed.worktreeTree, branch: room.taskState.taskBranch } });
           return;
         } catch (error) {
           if (!(error instanceof GitConflictError)) throw error;
@@ -809,10 +814,22 @@ export class RoomRuntime {
         acpSessionId: created.sessionId, cwd, sessionStatus: "running", updatedAt: Date.now(),
       };
       this.store.putRoomRoleSession(checkpoint);
+      const turn: LiveTurn = {
+        turnId, roleId: role.id, startedAt: Date.now(), lastSeq: 0,
+        text: "", thought: "", tool: [], configOptions: created.configOptions,
+      };
+      job.liveTurns.set(turnId, turn);
       const result = await client.prompt({
         sessionId: created.sessionId, text: prompt,
         onEvent: ({ channel, delta }) => {
-          if (this.active(job)) this.emit(room.id, "agent.chunk", { roleId: role.id, turnId, channel, delta });
+          if (!delta || !this.active(job)) return;
+          const live = job.liveTurns.get(turnId)!;
+          const chunk: AgentChunk = {
+            roleId: role.id, turnId, channel, delta,
+            ...(!live.lastSeq && { startedAt: live.startedAt, configOptions: live.configOptions }),
+          };
+          job.liveTurns.set(turnId, appendTurnChunk(live, chunk, (this.sequences.get(room.id) ?? 0) + 1));
+          this.emit(room.id, "agent.chunk", chunk);
         },
         onPermissionRequest: async (request) => {
           if (request.sessionId !== created.sessionId || !this.active(job)) return "deny";
@@ -824,9 +841,12 @@ export class RoomRuntime {
         },
       });
       const current = this.getRoom(room.id);
+      const { thought, tool } = job.liveTurns.get(turnId)!;
+      job.liveTurns.delete(turnId);
       const event = { kind: "agent_message" as const, actorType: "agent" as const, actorId: role.id,
         mandateEpoch: job.epoch, contentText: result.finalText,
-        payload: { turnId, stopReason: result.stopReason, configOptions: created.configOptions, memorySources: [...sources.values()] } };
+        payload: { turnId, stopReason: result.stopReason, configOptions: created.configOptions, memorySources: [...sources.values()],
+          ...(thought || tool.length ? { activity: { thought, tool } } : {}) } };
       if (!this.active(job)) {
         this.append(current, event);
         throw new Error("Turn was revoked");
@@ -838,6 +858,7 @@ export class RoomRuntime {
       if (result.stopReason !== "end_turn") throw new Error("Unexpected ACP stop reason " + result.stopReason);
       return { text: result.finalText, handoff };
     } finally {
+      job.liveTurns.delete(turnId);
       binding?.release();
       for (const approval of this.approvals.values()) {
         if (approval.roomId === room.id && approval.roleId === role.id && approval.epoch === job.epoch) this.finishApproval(approval, "deny");

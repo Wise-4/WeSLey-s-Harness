@@ -8,6 +8,8 @@ import {
   workspaceInput,
 } from "../runtime/inputs.js";
 import type { RoomRuntime } from "../runtime/room-runtime.js";
+import { rolePresets } from "./role-presets.js";
+import { workspaceDirectories } from "./workspace-directories.js";
 
 const bindAddress = "127.0.0.1";
 const loopbackHosts = [bindAddress, "localhost", "[::1]"];
@@ -109,6 +111,9 @@ async function handleApi(
       if (get) return respond(response, 200, runtime.store.listWorkspaces());
       if (post) return respond(response, 201, await runtime.registerWorkspace(workspaceInput(await readJsonBody(request))));
     }
+    if (get && id === "directories" && parts.length === 3) {
+      return respond(response, 200, await workspaceDirectories(url.searchParams.get("path")));
+    }
     if (id) {
       if (action === "rooms" && parts.length === 4) {
         if (get) {
@@ -142,6 +147,7 @@ async function handleApi(
       if (get) return respond(response, 200, runtime.store.listRoles());
       if (post) return respond(response, 201, await runtime.putRole(roleInput(await readJsonBody(request))));
     }
+    if (get && id === "presets" && parts.length === 3) return respond(response, 200, rolePresets());
     if (request.method === "PUT" && id && parts.length === 3) {
       return respond(response, 200, await runtime.putRole(roleInput(await readJsonBody(request)), id));
     }

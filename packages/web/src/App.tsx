@@ -1,0 +1,285 @@
+import { useEffect, useRef, useState } from "react";
+import { AlertTriangle, Check, CircleAlert, FolderGit2, Menu, MessageSquare, PanelRight, Play, RefreshCw, Square, X } from "lucide-react";
+import type { GitSnapshot, RoleProfile } from "@myharness/shared";
+import { api, ApiError, errorText, roomPath, workspaceRooms } from "./api.js";
+import { ChatTimeline, Composer } from "./Chat.js";
+import { Dialogs, type DialogRequest } from "./Dialogs.js";
+import { Inspector } from "./Inspector.js";
+import { Sidebar } from "./Sidebar.js";
+import { statusLabels, type MessageDraft, type OverrideInput, type PlanInput, type RoleInput, type RolePreset, type RoomDetail, type RoomSummary, type Workspace } from "./types.js";
+import { useRoom } from "./use-room.js";
+
+const selectionKey = "myharness.selection";
+interface Selection { workspaceId?: string; roomId?: string }
+
+function savedSelection(): Selection {
+  const query = new URLSearchParams(window.location.search);
+  const workspaceId = query.get("workspace") ?? undefined;
+  const roomId = query.get("room") ?? undefined;
+  if (workspaceId || roomId) return { workspaceId, roomId };
+  try { return (JSON.parse(localStorage.getItem(selectionKey) ?? "{}") ?? {}) as Selection; } catch { return {}; }
+}
+
+function storeSelection(selection: Selection) {
+  const url = new URL(window.location.href);
+  if (selection.workspaceId) url.searchParams.set("workspace", selection.workspaceId);
+  else url.searchParams.delete("workspace");
+  if (selection.roomId) url.searchParams.set("room", selection.roomId);
+  else url.searchParams.delete("room");
+  window.history.replaceState(null, "", url);
+  try { localStorage.setItem(selectionKey, JSON.stringify(selection)); } catch { /* URL remains usable. */ }
+}
+
+function Notices({ room, roles, busy, onContinue, onOverride, onApproval }: {
+  room: RoomDetail;
+  roles: RoleProfile[];
+  busy: boolean;
+  onContinue(): void;
+  onOverride(role: RoleProfile): void;
+  onApproval(id: string, decision: "allow" | "deny"): void;
+}) {
+  const approvals = room.pendingApprovals;
+  const paused = room.status === "paused" || room.status === "interrupted_on_restart";
+  const waiting = room.status === "awaiting_approval" && !approvals.length;
+  const quota = waiting && room.events.findLast((event) => ["quota_exhausted", "model_switched", "paused"].includes(event.kind))?.kind === "quota_exhausted";
+  const role = roles.find(({ id }) => id === room.taskState.writerRoleId) ??
+    roles.find(({ id }) => id === room.sessions.at(-1)?.roleId) ?? roles[0];
+  if (!approvals.length && !paused && !waiting && room.status !== "needs_check") return null;
+
+  return (
+    <section className="room-notices" aria-label="房间状态与确认">
+      {approvals.map((approval) => {
+        const { toolCall, options } = approval.request;
+        const requestRole = roles.find(({ id }) => id === approval.roleId);
+        return (
+          <div key={approval.id} className="notice decision-notice">
+            <AlertTriangle size={18} aria-hidden="true" />
+            <div className="notice-content">
+              <strong>待审批{requestRole && " · @" + requestRole.handle}</strong>
+              <p>{toolCall.title || toolCall.name || toolCall.kind || "权限请求"}</p>
+              {toolCall.locations?.map(({ path }) => <code key={path} className="approval-location">{path}</code>)}
+              {toolCall.rawInput != null && <details className="approval-details"><summary>查看请求详情</summary>
+                <pre>{JSON.stringify(toolCall.rawInput, null, 2)}</pre>
+              </details>}
+            </div>
+            <div className="notice-actions">
+              <button className="button secondary" type="button" disabled={busy} onClick={() => onApproval(approval.id, "deny")}>拒绝</button>
+              <button className="button primary" type="button" disabled={busy || !options.some(({ kind }) => kind === "allow_once")}
+                onClick={() => onApproval(approval.id, "allow")}>允许</button>
+            </div>
+          </div>
+        );
+      })}
+      {(paused || waiting || room.status === "needs_check") && (
+        <div className="notice">
+          <AlertTriangle size={18} aria-hidden="true" />
+          <div className="notice-content">
+            <strong>{quota ? "模型额度已用尽" : statusLabels[room.status]}</strong>
+            <p>{room.taskState.pauseReason || (waiting ? "等待确认后继续。" : "已保留当前工作区现场。")}</p>
+            {quota && <p>为当前聊天选择模型后继续。</p>}
+          </div>
+          {quota && role && <button className="button secondary" type="button" onClick={() => onOverride(role)}>本聊天切模</button>}
+          {(paused || waiting && !quota) && <button className="button secondary" type="button" disabled={busy} onClick={onContinue}><Play size={15} />继续</button>}
+        </div>
+      )}
+    </section>
+  );
+}
+
+export function App() {
+  const [selection, setSelection] = useState(savedSelection);
+  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
+  const [roles, setRoles] = useState<RoleProfile[]>([]);
+  const [presets, setPresets] = useState<RolePreset[]>([]);
+  const [roomLists, setRoomLists] = useState<{ workspaceId: string; rooms: RoomSummary[] }>();
+  const [catalogReady, setCatalogReady] = useState(false);
+  const [catalogError, setCatalogError] = useState("");
+  const [catalogAttempt, setCatalogAttempt] = useState(0);
+  const [roomsError, setRoomsError] = useState("");
+  const [roomsAttempt, setRoomsAttempt] = useState(0);
+  const [dialog, setDialog] = useState<DialogRequest>();
+  const [inspector, setInspector] = useState(window.innerWidth >= 1100);
+  const [nav, setNav] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const [alert, setAlert] = useState<{ text: string; tone: "error" | "success" }>();
+  const workspace = workspaces.find(({ id }) => id === selection.workspaceId) ?? workspaces[0];
+  const workspaceId = workspace?.id;
+  const rooms = roomLists?.workspaceId === workspaceId ? roomLists?.rooms ?? [] : [];
+  const selectedRoom = rooms.find(({ id }) => id === selection.roomId) ?? rooms[0];
+  const roomId = selectedRoom?.id;
+  const { room, connection, error: roomError, refresh } = useRoom(roomId, inspector);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setCatalogError("");
+    void Promise.all([
+      api<Workspace[]>("/workspaces", { signal: controller.signal }),
+      api<RoleProfile[]>("/roles", { signal: controller.signal }),
+    ]).then(([spaces, profiles]) => {
+      setWorkspaces(spaces);
+      setRoles(profiles);
+      setCatalogReady(true);
+    }).catch((error: unknown) => { if (!controller.signal.aborted) setCatalogError(errorText(error)); });
+    void api<RolePreset[]>("/roles/presets", { signal: controller.signal }).then(setPresets).catch(() => {});
+    return () => controller.abort();
+  }, [catalogAttempt]);
+
+  useEffect(() => {
+    setRoomsError("");
+    if (!workspaceId) return;
+    const controller = new AbortController();
+    let pending = false;
+    function load() {
+      if (pending) return;
+      pending = true;
+      void api<RoomSummary[]>(workspaceRooms(workspaceId!), { signal: controller.signal }).then((values) => {
+        if (!controller.signal.aborted) {
+          setRoomLists({ workspaceId: workspaceId!, rooms: values });
+          setRoomsError("");
+        }
+      }).catch((error: unknown) => {
+        if (!controller.signal.aborted) setRoomsError(errorText(error));
+      }).finally(() => { pending = false; });
+    }
+    load();
+    const poll = window.setInterval(load, 5700);
+    return () => { controller.abort(); clearInterval(poll); };
+  }, [workspaceId, roomsAttempt]);
+
+  useEffect(() => {
+    if (catalogReady && (!workspaceId || roomLists?.workspaceId === workspaceId)) {
+      storeSelection({ workspaceId, roomId });
+    }
+  }, [catalogReady, workspaceId, roomId, roomLists?.workspaceId]);
+
+  useEffect(() => {
+    setAlert(undefined);
+  }, [roomId]);
+
+  async function roomAction(path: string, body: unknown, success?: string) {
+    if (!roomId || busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setAlert(undefined);
+    try {
+      await api(roomPath(roomId) + path, { body });
+      if (success) setAlert({ tone: "success", text: success });
+      refresh();
+    } catch (error) {
+      const message = path === "/revert-turn" && error instanceof ApiError && error.status === 409
+        ? "回退冲突：停止后工作树或暂存区发生变更，已保留现场。"
+        : errorText(error);
+      setAlert({ tone: "error", text: message });
+      throw error;
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }
+
+  async function registerWorkspace(input: { name: string; repoRoot: string }) {
+    const created = await api<Workspace>("/workspaces", { body: input });
+    setWorkspaces((current) => [...current, created]);
+    setSelection({ workspaceId: created.id });
+  }
+
+  async function createRoom(title: string) {
+    if (!workspaceId) return;
+    const created = await api<RoomSummary>(workspaceRooms(workspaceId), { body: { title } });
+    setRoomLists((current) => ({
+      workspaceId, rooms: [created, ...(current?.workspaceId === workspaceId ? current.rooms.filter(({ id }) => id !== created.id) : [])],
+    }));
+    setRoomsAttempt((value) => value + 1);
+    setSelection({ workspaceId, roomId: created.id });
+    setNav(false);
+  }
+
+  async function saveRole(input: RoleInput, id?: string) {
+    const stored = await api<RoleProfile>(id ? "/roles/" + encodeURIComponent(id) : "/roles", { method: id ? "PUT" : "POST", body: input });
+    setRoles((current) => id ? current.map((role) => role.id === id ? stored : role) : [...current, stored]);
+  }
+
+  async function overrideRole(roleId: string, input: OverrideInput) {
+    await roomAction("/roles/" + encodeURIComponent(roleId) + "/override", input, "已更新当前聊天的模型设置。");
+  }
+
+  async function adoptPlan(input: PlanInput) {
+    await roomAction("/plans/adopt", input);
+  }
+
+  const openOverride = (role: RoleProfile) => setDialog({ kind: "override", roleId: role.id });
+  const send = (draft: MessageDraft) => roomAction("/messages", draft);
+  const continueWork = () => { void roomAction("/messages", { text: "继续", intent: "continue" }).catch(() => {}); };
+  const stop = () => { void roomAction("/stop", {}).catch(() => {}); };
+  const revert = (expected: GitSnapshot) => { void roomAction("/revert-turn", { expected }, "已退回本轮修改前。").catch(() => {}); };
+  const approval = (id: string, decision: "allow" | "deny") => {
+    void roomAction("/approvals/" + encodeURIComponent(id), { decision }).catch(() => {});
+  };
+  const headerRoom = room ?? selectedRoom;
+  const running = headerRoom && (["coding", "discussing", "auditing", "stopping"].includes(headerRoom.status) ||
+    headerRoom.status === "awaiting_approval" && !!room?.pendingApprovals.length);
+  const sidebarRooms = rooms.map((listed) => room?.id === listed.id ? room : listed);
+  const loadError = catalogError || roomsError || roomError;
+  const connecting = roomId ? connection : catalogReady ? "online" : "connecting";
+  const connectionText = { online: "本地已连接", connecting: "连接中", reconnecting: "重连中" }[connecting];
+
+  return (
+    <div className={"workspace-shell" + (inspector && room ? " inspector-open" : "") + (nav ? " nav-open" : "")}>
+      <Sidebar workspaces={workspaces} rooms={sidebarRooms} workspaceId={workspaceId} roomId={roomId}
+        onWorkspaceChange={(id) => setSelection({ workspaceId: id })}
+        onRoomChange={(id) => { setSelection({ workspaceId, roomId: id }); setNav(false); }}
+        onAddWorkspace={() => setDialog({ kind: "workspace" })}
+        onAddRoom={() => setDialog({ kind: "room" })}
+        onManageRoles={() => setDialog({ kind: "roles" })} />
+
+      <main className="room-panel">
+        <header className="room-header">
+          <button type="button" className="icon-button nav-toggle" aria-label="切换工作区导航" aria-expanded={nav} onClick={() => setNav(!nav)}><Menu size={20} /></button>
+          <div className="room-heading">
+            <span className="room-path">{workspace?.name ?? "本地协作"}</span>
+            <h1>{headerRoom?.title ?? "工作台"}</h1>
+          </div>
+          <div className="header-controls">
+            <span className="connection" data-connected={connecting === "online"} role="status"><i />{connectionText}</span>
+            {headerRoom && <span className="status-badge" data-status={headerRoom.status}><i className="status-dot" />{statusLabels[headerRoom.status]}</span>}
+            {running && <button className="button stop-button" type="button" onClick={stop} disabled={busy || headerRoom.status === "stopping"}><Square size={14} fill="currentColor" />Stop</button>}
+            {room && <button className="icon-button inspection-toggle" type="button" onClick={() => setInspector(!inspector)}
+              aria-label={inspector ? "隐藏真相面板" : "打开真相面板"} aria-expanded={inspector} title="真相面板"><PanelRight size={18} /></button>}
+          </div>
+        </header>
+
+        {loadError && <div className="flash flash-error" role="alert">
+          <CircleAlert size={17} /><span>{loadError}</span>
+          <button type="button" className="button secondary" onClick={() => {
+            if (catalogError) setCatalogAttempt((value) => value + 1);
+            else if (roomsError) setRoomsAttempt((value) => value + 1);
+            else refresh();
+          }}><RefreshCw size={14} />重试</button>
+        </div>}
+        {alert && <div className={"flash " + (alert.tone === "error" ? "flash-error" : "flash-success")} role={alert.tone === "error" ? "alert" : "status"}>
+          {alert.tone === "error" ? <CircleAlert size={17} /> : <Check size={17} />}<span>{alert.text}</span>
+          <button type="button" className="icon-button" aria-label="关闭提示" onClick={() => setAlert(undefined)}><X size={16} /></button>
+        </div>}
+        {room ? <>
+          <Notices room={room} roles={roles} busy={busy} onContinue={continueWork} onOverride={openOverride} onApproval={approval} />
+          <ChatTimeline key={"timeline-" + room.id} room={room} roles={roles} onAdopt={(event) => setDialog({ kind: "plan", event })} />
+          <Composer key={"composer-" + room.id} room={room} roles={roles} sending={busy} onSend={send} onOverride={openOverride} />
+        </> : (
+          <div className="workspace-empty">
+            <div className="empty-icon">{workspace ? <MessageSquare size={29} /> : <FolderGit2 size={29} />}</div>
+            <h2>{roomId ? "正在加载房间" : workspace ? "新建协作房间" : "添加本地工作区"}</h2>
+            {!roomId && <p>{workspace ? "在房间里用 @ 点名角色，讨论方案或直接开工。" : "选择一个本地 Git 仓库，为讨论、编辑和审计保留独立的工作现场。"}</p>}
+            {!roomId && <button type="button" className="button primary" onClick={() => setDialog({ kind: workspace ? "room" : "workspace" })}>
+              {workspace ? "新建房间" : "添加工作区"}
+            </button>}
+          </div>
+        )}
+      </main>
+
+      {inspector && room && <Inspector room={room} onClose={() => setInspector(false)} onRevert={revert} busy={busy} />}
+      {dialog && <Dialogs dialog={dialog} roles={roles} presets={presets} room={room} onClose={() => setDialog(undefined)}
+        onRegisterWorkspace={registerWorkspace} onCreateRoom={createRoom} onSaveRole={saveRole} onOverrideRole={overrideRole} onAdoptPlan={adoptPlan} />}
+    </div>
+  );
+}

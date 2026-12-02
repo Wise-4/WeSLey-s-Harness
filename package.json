@@ -7,7 +7,8 @@
     "node": ">=22.13.0"
   },
   "scripts": {
-    "typecheck": "tsc -p scripts/probes && tsc -p scripts/integration && pnpm -r typecheck",
+    "typecheck": "tsc -p scripts && tsc -p scripts/probes && tsc -p scripts/integration && pnpm -r typecheck",
+    "dev": "tsx scripts/dev.ts",
     "dev:server": "tsx packages/server/src/index.ts",
     "m1:accept": "tsx scripts/integration/git-process.ts && tsx scripts/integration/m1-permissions-context.ts && tsx scripts/integration/m1.ts",
     "probe:acp": "tsx scripts/probes/probe-acp.ts",

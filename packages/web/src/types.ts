@@ -1,0 +1,136 @@
+import type { AcpConfigOptionView, CommandSpec, RoleProfile, RoomEventKind, RoomRoleOverride, RoomStatus, TaskState } from "@myharness/shared";
+import type { LiveTurn } from "@myharness/shared";
+
+export type { LiveTurn };
+export type ConfigOption = AcpConfigOptionView;
+export type RoleInput = Omit<RoleProfile, "id" | "profileVersion">;
+export type OverrideInput = Pick<RoomRoleOverride, "model" | "effort" | "speedTier">;
+export interface RolePreset {
+  id: "agy" | "codex-acp" | "claude-agent-acp";
+  label: string;
+  acpCommand: string;
+  acpArgs: string[];
+}
+
+export interface Workspace {
+  id: string;
+  name: string;
+  repoRoot: string;
+  defaultBranch: string;
+  createdAt: number;
+}
+
+export interface DirectoryListing {
+  path: string;
+  name: string;
+  parent?: string;
+  isRepository: boolean;
+  entries: Array<{ name: string; path: string; isRepository: boolean }>;
+  shortcuts: Array<{ label: string; path: string }>;
+}
+
+export interface RoomSummary {
+  id: string;
+  workspaceId: string;
+  title: string;
+  status: RoomStatus;
+  taskState: TaskState;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface RoomEvent {
+  id: number;
+  roomId: string;
+  workspaceId: string;
+  seq: number;
+  kind: RoomEventKind;
+  actorType: "human" | "agent" | "system";
+  actorId: string;
+  mandateEpoch: number;
+  contentText?: string;
+  payload?: unknown;
+  createdAt: number;
+}
+
+export interface Plan {
+  id: string;
+  roomId: string;
+  version: number;
+  sourceEventId: number;
+  summaryMd: string;
+  constraints: string[];
+  status: "draft" | "active" | "superseded";
+  createdAt: number;
+}
+
+export interface RoleSession {
+  roleId: string;
+  roomId: string;
+  override?: OverrideInput;
+  sessionStatus: string;
+}
+
+export interface Approval {
+  id: string;
+  roleId: string;
+  request: {
+    toolCall: {
+      name?: string | null;
+      title?: string | null;
+      kind?: string | null;
+      rawInput?: unknown;
+      locations?: Array<{ path: string }> | null;
+    };
+    options: Array<{ kind: string }>;
+  };
+}
+
+export interface GitDiff {
+  files: string[];
+  stat: string;
+  patch: string;
+}
+
+export interface RoomDetail extends RoomSummary {
+  plan?: Plan;
+  events: RoomEvent[];
+  sessions: RoleSession[];
+  diff?: GitDiff | { error: string };
+  pendingApprovals: Approval[];
+  streamSeq: number;
+  liveTurns: LiveTurn[];
+}
+
+export interface MessageDraft {
+  text: string;
+  test?: CommandSpec;
+  experiment?: CommandSpec;
+}
+
+export interface PlanInput {
+  sourceEventId: number;
+  constraints: string[];
+  roleHandle?: string;
+  auditHandle?: string;
+  test?: CommandSpec;
+}
+
+export function roleOptions(room: RoomDetail | undefined, roleId: string): ConfigOption[] {
+  const active = room?.liveTurns.find((turn) => turn.roleId === roleId);
+  if (active?.configOptions.length) return active.configOptions;
+  const recent = room?.events.findLast((event) => event.kind === "agent_message" && event.actorId === roleId);
+  return (recent?.payload as { configOptions?: ConfigOption[] } | undefined)?.configOptions ?? [];
+}
+
+export const statusLabels: Record<RoomStatus, string> = {
+  idle: "空闲",
+  discussing: "讨论中",
+  coding: "编码中",
+  auditing: "审计中",
+  paused: "已暂停",
+  awaiting_approval: "待确认",
+  interrupted_on_restart: "重启中断",
+  stopping: "停止中",
+  needs_check: "待核对",
+};

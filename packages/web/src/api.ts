@@ -1,0 +1,31 @@
+export class ApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+export async function api<T>(
+  path: string,
+  options: { body?: unknown; method?: "POST" | "PUT"; signal?: AbortSignal } = {},
+): Promise<T> {
+  const { body, method, signal } = options;
+  const timeout = AbortSignal.timeout(20_000);
+  const response = await fetch("/api" + path, {
+    ...(body !== undefined && {
+      method: method ?? "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  });
+  if (!response.headers.get("Content-Type")?.includes("application/json")) {
+    throw new ApiError(response.status, "无法读取 daemon 响应，请确认本地服务已启动。");
+  }
+  const result = await response.json();
+  if (!response.ok) throw new ApiError(response.status, result?.error ?? ("请求失败 HTTP " + response.status));
+  return result as T;
+}
+
+export const roomPath = (roomId: string) => "/rooms/" + encodeURIComponent(roomId);
+export const workspaceRooms = (workspaceId: string) => "/workspaces/" + encodeURIComponent(workspaceId) + "/rooms";
+export const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);

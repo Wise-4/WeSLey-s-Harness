@@ -91,6 +91,45 @@ export type RoomEventKind =
   | "model_switched"
   | "restart_detected";
 
+export interface AcpConfigOptionView {
+  id: string;
+  key?: "model" | "effort" | "speed" | "mode";
+  name: string;
+  category?: string;
+  currentValue: string | boolean;
+  options: Array<{ value: string | boolean; name: string }>;
+}
+
+export interface LiveTurn {
+  roleId: string;
+  turnId: string;
+  startedAt: number;
+  lastSeq: number;
+  text: string;
+  thought: string;
+  tool: string[];
+  configOptions: AcpConfigOptionView[];
+}
+
+export interface AgentChunk {
+  roleId: string;
+  turnId: string;
+  channel: "text" | "thought" | "tool";
+  delta: string;
+  startedAt?: number;
+  configOptions?: AcpConfigOptionView[];
+}
+
+export function appendTurnChunk(turn: LiveTurn, chunk: AgentChunk, seq: number): LiveTurn {
+  if (chunk.channel === "tool") {
+    const line = chunk.delta.trim().slice(0, 1000);
+    const tool = line && line !== turn.tool.at(-1) ? [...turn.tool.slice(-29), line] : turn.tool;
+    return { ...turn, tool, lastSeq: seq };
+  }
+  const limit = chunk.channel === "text" ? 128_000 : 24_000;
+  return { ...turn, [chunk.channel]: (turn[chunk.channel] + chunk.delta).slice(-limit), lastSeq: seq };
+}
+
 export interface WsEnvelope<T = unknown> {
   type:
     | "room.state_changed"
