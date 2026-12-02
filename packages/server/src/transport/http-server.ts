@@ -149,7 +149,7 @@ async function handleApi(
     }
     if (get && id === "presets" && parts.length === 3) return respond(response, 200, rolePresets());
     if (get && id === "presets" && action && key === "options" && parts.length === 5) {
-      return respond(response, 200, await rolePresetOptions(action, url.searchParams.get("model")));
+      return respond(response, 200, await rolePresetOptions(action, url.searchParams.get("model"), url.searchParams.get("refresh") === "1"));
     }
     if (request.method === "PUT" && id && parts.length === 3) {
       return respond(response, 200, await runtime.putRole(roleInput(await readJsonBody(request)), id));

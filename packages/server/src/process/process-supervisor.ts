@@ -136,8 +136,9 @@ export class ProcessSupervisor {
 export async function runCommand(
   command: string,
   args: string[],
-  { cwd, signal, timeoutMs = 60_000, onProcessStart }: {
+  { cwd, env, signal, timeoutMs = 60_000, onProcessStart }: {
     cwd: string;
+    env?: NodeJS.ProcessEnv;
     signal?: AbortSignal;
     timeoutMs?: number;
     onProcessStart?: (pid: number) => void;
@@ -146,7 +147,7 @@ export async function runCommand(
   signal?.throwIfAborted();
   const timeout = AbortSignal.timeout(timeoutMs);
   const stop = signal ? AbortSignal.any([signal, timeout]) : timeout;
-  const supervisor = new ProcessSupervisor(command, args, { cwd, watchParent: true, onProcessStart });
+  const supervisor = new ProcessSupervisor(command, args, { cwd, env, watchParent: true, onProcessStart });
   const { child } = supervisor;
   const chunks: Buffer[] = [];
   let captured = 0;

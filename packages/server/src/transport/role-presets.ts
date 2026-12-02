@@ -8,6 +8,14 @@ import { HttpError } from "../runtime/inputs.js";
 const require = createRequire(import.meta.url);
 const presetIds = ["agy", "codex-acp", "claude-agent-acp"] as const;
 type PresetId = typeof presetIds[number];
+type PresetOptions = Awaited<ReturnType<typeof discoverRolePresetOptions>>;
+
+const optionsTtlMs = 60_000;
+const maxCachedOptions = 48;
+const maxActiveProbes = 8;
+const cachedOptions = new Map<string, { value: PresetOptions; expiresAt: number }>();
+const pendingOptions = new Map<string, { refresh: boolean; promise: Promise<PresetOptions> }>();
+let activeProbes = 0;
 
 function npmPreset(id: "codex-acp" | "claude-agent-acp", label: string) {
   const manifestPath = require.resolve(`@agentclientprotocol/${id}/package.json`);
@@ -33,13 +41,7 @@ export function rolePresets() {
   return presetIds.map(rolePreset);
 }
 
-export async function rolePresetOptions(presetId: string, requestedModel: string | null) {
-  const id = presetIds.find((candidate) => candidate === presetId);
-  if (!id) throw new HttpError(404, "ACP preset not found");
-  if (requestedModel !== null && (!requestedModel.trim() || requestedModel.includes("\0"))) {
-    throw new HttpError(400, "Model must be a nonempty ACP model ID");
-  }
-
+async function discoverRolePresetOptions(id: PresetId, requestedModel: string | null) {
   let preset: ReturnType<typeof rolePreset>;
   try {
     preset = rolePreset(id);
@@ -69,4 +71,40 @@ export async function rolePresetOptions(presetId: string, requestedModel: string
     }
     await rm(cwd, { recursive: true, force: true });
   }
+}
+
+export async function rolePresetOptions(presetId: string, requestedModel: string | null, refresh = false): Promise<PresetOptions> {
+  const id = presetIds.find((candidate) => candidate === presetId);
+  if (!id) throw new HttpError(404, "ACP preset not found");
+  if (requestedModel !== null && (!requestedModel.trim() || requestedModel.includes("\0"))) {
+    throw new HttpError(400, "Model must be a nonempty ACP model ID");
+  }
+
+  const key = JSON.stringify([id, requestedModel]);
+  const pending = pendingOptions.get(key);
+  if (pending && (!refresh || pending.refresh)) return pending.promise;
+
+  const cached = cachedOptions.get(key);
+  if (!refresh && cached && cached.expiresAt > performance.now()) {
+    cachedOptions.delete(key);
+    cachedOptions.set(key, cached);
+    return cached.value;
+  }
+  if (activeProbes >= maxActiveProbes) throw new HttpError(503, "Too many ACP option probes are in progress. Retry shortly.");
+
+  cachedOptions.delete(key);
+  activeProbes++;
+  const promise = discoverRolePresetOptions(id, requestedModel).then((value) => {
+    // A refresh can supersede an older request for the same key.
+    if (pendingOptions.get(key)?.promise === promise) {
+      cachedOptions.set(key, { value, expiresAt: performance.now() + optionsTtlMs });
+      if (cachedOptions.size > maxCachedOptions) cachedOptions.delete(cachedOptions.keys().next().value!);
+    }
+    return value;
+  }).finally(() => {
+    activeProbes--;
+    if (pendingOptions.get(key)?.promise === promise) pendingOptions.delete(key);
+  });
+  pendingOptions.set(key, { refresh, promise });
+  return promise;
 }

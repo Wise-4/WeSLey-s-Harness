@@ -76,7 +76,9 @@ export class McpBridge {
       inputSchema: { event_id: z.number().int().positive() },
     }, ({ event_id }) => content(tools.source(event_id)));
     server.registerTool(builtInMcpTools.experiment, {
-      description: "Run the operator-approved experiment in a disposable Git worktree. Omit command to use the approved argv.",
+      description: "Run an experiment in a disposable Git worktree. For autonomous read-only checks, pass argv for " +
+        "git ls-files, git diff --stat (staged snapshot against HEAD), or git show HEAD:<relative-file>. " +
+        "Omit command to use the operator-approved argv, which is required for project scripts.",
       inputSchema: {
         description: z.string().min(1),
         command: z.object({ command: z.string(), args: z.array(z.string()) }).optional(),

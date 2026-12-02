@@ -109,6 +109,7 @@ M1 将任务的作者、审核者、验证命令以及回退所需的 `turnSnaps
      - 对连续 CJK 汉字串同时输出 **1-gram（单字）与 2-gram（双字滑动窗口）**（例如 `"导出空表时会报错"` → 含 `"导出 出空 空表 表时 时会 会报 报错"`）；
      - 单字按单字匹配，两字及以上按顺序匹配相邻 bigram。三字词 `"出空表"` 用 FTS5 短语 `"出空 空表"`，避免把正文中分散出现的双字词拼成命中；
      - 检索时严格带上 `workspace_id = ?` 过滤，返回命中的 `memory_items` 连同 `room_id` 与 `source_event_id` 供 UI 点击跳回原话。
+   - M3 按 `(workspace_id, source_event_id, source_kind)` 幂等写入已发生的审计、成功交付和实质性讨论结论。审计与交付的来源分别为 `audit_verdict` 和 `commit_created`，讨论结论的来源为已结束的 `agent_message`。
 
 ---
 
@@ -123,6 +124,7 @@ M1 将任务的作者、审核者、验证命令以及回退所需的 `turnSnaps
 4. **精准暂停**：处于 `coding` 时，若人类发出明确质疑当前做法的 `@其他角色` 消息（或点击暂停），服务端立刻 `mandateEpoch + 1` → 软取消 `CC` 当前 Turn（保留已写代码）→ 调度被点名角色审阅 → 审阅结束后默认停在 `paused` 等人类说“继续”（除非人类该条指令显式携带“没问题就让 CC 继续”）。
 5. **交付闭环**：`DD` 审计时控制面强制把真实 `git diff --stat`、文件清单、测试命令与退出码注入 `DD`；`DD` 标明“存在既定要求漏项”时自动交回 `CC` 补齐再复审（连续 2 轮同一问题无进展则熔断停在 `awaiting_approval`）；`DD` 通过后校验当前树哈希与 `lastAuditedTreeSha` 一致，再由 `CC` 在任务分支打本地 `git commit`，默认不执行 `git push`。
 6. **关网页与重启**：WebSocket 断开不改变 `RoomStatus`（后台照常运行）；进程重启启动时将所有处于 `discussing / coding / auditing / stopping` 的房间批量置为 `interrupted_on_restart`，写入 `restart_detected` 现场核对摘要，等待人类发“继续”。
+7. **牵头与熔断**：以 `@aa 拉着 @bb…`、`@aa 牵头…` 发起接力，名单限本条消息中的角色。写入须由人类在同一条消息明确安排不同的作者和审计者，例如 `安排 @cc 改、@dd 查`。指挥官须通过交棒派出下一位咨询角色或已授权的作者。咨询结束后回到指挥官，交付通过后由指挥官汇总。ACP 工具调用只登记当轮实例的下一棒，调度器在该回合结束后重新核对 epoch 再执行。审计以 `AUDIT_MISSING: 问题标识 | 详情` 标明可返工缺项。相同问题连续两轮工作树无变化，或收到第五轮未通过审计时进入待确认。不能识别的结论也等待确认。
 
 ---
 
@@ -198,10 +200,10 @@ Codex 的关联 MCP 审批可能只发送调用 ID、类型和状态。客户端
 只有通过 session/load 复用已保存的 ACP 会话时，房间上下文才从角色上次已读事件继续。新建会话从零游标构造同一长度上限的房间历史窗口，包含该角色自己之前的回复。
 
 ### 内置 MCP 工具（`myharness-mcp`，通过 ACP `mcpServers` 注入）
-- `propose_handoff({ target_handle, task_summary, check_requirements? })` → **非阻塞，<10ms 入队返回 `{ queued: true, handoffId }`**，调用方随即结束本轮 Turn，由顶层状态机拉起目标角色。
-- `search_project_memory({ query, limit? })` → 走 `memory_fts`（限定当前 `workspaceId`），返回 `{ id, roomId, sourceEventId, title, snippet, createdAt }[]`。
+- `propose_handoff({ target_handle, task_summary, check_requirements? })` → **非阻塞返回 `{ queued: true, handoffId }`**，调用方随即结束本轮 Turn，由顶层状态机拉起目标角色。入队事件记录来源、目标与 epoch，一轮最多接受一棒。
+- `search_project_memory({ query, limit? })` → 走 `memory_fts`（限定当前 `workspaceId`），返回 `{ id, roomId, sourceEventId, sourceKind, title, snippet, createdAt }[]`。
 - `get_memory_source({ event_id })` → 返回对应原始消息上下文。
-- `run_experiment_in_sandbox({ description, command })` → 在隔离临时 `git worktree` 中执行并返回退出码与截断输出，结束后自动清理副本并写入 `experiment_result` 事件与项目记忆库。
+- `run_experiment_in_sandbox({ description, command })` → 在隔离临时 `git worktree` 中执行并返回退出码与截断输出，结束后自动清理副本并写入 `experiment_result` 事件与项目记忆库。只读回合可自主运行可验证的本地 Git 静态检查，例如 `git show HEAD:relative/path`、`git ls-files`、`git diff --stat`。自主检查使用 Git 对象和暂存快照，可执行项目脚本仍需人类预授权的确切 argv。
 
 ---
 
@@ -212,7 +214,7 @@ Codex 的关联 MCP 审批可能只发送调用 ID、类型和状态。客户端
 - `GET /api/workspaces/directories?path=<绝对路径>`：工作区选择器列出当前目录的可见子目录和 Git 标识，默认浏览用户主目录。返回 `{path, name, parent?, isRepository, entries:[{name,path,isRepository}], shortcuts:[{label,path}]}`，选择结果仍由注册接口验证。
 - `GET/POST/PUT /api/roles`：全局角色增删改查（含 Agent、模型、effort、速度、Prompt）
 - `GET /api/roles/presets`：返回本机角色预设 `[{id, label, acpCommand, acpArgs}]`。可用 ID 为 `agy`、`codex-acp`、`claude-agent-acp`，npm 适配器使用已安装的 Node 入口。
-- `GET /api/roles/presets/:presetId/options?model=<模型 ID>`：返回 `{configOptions}`，通过所选预设的临时 ACP 会话读取模型、思考深度和速度选项。传模型 ID 时先切换该屏选中的模型，再返回其可用选项。探测只连接预设，不发送模型消息或接触项目目录。
+- `GET /api/roles/presets/:presetId/options?model=<模型 ID>`：返回 `{configOptions}`，通过所选预设的临时 ACP 会话读取模型、思考深度和速度选项。传模型 ID 时先切换该屏选中的模型，再返回其可用选项。探测只连接预设，不发送模型消息或接触项目目录。成功结果按预设和模型短期缓存，`refresh=1` 强制重拉。
 - `GET/POST /api/workspaces/:wsId/rooms`：列出/新建任务房间
 - `GET /api/rooms/:roomId`：获取房间完整状态（`TaskState`、活跃方案、事件流、角色会话状态、当前 Diff 摘要）
 - `POST /api/rooms/:roomId/messages`：发送人类消息（支持 `@handle`、直接开工、暂停质疑或回复“继续”）

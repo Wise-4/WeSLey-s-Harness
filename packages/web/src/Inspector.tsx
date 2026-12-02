@@ -2,7 +2,8 @@ import { CheckCircle2, ChevronDown, FileCode2, GitBranch, GitCommitHorizontal, P
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { GitSnapshot } from "@myharness/shared";
-import type { RoomDetail } from "./types.js";
+import { MemorySourceBadges, memorySources } from "./Memory.js";
+import type { MemoryHit, RoomDetail } from "./types.js";
 
 function patchTone(line: string) {
   if (line.startsWith("diff --git") || line.startsWith("index ") || line.startsWith("---") || line.startsWith("+++")) return "diff-meta";
@@ -20,10 +21,11 @@ function testSummary(command: string) {
   return command;
 }
 
-export function Inspector({ room, onClose, onRevert, busy }: {
+export function Inspector({ room, onClose, onRevert, onOpenSource, busy }: {
   room: RoomDetail;
   onClose(): void;
   onRevert(expected: GitSnapshot): void;
+  onOpenSource(hit: MemoryHit): void;
   busy: boolean;
 }) {
   const { taskState: task, plan, diff } = room;
@@ -34,6 +36,7 @@ export function Inspector({ room, onClose, onRevert, busy }: {
   const changes = diff && "files" in diff ? diff : undefined;
   const diffError = diff && "error" in diff ? diff.error : undefined;
   const stopped = room.status === "paused" ? task.stoppedSnapshot : undefined;
+  const sources = room.events.flatMap(memorySources);
 
   return (
     <aside className="inspector" aria-label="真相面板">
@@ -67,6 +70,10 @@ export function Inspector({ room, onClose, onRevert, busy }: {
             <div><dt><GitCommitHorizontal size={14} /> 提交</dt><dd title={task.finalCommitSha}>{task.finalCommitSha?.slice(0, 12) ?? "—"}</dd></div>
           </dl>
         </section>
+        {sources.some(({ sourceEventId }) => sourceEventId !== undefined) && <section className="inspector-section">
+          <div className="inspector-label">房间引用</div>
+          <MemorySourceBadges hits={sources} onOpen={onOpenSource} />
+        </section>}
         <section className="inspector-section diff-section">
           <div className="inspector-label diff-heading"><span>Git diff</span>{changes && <span className="diff-count">{changes.files.length} 个文件</span>}</div>
           {diffError && <p className="inspector-error" role="status">{diffError}</p>}

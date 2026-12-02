@@ -5,10 +5,11 @@ import { appendTurnChunk, type AgentChunk, type CommandSpec, type GitSnapshot, t
 import { AcpClient, AcpConfigurationError, AcpProviderError, type AcpPermissionRequest } from "../acp/acp-client.js";
 import { commitAudited, createExperimentWorktree, createTaskWorktree, diff, GitConflictError, inspectRepository, restore, snapshot } from "../git/git-guard.js";
 import { processTreeIsAlive, ProcessExitUnconfirmedError, runCommand } from "../process/process-supervisor.js";
-import { type MemoryHit, type RoomEvent, type RoomEventInput, type RoomRecord, type RoomRoleSessionRecord, Store } from "../storage/store.js";
+import { type MemoryHit, type MemoryItemInput, type RoomEvent, type RoomEventInput, type RoomRecord, type RoomRoleSessionRecord, Store } from "../storage/store.js";
 import type { McpBridge } from "../transport/mcp-bridge.js";
 import { HttpError, type MessageInput, type OverrideInput, type PlanInput, type RoleInput } from "./inputs.js";
 import { automaticPermission } from "./permission-policy.js";
+import { prepareAutonomousExperiment } from "./experiment-policy.js";
 
 interface LiveAgent {
   client: AcpClient;
@@ -40,6 +41,26 @@ interface Approval {
 interface Handoff {
   targetId: string;
   summary: string;
+  epoch: number;
+}
+
+interface Coordination {
+  lead: RoleProfile;
+  reviewers: RoleProfile[];
+  delivery?: { author: RoleProfile; auditor: RoleProfile };
+}
+
+interface ExperimentScene {
+  repoRoot: string;
+  head: string;
+  tree?: string;
+}
+
+interface TurnOptions {
+  handoffTargetId?: string;
+  experiment?: CommandSpec;
+  conclusion?: boolean;
+  readonlyScene?: ExperimentScene;
 }
 
 const interrupted = new Set<RoomStatus>(["discussing", "coding", "auditing", "stopping", "awaiting_approval"]);
@@ -50,6 +71,10 @@ const sameSnapshot = (left: GitSnapshot, right: GitSnapshot) =>
   left.head === right.head && left.worktreeTree === right.worktreeTree && left.indexTree === right.indexTree;
 const system = (kind: RoomEventInput["kind"], contentText?: string, payload?: unknown): RoomEventInput =>
   ({ kind, actorType: "system", actorId: "daemon", contentText, payload });
+const leadCue = /^(?:请\s*)?@[a-z0-9][a-z0-9_-]*[\s,，:：]*(?:你\s*)?(?:拉着|带着|牵头|组织|统筹|delegate\b|coordinate\b|hand.?off\b)/i;
+const writingAssignment = /(?:安排|指派|委派|交给|让)\s*@([a-z0-9][a-z0-9_-]*)\s*(?:去|来|负责)?\s*(?:改|修|写代码|实现|开发|编码)/i;
+const reviewAssignment = /@([a-z0-9][a-z0-9_-]*)\s*(?:去|来|负责)?\s*(?:查|审|复核|检查|review\b|audit\b)/i;
+const auditRounds = 5;
 
 function conflict(message: string): never {
   throw new HttpError(409, message);
@@ -169,8 +194,26 @@ export class RoomRuntime {
     for (const listener of this.listeners) listener(event);
   }
 
-  private append(room: RoomRecord, input: RoomEventInput): RoomEvent {
+  private persistEvent(room: RoomRecord, input: RoomEventInput, conclusion = false): RoomEvent {
     const event = this.store.appendEvent(room, input);
+    let memory: Pick<MemoryItemInput, "sourceKind" | "title" | "rawText"> | undefined;
+    const text = event.contentText?.trim();
+    const scope = room.taskState.activePlanSummary || room.title;
+    if (event.kind === "audit_verdict" && text) {
+      memory = { sourceKind: "audit", title: "审计 · " + room.title, rawText: text + "\n任务：" + scope };
+    } else if (event.kind === "commit_created" && text) {
+      const summary = (event.payload as { summary?: string } | undefined)?.summary;
+      memory = { sourceKind: "conclusion", title: "交付 · " + room.title,
+        rawText: [scope, summary, "本地提交 " + text].filter(Boolean).join("\n") };
+    } else if (conclusion && event.kind === "agent_message" && text && text.length >= 16) {
+      memory = { sourceKind: "conclusion", title: "讨论结论 · " + room.title, rawText: text };
+    }
+    if (memory) this.store.indexMemory({ ...memory, workspaceId: room.workspaceId, roomId: room.id, sourceEventId: event.id });
+    return event;
+  }
+
+  private append(room: RoomRecord, input: RoomEventInput, conclusion = false): RoomEvent {
+    const event = this.store.transaction(() => this.persistEvent(room, input, conclusion));
     this.emit(room.id, "event.appended", event);
     return event;
   }
@@ -180,7 +223,7 @@ export class RoomRuntime {
     const recorded = this.store.transaction(() => {
       this.store.updateRoom(updated);
       persist?.();
-      return event && this.store.appendEvent(updated, event);
+      return event && this.persistEvent(updated, event);
     });
     this.emit(room.id, "room.state_changed", { status, taskState: updated.taskState });
     if (recorded) this.emit(room.id, "event.appended", recorded);
@@ -345,8 +388,13 @@ export class RoomRuntime {
     }
     const roles = (input.roleHandle ? [input.roleHandle] : handles).map((name) => this.resolveRole(name));
     if (!roles.length) throw new HttpError(400, "Mention at least one role for discussion");
+    const coordination = this.coordination(input.text, roles, input.intent === undefined);
+    if (coordination?.delivery && writer && !state.finalCommitSha) {
+      conflict("Finish the current writing task or adopt a new plan before delegating another delivery");
+    }
     const event = record();
-    this.launchDiscussion(room, roles, input.text, input.experiment, room.status === "paused" ? "paused" : "idle");
+    if (coordination) this.launchCoordination(room, coordination, input, event.id);
+    else this.launchDiscussion(room, roles, input.text, input.experiment, room.status === "paused" ? "paused" : "idle");
     return event;
   }
 
@@ -579,7 +627,106 @@ export class RoomRuntime {
     this.begin(coding, (job) => this.runWriter(job, author, auditor, task));
   }
 
-  private async runWriter(job: Job, author: RoleProfile, auditor: RoleProfile, task: string): Promise<void> {
+  private coordination(question: string, roles: RoleProfile[], allowDelivery: boolean): Coordination | undefined {
+    const [lead, ...named] = roles;
+    if (!lead || !named.length || !leadCue.test(question.trim())) return;
+    const write = allowDelivery ? writingAssignment.exec(question) : null;
+    if (!write) return { lead, reviewers: named };
+
+    const prefix = question.slice(0, write.index).split(/[。！？；.!?;]/u).at(-1) ?? "";
+    if (/是否|考虑|建议|要不要|如果|等我|不要|无需|先别/i.test(prefix)) return { lead, reviewers: named };
+    const audit = reviewAssignment.exec(question.slice(write.index + write[0].length));
+    const author = named.find(({ handle }) => handle === write[1]?.toLowerCase());
+    const auditor = named.find(({ handle }) => handle === audit?.[1]?.toLowerCase());
+    if (!author || !auditor || author.id === auditor.id) {
+      throw new HttpError(400, "分别点名作者和审计者，例如「安排 @cc 改、@dd 查」");
+    }
+    return { lead, reviewers: named.filter(({ id }) => id !== author.id && id !== auditor.id), delivery: { author, auditor } };
+  }
+
+  private queueControllerHandoff(job: Job, from: RoleProfile, target: RoleProfile, summary: string, round?: number): void {
+    this.append(this.current(job), { kind: "handoff_queued", actorType: "agent", actorId: from.id,
+      contentText: summary, payload: { targetRoleId: target.id, origin: "controller", round } });
+  }
+
+  private async discussTurn(
+    job: Job, role: RoleProfile, text: string, experiment?: CommandSpec, target?: RoleProfile, conclusion = true,
+  ) {
+    const scene = await this.scene(this.current(job));
+    this.current(job);
+    const copy = await createExperimentWorktree(scene.repoRoot, scene.head, scene.tree);
+    try {
+      this.current(job);
+      const note = experiment
+        ? "\nIf verification is needed, use run_experiment_in_sandbox with a description and omit command to use operator-approved argv."
+        : "";
+      return await this.runRole(job, role, copy.path, "readonly", text + note, {
+        handoffTargetId: target?.id, experiment, conclusion, readonlyScene: scene,
+      });
+    } finally {
+      await copy.cleanup();
+    }
+  }
+
+  private launchCoordination(room: RoomRecord, order: Coordination, input: MessageInput, sourceEventId: number): void {
+    const started = this.change(room, "discussing", { mandateEpoch: room.taskState.mandateEpoch + 1, pauseReason: undefined });
+    this.begin(started, async (job) => {
+      const { lead, reviewers, delivery } = order;
+      const after = room.status === "paused" ? "paused" : "idle";
+      let briefing = input.text;
+      const route = async (target: RoleProfile) => {
+        const result = await this.discussTurn(job, lead, briefing +
+          "\nYou are coordinating. Queue the next operator-authorized role @" + target.handle +
+          " with propose_handoff (target_handle: " + target.handle + ") and a clear task_summary. Finish this turn after queueing.",
+        input.experiment, target, false);
+        this.current(job);
+        if (result.handoff?.epoch === job.epoch && result.handoff.targetId === target.id) return result.handoff.summary;
+        this.change(this.current(job), "awaiting_approval", {
+          pauseReason: "指挥官没有登记下一棒 @" + target.handle,
+        }, system("paused", "指挥官没有登记下一棒 @" + target.handle));
+      };
+
+      for (const reviewer of reviewers.slice(0, 5)) {
+        const summary = await route(reviewer);
+        if (summary === undefined) return;
+        const feedback = await this.discussTurn(job, reviewer,
+          "User request:\n" + input.text + "\nInvestigation handoff:\n" + summary +
+          "\nInvestigate in read-only mode and report evidence. You may propose_handoff back to @" + lead.handle + ".",
+        input.experiment, lead);
+        this.current(job);
+        if (!feedback.handoff) this.queueControllerHandoff(job, reviewer, lead, "Return the investigation to the coordinator");
+        briefing += "\n\n@" + reviewer.handle + " investigation:\n" + feedback.text +
+          (feedback.handoff ? "\nReturn handoff: " + feedback.handoff.summary : "");
+      }
+      if (reviewers.length > 5) {
+        this.change(this.current(job), "awaiting_approval", { pauseReason: "Reached five coordination rounds" },
+          system("paused", "Reached five coordination rounds"));
+        return;
+      }
+
+      if (delivery) {
+        const summary = await route(delivery.author);
+        if (summary === undefined) return;
+        const current = this.current(job);
+        this.change(current, "coding", {
+          taskBranch: undefined, worktreePath: undefined, baseCommitSha: undefined,
+          finalCommitSha: undefined, lastAuditedTreeSha: undefined, stoppedSnapshot: undefined,
+          activePlanVersion: 0, activePlanSummary: input.text, writerRoleId: delivery.author.id,
+          auditRoleId: delivery.auditor.id, activeWriterRoleId: delivery.author.id,
+          test: input.test, experiment: input.experiment, consecutiveStallCount: 0,
+        }, system("direct_start", input.text, { sourceEventId }), () => { this.store.supersedePlan(room.id); });
+        await this.runWriter(job, delivery.author, delivery.auditor, briefing + "\n\nAuthorized execution handoff:\n" + summary, "discussing");
+        const committed = this.current(job).taskState.finalCommitSha;
+        if (!committed) return;
+        this.queueControllerHandoff(job, delivery.auditor, lead, "Report reviewed local delivery " + committed);
+        briefing += "\n\nThe independent audit passed. Local commit: " + committed;
+      }
+      await this.discussTurn(job, lead, briefing + "\nGive the user the final conclusion and evidence. Do not delegate another turn.", input.experiment);
+      this.change(this.current(job), delivery ? "idle" : after, {});
+    });
+  }
+
+  private async runWriter(job: Job, author: RoleProfile, auditor: RoleProfile, task: string, afterDelivery: "idle" | "discussing" = "idle"): Promise<void> {
     let room = this.current(job);
     const workspace = this.workspace(room.workspaceId);
     if (!room.taskState.worktreePath) {
@@ -593,14 +740,16 @@ export class RoomRuntime {
     const cwd = room.taskState.worktreePath!;
     const base = room.taskState.baseCommitSha!;
     let guidance = task;
-    for (let round = 1; round <= 5; round++) {
+    let previousIssue: string | undefined;
+    let stalled = 0;
+    for (let round = 1; round <= auditRounds; round++) {
       const before = await snapshot(cwd);
       room = this.current(job);
       this.change(room, "coding", {
         activeWriterRoleId: author.id, lastShadowTreeSha: before.worktreeTree, turnSnapshot: before,
         lastAuditedTreeSha: undefined, lastTestCommand: undefined, lastTestExitCode: undefined,
       }, system("code_snapshot", "Before writing turn", before));
-      const written = await this.runRole(job, author, cwd, "edit", guidance, auditor.id);
+      const written = await this.runRole(job, author, cwd, "edit", guidance, { handoffTargetId: auditor.id });
       room = this.current(job);
       const test = room.taskState.test;
       let evidence: Awaited<ReturnType<typeof runCommand>> | undefined;
@@ -616,6 +765,7 @@ export class RoomRuntime {
       if (reviewed.head !== before.head) throw new GitConflictError("Task HEAD changed during the writer turn");
       const exactDiff = await diff(cwd, base, reviewed);
       room = this.current(job);
+      if (!written.handoff) this.queueControllerHandoff(job, author, auditor, "Review the actual code changes and verification", round);
       this.change(room, "auditing", { activeWriterRoleId: undefined });
       this.emit(room.id, "diff.updated", exactDiff);
       const copy = await createExperimentWorktree(workspace.repoRoot, reviewed.head, reviewed.worktreeTree);
@@ -628,27 +778,35 @@ export class RoomRuntime {
           "Base commit: " + base, "Audited worktree tree: " + reviewed.worktreeTree, "Git diff --stat:\n" + exactDiff.stat,
           "Changed files:\n" + exactDiff.files.join("\n"), "Git patch:\n" + exactDiff.patch.slice(0, 36000),
           "Actual command and result:\n" + evidenceText.slice(0, 18000),
-          "Do not edit. End your reply with AUDIT_PASS on its own line if correct and complete, or AUDIT_MISSING: followed by the missing item.",
+          "Do not edit. End the reply with AUDIT_PASS on its own line if correct and complete. Otherwise use AUDIT_MISSING: stable-issue-key | details. Use the same key for the same unresolved issue in later rounds.",
         ].filter(Boolean).join("\n\n");
-        result = await this.runRole(job, auditor, copy.path, "readonly", instructions, author.id);
+        result = await this.runRole(job, auditor, copy.path, "readonly", instructions, {
+          handoffTargetId: author.id,
+          readonlyScene: { repoRoot: workspace.repoRoot, head: reviewed.head, tree: reviewed.worktreeTree },
+        });
       } finally {
         await copy.cleanup();
       }
       room = this.current(job);
       // Some clients concatenate a progress sentence and the final verdict without a newline.
-      const pass = /(?:^|[\r\n。！？.!?])\s*AUDIT_PASS[。.!]?\s*$/u.test(result.text) && !/AUDIT_MISSING\s*:/i.test(result.text) &&
-        (!evidence || (evidence.code === 0 && !evidence.timedOut));
+      const missing = result.text.match(/(?:^|[\r\n。！？.!?])\s*AUDIT_MISSING\s*[:：]\s*(\S[\s\S]*)$/i)?.[1]?.trim();
+      const testFailed = !!evidence && (evidence.code !== 0 || evidence.timedOut);
+      const issue = missing ?? (testFailed ? "verification | Fix the failed verification command and exit result." : undefined);
+      const issueKey = issue?.split("|", 1)[0]?.trim().toLowerCase().replace(/\s+/g, " ");
+      const pass = /(?:^|[\r\n。！？.!?])\s*AUDIT_PASS[。.!]?\s*$/u.test(result.text) &&
+        !/AUDIT_MISSING/i.test(result.text) && !issue;
       this.append(room, { kind: "audit_verdict", actorType: "agent", actorId: auditor.id, contentText: result.text,
-        payload: { pass, tree: reviewed.worktreeTree, testExitCode: evidence?.code } });
+        payload: { pass, round, issueKey, tree: reviewed.worktreeTree, testExitCode: evidence?.code } });
       if (pass) {
         try {
           const sha = await commitAudited(cwd, reviewed, "fix: " + room.title.replace(/[\r\n]+/g, " ").slice(0, 100),
             room.taskState.taskBranch, () => { this.current(job); });
           room = this.current(job);
-          this.change(room, "idle", {
+          this.change(room, afterDelivery, {
             lastAuditedTreeSha: reviewed.worktreeTree, finalCommitSha: sha, activeWriterRoleId: undefined,
           }, { kind: "commit_created", actorType: "agent", actorId: author.id, contentText: sha,
-            payload: { tree: reviewed.worktreeTree, branch: room.taskState.taskBranch } });
+            payload: { tree: reviewed.worktreeTree, branch: room.taskState.taskBranch,
+              summary: result.text, testExitCode: evidence?.code } });
           return;
         } catch (error) {
           if (!(error instanceof GitConflictError)) throw error;
@@ -660,16 +818,20 @@ export class RoomRuntime {
       }
       const madeProgress = before.worktreeTree !== reviewed.worktreeTree;
       room = this.current(job);
-      const stalled = madeProgress ? 0 : room.taskState.consecutiveStallCount + 1;
-      if (stalled >= 2 || round === 5) {
-        const reason = stalled >= 2 ? "Two audit rounds made no code progress" : "Reached five audit rounds";
+      stalled = !issueKey || madeProgress ? 0 : issueKey === previousIssue ? stalled + 1 : 1;
+      previousIssue = issueKey;
+      if (!issue || stalled >= 2 || round === auditRounds) {
+        const reason = !issue ? "Could not identify a valid independent audit verdict" :
+          stalled >= 2 ? "Two audit rounds made no code progress on the same issue" : "Reached five audit rounds";
         this.change(room, "awaiting_approval", {
           consecutiveStallCount: stalled, pauseReason: reason,
-        }, system("paused", reason));
+        }, system("paused", reason, { issueKey, round, detail: issue }));
         return;
       }
+      if (!result.handoff) this.queueControllerHandoff(job, auditor, author, issue, round);
       this.change(room, "coding", { activeWriterRoleId: author.id, consecutiveStallCount: stalled });
-      guidance = "Address the independent audit and continue the active task.\n" + (result.handoff?.summary ?? result.text);
+      guidance = "Address the independent audit and continue the active task.\nAUDIT_MISSING: " + issue +
+        (result.handoff ? "\nRepair handoff: " + result.handoff.summary : "");
     }
   }
 
@@ -683,26 +845,9 @@ export class RoomRuntime {
   ): void {
     const started = this.change(room, "discussing", {});
     this.begin(started, async (job) => {
-      const scene = await this.scene(this.current(job));
-      const discuss = async (role: RoleProfile, prompt: string, target?: string) => {
-        const copy = await createExperimentWorktree(scene.repoRoot, scene.head, scene.tree);
-        try {
-          this.current(job);
-          const note = experiment ? "\nIf a verification is needed, call run_experiment_in_sandbox with a short description. The operator configured the command." : "";
-          return await this.runRole(job, role, copy.path, "readonly", prompt + note, target, experiment);
-        } finally {
-          await copy.cleanup();
-        }
-      };
-      const [primary, next] = roles;
-      if (primary && next && /拉着|delegate|hand.?off/i.test(question)) {
-        const result = await discuss(primary, question, next.id);
-        if (result.handoff) await discuss(next, result.handoff.summary);
-      } else {
-        const discussed = await Promise.allSettled(roles.map((role) => discuss(role, question)));
-        const failed = discussed.find((result) => result.status === "rejected");
-        if (failed) throw failed.reason;
-      }
+      const discussed = await Promise.allSettled(roles.map((role) => this.discussTurn(job, role, question, experiment)));
+      const failed = discussed.find((result) => result.status === "rejected");
+      if (failed) throw failed.reason;
       const room = this.current(job);
       if (autoContinue && room.taskState.writerRoleId && room.taskState.auditRoleId) {
         const author = this.role(room.taskState.writerRoleId);
@@ -715,7 +860,7 @@ export class RoomRuntime {
     });
   }
 
-  private async scene(room: RoomRecord) {
+  private async scene(room: RoomRecord): Promise<ExperimentScene> {
     const { worktreePath } = room.taskState;
     const { repoRoot } = this.workspace(room.workspaceId);
     if (!worktreePath) return { repoRoot, head: "HEAD", tree: undefined };
@@ -723,12 +868,12 @@ export class RoomRuntime {
     return { repoRoot, head: current.head, tree: current.worktreeTree };
   }
 
-  private async execute(job: Job, cwd: string, command: CommandSpec) {
+  private async execute(job: Job, cwd: string, command: CommandSpec & { env?: NodeJS.ProcessEnv }) {
     this.current(job);
     let pid: number | undefined;
     try {
       return await runCommand(command.command, command.args, {
-        cwd, signal: job.controller.signal, timeoutMs: command.timeoutMs ?? 120_000,
+        cwd, env: command.env, signal: job.controller.signal, timeoutMs: command.timeoutMs ?? 120_000,
         onProcessStart: (id) => { pid = id; this.ownProcess(job, id, true); },
       });
     } catch (error) {
@@ -755,8 +900,7 @@ export class RoomRuntime {
     cwd: string,
     mode: "readonly" | "edit",
     text: string,
-    allowedHandoff?: string,
-    experiment?: CommandSpec,
+    options: TurnOptions = {},
   ): Promise<{ text: string; handoff?: Handoff }> {
     const room = this.current(job);
     const state = room.taskState;
@@ -790,13 +934,15 @@ export class RoomRuntime {
       binding = this.mcp.bind({
         handoff: (target, summary, requirements) => {
           const current = this.current(job);
-          const next = allowedHandoff ? this.role(allowedHandoff) : undefined;
-          if (!next || next.handle !== target.toLowerCase() || handoff) throw new Error("Handoff is outside the current authorization");
+          const next = options.handoffTargetId ? this.role(options.handoffTargetId) : undefined;
+          if (!next || next.handle !== target.trim().replace(/^@/, "").toLowerCase() || handoff) {
+            throw new Error("Handoff is outside the current authorization");
+          }
           const queued = this.append(current, {
             kind: "handoff_queued", actorType: "agent", actorId: role.id, contentText: summary,
-            payload: { targetRoleId: next.id, requirements },
+            payload: { targetRoleId: next.id, requirements, origin: "tool" },
           });
-          handoff = { targetId: next.id, summary: [summary, ...(requirements ?? [])].join("\n") };
+          handoff = { targetId: next.id, epoch: job.epoch, summary: [summary, ...(requirements ?? [])].join("\n") };
           return { queued: true, handoffId: queued.id };
         },
         search: (query, limit) => {
@@ -810,7 +956,7 @@ export class RoomRuntime {
           return this.getMemorySource(room.workspaceId, eventId);
         },
         experiment: async (description, command) => {
-          const effect = this.runExperiment(job, role, description, experiment ?? state.experiment, command);
+          const effect = this.runExperiment(job, role, description, options.experiment ?? state.experiment, command, options.readonlyScene);
           job.effects.add(effect);
           try {
             return await effect;
@@ -871,7 +1017,7 @@ export class RoomRuntime {
       this.store.putRoomRoleSession({
         ...checkpoint, lastSeenEventId: delta.at(-1)?.id ?? (cursor || undefined), sessionStatus: "idle", updatedAt: Date.now(),
       });
-      this.append(current, event);
+      this.append(current, event, options.conclusion && !handoff && result.stopReason === "end_turn");
       if (result.stopReason !== "end_turn") throw new Error("Unexpected ACP stop reason " + result.stopReason);
       return { text: result.finalText, handoff };
     } finally {
@@ -896,34 +1042,39 @@ export class RoomRuntime {
 
   private async runExperiment(
     job: Job, role: RoleProfile, description: string, authorized: CommandSpec | undefined, command: CommandSpec | undefined,
+    readonlyScene?: ExperimentScene,
   ) {
-    if (!authorized || (command && (command.command !== authorized.command ||
-      JSON.stringify(command.args) !== JSON.stringify(authorized.args)))) {
+    if (authorized && command && (command.command !== authorized.command ||
+      JSON.stringify(command.args) !== JSON.stringify(authorized.args))) {
       throw new Error("The operator did not authorize that experiment command");
     }
-    const scene = await this.scene(this.current(job));
+    if (!authorized && (!readonlyScene || !command)) throw new Error("Provide a permitted read-only Git experiment or obtain operator authorization");
+    const requested = (authorized ?? command)!;
+    const current = this.current(job);
+    const scene = readonlyScene ?? await this.scene(current);
     this.current(job);
-    const copy = await createExperimentWorktree(scene.repoRoot, scene.head, scene.tree);
+    const copy = await createExperimentWorktree(scene.repoRoot, scene.head, scene.tree, { indexOnly: !authorized });
     let result: Awaited<ReturnType<RoomRuntime["execute"]>>;
     try {
-      result = await this.execute(job, copy.path, authorized);
+      const executable = authorized ?? await prepareAutonomousExperiment(copy.path, requested);
+      result = await this.execute(job, copy.path, executable);
     } finally {
       await copy.cleanup();
     }
-    const current = this.current(job);
-    const payload = { ...result, command: authorized, worktreePath: copy.path };
+    const payload = { ...result, command: requested, worktreePath: copy.path, autonomous: !authorized };
     const text = description + "\n" + result.output;
+    const completed = this.current(job);
     const event = this.store.transaction(() => {
-      const recorded = this.store.appendEvent(current, {
+      const recorded = this.store.appendEvent(completed, {
         kind: "experiment_result", actorType: "agent", actorId: role.id, contentText: text, payload,
       });
       this.store.indexMemory({
-        workspaceId: current.workspaceId, roomId: current.id, sourceEventId: recorded.id, sourceKind: "experiment",
+        workspaceId: completed.workspaceId, roomId: completed.id, sourceEventId: recorded.id, sourceKind: "experiment",
         title: description, rawText: text,
       });
       return recorded;
     });
-    this.emit(current.id, "event.appended", event);
+    this.emit(completed.id, "event.appended", event);
     return { ...payload, eventId: event.id };
   }
 }

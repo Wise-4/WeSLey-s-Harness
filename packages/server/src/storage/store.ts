@@ -78,6 +78,7 @@ export interface MemoryHit {
   id: number;
   roomId?: string;
   sourceEventId?: number;
+  sourceKind: MemoryItemInput["sourceKind"];
   title: string;
   snippet: string;
   createdAt: number;
@@ -356,7 +357,7 @@ export class Store {
     const match = tokenizeForMemory(query).map((token) => token.match).join(" AND ");
     if (!match) return [];
     return this.all<MemoryHitRow>(`SELECT item.id, item.room_id AS roomId, item.source_event_id AS sourceEventId,
-      item.title, substr(item.raw_text, 1, 240) AS snippet, item.created_at AS createdAt
+      item.source_kind AS sourceKind, item.title, substr(item.raw_text, 1, 240) AS snippet, item.created_at AS createdAt
       FROM memory_fts JOIN memory_items AS item ON item.id = memory_fts.rowid
       WHERE memory_fts MATCH ? AND item.workspace_id = ? ORDER BY bm25(memory_fts), item.id DESC LIMIT ?`, match, workspaceId, limit)
       .map(({ roomId, sourceEventId, ...fields }) => ({

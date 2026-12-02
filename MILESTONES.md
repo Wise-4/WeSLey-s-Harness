@@ -42,10 +42,12 @@ macOS arm64 上 `pnpm typecheck && pnpm probe:all` 退出 0。`agy` 与 Codex �
 
 ## M3：同项目中文翻旧账 + 指挥官多轮自动接力闭环
 目标：把内置 `myharness-mcp` 全套工具接进日常闭环，消灭人肉翻旧账与手动催返工。
-- [ ] 聊天讨论结论、临时实验结果、审计记录自动提炼写入项目 `memory_items` + `memory_fts`。
-- [ ] 接入 `search_project_memory` 与 `get_memory_source` MCP 工具，前端支持点击引用跳转原聊天对应消息。
-- [ ] 打通 `propose_handoff` 非阻塞多轮编排：`DD` 查出既定要求漏项自动交回 `CC` 补齐复查；超过最大轮数或连续 2 轮同一问题无新进展自动熔断汇报人类。
-- [ ] **M3 验收**：新开第 2 条聊天只叫 `@CC`，能主动翻出第 1 条聊天 `@BB` 的中文实验结论并点回原话；故意制造一处漏测，验证 `DD -> CC -> DD` 自动补齐后打出干净 commit。
+- [x] 聊天讨论结论、临时实验结果、审计记录自动提炼写入项目 `memory_items` + `memory_fts`。
+- [x] 接入 `search_project_memory` 与 `get_memory_source` MCP 工具，前端支持点击引用跳转原聊天对应消息。
+- [x] 打通 `propose_handoff` 非阻塞多轮编排：`DD` 查出既定要求漏项自动交回 `CC` 补齐复查；超过最大轮数或连续 2 轮同一问题无新进展自动熔断汇报人类。
+- [x] **M3 验收**：新开第 2 条聊天只叫 `@CC`，能主动翻出第 1 条聊天 `@BB` 的中文实验结论并点回原话；故意制造一处漏测，验证 `DD -> CC -> DD` 自动补齐后打出干净 commit。
+
+**M3 验收命令**：`pnpm typecheck && pnpm --filter @myharness/web build && pnpm m3:accept`。macOS 上全绿，使用真实 agy、Codex ACP、临时 Git 仓库与 SQLite。验证了指挥官顺序交棒、隔离实验、缺测返工和复审提交、同项目中文检索、两轮同一缺项熔断，以及 Stop 撤销已入队交棒。Chromium 另验证了跨房间原话定位和跨项目拒绝。
 
 ---
 

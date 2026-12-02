@@ -53,6 +53,15 @@ export interface RoomEvent {
   createdAt: number;
 }
 
+export interface MemoryHit {
+  id: number;
+  roomId?: string;
+  sourceEventId?: number;
+  title: string;
+  snippet: string;
+  createdAt: number;
+}
+
 export interface Plan {
   id: string;
   roomId: string;

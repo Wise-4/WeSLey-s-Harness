@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { copyFile, mkdir, mkdtemp, open, readFile, realpath, rename, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { devNull, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { GitSnapshot } from "@myharness/shared";
@@ -15,12 +15,19 @@ export class GitConflictError extends Error {}
 interface GitOptions {
   indexFile?: string;
   hooksPath?: string;
+  isolated?: boolean;
 }
 
 async function git(cwd: string, args: string[], options: GitOptions = {}): Promise<string> {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
   env.GIT_OPTIONAL_LOCKS = "0";
   env.GIT_TERMINAL_PROMPT = "0";
+  if (options.isolated) {
+    env.GIT_CONFIG_GLOBAL = devNull;
+    env.GIT_CONFIG_NOSYSTEM = "1";
+    env.GIT_ALLOW_PROTOCOL = "";
+    env.GIT_NO_LAZY_FETCH = "1";
+  }
   if (options.indexFile) env.GIT_INDEX_FILE = options.indexFile;
   const config = ["-c", "core.fsmonitor=false"];
   if (options.hooksPath) config.push("-c", `core.hooksPath=${options.hooksPath}`);
@@ -74,25 +81,29 @@ export async function createExperimentWorktree(
   repoRoot: string,
   rev = "HEAD",
   worktreeTree?: string,
+  { indexOnly = false }: { indexOnly?: boolean } = {},
 ): Promise<{ path: string; cleanup(): Promise<void> }> {
-  const base = (await git(repoRoot, ["rev-parse", "--verify", "--end-of-options", `${rev}^{commit}`])).trim();
+  const options = { isolated: indexOnly };
+  const base = (await git(repoRoot, ["rev-parse", "--verify", "--end-of-options", rev + "^{commit}"], options)).trim();
   const directory = await mkdtemp(join(tmpdir(), "myharness-experiment-"));
   const path = join(directory, "worktree");
   let registered = false;
   async function cleanup(): Promise<void> {
     if (registered) {
-      await git(repoRoot, ["worktree", "remove", "--force", "--", path], { hooksPath: directory });
+      await git(repoRoot, ["worktree", "remove", "--force", "--", path], { ...options, hooksPath: directory });
       registered = false;
     }
     await rm(directory, { recursive: true, force: true });
   }
 
   try {
-    await git(repoRoot, ["worktree", "add", "--detach", "--", path, base], { hooksPath: directory });
+    await git(repoRoot, ["worktree", "add", "--detach", ...(indexOnly ? ["--no-checkout"] : []), "--", path, base], { ...options, hooksPath: directory });
     registered = true;
-    if (worktreeTree) {
-      const tree = (await git(repoRoot, ["rev-parse", "--verify", "--end-of-options", `${worktreeTree}^{tree}`])).trim();
-      await git(path, ["read-tree", "--reset", "-u", tree]);
+    if (worktreeTree || indexOnly) {
+      const tree = worktreeTree
+        ? (await git(repoRoot, ["rev-parse", "--verify", "--end-of-options", worktreeTree + "^{tree}"], options)).trim()
+        : base;
+      await git(path, ["read-tree", "--reset", ...(indexOnly ? [] : ["-u"]), tree], options);
     }
     return { path: await realpath(path), cleanup };
   } catch (error) {

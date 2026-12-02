@@ -1,5 +1,5 @@
 import {
-  AtSign, ArrowDown, ArrowUp, Bot, Check, ChevronDown, ClipboardCheck, FlaskConical, GitCommitHorizontal,
+  AtSign, ArrowDown, ArrowRight, ArrowUp, BookOpen, Bot, Check, ChevronDown, ClipboardCheck, FlaskConical, GitCommitHorizontal,
   ListChecks, MessageSquare, RotateCcw, ShieldCheck, SlidersHorizontal, Terminal, UserRound,
 } from "lucide-react";
 import {
@@ -9,13 +9,14 @@ import {
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { CommandSpec, RoleProfile } from "@myharness/shared";
-import type { ConfigOption, LiveTurn, MessageDraft, RoomDetail, RoomEvent } from "./types.js";
+import { MemorySourceBadges, memorySources } from "./Memory.js";
+import type { ConfigOption, LiveTurn, MemoryHit, MessageDraft, RoomDetail, RoomEvent } from "./types.js";
 import "./chat.css";
 
 const timeFormat = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
 const visibleEvents = new Set<RoomEvent["kind"]>([
   "human_message", "agent_message", "experiment_result", "test_result",
-  "audit_verdict", "commit_created", "plan_adopted", "restart_detected",
+  "audit_verdict", "commit_created", "plan_adopted", "restart_detected", "handoff_queued",
 ]);
 const markdownPlugins = [remarkGfm];
 const markdownComponents: Components = {
@@ -92,18 +93,22 @@ function LiveMessage({ turn, role }: { turn: LiveTurn; role?: RoleProfile }) {
   </article>;
 }
 
-function ChatMessage({ event, role, adopted, onAdopt }: {
+function ChatMessage({ event, role, adopted, focused, onAdopt, onOpenSource }: {
   event: RoomEvent;
   role?: RoleProfile;
   adopted: boolean;
+  focused: boolean;
   onAdopt: (event: RoomEvent) => void;
+  onOpenSource: (hit: MemoryHit) => void;
 }) {
   const human = event.kind === "human_message";
   const payload = event.payload as { configOptions?: ConfigOption[]; stopReason?: string; activity?: Activity } | undefined;
   const body = event.contentText;
-  if (!body && !payload?.activity?.thought && !payload?.activity?.tool.length) return null;
+  const sources = memorySources(event);
+  if (!body && !payload?.activity?.thought && !payload?.activity?.tool?.length && !sources.length && !focused) return null;
   const cancelled = payload?.stopReason === "cancelled";
-  return <article id={`event-${event.id}`} className={`mh-message mh-message--${human ? "human" : "agent"}`}>
+  return <article id={`event-${event.id}`} tabIndex={-1} data-memory-target={focused || undefined}
+    className={`mh-message mh-message--${human ? "human" : "agent"}`}>
     <RoleAvatar human={human} />
     <div className="mh-message-content">
       <MessageHeading role={role} human={human} at={event.createdAt} options={payload?.configOptions} />
@@ -111,6 +116,7 @@ function ChatMessage({ event, role, adopted, onAdopt }: {
       {body && (human ? <div className="mh-human-text">{body.split(/(@[a-z0-9][a-z0-9_-]*)/i).map((part, index) =>
         part.startsWith("@") && index % 2 ? <span className="mh-inline-mention" key={index}>{part}</span> : part,
       )}</div> : <MessageMarkdown text={body} />)}
+      <MemorySourceBadges hits={sources} onOpen={onOpenSource} />
       {!human && (body || cancelled) && <div className="mh-message-actions">
         {cancelled ? <span className="mh-message-note">回复已中断</span>
           : adopted ? <span className="mh-message-note mh-adopted"><Check size={13} aria-hidden="true" /> 已采纳</span>
@@ -122,7 +128,7 @@ function ChatMessage({ event, role, adopted, onAdopt }: {
   </article>;
 }
 
-function CommandEvidence({ event }: { event: RoomEvent }) {
+function CommandEvidence({ event, focused }: { event: RoomEvent; focused: boolean }) {
   const experiment = event.kind === "experiment_result";
   const evidence = event.payload as {
     code?: number | null; command?: CommandSpec; output?: string; signal?: string; timedOut?: boolean; truncated?: boolean;
@@ -130,27 +136,29 @@ function CommandEvidence({ event }: { event: RoomEvent }) {
   const argv = evidence?.command && [evidence.command.command, ...evidence.command.args];
   const result = evidence?.timedOut ? "超时" : typeof evidence?.code === "number" ? `退出码 ${evidence.code}` : evidence?.signal;
   const description = experiment ? event.contentText?.split("\n", 1)[0] : undefined;
-  return <EvidenceCard event={event} Icon={experiment ? FlaskConical : Terminal}
+  return <EvidenceCard event={event} focused={focused} Icon={experiment ? FlaskConical : Terminal}
     title={experiment ? "隔离实验" : "测试结果"} result={result}
     tone={evidence?.code === 0 ? "good" : result ? "warn" : undefined}>
     {description && <p>{description}</p>}
     {argv && <code className="mh-command" title={JSON.stringify(argv)}>{argv.map((arg) => /\s|^$/.test(arg) ? JSON.stringify(arg) : arg).join(" ")}</code>}
-    {evidence?.output && <details className="mh-stream-detail mh-command-output">
+    {evidence?.output && <details className="mh-stream-detail mh-command-output" open={focused || undefined}>
       <summary><ChevronDown size={13} aria-hidden="true" /> 命令输出{evidence.truncated ? "（已截断）" : ""}</summary>
       <pre>{evidence.output}</pre>
     </details>}
   </EvidenceCard>;
 }
 
-function EvidenceCard({ event, Icon, title, result, tone, children }: {
+function EvidenceCard({ event, focused, Icon, title, result, tone, children }: {
   event: RoomEvent;
+  focused: boolean;
   Icon: typeof Terminal;
   title: string;
   result?: string;
   tone?: "good" | "warn";
   children?: ReactNode;
 }) {
-  return <article id={`event-${event.id}`} className={`mh-evidence${tone ? ` mh-evidence--${tone}` : ""}`}>
+  return <article id={`event-${event.id}`} tabIndex={-1} data-memory-target={focused || undefined}
+    className={`mh-evidence${tone ? ` mh-evidence--${tone}` : ""}`}>
     <div className="mh-evidence-header">
       <Icon size={15} aria-hidden="true" />
       <strong>{title}</strong>
@@ -161,23 +169,26 @@ function EvidenceCard({ event, Icon, title, result, tone, children }: {
   </article>;
 }
 
-function TimelineEvent({ event, role, adopted, currentBranch, onAdopt }: {
+function TimelineEvent({ event, roles, adopted, currentBranch, focused, onAdopt, onOpenSource }: {
   event: RoomEvent;
-  role?: RoleProfile;
+  roles: Map<string, RoleProfile>;
   adopted: boolean;
   currentBranch?: string;
+  focused: boolean;
   onAdopt: (event: RoomEvent) => void;
+  onOpenSource: (hit: MemoryHit) => void;
 }) {
+  const role = roles.get(event.actorId);
   switch (event.kind) {
     case "human_message":
     case "agent_message":
-      return <ChatMessage event={event} role={role} adopted={adopted} onAdopt={onAdopt} />;
+      return <ChatMessage event={event} role={role} adopted={adopted} focused={focused} onAdopt={onAdopt} onOpenSource={onOpenSource} />;
     case "experiment_result":
     case "test_result":
-      return <CommandEvidence event={event} />;
+      return <CommandEvidence event={event} focused={focused} />;
     case "audit_verdict": {
       const verdict = event.payload as { pass?: boolean; tree?: string } | undefined;
-      return <EvidenceCard event={event} Icon={ShieldCheck} title="审计结论"
+      return <EvidenceCard event={event} focused={focused} Icon={ShieldCheck} title="审计结论"
         result={verdict?.pass === true ? "通过" : verdict?.pass === false ? "待修复" : undefined}
         tone={verdict?.pass === true ? "good" : verdict?.pass === false ? "warn" : undefined}>
         <p>{role?.displayName}{role && verdict?.tree ? " · " : ""}{verdict?.tree && <code title={verdict.tree}>{verdict.tree.slice(0, 12)}</code>}</p>
@@ -186,25 +197,39 @@ function TimelineEvent({ event, role, adopted, currentBranch, onAdopt }: {
     }
     case "commit_created": {
       const branch = (event.payload as { branch?: string } | undefined)?.branch ?? currentBranch;
-      return <EvidenceCard event={event} Icon={GitCommitHorizontal} title="已提交到本地" tone="good">
+      return <EvidenceCard event={event} focused={focused} Icon={GitCommitHorizontal} title="已提交到本地" tone="good">
         {branch && <p><code>{branch}</code></p>}
         {event.contentText && <code className="mh-commit-sha">{event.contentText}</code>}
       </EvidenceCard>;
     }
     case "plan_adopted": {
       const plan = event.payload as { version?: number } | undefined;
-      return <EvidenceCard event={event} Icon={ListChecks} title={plan?.version ? `已采纳 Plan v${plan.version}` : "已采纳方案"} tone="good" />;
+      return <EvidenceCard event={event} focused={focused} Icon={ListChecks} title={plan?.version ? `已采纳 Plan v${plan.version}` : "已采纳方案"} tone="good">
+        {focused && event.contentText && <MessageMarkdown text={event.contentText} />}
+      </EvidenceCard>;
     }
     case "restart_detected":
-      return <EvidenceCard event={event} Icon={RotateCcw} title="守护进程重启，等待继续" tone="warn" />;
+      return <EvidenceCard event={event} focused={focused} Icon={RotateCcw} title="守护进程重启，等待继续" tone="warn" />;
+    case "handoff_queued": {
+      const id = (event.payload as { targetRoleId?: string } | undefined)?.targetRoleId;
+      const target = id ? roles.get(id) : undefined;
+      return <EvidenceCard event={event} focused={focused} Icon={ArrowRight} title="交棒已登记"
+        result={target ? `→ @${target.handle}` : undefined}>
+        {event.contentText && <MessageMarkdown text={event.contentText} />}
+      </EvidenceCard>;
+    }
     default:
-      return null;
+      return focused && <EvidenceCard event={event} focused={focused} Icon={BookOpen} title="原始记录">
+        {event.contentText && <MessageMarkdown text={event.contentText} />}
+      </EvidenceCard>;
   }
 }
 
-export function ChatTimeline({ room, roles, onAdopt }: {
+export function ChatTimeline({ room, roles, focusedSource, onOpenSource, onAdopt }: {
   room: RoomDetail;
   roles: RoleProfile[];
+  focusedSource?: RoomEvent;
+  onOpenSource: (hit: MemoryHit) => void;
   onAdopt: (event: RoomEvent) => void;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
@@ -228,13 +253,30 @@ export function ChatTimeline({ room, roles, onAdopt }: {
     if (view && followTail.current) view.scrollTop = view.scrollHeight;
   }, [room.id, room.events, room.liveTurns]);
 
+  useLayoutEffect(() => {
+    if (!focusedSource || focusedSource.roomId !== room.id) return;
+    const view = scroller.current;
+    const element = document.getElementById(`event-${focusedSource.id}`);
+    if (!view || !element || !view.contains(element)) return;
+    followTail.current = false;
+    const bounds = element.getBoundingClientRect();
+    view.scrollTop += bounds.top - view.getBoundingClientRect().top - Math.max(12, (view.clientHeight - bounds.height) / 3);
+    element.focus({ preventScroll: true });
+    setShowLatest(view.scrollHeight - view.scrollTop - view.clientHeight >= 64);
+  }, [focusedSource, room.id]);
+
   function trackScroll({ currentTarget }: UIEvent<HTMLDivElement>) {
     const nearTail = currentTarget.scrollHeight - currentTarget.scrollTop - currentTarget.clientHeight < 64;
     followTail.current = nearTail;
     setShowLatest(!nearTail);
   }
 
-  const events = room.events.filter(({ kind }) => visibleEvents.has(kind));
+  const target = focusedSource?.roomId === room.id ? focusedSource : undefined;
+  const events = room.events.filter(({ id, kind }) => visibleEvents.has(kind) || id === target?.id);
+  if (target && !events.some(({ id }) => id === target.id)) {
+    events.push(target);
+    events.sort((left, right) => left.seq - right.seq);
+  }
   return <section className="mh-timeline" aria-label="房间消息">
     <div className="mh-timeline-scroll" ref={scroller} onScroll={trackScroll} tabIndex={0}>
       <div className="mh-timeline-content">
@@ -243,9 +285,9 @@ export function ChatTimeline({ room, roles, onAdopt }: {
           <strong>发一条消息开始协作</strong>
           <p>用 @ 点名角色，讨论方案或直接开工。</p>
         </div>}
-        {events.map((event) => <TimelineEvent key={event.id} event={event} role={roleById.get(event.actorId)}
+        {events.map((event) => <TimelineEvent key={event.id} event={event} roles={roleById} focused={event.id === target?.id}
           currentBranch={event.kind === "commit_created" && event.contentText === room.taskState.finalCommitSha ? room.taskState.taskBranch : undefined}
-          adopted={room.plan?.sourceEventId === event.id} onAdopt={onAdopt} />)}
+          adopted={room.plan?.sourceEventId === event.id} onAdopt={onAdopt} onOpenSource={onOpenSource} />)}
         {room.liveTurns.map((turn) => <LiveMessage key={turn.turnId} turn={turn} role={roleById.get(turn.roleId)} />)}
       </div>
     </div>
