@@ -86,6 +86,7 @@ export interface TaskState {
    - **中文检索强制规则（已实测）**：写入 `indexed_text` 与构造查询词前，必须经过统一的 `tokenizeForMemory(text)` 函数：
      - 保留所有 ASCII 标识符/报错词（转小写）；
      - 对连续 CJK 汉字串同时输出 **1-gram（单字）与 2-gram（双字滑动窗口）**（例如 `"导出空表时会报错"` → 含 `"导出 出空 空表 表时 时会 会报 报错"`）；
+     - 单字按单字匹配，两字及以上按顺序匹配相邻 bigram。三字词 `"出空表"` 用 FTS5 短语 `"出空 空表"`，避免把正文中分散出现的双字词拼成命中；
      - 检索时严格带上 `workspace_id = ?` 过滤，返回命中的 `memory_items` 连同 `room_id` 与 `source_event_id` 供 UI 点击跳回原话。
 
 ---
@@ -136,6 +137,18 @@ export interface AcpAdapter {
   forceKillTree(): Promise<{ verifiedExited: boolean }>;
 }
 ```
+
+### M0 实测的 ACP v1 字段
+
+探针用 SDK 2.12.0 的 v1 客户端直连 stdio。`supportsLoadSession` 读自 `agentCapabilities.loadSession`。`agentCapabilities.sessionCapabilities.systemPrompt` 为对象（包括 `{}`）时支持标准追加，`session/new` 和 `session/load` 发送 `systemPrompt: { mode: "append", content: [{ type: "text", text: rolePrompt }] }`。两种追加能力都未声明时使用首轮 `<role_profile>`，实测的三个适配器都声明了追加能力。
+
+| 适配器 | 角色 Prompt 与配置 | macOS 真机结果 |
+| --- | --- | --- |
+| `agy acp` 1.5.21 | 握手声明 `_meta.antigravity.systemPrompt.append: true`，会话请求用同路径的字符串填入角色内容。配置 ID 为 `model`、`thought_level`。`_meta.antigravity.tier` 是订阅档位，当前会话未公布速度选项。 | 模型返回只在角色 Prompt 内提供的随机口令。流式输出期间取消返回 `cancelled`。重启适配器后 `session/load` 重放历史并续聊。 |
+| `codex-acp` 2.13.0 | 标准文本 `append`。配置 ID 为 `model`、`reasoning_effort`、`fast-mode`。速度为布尔项，探针在 `clientCapabilities.session.configOptions.boolean: {}` 下验证。 | 三项配置可写，模型切换会刷新默认思考档位。角色口令、流式取消、重启后 `session/load` 并续聊均通过。 |
+| `claude-agent-acp` 0.114.0 | 标准文本 `append`，额外声明 `mode.override`。配置 ID 为 `model`、`effort`、`fast`，速度为布尔项。 | 握手、携带追加 Prompt 的 `session/new` 和三项配置写入通过。模型请求返回 `-32000 Authentication required`，独立 CLI 同样出现 OAuth 错误。角色回复、流式取消和实际加载续聊待 Claude 登录可用于模型请求后验证。 |
+
+配置以 `session/new` 返回的 `configOptions` 为入口，`session/set_config_option` 用实际 `configId` 和选项值。布尔值请求带 `type: "boolean"`，用响应中的 `configOptions` 替换旧列表。`RoleProfile` 的 `effort` 和 `speedTier` 是归一化字段，各适配器的 ID、可用值和模型联动由它们返回的选项决定。本机 Codex 还公布了适配器原始值 `ultra`，该值超出当前 `EffortLevel` 枚举。协议形状和供应商扩展可参见 [ACP v1 会话设置](https://agentclientprotocol.com/protocol/v1/session-setup)及 [Antigravity CLI 变更记录](https://prod-20251121t222213-dot-gweb-jetski.appspot.com/docs/changelog)。
 
 ### 内置 MCP 工具（`myharness-mcp`，通过 ACP `mcpServers` 注入）
 - `propose_handoff({ target_handle, task_summary, check_requirements? })` → **非阻塞，<10ms 入队返回 `{ queued: true, handoffId }`**，调用方随即结束本轮 Turn，由顶层状态机拉起目标角色。

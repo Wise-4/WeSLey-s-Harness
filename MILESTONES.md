@@ -6,11 +6,13 @@
 
 ## M0：底层三大高风险点独立探路（不写业务代码）
 目标：用独立脚本把最容易卡死的底层机制在本机真机跑通，避免后续大面积返工。
-- [ ] **Probe 1（ACP 真机直连）**：在 `scripts/probes/probe-acp.ts` 用 `@agentclientprotocol/sdk` 真连本机 `agy acp` 与 `@agentclientprotocol/codex-acp`（如已登录亦测 `claude-agent-acp`），跑通：`initialize` 能力识别 → `session/new` 追加角色 Prompt（含 `model` / `effort` / `speed` 透传探测）→ `session/prompt` 流式输出 → 运行中 `session/cancel` 取消 → `session/load` 恢复续聊。
-- [ ] **Probe 2（Git Worktree + 零侵入无损快照 + 进程树清理）**：在 `scripts/probes/probe-git-proc.ts` 用临时 Git 仓库实测：① 主目录留 2 处未提交修改 + 1 个未跟踪文件时，从 `HEAD` 拉独立 `feat/test` worktree，确认主目录零污染、任务目录干净；② 任务目录内做临时 `GIT_INDEX_FILE` + `git write-tree` 影子快照，改完再还原，确认开工前文件完好；③ 拉起带孙子进程的 sleep/测试命令，实测跨平台 `ProcessSupervisor` 强清后孙子进程确实消失。
-- [ ] **Probe 3（中文记忆检索）**：在 `scripts/probes/probe-memory.ts` 用 Node 内置 `node:sqlite` 建 `memory_items` + `memory_fts`，写入中文测试句（如 `"导出空表时会报错，函数 exportEmptySheet 返回 null"`），实测搜 `"空表"`、`"导出"`、`"exportEmptySheet"` 全部命中且支持 `workspace_id` 隔离。
+- [x] **Probe 1（ACP 真机直连）**：在 `scripts/probes/probe-acp.ts` 用 `@agentclientprotocol/sdk` 真连本机 `agy acp` 与 `@agentclientprotocol/codex-acp`（如已登录亦测 `claude-agent-acp`），跑通：`initialize` 能力识别 → `session/new` 追加角色 Prompt（含 `model` / `effort` / `speed` 透传探测）→ `session/prompt` 流式输出 → 运行中 `session/cancel` 取消 → `session/load` 恢复续聊。
+- [x] **Probe 2（Git Worktree + 零侵入无损快照 + 进程树清理）**：在 `scripts/probes/probe-git-proc.ts` 用临时 Git 仓库实测：① 主目录留 2 处未提交修改 + 1 个未跟踪文件时，从 `HEAD` 拉独立 `feat/test` worktree，确认主目录零污染、任务目录干净；② 任务目录内做临时 `GIT_INDEX_FILE` + `git write-tree` 影子快照，改完再还原，确认开工前文件完好；③ 拉起带孙子进程的 sleep/测试命令，实测跨平台 `ProcessSupervisor` 强清后孙子进程确实消失。
+- [x] **Probe 3（中文记忆检索）**：在 `scripts/probes/probe-memory.ts` 用 Node 内置 `node:sqlite` 建 `memory_items` + `memory_fts`，写入中文测试句（如 `"导出空表时会报错，函数 exportEmptySheet 返回 null"`），实测搜 `"空表"`、`"导出"`、`"exportEmptySheet"` 全部命中且支持 `workspace_id` 隔离。
 
 **M0 验收命令**：`pnpm probe:all` 全部退出码为 0，且实测结果记录回填至 `CONTRACTS.md`（如有实际 ACP 字段微调）。
+
+macOS arm64 上 `pnpm typecheck && pnpm probe:all` 退出 0。`agy` 与 Codex 完成全流程，可选 Claude 完成握手与配置验证，模型请求受 OAuth 认证阻塞。Windows 实机回归见 M4。
 
 ---
 
