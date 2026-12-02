@@ -1,0 +1,38 @@
+[data-role-tone="neutral"] { --role-color: var(--muted); }
+[data-role-tone="iris"] { --role-color: var(--role-iris); }
+[data-role-tone="violet"] { --role-color: var(--role-violet); }
+[data-role-tone="blue"] { --role-color: var(--role-blue); }
+[data-role-tone="teal"] { --role-color: var(--role-teal); }
+[data-role-tone="rose"] { --role-color: var(--role-rose); }
+[data-role-tone="amber"] { --role-color: var(--role-amber); }
+
+.mh-role-avatar {
+  display: inline-grid;
+  position: relative;
+  flex: none;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid color-mix(in srgb, var(--role-color, var(--accent)) 25%, var(--line));
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--role-color, var(--accent)) 13%, var(--panel));
+  color: var(--role-color, var(--accent));
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.mh-role-avatar[data-size="sm"] { width: 26px; height: 26px; border-radius: 7px; font-size: 11px; }
+.mh-role-avatar[data-size="lg"] { width: 42px; height: 42px; border-radius: 11px; font-size: 17px; }
+
+.mh-role-avatar-active {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 10px;
+  height: 10px;
+  border: 2px solid var(--sidebar, var(--panel));
+  border-radius: 50%;
+  background: var(--running, var(--good));
+}

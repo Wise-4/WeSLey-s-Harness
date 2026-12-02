@@ -55,6 +55,16 @@ export interface CoordinationFields {
   targetHandles?: string[];
 }
 
+export interface AdoptPlanInput {
+  sourceEventId: number;
+  summary?: string;
+  constraints: string[];
+  roleHandle?: string;
+  auditHandle?: string;
+  test?: CommandSpec;
+  experiment?: CommandSpec;
+}
+
 export type ApprovalScope = "once" | "room";
 
 export interface ApprovalDecisionInput {
@@ -129,6 +139,15 @@ export interface AcpConfigOptionView {
   options: Array<{ value: string | boolean; name: string }>;
 }
 
+export interface AgentToolActivity {
+  id: string;
+  title?: string;
+  kind?: string;
+  status?: "pending" | "in_progress" | "completed" | "failed";
+  locations?: string[];
+  updatedAt: number;
+}
+
 export interface LiveTurn {
   roleId: string;
   turnId: string;
@@ -137,6 +156,7 @@ export interface LiveTurn {
   text: string;
   thought: string;
   tool: string[];
+  toolActivity?: AgentToolActivity[];
   configOptions: AcpConfigOptionView[];
 }
 
@@ -147,13 +167,21 @@ export interface AgentChunk {
   delta: string;
   startedAt?: number;
   configOptions?: AcpConfigOptionView[];
+  toolUpdate?: AgentToolActivity;
 }
 
 export function appendTurnChunk(turn: LiveTurn, chunk: AgentChunk, seq: number): LiveTurn {
   if (chunk.channel === "tool") {
     const line = chunk.delta.trim().slice(0, 1000);
     const tool = line && line !== turn.tool.at(-1) ? [...turn.tool.slice(-29), line] : turn.tool;
-    return { ...turn, tool, lastSeq: seq };
+    if (!chunk.toolUpdate) return { ...turn, tool, lastSeq: seq };
+    const update = chunk.toolUpdate;
+    const prior = turn.toolActivity ?? [];
+    const known = prior.some(({ id }) => id === update.id);
+    const toolActivity = known
+      ? prior.map((entry) => entry.id === update.id ? { ...entry, ...update } : entry)
+      : [...prior.slice(-29), update];
+    return { ...turn, tool, toolActivity, lastSeq: seq };
   }
   const limit = chunk.channel === "text" ? 128_000 : 24_000;
   return { ...turn, [chunk.channel]: (turn[chunk.channel] + chunk.delta).slice(-limit), lastSeq: seq };

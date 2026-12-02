@@ -35,7 +35,7 @@
 
 .mh-memory-badges { display: flex; flex-wrap: wrap; gap: 5px; margin: 8px 0 0; padding: 0; list-style: none; }
 .mh-memory-badges li { min-width: 0; max-width: 100%; }
-.inspector .mh-memory-badges { margin-top: 0; }
+.mh-inspector .mh-memory-badges { margin-top: 0; }
 
 .mh-memory-badge {
   display: flex;

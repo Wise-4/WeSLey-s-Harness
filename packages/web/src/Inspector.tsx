@@ -1,16 +1,35 @@
-import { CheckCircle2, ChevronDown, FileCode2, GitBranch, GitCommitHorizontal, PanelRightClose, ShieldCheck, Terminal, Undo2 } from "lucide-react";
+import { Activity, CheckCircle2, ChevronRight, FileCode2, GitBranch, GitCommitHorizontal, PanelRightClose, Terminal, Undo2 } from "lucide-react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
+  type CSSProperties, type KeyboardEvent, type PointerEvent, type RefObject } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { GitSnapshot } from "@myharness/shared";
 import { MemorySourceBadges, memorySources } from "./Memory.js";
-import type { MemoryHit, RoomDetail } from "./types.js";
+import { parsePatch, type PatchFile } from "./patch.js";
+import { statusLabels, type MemoryHit, type RoomDetail } from "./types.js";
+import "./inspector.css";
 
-function patchTone(line: string) {
-  if (line.startsWith("diff --git") || line.startsWith("index ") || line.startsWith("---") || line.startsWith("+++")) return "diff-meta";
-  if (line.startsWith("@@")) return "diff-hunk";
-  if (line.startsWith("+")) return "diff-add";
-  if (line.startsWith("-")) return "diff-remove";
-  return "";
+const widthStorageKey = "myharness.inspector.width";
+const initialWidth = 408;
+const minimumWidth = 320;
+const tabs = [
+  { id: "diff", label: "改动 Diff" },
+  { id: "plan", label: "方案 Plan" },
+  { id: "runtime", label: "运行状态" },
+] as const;
+type Tab = typeof tabs[number]["id"];
+
+function savedWidth() {
+  try {
+    const width = Number(localStorage.getItem(widthStorageKey));
+    return Number.isFinite(width) && width > 0 ? width : initialWidth;
+  } catch {
+    return initialWidth;
+  }
+}
+
+function persistWidth(width: number) {
+  try { localStorage.setItem(widthStorageKey, String(width)); } catch { /* Browser storage can be disabled. */ }
 }
 
 function testSummary(command: string) {
@@ -21,6 +40,195 @@ function testSummary(command: string) {
   return command;
 }
 
+function FileCounts({ file }: { file: PatchFile }) {
+  return <span className="mh-inspector-file-counts" aria-label={`新增 ${file.additions} 行，删除 ${file.deletions} 行`}>
+    <span data-tone="add">+{file.additions}</span>
+    <span data-tone="remove">−{file.deletions}</span>
+  </span>;
+}
+
+function DiffPanel({ files, error, worktree, scroller }: {
+  files: PatchFile[];
+  error?: string;
+  worktree: boolean;
+  scroller: RefObject<HTMLDivElement | null>;
+}) {
+  const id = useId();
+  const [open, setOpen] = useState<Set<string>>();
+  const [focusFile, setFocusFile] = useState<{ path: string }>();
+  const sections = useRef(new Map<string, HTMLElement>());
+  const isOpen = (path: string) => open?.has(path) ?? files[0]?.path === path;
+
+  function showFile(path: string, opened: boolean) {
+    setOpen((previous) => {
+      const next = new Set(previous ?? files.slice(0, 1).map((file) => file.path));
+      if (opened) next.add(path);
+      else next.delete(path);
+      return next;
+    });
+  }
+
+  useLayoutEffect(() => {
+    if (!focusFile) return;
+    const view = scroller.current;
+    const target = sections.current.get(focusFile.path);
+    if (view && target) {
+      const offset = target.getBoundingClientRect().top - view.getBoundingClientRect().top;
+      target.querySelector("button")?.focus({ preventScroll: true });
+      view.scrollTo({
+        top: view.scrollTop + offset - 12,
+        behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+      });
+    }
+  }, [focusFile, scroller]);
+
+  if (error) return <p className="mh-inspector-error" role="status">{error}</p>;
+  if (!files.length) return <p className="mh-inspector-empty">{worktree ? "任务工作区暂无改动" : "等待任务工作区"}</p>;
+  return <>
+    <ul className="mh-inspector-files" aria-label="Git diff 文件">
+      {files.map((file, index) => <li key={file.path}>
+        <button type="button" aria-controls={`${id}-file-${index}`} onClick={() => {
+          showFile(file.path, true);
+          setFocusFile({ path: file.path });
+        }}>
+          <FileCode2 size={15} aria-hidden="true" />
+          <code title={file.path}>{file.path}</code>
+          <FileCounts file={file} />
+        </button>
+      </li>)}
+    </ul>
+    <div className="mh-inspector-patches">
+      {files.map((file, index) => {
+        const expanded = isOpen(file.path);
+        const sectionId = `${id}-file-${index}`;
+        const patchId = `${id}-patch-${index}`;
+        return <section key={file.path} id={sectionId} className="mh-inspector-patch-section"
+          ref={(node) => {
+            if (node) sections.current.set(file.path, node);
+            else sections.current.delete(file.path);
+          }}>
+          <button type="button" className="mh-inspector-patch-heading" aria-expanded={expanded}
+            aria-controls={patchId} onClick={() => showFile(file.path, !expanded)}>
+            <ChevronRight size={15} aria-hidden="true" />
+            <span>
+              <code title={file.path}>{file.path}</code>
+              {file.previousPath && <small title={file.previousPath}>原路径 {file.previousPath}</small>}
+            </span>
+            {file.binary && <small className="mh-inspector-binary">二进制</small>}
+            <FileCounts file={file} />
+          </button>
+          <div id={patchId} hidden={!expanded}>
+            {expanded && (file.lines.length ? <pre className="mh-inspector-patch" aria-label={`Git patch ${file.path}`} tabIndex={0}>
+              {file.lines.map((line, lineIndex) => <span key={lineIndex} className="mh-inspector-patch-line" data-kind={line.kind}>
+                <span className="mh-inspector-line-number" aria-hidden="true">{line.before}</span>
+                <span className="mh-inspector-line-number" aria-hidden="true">{line.after}</span>
+                <span>{line.text || " "}</span>
+              </span>)}
+            </pre> : <p className="mh-inspector-empty">暂无可显示的补丁。</p>)}
+          </div>
+        </section>;
+      })}
+    </div>
+  </>;
+}
+
+function PlanPanel({ room }: { room: RoomDetail }) {
+  const { plan, taskState: task } = room;
+  const summary = plan?.summaryMd ?? task.activePlanSummary;
+  if (!summary) return <p className="mh-inspector-empty">尚未采纳方案。</p>;
+  return <div className="mh-inspector-plan">
+    <strong>{plan ? `Plan v${plan.version}` : "直接开工"}</strong>
+    <div className="mh-inspector-plan-copy">
+      <ReactMarkdown skipHtml remarkPlugins={[remarkGfm]} components={{ img: ({ alt }) => alt ?? null }}>{summary}</ReactMarkdown>
+    </div>
+    {plan && plan.constraints.length > 0 && <div className="mh-inspector-constraints">
+      <b>补充约束</b>
+      <ul>{plan.constraints.map((constraint, index) => <li key={index}>{constraint}</li>)}</ul>
+    </div>}
+  </div>;
+}
+
+function RuntimePanel({ room, onOpenSource }: { room: RoomDetail; onOpenSource(hit: MemoryHit): void }) {
+  const { taskState: task } = room;
+  const lastAudit = room.events.findLast((event) => event.kind === "audit_verdict");
+  const lastOpen = room.events.findLast((event) => event.kind === "code_snapshot");
+  const audit = room.status === "auditing" ? "审计中" : task.lastAuditedTreeSha ? "已通过" :
+    lastAudit && lastAudit.seq > (lastOpen?.seq ?? 0) ? "待复审" : "待审计";
+  const sources = room.events.flatMap(memorySources);
+  return <>
+    <dl className="mh-inspector-task">
+      <div><dt><Activity size={14} aria-hidden="true" /> 状态</dt><dd>{statusLabels[room.status]}</dd></div>
+      <div><dt><GitBranch size={14} aria-hidden="true" /> 分支</dt><dd title={task.taskBranch}>{task.taskBranch ?? "—"}</dd></div>
+      <div><dt><Terminal size={14} aria-hidden="true" /> 测试</dt>
+        <dd data-tone={task.lastTestExitCode === 0 ? "good" : task.lastTestExitCode === undefined ? undefined : "danger"}>
+          {task.lastTestExitCode === undefined ? "尚无结果" : `退出 ${task.lastTestExitCode}`}
+        </dd>
+      </div>
+      <div><dt><CheckCircle2 size={14} aria-hidden="true" /> 审计</dt><dd data-tone={audit === "已通过" ? "good" : undefined}>{audit}</dd></div>
+      <div><dt><GitCommitHorizontal size={14} aria-hidden="true" /> 提交</dt><dd title={task.finalCommitSha}>{task.finalCommitSha?.slice(0, 12) ?? "—"}</dd></div>
+    </dl>
+    {task.lastTestCommand && <code className="mh-inspector-test-command">{testSummary(task.lastTestCommand)}</code>}
+    {sources.some(({ sourceEventId }) => sourceEventId !== undefined) && <section className="mh-inspector-sources">
+      <h3>房间引用</h3>
+      <MemorySourceBadges hits={sources} onOpen={onOpenSource} />
+    </section>}
+  </>;
+}
+
+function InspectorTabs({ room, onOpenSource, onClose }: {
+  room: RoomDetail;
+  onOpenSource(hit: MemoryHit): void;
+  onClose(): void;
+}) {
+  const id = useId();
+  const scroller = useRef<HTMLDivElement>(null);
+  const tabButtons = useRef<Array<HTMLButtonElement | null>>([]);
+  const [tab, setTab] = useState<Tab>("diff");
+  const change = room.diff && "patch" in room.diff ? room.diff : undefined;
+  const error = room.diff && "error" in room.diff ? room.diff.error : undefined;
+  const files = useMemo(() => change ? parsePatch(change.patch, change.files) : [], [change]);
+  const current = tabs.findIndex(({ id: label }) => label === tab);
+
+  useLayoutEffect(() => {
+    if (scroller.current) scroller.current.scrollTop = 0;
+  }, [tab]);
+
+  function navigateTabs(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+    const offset = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+    const next = offset ? (index + tabs.length + offset) % tabs.length
+      : event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : undefined;
+    if (next === undefined) return;
+    event.preventDefault();
+    setTab(tabs[next]!.id);
+    tabButtons.current[next]?.focus();
+  }
+
+  return <>
+    <div className="mh-inspector-bar">
+      <div className="mh-inspector-tabs" role="tablist" aria-label="检视台分类">
+        {tabs.map(({ id: value, label }, index) => <button key={value} type="button" role="tab"
+          id={`${id}-tab-${value}`} aria-controls={`${id}-panel-${value}`} aria-selected={tab === value} tabIndex={tab === value ? 0 : -1}
+          onClick={() => setTab(value)} onKeyDown={(event) => navigateTabs(event, index)}
+          ref={(node) => { tabButtons.current[index] = node; }}>
+          {label}
+          {value === "diff" && <small>{files.length}</small>}
+        </button>)}
+      </div>
+      <button type="button" className="icon-button mh-inspector-close" aria-label="收起检视台" title="收起检视台" onClick={onClose}>
+        <PanelRightClose size={17} aria-hidden="true" />
+      </button>
+    </div>
+    <div className="mh-inspector-scroll" ref={scroller}>
+      {tabs.map(({ id: value }, index) => <div key={value} hidden={index !== current} role="tabpanel"
+        className="mh-inspector-content" id={`${id}-panel-${value}`} aria-labelledby={`${id}-tab-${value}`}>
+        {value === "diff" && <DiffPanel files={files} error={error} worktree={!!room.taskState.worktreePath} scroller={scroller} />}
+        {value === "plan" && index === current && <PlanPanel room={room} />}
+        {value === "runtime" && index === current && <RuntimePanel room={room} onOpenSource={onOpenSource} />}
+      </div>)}
+    </div>
+  </>;
+}
+
 export function Inspector({ room, onClose, onRevert, onOpenSource, busy }: {
   room: RoomDetail;
   onClose(): void;
@@ -28,72 +236,67 @@ export function Inspector({ room, onClose, onRevert, onOpenSource, busy }: {
   onOpenSource(hit: MemoryHit): void;
   busy: boolean;
 }) {
-  const { taskState: task, plan, diff } = room;
-  const lastAudit = room.events.findLast((event) => event.kind === "audit_verdict");
-  const lastOpen = room.events.findLast((event) => event.kind === "code_snapshot");
-  const audit = room.status === "auditing" ? "审计中" : task.lastAuditedTreeSha ? "已通过" :
-    lastAudit && lastAudit.seq > (lastOpen?.seq ?? 0) ? "待复审" : "待审计";
-  const changes = diff && "files" in diff ? diff : undefined;
-  const diffError = diff && "error" in diff ? diff.error : undefined;
-  const stopped = room.status === "paused" ? task.stoppedSnapshot : undefined;
-  const sources = room.events.flatMap(memorySources);
+  const [requestedWidth, setRequestedWidth] = useState(savedWidth);
+  const [viewport, setViewport] = useState(() => window.innerWidth);
+  const [resizing, setResizing] = useState(false);
+  const drag = useRef<{ pointerId: number; x: number; start: number; current: number } | undefined>(undefined);
+  const maximumWidth = Math.max(minimumWidth, Math.floor(viewport * 0.65));
+  const clamp = (value: number) => Math.max(minimumWidth, Math.min(maximumWidth, Math.round(value)));
+  const width = clamp(requestedWidth);
+  const stopped = room.status === "paused" ? room.taskState.stoppedSnapshot : undefined;
 
-  return (
-    <aside className="inspector" aria-label="真相面板">
-      <div className="inspector-heading">
-        <ShieldCheck size={17} aria-hidden="true" />
-        <h2>真相面板</h2>
-        <button type="button" aria-label="收起真相面板" className="icon-button" onClick={onClose}><PanelRightClose size={17} /></button>
-      </div>
-      <div className="inspector-scroll">
-        <section className="inspector-section">
-          <div className="inspector-label">当前方案</div>
-          {plan ? <div className="plan-box">
-            <strong>Plan v{plan.version}</strong>
-            <div className="plan-copy">
-              <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ img: ({ alt }) => alt ?? null }}>{plan.summaryMd}</ReactMarkdown>
-            </div>
-            {plan.constraints.length > 0 && <div className="plan-constraints">
-              <b>补充约束</b><ul>{plan.constraints.map((constraint, index) => <li key={index}>{constraint}</li>)}</ul>
-            </div>}
-          </div> : <p className="inspector-empty">{task.activePlanSummary ? "直接开工" : "尚未采纳方案"}</p>}
-        </section>
-        <section className="inspector-section">
-          <div className="inspector-label">任务状态</div>
-          <dl className="task-details">
-            <div><dt><GitBranch size={14} /> 分支</dt><dd title={task.taskBranch}>{task.taskBranch ?? "—"}</dd></div>
-            <div><dt><Terminal size={14} /> 测试</dt><dd data-tone={task.lastTestExitCode === 0 ? "ok" : task.lastTestExitCode === undefined ? undefined : "error"}>
-              {task.lastTestExitCode === undefined ? "尚无结果" : "退出 " + task.lastTestExitCode}
-            </dd></div>
-            {task.lastTestCommand && <div className="task-command"><code>{testSummary(task.lastTestCommand)}</code></div>}
-            <div><dt><CheckCircle2 size={14} /> 审计</dt><dd data-tone={audit === "已通过" ? "ok" : undefined}>{audit}</dd></div>
-            <div><dt><GitCommitHorizontal size={14} /> 提交</dt><dd title={task.finalCommitSha}>{task.finalCommitSha?.slice(0, 12) ?? "—"}</dd></div>
-          </dl>
-        </section>
-        {sources.some(({ sourceEventId }) => sourceEventId !== undefined) && <section className="inspector-section">
-          <div className="inspector-label">房间引用</div>
-          <MemorySourceBadges hits={sources} onOpen={onOpenSource} />
-        </section>}
-        <section className="inspector-section diff-section">
-          <div className="inspector-label diff-heading"><span>Git diff</span>{changes && <span className="diff-count">{changes.files.length} 个文件</span>}</div>
-          {diffError && <p className="inspector-error" role="status">{diffError}</p>}
-          {!diffError && !changes?.files.length && <p className="inspector-empty">{task.worktreePath ? "任务工作区暂无改动" : "等待任务工作区"}</p>}
-          {changes && changes.files.length > 0 && <>
-            <ul className="diff-files" aria-label="Git diff 文件">
-              {changes.files.map((file) => <li key={file}><FileCode2 size={15} aria-hidden="true" /><code title={file}>{file}</code></li>)}
-            </ul>
-            <details className="patch-details" open>
-              <summary><ChevronDown size={14} aria-hidden="true" /> Patch</summary>
-              <pre className="patch-view" aria-label="Git patch">
-                {changes.patch.trimEnd().split("\n").map((line, index) => <span className={patchTone(line)} key={index}>{line || " "}</span>)}
-              </pre>
-            </details>
-          </>}
-        </section>
-        {stopped && <section className="inspector-section revert-section">
-          <button type="button" className="button secondary" onClick={() => onRevert(stopped)} disabled={busy}><Undo2 size={16} />退回本轮修改前</button>
-        </section>}
-      </div>
-    </aside>
-  );
+  useEffect(() => {
+    const update = () => setViewport(window.innerWidth);
+    window.addEventListener("resize", update);
+    return () => window.removeEventListener("resize", update);
+  }, []);
+
+  function beginResize(event: PointerEvent<HTMLDivElement>) {
+    if (event.button !== 0 || drag.current) return;
+    event.preventDefault();
+    event.currentTarget.focus({ preventScroll: true });
+    event.currentTarget.setPointerCapture(event.pointerId);
+    drag.current = { pointerId: event.pointerId, x: event.clientX, start: width, current: width };
+    setResizing(true);
+  }
+
+  function moveResize(event: PointerEvent<HTMLDivElement>) {
+    const active = drag.current;
+    if (active?.pointerId !== event.pointerId) return;
+    active.current = clamp(active.start + active.x - event.clientX);
+    setRequestedWidth(active.current);
+  }
+
+  function endResize(event: PointerEvent<HTMLDivElement>) {
+    const active = drag.current;
+    if (active?.pointerId !== event.pointerId) return;
+    drag.current = undefined;
+    setResizing(false);
+    persistWidth(active.current);
+  }
+
+  function resizeWithKeys(event: KeyboardEvent<HTMLDivElement>) {
+    const step = event.shiftKey ? 48 : 16;
+    const next = event.key === "ArrowLeft" ? width + step : event.key === "ArrowRight" ? width - step
+      : event.key === "Home" ? minimumWidth : event.key === "End" ? maximumWidth : undefined;
+    if (next === undefined) return;
+    event.preventDefault();
+    const value = clamp(next);
+    setRequestedWidth(value);
+    persistWidth(value);
+  }
+
+  return <aside className="mh-inspector" aria-label="检视台" data-resizing={resizing}
+    style={{ "--mh-inspector-width": `${width}px` } as CSSProperties}>
+    <div className="mh-inspector-resize" role="separator" tabIndex={0} aria-label="调整检视台宽度"
+      aria-orientation="vertical" aria-valuemin={minimumWidth} aria-valuemax={maximumWidth} aria-valuenow={width}
+      onPointerDown={beginResize} onPointerMove={moveResize} onPointerUp={endResize} onPointerCancel={endResize}
+      onLostPointerCapture={endResize} onKeyDown={resizeWithKeys} />
+    <InspectorTabs key={room.id} room={room} onClose={onClose} onOpenSource={onOpenSource} />
+    {stopped && <div className="mh-inspector-footer">
+      <button type="button" className="button secondary" disabled={busy} onClick={() => onRevert(stopped)}>
+        <Undo2 size={16} aria-hidden="true" />退回本轮修改前
+      </button>
+    </div>}
+  </aside>;
 }

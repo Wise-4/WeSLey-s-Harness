@@ -23,6 +23,7 @@ import {
   type SystemPrompt,
   type ToolCallContent,
 } from "@agentclientprotocol/sdk/unstable";
+import type { AgentToolActivity } from "@myharness/shared";
 import { ProcessSupervisor } from "../process/process-supervisor.js";
 import {
   AcpConfigurationError,
@@ -52,7 +53,7 @@ export interface AcpCapabilitiesNormalized {
 export interface AcpStreamEvent {
   channel: "text" | "thought" | "tool";
   delta: string;
-  update?: unknown;
+  toolUpdate?: AgentToolActivity;
 }
 
 export interface AcpPermissionRequest {
@@ -474,31 +475,31 @@ export class AcpClient implements AcpAdapter {
       const channel = update.sessionUpdate === "agent_message_chunk" ? "text" : "thought";
       const delta = update.content.type === "text" ? update.content.text : "";
       if (channel === "text" && delta) turn.chunks.push(delta);
-      turn.options.onEvent({ channel, delta, update });
-    } else {
-      let delta = "";
-      if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
-        const { toolCallId, status, rawInput } = update;
-        delta = update.title ?? "";
-        if (status === "completed" || status === "failed") {
-          turn.toolCalls.delete(toolCallId);
-        } else {
-          const previous = turn.toolCalls.get(toolCallId);
-          const changes = fileChanges(update.content);
-          turn.toolCalls.set(toolCallId, {
-            toolCallId,
-            name: update.name ?? previous?.name,
-            title: update.title ?? previous?.title,
-            kind: update.kind ?? previous?.kind,
-            locations: update.locations ?? previous?.locations,
-            rawInput: rawInput === undefined ? previous?.rawInput : rawInput,
-            mcp: rawInput === undefined ? previous?.mcp
-              : update._meta?.is_mcp_tool_call === true ? mcpIdentity(rawInput) : undefined,
-            fileChanges: changes?.length ? changes : previous?.fileChanges,
-          });
-        }
+      turn.options.onEvent({ channel, delta });
+    } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+      const { toolCallId, status, rawInput, title, kind, locations } = update;
+      const toolUpdate: AgentToolActivity = { id: toolCallId, updatedAt: Date.now(),
+        ...(title && { title: title.slice(0, 1000) }), ...(kind && { kind }), ...(status && { status }),
+        ...(locations && { locations: locations.slice(0, 8).map(({ path }) => path.slice(0, 1000)) }),
+      };
+      if (status === "completed" || status === "failed") {
+        turn.toolCalls.delete(toolCallId);
+      } else {
+        const previous = turn.toolCalls.get(toolCallId);
+        const changes = fileChanges(update.content);
+        turn.toolCalls.set(toolCallId, {
+          toolCallId,
+          name: update.name ?? previous?.name,
+          title: title ?? previous?.title,
+          kind: kind ?? previous?.kind,
+          locations: locations ?? previous?.locations,
+          rawInput: rawInput === undefined ? previous?.rawInput : rawInput,
+          mcp: rawInput === undefined ? previous?.mcp
+            : update._meta?.is_mcp_tool_call === true ? mcpIdentity(rawInput) : undefined,
+          fileChanges: changes?.length ? changes : previous?.fileChanges,
+        });
       }
-      turn.options.onEvent({ channel: "tool", delta, update });
+      turn.options.onEvent({ channel: "tool", delta: toolUpdate.title ?? "", toolUpdate });
     }
   }
 

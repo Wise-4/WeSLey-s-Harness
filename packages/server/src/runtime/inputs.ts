@@ -1,4 +1,4 @@
-import { isRoleHandle, normalizeRoleHandle, type ApprovalDecisionInput, type CommandSpec, type CoordinationFields,
+import { isRoleHandle, normalizeRoleHandle, type AdoptPlanInput, type ApprovalDecisionInput, type CommandSpec, type CoordinationFields,
   type GitSnapshot, type MessageIntent, type RoleProfile, type RoomRenameInput, type RoomRoleOverride, type SpeedTier } from "@myharness/shared";
 
 export class HttpError extends Error {
@@ -23,10 +23,7 @@ export interface MessageInput extends TaskInput, CoordinationFields {
   intent?: MessageIntent;
 }
 
-export interface PlanInput extends TaskInput {
-  sourceEventId: number;
-  constraints: string[];
-}
+export type PlanInput = AdoptPlanInput;
 
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new HttpError(400, "Expected a JSON object");
@@ -146,6 +143,7 @@ export function planInput(value: unknown): PlanInput {
   return {
     ...task(data),
     sourceEventId: number(data.sourceEventId, "sourceEventId"),
+    summary: optional(data.summary, "summary")?.trim(),
     constraints: data.constraints === undefined ? [] : strings(data.constraints, "constraints"),
   };
 }

@@ -1,9 +1,11 @@
-import type { AcpConfigOptionView, CommandSpec, RoleProfile, RoomEventKind, RoomRoleOverride, RoomStatus, TaskState } from "@myharness/shared";
+import type { AcpConfigOptionView, AdoptPlanInput, CommandSpec, CoordinationFields, MessageIntent, RoleProfile, RoomEventKind,
+  RoomRoleOverride, RoomStatus, TaskState } from "@myharness/shared";
 import type { LiveTurn } from "@myharness/shared";
 
 export type { LiveTurn };
 export type ConfigOption = AcpConfigOptionView;
-export type RoleInput = Omit<RoleProfile, "id" | "profileVersion" | "defaultAccess"> & Partial<Pick<RoleProfile, "defaultAccess">>;
+export type RoleInput = Omit<RoleProfile, "id" | "profileVersion" | "defaultAccess" | "avatar"> &
+  Partial<Pick<RoleProfile, "defaultAccess">> & { avatar?: string | null };
 export type OverrideInput = Pick<RoomRoleOverride, "model" | "effort" | "speedTier">;
 export interface RolePreset {
   id: "agy" | "codex-acp" | "claude-agent-acp";
@@ -83,6 +85,7 @@ export interface RoleSession {
 export interface Approval {
   id: string;
   roleId: string;
+  roomScopeAvailable?: boolean;
   request: {
     toolCall: {
       name?: string | null;
@@ -111,19 +114,16 @@ export interface RoomDetail extends RoomSummary {
   liveTurns: LiveTurn[];
 }
 
-export interface MessageDraft {
+export interface MessageDraft extends CoordinationFields {
   text: string;
+  intent?: MessageIntent;
+  roleHandle?: string;
+  auditHandle?: string;
   test?: CommandSpec;
   experiment?: CommandSpec;
 }
 
-export interface PlanInput {
-  sourceEventId: number;
-  constraints: string[];
-  roleHandle?: string;
-  auditHandle?: string;
-  test?: CommandSpec;
-}
+export type PlanInput = AdoptPlanInput;
 
 export function roleOptions(room: RoomDetail | undefined, roleId: string): ConfigOption[] {
   const active = room?.liveTurns.find((turn) => turn.roleId === roleId);

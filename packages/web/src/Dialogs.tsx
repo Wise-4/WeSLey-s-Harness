@@ -1,14 +1,17 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { ArrowUp, ChevronRight, Folder, FolderGit2, Plus, X } from "lucide-react";
+import { ArrowUp, ChevronRight, Folder, FolderGit2, Plus, Type, X } from "lucide-react";
 import type { RoleProfile, SpeedTier } from "@myharness/shared";
 import { api, errorText } from "./api.js";
+import { avatarGlyph, avatarPresets, RoleAvatar } from "./Avatar.js";
 import { roleOptions, type ConfigOption, type DirectoryListing, type OverrideInput, type PlanInput, type RoleInput, type RolePreset, type RoomDetail,
-  type RoomEvent } from "./types.js";
+  type RoomEvent, type RoomSummary } from "./types.js";
 import "./navigation.css";
 
 export type DialogRequest =
-  | { kind: "workspace" | "room" | "roles" }
-  | { kind: "override"; roleId: string }
+  | { kind: "workspace" | "room" }
+  | { kind: "roles"; roleId?: string }
+  | { kind: "renameRoom" | "deleteRoom"; room: RoomSummary }
+  | { kind: "override" | "deleteRole"; roleId: string }
   | { kind: "plan"; event: RoomEvent };
 
 interface DialogsProps {
@@ -19,7 +22,11 @@ interface DialogsProps {
   onClose(): void;
   onRegisterWorkspace(input: { name: string; repoRoot: string }): Promise<void>;
   onCreateRoom(title: string): Promise<void>;
+  onRenameRoom(roomId: string, title: string): Promise<void>;
+  onDeleteRoom(roomId: string): Promise<void>;
   onSaveRole(input: RoleInput, id?: string): Promise<void>;
+  onDeleteRole(roleId: string): Promise<void>;
+  onRequestDeleteRole(roleId: string): void;
   onOverrideRole(roleId: string, input: OverrideInput): Promise<void>;
   onAdoptPlan(input: PlanInput): Promise<void>;
 }
@@ -87,8 +94,8 @@ function Modal({ title, context, actions, wide, children }: {
   );
 }
 
-function Footer({ actions, label, disabled, reset }: {
-  actions: FormActions; label: string; disabled?: boolean; reset?: () => Promise<void>;
+function Footer({ actions, label, disabled, reset, destructive, onDelete }: {
+  actions: FormActions; label: string; disabled?: boolean; reset?: () => Promise<void>; destructive?: boolean; onDelete?: () => void;
 }) {
   return (
     <>
@@ -99,8 +106,9 @@ function Footer({ actions, label, disabled, reset }: {
             清除覆盖
           </button>
         )}
+        {onDelete && <button className="button danger harness-reset" type="button" disabled={actions.pending} onClick={onDelete}>删除角色</button>}
         <button className="button secondary" type="button" disabled={actions.pending} onClick={actions.close}>取消</button>
-        <button className="button primary" type="submit" disabled={actions.pending || disabled}>
+        <button className={`button ${destructive ? "danger" : "primary"}`} type="submit" disabled={actions.pending || disabled}>
           {actions.pending ? "提交中…" : label}
         </button>
       </div>
@@ -303,7 +311,7 @@ function SettingFields({ values, options, inherit }: { values?: OverrideInput; o
 
 function availableHandle(name: string, preset: RolePreset | undefined, roles: RoleProfile[]): string {
   const handles = new Set(roles.map(({ handle }) => handle));
-  const slug = name.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^a-z0-9]+/gu, "-").replace(/^-|-$/gu, "");
+  const slug = name.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^a-z0-9\p{Script=Han}]+/gu, "-").replace(/^-|-$/gu, "");
   const base = slug || (preset ? presetHandles[preset.id] : "agent");
   let next = base;
   for (let suffix = 2; handles.has(next); suffix++) next = base + suffix;
@@ -342,8 +350,35 @@ interface RoleChoicesResult {
   error?: string;
 }
 
-function RoleEditor({ role, roles, presets, actions, onSave }: {
+function AvatarSelector({ value, displayName, handle, onChange }: {
+  value?: string; displayName: string; handle: string; onChange(value?: string): void;
+}) {
+  const isPreset = avatarPresets.some(({ id }) => id === value);
+  const [custom, setCustom] = useState(!!value && !isPreset);
+  return <fieldset className="harness-avatar-selector">
+    <legend>头像</legend>
+    <RoleAvatar role={{ avatar: value, displayName, handle }} size="lg" />
+    <div className="harness-avatar-controls">
+      <div className="harness-avatar-options">
+        <button type="button" className="harness-avatar-option harness-avatar-auto" aria-label="自动头像" aria-pressed={!value && !custom}
+          title="自动头像" onClick={() => { setCustom(false); onChange(); }}>Aa</button>
+        {avatarPresets.map(({ id, label, Icon, tone }) => <button key={id} type="button" className="harness-avatar-option" data-role-tone={tone}
+          aria-label={label} aria-pressed={value === id && !custom} title={label}
+          onClick={() => { setCustom(false); onChange(id); }}><Icon size={16} aria-hidden="true" /></button>)}
+        <button type="button" className="harness-avatar-option" aria-label="输入自定义头像" aria-pressed={custom}
+          title="输入自定义头像" onClick={() => { setCustom(true); if (isPreset) onChange(); }}><Type size={16} aria-hidden="true" /></button>
+      </div>
+      {custom && <label className="harness-field">自定义头像
+        <input name="avatar" maxLength={24} value={isPreset ? "" : value ?? ""} placeholder="例如 审 或 ✨"
+          onChange={(event) => onChange(avatarGlyph(event.currentTarget.value) || undefined)} />
+      </label>}
+    </div>
+  </fieldset>;
+}
+
+function RoleEditor({ role, roles, presets, actions, onSave, onRequestDelete }: {
   role?: RoleProfile; roles: RoleProfile[]; presets: RolePreset[]; actions: FormActions; onSave: DialogsProps["onSaveRole"];
+  onRequestDelete(roleId: string): void;
 }) {
   const savedArgs = role?.acpArgs.join("\n") ?? "";
   const [presetId, setPresetId] = useState<string>();
@@ -351,6 +386,7 @@ function RoleEditor({ role, roles, presets, actions, onSave }: {
   const [customArgs, setArgs] = useState<string>();
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [nameOverride, setName] = useState(role?.displayName);
+  const [avatar, setAvatar] = useState(role?.avatar);
   const [prompt, setPrompt] = useState(role?.rolePrompt ?? defaultRolePrompt);
   const [manual, setManual] = useState(false);
   const [choicesResult, setChoicesResult] = useState<RoleChoicesResult>();
@@ -429,6 +465,7 @@ function RoleEditor({ role, roles, presets, actions, onSave }: {
     <form className="harness-dialog-body" onSubmit={actions.submit(() => onSave({
       handle,
       displayName: displayName.trim(),
+      ...(avatar !== role?.avatar && { avatar: avatar ?? null }),
       acpCommand: command.trim(),
       acpArgs: role && args === savedArgs ? role.acpArgs : argv(args),
       rolePrompt: prompt.trim() ? prompt : defaultRolePrompt,
@@ -450,6 +487,7 @@ function RoleEditor({ role, roles, presets, actions, onSave }: {
         </label>
       </div>
       <p className="harness-dialog-hint harness-role-handle">聊天中输入 <code>@{handle}</code> 点名</p>
+      <AvatarSelector value={avatar} displayName={displayName} handle={handle} onChange={setAvatar} />
       <div className="harness-dialog-grid">
         {editingManually ? (
           <>
@@ -505,15 +543,17 @@ function RoleEditor({ role, roles, presets, actions, onSave }: {
           </label>
         </div>
       </details>}
-      <Footer actions={actions} label={role ? "保存角色" : "添加角色"} disabled={!command.trim() || !displayName.trim() || loading} />
+      <Footer actions={actions} label={role ? "保存角色" : "添加角色"} disabled={!command.trim() || !displayName.trim() || loading}
+        onDelete={role ? () => onRequestDelete(role.id) : undefined} />
     </form>
   );
 }
 
-function RoleManager({ roles, presets, actions, onSave }: {
-  roles: RoleProfile[]; presets: RolePreset[]; actions: FormActions; onSave: DialogsProps["onSaveRole"];
+function RoleManager({ roles, presets, roleId, actions, onSave, onRequestDelete }: {
+  roles: RoleProfile[]; presets: RolePreset[]; roleId?: string; actions: FormActions; onSave: DialogsProps["onSaveRole"];
+  onRequestDelete(roleId: string): void;
 }) {
-  const [selected, setSelected] = useState(roles[0]?.id ?? "");
+  const [selected, setSelected] = useState(roleId ?? roles[0]?.id ?? "");
   const role = roles.find(({ id }) => id === selected);
 
   function select(id: string) {
@@ -530,12 +570,12 @@ function RoleManager({ roles, presets, actions, onSave }: {
         {roles.map((item) => (
           <button className="harness-role-item" key={item.id} type="button" aria-pressed={item.id === selected}
             onClick={() => select(item.id)} disabled={actions.pending}>
-            <span>{item.displayName}</span>
-            <small>@{item.handle}</small>
+            <RoleAvatar role={item} size="sm" />
+            <span className="harness-role-item-name"><strong>{item.displayName}</strong><small>@{item.handle}</small></span>
           </button>
         ))}
       </nav>}
-      <RoleEditor key={role?.id ?? "new"} role={role} roles={roles} presets={presets} actions={actions} onSave={onSave} />
+      <RoleEditor key={role?.id ?? "new"} role={role} roles={roles} presets={presets} actions={actions} onSave={onSave} onRequestDelete={onRequestDelete} />
     </div>
   );
 }
@@ -553,16 +593,23 @@ function PlanForm({ source, roles, room, actions, onSave }: {
     <form className="harness-dialog-body" onSubmit={actions.submit((data) => {
       const command = field(data, "testCommand").trim();
       const timeoutMs = Number(field(data, "testTimeout"));
+      const summary = field(data, "summary").trim();
+      if (!summary) throw new Error("请输入方案内容。");
       return onSave({
         sourceEventId: source.id,
+        summary,
         constraints: field(data, "constraints").split(/\r?\n/u).map((line) => line.trim()).filter(Boolean),
         roleHandle: writer,
         auditHandle: auditor,
         test: command ? { command, args: argv(field(data, "testArgs")), timeoutMs: timeoutMs || undefined } : undefined,
       });
     })}>
-      {source.contentText && <blockquote className="harness-plan-source" aria-label="来源消息">{source.contentText}</blockquote>}
-      <label className="harness-field">补充约束<textarea name="constraints" rows={3} placeholder="每行一条，可留空" data-dialog-focus /></label>
+      <label className="harness-field">方案内容<textarea name="summary" rows={5} defaultValue={source.contentText} required data-dialog-focus /></label>
+      {source.contentText && <details className="harness-command-panel harness-plan-origin">
+        <summary>查看来源消息</summary>
+        <blockquote className="harness-plan-source" aria-label="来源消息">{source.contentText}</blockquote>
+      </details>}
+      <label className="harness-field">补充约束<textarea name="constraints" rows={3} placeholder="每行一条，可留空" /></label>
       <div className="harness-dialog-grid">
         {[{ label: "执行角色", value: writer, setValue: setWriter }, { label: "审计角色", value: auditor, setValue: setAuditor }].map(({ label, value, setValue }) => (
           <label className="harness-field" key={label}>
@@ -589,7 +636,8 @@ function PlanForm({ source, roles, room, actions, onSave }: {
   );
 }
 
-function DialogView({ dialog, roles, presets, room, onClose, onRegisterWorkspace, onCreateRoom, onSaveRole, onOverrideRole, onAdoptPlan }: DialogsProps) {
+function DialogView({ dialog, roles, presets, room, onClose, onRegisterWorkspace, onCreateRoom, onRenameRoom, onDeleteRoom,
+  onSaveRole, onDeleteRole, onRequestDeleteRole, onOverrideRole, onAdoptPlan }: DialogsProps) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
 
@@ -637,10 +685,44 @@ function DialogView({ dialog, roles, presets, room, onClose, onRegisterWorkspace
     );
   }
 
+  if (dialog.kind === "renameRoom") {
+    return (
+      <Modal title="重命名房间" actions={actions}>
+        <form className="harness-dialog-body" onSubmit={actions.submit((data) => onRenameRoom(dialog.room.id, field(data, "title").trim()))}>
+          <label className="harness-field">房间名称<input name="title" defaultValue={dialog.room.title} required data-dialog-focus /></label>
+          <Footer actions={actions} label="保存名称" />
+        </form>
+      </Modal>
+    );
+  }
+
+  if (dialog.kind === "deleteRoom") {
+    return (
+      <Modal title="删除房间" context={dialog.room.title} actions={actions}>
+        <form className="harness-dialog-body" onSubmit={actions.submit(() => onDeleteRoom(dialog.room.id))}>
+          <p className="harness-dialog-hint">此房间的消息、方案和记忆将永久删除。</p>
+          <Footer actions={actions} label="删除房间" destructive />
+        </form>
+      </Modal>
+    );
+  }
+
   if (dialog.kind === "roles") {
     return (
       <Modal title="角色管理" context="角色配置在所有工作区共用。" actions={actions} wide={!!roles.length}>
-        <RoleManager roles={roles} presets={presets} actions={actions} onSave={onSaveRole} />
+        <RoleManager roles={roles} presets={presets} roleId={dialog.roleId} actions={actions} onSave={onSaveRole} onRequestDelete={onRequestDeleteRole} />
+      </Modal>
+    );
+  }
+
+  if (dialog.kind === "deleteRole") {
+    const role = roles.find(({ id }) => id === dialog.roleId);
+    return (
+      <Modal title="删除角色" context={role && `${role.displayName} · @${role.handle}`} actions={actions}>
+        <form className="harness-dialog-body" onSubmit={actions.submit(() => onDeleteRole(dialog.roleId))}>
+          <p className="harness-dialog-hint">将移除角色配置及关联会话。</p>
+          <Footer actions={actions} label="删除角色" destructive />
+        </form>
       </Modal>
     );
   }
@@ -672,6 +754,6 @@ function DialogView({ dialog, roles, presets, room, onClose, onRegisterWorkspace
 
 export function Dialogs(props: DialogsProps) {
   const { dialog } = props;
-  const key = dialog.kind === "override" ? dialog.roleId : dialog.kind === "plan" ? dialog.event.id : dialog.kind;
-  return <DialogView key={`${dialog.kind}:${key}`} {...props} />;
+  const key = "roleId" in dialog ? dialog.roleId : "room" in dialog ? dialog.room.id : dialog.kind === "plan" ? dialog.event.id : undefined;
+  return <DialogView key={`${dialog.kind}:${key ?? ""}`} {...props} />;
 }

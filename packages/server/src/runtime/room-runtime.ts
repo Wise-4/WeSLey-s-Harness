@@ -46,6 +46,7 @@ interface Approval {
   roleId: string;
   turnId: string;
   request: AcpPermissionRequest;
+  roomScopeAvailable?: true;
   previous: RoomStatus;
   answer: (result: "allow" | "deny") => void;
 }
@@ -497,7 +498,7 @@ export class RoomRuntime {
     const [author, auditor] = this.taskRoles(input.roleHandle, input.auditHandle, state);
     const version = this.store.latestPlanVersion(roomId) + 1;
     const plan = {
-      id: randomUUID(), roomId, version, sourceEventId: source.id, summaryMd: source.contentText,
+      id: randomUUID(), roomId, version, sourceEventId: source.id, summaryMd: input.summary ?? source.contentText,
       constraints: input.constraints, status: "active" as const, createdAt: Date.now(),
     };
     const job = this.jobs.get(roomId);
@@ -571,20 +572,15 @@ export class RoomRuntime {
     return { id: approvalId, decision, ...(commandPrefix ? { scope: "room" as const } : {}) };
   }
 
-  private async hasRoomCommandGrant(roomId: string, cwd: string, request: AcpPermissionRequest): Promise<boolean> {
-    const prefix = await roomCommandPrefix(request.toolCall, cwd, "edit");
-    return !!prefix && this.store.hasRoomCommandGrant(roomId, prefix);
-  }
-
-  private requestApproval(job: Job, role: RoleProfile, turnId: string, request: AcpPermissionRequest): Promise<"allow" | "deny"> {
+  private requestApproval(job: Job, role: RoleProfile, turnId: string, request: AcpPermissionRequest, prefix?: string): Promise<"allow" | "deny"> {
     if (!this.active(job)) return Promise.resolve("deny");
     const room = this.getRoom(job.roomId);
     const earlier = [...this.approvals.values()].find((item) => item.roomId === room.id);
     const id = randomUUID();
+    const payload = { id, roleId: role.id, turnId, request, epoch: job.epoch, ...(prefix && { roomScopeAvailable: true as const }) };
     return new Promise((answer) => {
-      this.approvals.set(id, { id, roomId: room.id, epoch: job.epoch, roleId: role.id, turnId, request,
+      this.approvals.set(id, { ...payload, roomId: room.id,
         previous: earlier?.previous ?? room.status, answer });
-      const payload = { id, roleId: role.id, turnId, request, epoch: job.epoch };
       this.change(room, "awaiting_approval", {}, system("approval_requested", request.toolCall.title ?? undefined, payload));
       this.emit(room.id, "approval.requested", payload);
     });
@@ -1220,12 +1216,12 @@ export class RoomRuntime {
       job.liveTurns.set(turnId, turn);
       const result = await client.prompt({
         sessionId: created.sessionId, text: prompt,
-        onEvent: ({ channel, delta }) => {
-          if (!delta || !turnActive()) return;
+        onEvent: ({ channel, delta, toolUpdate }) => {
+          if ((!delta && !toolUpdate) || !turnActive()) return;
           if (channel === "text") streamedText.push(delta);
           const live = job.liveTurns.get(turnId)!;
           const chunk: AgentChunk = {
-            roleId: role.id, turnId, channel, delta,
+            roleId: role.id, turnId, channel, delta, toolUpdate,
             ...(!live.lastSeq && { startedAt: live.startedAt, configOptions: live.configOptions }),
           };
           job.liveTurns.set(turnId, appendTurnChunk(live, chunk, (this.sequences.get(room.id) ?? 0) + 1));
@@ -1241,12 +1237,10 @@ export class RoomRuntime {
           const decision = await automaticPermission(request.toolCall, cwd, mode, mcpServer.name);
           if (!canAuthorize()) return "deny";
           if (decision) return decision;
-          if (mode === "edit") {
-            const granted = await this.hasRoomCommandGrant(room.id, cwd, request);
-            if (!canAuthorize()) return "deny";
-            if (granted) return "allow";
-          }
-          return this.requestApproval(job, role, turnId, request);
+          const prefix = mode === "edit" ? await roomCommandPrefix(request.toolCall, cwd, mode) : undefined;
+          if (!canAuthorize()) return "deny";
+          if (prefix && this.store.hasRoomCommandGrant(room.id, prefix)) return "allow";
+          return this.requestApproval(job, role, turnId, request, prefix);
         },
       }).catch((error: unknown) => {
         if (turnActive()) throw error;
@@ -1256,12 +1250,12 @@ export class RoomRuntime {
       const cancelled = !turnActive();
       const stopReason = cancelled ? "cancelled" : result.stopReason;
       const finalText = cancelled ? streamedText.join("") : result.finalText;
-      const { thought, tool } = job.liveTurns.get(turnId)!;
+      const { thought, tool, toolActivity } = job.liveTurns.get(turnId)!;
       job.liveTurns.delete(turnId);
       const event = { kind: "agent_message" as const, actorType: "agent" as const, actorId: role.id,
         mandateEpoch: job.epoch, contentText: finalText,
         payload: { turnId, stopReason, configOptions: created.configOptions, memorySources: [...sources.values()],
-          ...(thought || tool.length ? { activity: { thought, tool } } : {}) } };
+          ...(thought || tool.length || toolActivity?.length ? { activity: { thought, tool, toolActivity } } : {}) } };
       if (!this.active(job)) {
         this.append(current, event);
         throw new Error("Turn was revoked");

@@ -225,7 +225,7 @@ Codex 的关联 MCP 审批可能只发送调用 ID、类型和状态。客户端
 - `PATCH /api/rooms/:roomId`：用 `{title}` 修改房间标题。
 - `DELETE /api/rooms/:roomId`：删除房间及关联事件、记忆与会话。运行中、清理状态无法确认或存在未提交工作区变更时拒绝，已提交分支仍可访问。
 - `POST /api/rooms/:roomId/messages`：发送人类消息（支持 `@handle`、直接开工、暂停质疑或回复“继续”）
-- `POST /api/rooms/:roomId/plans/adopt`：一键采纳某条消息为 `Plan vN`（可附补充硬约束）
+- `POST /api/rooms/:roomId/plans/adopt`：采纳某条消息为 `Plan vN`。请求可传非空 Markdown `summary` 和补充硬约束。省略 `summary` 时使用原话。采纳后的摘要写入方案、置顶任务状态和项目记忆，`sourceEventId` 仍指向原话。
 - `POST /api/rooms/:roomId/stop`：触发 0ms 撤权 + 三段式停止
 - `POST /api/rooms/:roomId/turns/:turnId/stop`：请求停止单个运行回合。成功返回 `{turnId, stopReason: "cancelled"}`，目标不存在或已结束时返回 404。
 - `POST /api/rooms/:roomId/revert-turn`：将当前任务目录安全退回至本轮编码前影子快照（先校验是否有人类手改冲突）
@@ -233,7 +233,7 @@ Codex 的关联 MCP 审批可能只发送调用 ID、类型和状态。客户端
 - `POST /api/rooms/:roomId/approvals/:approvalId`：批准或拒绝高危操作确认条
 - `POST /api/workspaces/:wsId/memory/import`：手动导入外部旧对话片段
 
-M1 在回环地址提供 JSON API。工作区注册接收 `{name, repoRoot}`，角色创建和更新接收 `RoleProfile`（`id` 与 `profileVersion` 由服务决定，更新路径为 `/api/roles/:roleId`）。新房间接收 `{title}`。消息接收 `{text, intent?, roleHandle?, auditHandle?, test?, experiment?}`，其中 `intent` 可为 `discuss`、`start`、`interrupt`、`continue`。省略时从正文与当前房间状态识别常见称呼和指令，显式意图供脚本和后续界面使用。计划采纳接收 `{sourceEventId, constraints?, roleHandle?, auditHandle?, test?, experiment?}`。命令形状为 `{command, args, timeoutMs?}`，直接传递 argv。ACP 发来的实验命令须与人工配置的命令一致。覆盖路径接收 `{model?, effort?, speedTier?}`，暂停或等待批准后由人工发送「继续」。回退接收 `{expected: {head, worktreeTree, indexTree}}`。批准接口接收 `{decision: "allow" | "deny"}`。记忆导入接收 `{title, text}`，`GET /api/workspaces/:wsId/memory?query=…` 可检索，`GET /api/workspaces/:wsId/events/:eventId` 返回命中记录的原话。
+M1 在回环地址提供 JSON API。工作区注册接收 `{name, repoRoot}`，角色创建和更新接收 `RoleProfile`（`id` 与 `profileVersion` 由服务决定，更新路径为 `/api/roles/:roleId`）。新房间接收 `{title}`。消息接收 `{text, intent?, roleHandle?, auditHandle?, test?, experiment?, coordinatorHandle?, targetHandles?}`，其中 `intent` 可为 `discuss`、`start`、`interrupt`、`continue`、`coordinate`。省略时从正文与当前房间状态识别常见称呼和指令。计划采纳接收 `{sourceEventId, summary?, constraints?, roleHandle?, auditHandle?, test?, experiment?}`。命令形状为 `{command, args, timeoutMs?}`，直接传递 argv。覆盖路径接收 `{model?, effort?, speedTier?}`，暂停或等待批准后由人工发送「继续」。回退接收 `{expected: {head, worktreeTree, indexTree}}`。批准接口接收 `{decision: "allow" | "deny", scope?}`。记忆导入接收 `{title, text}`，`GET /api/workspaces/:wsId/memory?query=…` 可检索，`GET /api/workspaces/:wsId/events/:eventId` 返回命中记录的原话。
 
 M2 的房间详情包含 `streamSeq` 和 `liveTurns`。前者是此次快照所包含的房间 WebSocket 游标，后者提供执行中的角色发言、思考和最近工具进度的有界缓冲。浏览器连接或重连时拉取快照，只追加游标之后的推送。已完成的正文由持久化事件提供，事件可附最近的 `activity: {thought, tool}` 供时间线展开。Vite 仅在确认请求来自本机前端同源后，才将 Origin 改写为 daemon 的回环源。
 
@@ -246,6 +246,10 @@ M2 新创建的本地提交事件在 `payload.branch` 记录提交发生的任�
 V1 消息可显式传入 `intent: "coordinate"`、`coordinatorHandle` 和有序的 `targetHandles`。需在本次接力中写入时，可同时用 `roleHandle` 和 `auditHandle` 指定目标名单中不同的作者和审计者。识别支持「可以，@aa 你指挥 @bb」「@aa 交给 @bb 做」和「@aa 好的，让 @bb 负责」。角色 handle 允许汉字、英文字母、数字、下划线和连字符，首字符为汉字、字母或数字。点名跳过邮箱和代码区域。
 
 角色更新省略 `avatar` 时保留原值，传 `null` 清除。审批体支持 `{decision, scope?: "once" | "room"}`，默认 `once`。`room` 只接受可安全复查的命令前缀，在同房间后续受控写手回合重新校验命令和路径。项目声明的本地脚本及常规只读 Git / rg 检查可以自动放行，shell 拼接、外部动作和越界路径仍走审批门禁。
+
+V2 的待审批快照与 `approval.requested` 可附 `roomScopeAvailable: true`，表示请求已通过房间命令前缀检查。实际授予房间权限时仍再次校验当时的授权、路径和命令。
+
+V2 的 `agent.chunk` 可附 `toolUpdate`，包含 ACP 工具调用 `id`、`updatedAt`，以及适配器给出的 `title`、`kind`、`status` 和 `locations` 路径。以 ID 合并更新，状态可为 `pending`、`in_progress`、`completed` 或 `failed`。活跃回合的 `toolActivity` 和终态消息的 `activity.toolActivity` 保存最近 30 项工具记录。旧的 `activity.tool` 纯文本记录继续可读。工具展示字段不含 ACP 原始命令输入或输出。
 
 ### WebSocket 推送事件（`/ws?roomId=...`）
 统一包络：`{ type: string, roomId: string, seq: number, ts: number, payload: unknown }`

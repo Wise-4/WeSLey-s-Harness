@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { agent, methods, ndJsonStream, RequestError, type NewSessionRequest, type SessionConfigOption } from "@agentclientprotocol/sdk/unstable";
-import type { LiveTurn, RoleProfile } from "../../packages/shared/src/index.js";
+import type { AgentToolActivity, LiveTurn, RoleProfile } from "../../packages/shared/src/index.js";
 import { startDaemon } from "../../packages/server/src/index.js";
 import type { RoomEvent, RoomRecord, WorkspaceRecord } from "../../packages/server/src/storage/store.js";
 
@@ -124,6 +124,15 @@ async function fixture(handle: string, control: string): Promise<void> {
         const result = await tool("propose_handoff", { target_handle: "peer", task_summary: "Do not run after cancellation" });
         assert(result.result?.content?.[0]?.text.includes('"queued":true'));
       }
+      if (handle === "slow") {
+        await client.notify(methods.client.session.update, {
+          sessionId, update: { sessionUpdate: "tool_call", toolCallId: "read-source", title: "Read source", kind: "read",
+            status: "in_progress", locations: [{ path: "source.txt" }], rawInput: { detail: "never expose this" } },
+        });
+        await client.notify(methods.client.session.update, {
+          sessionId, update: { sessionUpdate: "tool_call_update", toolCallId: "read-source", status: "completed" },
+        });
+      }
       await emit(handle + " partial");
       if (handle === "slow") {
         void tool("run_experiment_in_sandbox", { description: "Controlled long experiment" }).catch(() => {});
@@ -203,6 +212,10 @@ async function verify(): Promise<void> {
     const sibling = active.liveTurns.find(({ roleId }) => roleId === peer.id)!;
     assert.equal(first.text, "slow partial");
     assert.equal(sibling.text, "peer partial");
+    assert.deepEqual(first.toolActivity?.map(({ updatedAt, ...tool }) => tool), [
+      { id: "read-source", title: "Read source", kind: "read", status: "completed", locations: ["source.txt"] },
+    ]);
+    assert(first.toolActivity?.[0]?.updatedAt);
     for (const item of active.pendingApprovals) assert.equal(item.turnId, item.roleId === slow.id ? first.turnId : sibling.turnId);
     const [slowPid, peerPid] = await Promise.all([pid("slow"), pid("peer")]);
     const experimentPid = await until("actor-owned experiment", () => pid("experiment").catch(() => undefined));
@@ -221,6 +234,8 @@ async function verify(): Promise<void> {
     assert(!partial.events.some(({ kind }) => kind === "experiment_result"));
     assert.deepEqual(messagesFor(partial, first.turnId).map(({ contentText }) => contentText), ["slow partial"]);
     assert.equal((messagesFor(partial, first.turnId)[0]!.payload as { stopReason: string }).stopReason, "cancelled");
+    assert.deepEqual((messagesFor(partial, first.turnId)[0]!.payload as { activity: { toolActivity: AgentToolActivity[] } })
+      .activity.toolActivity, first.toolActivity);
     await stop(parallel.id, first.turnId, 404);
     const oldApproval = active.pendingApprovals.find(({ roleId }) => roleId === slow.id)!;
     await request(roomPath(parallel.id) + "/approvals/" + oldApproval.id, { decision: "allow" }, 409);
@@ -246,6 +261,22 @@ async function verify(): Promise<void> {
     assert.equal((messagesFor(paused, writerTurn.turnId)[0]!.payload as { stopReason: string }).stopReason, "cancelled");
     assert(!paused.events.some(({ kind }) => kind === "audit_verdict" || kind === "commit_created"));
     exited(await pid("writer"));
+
+    const planSource = messagesFor(completed, sibling.turnId)[0]!;
+    const adopt = (summary: string, status = 202) => request<{ sourceEventId: number; summaryMd: string }>(roomPath(parallel.id) + "/plans/adopt", {
+      sourceEventId: planSource.id, summary, constraints: ["保留兼容"], roleHandle: writer.handle, auditHandle: peer.handle,
+    }, status);
+    await adopt(" ", 400);
+    const plan = await adopt("棱镜方案：更新文档");
+    assert.equal(plan.sourceEventId, planSource.id);
+    assert.equal(plan.summaryMd, "棱镜方案：更新文档");
+    const adopted = await waitRoom(parallel.id, "writer under edited plan", ({ liveTurns }) => liveTurns.some(({ text }) => text === "writer partial"));
+    assert.equal(adopted.taskState.activePlanSummary, "棱镜方案：更新文档\n保留兼容");
+    assert.equal(adopted.events.findLast(({ kind }) => kind === "plan_adopted")?.contentText, plan.summaryMd);
+    const hits = await request<Array<{ sourceEventId: number }>>(`/api/workspaces/${workspace.id}/memory?query=${encodeURIComponent("棱镜方案")}`);
+    assert(hits.some(({ sourceEventId }) => sourceEventId === planSource.id));
+    await stop(parallel.id, adopted.liveTurns[0]!.turnId);
+    console.log("Prism data OK: status-only ACP updates persisted, raw tool input omitted, and edited plan indexed with original source link");
 
     const delegated = await newRoom("Cancel queued delegation");
     await request(roomPath(delegated.id) + "/messages", { text: "@lead 牵头 @peer 检查 fixture。" }, 202);

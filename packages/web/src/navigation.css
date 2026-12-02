@@ -3,203 +3,224 @@
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  background: var(--panel);
+  background: var(--sidebar);
   border-inline-end: 1px solid var(--line);
 }
 
 .harness-brand {
   display: flex;
   align-items: center;
-  gap: 11px;
-  min-height: 69px;
-  padding: 0 18px;
+  gap: 10px;
+  min-height: 63px;
+  padding: 0 17px;
   color: var(--text);
-  font-size: 18px;
-  font-weight: 730;
+  font-size: 17px;
+  font-weight: 720;
   letter-spacing: -.04em;
 }
 
-.harness-brand-mark {
+.harness-brand-mark,
+.harness-workspace-symbol {
   display: grid;
   place-items: center;
-  width: 33px;
-  height: 33px;
   flex: none;
-  color: var(--bg);
-  background: var(--accent);
-  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--line));
+  color: var(--accent);
+  background: var(--accent-soft);
 }
 
-.harness-workspaces { padding: 10px 14px 16px; }
+.harness-brand-mark { width: 32px; height: 32px; border-radius: 9px; }
+.harness-workspaces { padding: 4px 13px 13px; }
 
 .harness-nav-heading {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 7px;
-  min-height: 30px;
-  padding: 0 3px 5px;
+  min-height: 29px;
+  padding: 0 3px 4px;
   color: var(--muted);
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 630;
 }
 
 .harness-nav-heading h2 { margin: 0; font: inherit; }
-
-.harness-nav-heading .harness-nav-icon {
-  display: grid;
-  place-items: center;
-  width: 27px;
-  height: 27px;
-  min-height: auto;
-}
+.harness-nav-heading .harness-nav-icon { width: 25px; height: 25px; }
 
 .harness-workspace-picker {
-  position: relative;
-  color: var(--accent);
-}
-
-.harness-workspace-picker > svg {
-  position: absolute;
-  top: 50%;
-  left: 10px;
-  transform: translateY(-50%);
-  pointer-events: none;
-}
-
-.harness-workspace-picker > svg:last-child {
-  left: auto;
-  right: 9px;
-  color: var(--muted);
-}
-
-.harness-workspace-picker select {
-  display: block;
-  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 9px;
   width: 100%;
   min-width: 0;
-  height: 39px;
+  min-height: 51px;
   border: 1px solid var(--line);
-  padding: 0 29px 0 34px;
-  background: var(--raised);
+  border-radius: 9px;
+  padding: 6px 8px;
+  background: var(--panel);
   color: var(--text);
-  border-radius: 8px;
-  font: inherit;
-  font-size: 13px;
-  text-overflow: ellipsis;
+  text-align: left;
   cursor: pointer;
 }
 
-.harness-workspace-picker select:disabled {
-  color: var(--muted);
-  cursor: default;
-}
+.harness-workspace-picker:hover,
+.harness-workspace-picker[aria-expanded="true"] { background: var(--hover); border-color: var(--outline); }
 
-.harness-workspace-branch {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin: 9px 3px 0;
-  color: var(--muted);
-  font: 11px/1.4 var(--mono);
-}
+.harness-workspace-picker > svg { margin-inline-start: auto; color: var(--muted); }
+.harness-workspace-symbol { width: 31px; height: 31px; border-radius: 7px; }
 
-.harness-workspace-branch span,
-.harness-room-link span,
-.harness-role-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.harness-workspace-copy,
+.harness-room-copy,
+.harness-team-copy { display: grid; min-width: 0; gap: 3px; flex: 1; }
+
+.harness-workspace-copy strong,
+.harness-room-copy strong,
+.harness-team-copy strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 580; }
+
+.harness-workspace-copy small,
+.harness-room-copy small,
+.harness-team-copy small { display: flex; align-items: center; gap: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font: 10px/1.3 var(--mono); }
+
+.harness-room-copy small span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.harness-room-copy svg, .harness-workspace-copy svg { flex: none; }
 
 .harness-rooms {
   display: flex;
   flex-direction: column;
   flex: 1;
-  min-height: 0;
-  padding: 2px 12px 10px;
+  min-height: 90px;
+  padding: 1px 11px 10px;
 }
 
-.harness-new-room {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  padding: 4px 2px;
-  background: transparent;
-  color: var(--muted);
-  border: 0;
-  border-radius: 5px;
-  font: inherit;
-  cursor: pointer;
-}
+.harness-room-list,
+.harness-team-list { display: flex; flex-direction: column; gap: 3px; min-height: 0; margin: 0; padding: 0; overflow: auto; list-style: none; }
 
-.harness-new-room:not(:disabled):hover { color: var(--accent); }
-.harness-new-room:disabled { color: var(--faint); cursor: default; }
-
-.harness-room-list {
+.harness-room-row,
+.harness-team-list > li {
   display: flex;
-  flex-direction: column;
-  gap: 3px;
-  min-height: 0;
-  margin: 3px 0 0;
-  padding: 0;
-  overflow: auto;
-  list-style: none;
+  align-items: center;
+  min-width: 0;
+  flex: none;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding-inline-end: 2px;
 }
+
+.harness-room-row:hover,
+.harness-team-list > li:hover,
+.harness-team-list > li:focus-within { background: var(--hover); }
+
+.harness-room-row[data-selected="true"] {
+  border-color: color-mix(in srgb, var(--accent) 26%, var(--line));
+  background: var(--accent-soft);
+}
+
+.harness-room-row[data-selected="true"] .harness-room-link > svg { color: var(--accent); }
 
 .harness-room-link,
+.harness-team-person,
 .harness-role-button {
   display: flex;
   align-items: center;
-  gap: 9px;
-  width: 100%;
-  min-height: 39px;
-  border: 1px solid transparent;
-  border-radius: 8px;
-  padding: 7px 9px;
+  gap: 8px;
+  min-width: 0;
+  border: 0;
+  border-radius: 7px;
+  padding: 6px 7px;
   background: transparent;
-  color: var(--muted);
+  color: var(--text);
   text-align: left;
   font: inherit;
-  font-size: 13px;
+  font-size: 12px;
   cursor: pointer;
 }
 
+.harness-room-link,
+.harness-team-person { flex: 1; min-height: 39px; }
 .harness-room-link > svg,
-.harness-role-button > svg { flex: none; }
+.harness-role-button > svg { flex: none; color: var(--muted); }
 
-.harness-room-link:hover,
-.harness-role-button:hover { background: var(--raised); color: var(--text); }
+.harness-room-menu.icon-button,
+.harness-team-settings.icon-button { width: 24px; height: 26px; color: var(--muted); }
 
-.harness-room-link[aria-current] {
-  border-color: color-mix(in srgb, var(--accent) 22%, var(--line));
-  background: var(--accent-soft);
-  color: var(--text);
-}
-
-.harness-room-link[aria-current] > svg { color: var(--accent); }
-
-.harness-room-dot {
-  width: 7px;
-  height: 7px;
-  flex: none;
-  margin-left: auto;
-  border-radius: 50%;
-  background: var(--faint);
-}
-
-.harness-room-dot[data-tone="active"] { background: var(--accent); }
-.harness-room-dot[data-tone="discuss"] { background: #b7a4df; }
-.harness-room-dot[data-tone="audit"] { background: #95bacb; }
+.harness-room-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--faint); }
+.harness-room-dot[data-tone="active"] { background: var(--running); }
+.harness-room-dot[data-tone="discuss"] { background: var(--role-violet); }
+.harness-room-dot[data-tone="audit"] { background: var(--role-blue); }
 .harness-room-dot[data-tone="warning"] { background: var(--warning); }
 .harness-room-dot[data-tone="paused"] { border: 1px solid var(--warning); background: transparent; }
-.harness-room-dot[data-tone="interrupted"] { background: #eb9869; border-radius: 2px; }
+.harness-room-dot[data-tone="interrupted"] { background: var(--warning); border-radius: 2px; }
 .harness-room-dot[data-tone="danger"] { background: var(--danger); }
 
-.harness-sidebar-empty {
-  margin: 8px 3px;
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 1.65;
+.harness-room-approvals,
+.harness-team-active {
+  flex: none;
+  padding: 2px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  line-height: 1.2;
 }
 
-.harness-sidebar-footer { border-top: 1px solid var(--line); padding: 11px 12px; }
+.harness-room-approvals { background: var(--warning-soft, var(--raised)); color: var(--warning); }
+
+.harness-sidebar-team { flex: none; min-height: 0; padding: 7px 11px 9px; border-top: 1px solid var(--line); }
+.harness-team-list { max-height: min(24dvh, 210px); }
+.harness-team-person { gap: 7px; }
+.harness-team-person:disabled { opacity: 1; cursor: default; }
+.harness-team-person:hover:not(:disabled) strong { color: var(--role-color); }
+.harness-team-active { background: var(--good-soft, var(--raised)); color: var(--running); }
+
+.harness-sidebar-empty { margin: 6px 3px 8px; color: var(--muted); font-size: 12px; line-height: 1.6; }
+
+.harness-sidebar-footer {
+  display: grid;
+  grid-template-columns: 1fr 1.05fr;
+  gap: 3px;
+  border-top: 1px solid var(--line);
+  padding: 9px 10px;
+}
+
+.harness-role-button { min-height: 32px; }
+.harness-role-button:hover, .harness-role-button[aria-expanded="true"] { background: var(--hover); }
+.harness-theme-button { gap: 5px; }
+.harness-theme-button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.harness-navigation-menu {
+  position: fixed;
+  z-index: 30;
+  min-width: 0;
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--outline);
+  border-radius: 8px;
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+
+.harness-navigation-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-height: 31px;
+  padding: 5px 7px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  font-size: 12px;
+}
+
+.harness-navigation-item:focus,
+.harness-navigation-item:hover { background: var(--hover); outline-offset: -1px; }
+.harness-navigation-item[data-danger="true"] { color: var(--danger); }
+.harness-navigation-item > svg { flex: none; color: var(--muted); }
+.harness-navigation-item[data-danger="true"] > svg { color: var(--danger); }
+.harness-navigation-item > span { display: grid; gap: 2px; min-width: 0; flex: 1; }
+.harness-navigation-item strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 560; }
+.harness-navigation-item small { color: var(--muted); font: 10px var(--mono); }
+.harness-navigation-item .harness-menu-check { color: var(--accent); }
+.harness-theme-swatch { width: 13px; height: 13px; flex: none; border: 1px solid var(--outline); border-radius: 4px; }
 
 .harness-dialog {
   box-sizing: border-box;
@@ -214,12 +235,12 @@
   border-radius: 14px;
   color: var(--text);
   background: var(--panel);
-  box-shadow: 0 24px 90px rgb(0 0 0 / 55%);
-  color-scheme: dark;
+  box-shadow: var(--shadow);
 }
 
 .harness-dialog-wide { width: min(770px, calc(100vw - 28px)); }
-.harness-dialog::backdrop { background: rgb(0 0 0 / 66%); }
+.harness-dialog::backdrop { background: rgb(11 9 20 / 58%); }
+:root:is([data-theme="crystal"], [data-theme="alabaster"]) .harness-dialog::backdrop { background: rgb(27 22 38 / 37%); }
 
 .harness-dialog-head {
   position: sticky;
@@ -274,10 +295,9 @@
 .harness-field .harness-mono { font-family: var(--mono); }
 
 .harness-room-link:focus-visible,
-.harness-new-room:focus-visible,
 .harness-role-button:focus-visible,
 .harness-role-item:focus-visible,
-.harness-workspace-picker select:focus-visible,
+.harness-workspace-picker:focus-visible,
 .harness-field :where(input,select,textarea):focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
@@ -293,6 +313,12 @@
 }
 
 .harness-dialog-actions .harness-reset { margin-right: auto; }
+.harness-dialog .button.danger {
+  border-color: color-mix(in srgb, var(--danger) 43%, var(--line));
+  color: var(--danger);
+  background: var(--danger-soft, var(--raised));
+}
+.harness-dialog .button.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 19%, var(--panel)); }
 
 .harness-dialog-error {
   margin: 0;
@@ -418,8 +444,9 @@
 }
 
 .harness-role-item {
-  display: grid;
-  gap: 3px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
   min-width: 0;
   border: 1px solid transparent;
   border-radius: 7px;
@@ -439,11 +466,45 @@
   background: var(--accent-soft);
 }
 
+.harness-role-item-name { display: grid; gap: 3px; min-width: 0; }
+.harness-role-item-name :is(strong, small) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .harness-role-item small { color: var(--muted); font-size: 11px; }
 .harness-role-list .button { justify-content: center; margin-bottom: 5px; }
 
 .harness-role-handle { margin-top: -6px; }
 .harness-role-handle code { color: var(--accent); }
+
+.harness-avatar-selector {
+  display: flex;
+  align-items: start;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  padding: 7px 9px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.harness-avatar-selector legend { padding-inline: 4px; color: var(--muted); font-size: 12px; }
+.harness-avatar-controls { display: grid; flex: 1; gap: 7px; min-width: 0; }
+.harness-avatar-options { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.harness-avatar-option {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--raised);
+  color: var(--role-color, var(--muted));
+  font-size: 11px;
+  font-weight: 650;
+}
+.harness-avatar-option:hover { border-color: var(--outline); background: var(--hover); }
+.harness-avatar-option[aria-pressed="true"] {
+  border-color: var(--role-color, var(--accent));
+  background: color-mix(in srgb, var(--role-color, var(--accent)) 13%, var(--panel));
+}
 
 .harness-probe-error { display: grid; gap: 7px; }
 .harness-probe-actions { display: flex; flex-wrap: wrap; gap: 7px; }
@@ -500,6 +561,7 @@
   font-size: 13px;
   line-height: 1.5;
 }
+.harness-plan-origin .harness-plan-source { margin-top: 7px; }
 
 .harness-command-panel {
   min-width: 0;

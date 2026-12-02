@@ -6,13 +6,13 @@ export class ApiError extends Error {
 
 export async function api<T>(
   path: string,
-  options: { body?: unknown; method?: "POST" | "PUT"; signal?: AbortSignal } = {},
+  options: { body?: unknown; method?: "POST" | "PUT" | "PATCH" | "DELETE"; signal?: AbortSignal } = {},
 ): Promise<T> {
   const { body, method, signal } = options;
   const timeout = AbortSignal.timeout(20_000);
   const response = await fetch("/api" + path, {
+    method: method ?? (body === undefined ? "GET" : "POST"),
     ...(body !== undefined && {
-      method: method ?? "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),

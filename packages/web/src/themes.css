@@ -1,0 +1,109 @@
+:root,
+:root[data-theme="obsidian"] {
+  color-scheme: dark;
+  --bg: #0E0E11;
+  --sidebar: #09090B;
+  --panel: #16161B;
+  --raised: #21212c;
+  --hover: #292936;
+  --line: #30303d;
+  --outline: #444454;
+  --text: #efedf6;
+  --muted: #b1afc0;
+  --faint: #86839b;
+  --accent: #b6a3fa;
+  --accent-hover: #c6b6ff;
+  --accent-text: #1d1238;
+  --accent-soft: #282239;
+  --running: #79d6b7;
+  --danger: #f1a0a3;
+  --warning: #e6bb81;
+  --good: #92d7b0;
+  --shadow: 0 14px 36px rgb(6 5 14 / 46%);
+  --role-iris: #bda8ff;
+  --role-violet: #d0a8ec;
+  --role-blue: #92c0f1;
+  --role-teal: #8ad5c3;
+  --role-rose: #eda2b8;
+  --role-amber: #e8bf86;
+}
+
+:root[data-theme="warm"] {
+  color-scheme: dark;
+  --bg: #141413;
+  --sidebar: #10100f;
+  --panel: #211d1b;
+  --raised: #2a2523;
+  --hover: #342d2a;
+  --line: #39312e;
+  --outline: #4e4541;
+  --text: #f3eae2;
+  --muted: #c2b4ad;
+  --faint: #a18d87;
+  --accent: #c6affb;
+  --accent-hover: #d2bfff;
+  --accent-text: #251735;
+  --accent-soft: #352a3e;
+  --running: #93d7b5;
+  --danger: #f1a2a0;
+  --warning: #dfb377;
+  --good: #a0d3ae;
+}
+
+:root[data-theme="crystal"] {
+  color-scheme: light;
+  --bg: #F4F7FB;
+  --sidebar: #E8EEF6;
+  --panel: #fff;
+  --raised: #f0f2f9;
+  --hover: #e5e9f5;
+  --line: #d9deeb;
+  --outline: #c2c9dd;
+  --text: #222638;
+  --muted: #586279;
+  --faint: #6e778c;
+  --accent: #6247b1;
+  --accent-hover: #52389d;
+  --accent-text: #fff;
+  --accent-soft: #ebe6fa;
+  --running: #227c61;
+  --danger: #a84150;
+  --warning: #8f5b22;
+  --good: #28734e;
+  --shadow: 0 15px 36px rgb(44 48 76 / 18%);
+  --role-iris: #6044aa;
+  --role-violet: #784596;
+  --role-blue: #34699e;
+  --role-teal: #277564;
+  --role-rose: #a34664;
+  --role-amber: #8c5c2c;
+}
+
+:root[data-theme="alabaster"] {
+  color-scheme: light;
+  --bg: #F6F4EE;
+  --sidebar: #EBE6DC;
+  --panel: #fffdf8;
+  --raised: #f5efe6;
+  --hover: #ece3d8;
+  --line: #e3d9cd;
+  --outline: #d0c2b2;
+  --text: #292429;
+  --muted: #665a62;
+  --faint: #7a6c73;
+  --accent: #684aa0;
+  --accent-hover: #563b89;
+  --accent-text: #fff;
+  --accent-soft: #efe7f6;
+  --running: #27795d;
+  --danger: #a34a50;
+  --warning: #895b2b;
+  --good: #367451;
+  --shadow: 0 15px 36px rgb(79 58 48 / 17%);
+  --role-iris: #6947a4;
+  --role-violet: #854c8b;
+  --role-blue: #3a6595;
+  --role-teal: #357560;
+  --role-rose: #a34d64;
+  --role-amber: #86582c;
+}

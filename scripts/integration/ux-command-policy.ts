@@ -32,7 +32,7 @@ async function verifyRoomGrant(prefix: string) {
   let daemon = await startDaemon(state, 0);
   type Room = RoomRecord & {
     events: RoomEvent[];
-    pendingApprovals: Array<{ id: string; request: AcpPermissionRequest }>;
+    pendingApprovals: Array<{ id: string; request: AcpPermissionRequest; roomScopeAvailable?: true }>;
   };
   async function request<T>(path: string, body?: unknown, expectedStatus = 200): Promise<T> {
     const signal = AbortSignal.timeout(5000);
@@ -68,6 +68,7 @@ async function verifyRoomGrant(prefix: string) {
         for (const approval of view.pendingApprovals) {
           const expected = planned[next++];
           assert.equal(approval.request.toolCall.title, expected?.title);
+          assert.equal(approval.roomScopeAvailable, edit && ["verify-base", "verify-operand"].includes(expected?.title ?? "") ? true : undefined);
           const endpoint = path + "/approvals/" + approval.id;
           if (expected?.rejectScope) {
             await request(endpoint, { decision: "allow", scope: "room" }, 400);
