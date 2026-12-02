@@ -1,22 +1,6 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-
-function tokenizeForMemory(text: string) {
-  const runs = text.toLowerCase().match(/\p{Script=Han}+|[a-z0-9_$]+/gu) ?? [];
-  return runs.map((run) => {
-    const chars = [...run];
-    if (chars.length === 1 || !/\p{Script=Han}/u.test(run)) {
-      return { indexed: run, match: `"${run}"` };
-    }
-
-    const bigrams = chars.slice(1).map((_, index) => chars.slice(index, index + 2).join(""));
-    // Ordered bigrams use an FTS phrase so longer queries still require adjacency.
-    return {
-      indexed: [...chars, ...bigrams].join(" "),
-      match: `"${bigrams.join(" ")}"`,
-    };
-  });
-}
+import { tokenizeForMemory } from "../../packages/server/src/storage/memory-tokenizer.js";
 
 const db = new DatabaseSync(":memory:");
 try {

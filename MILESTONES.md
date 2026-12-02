@@ -18,12 +18,14 @@ macOS arm64 上 `pnpm typecheck && pnpm probe:all` 退出 0。`agy` 与 Codex �
 
 ## M1：无 UI 守护内核跑通“一镜到底”核心剧本
 目标：实现 `packages/shared` + `packages/server` 核心内核（SQLite 持久化、ACP 会话池、房间状态机、`mandate_epoch`、Git Guard、非阻塞交棒基础、重启状态恢复），通过 CLI/HTTP 剧本端到端跑通。
-- [ ] 实现全局角色存储、房间状态机、单写者互斥锁与 `mandate_epoch` 门禁。
-- [ ] 实现 `Pinned TaskState` 权威状态头拼装 + `<room_delta>` 增量同步 + 审计真实 Diff 注入。
-- [ ] 实现两种开工入口（一键采纳方案 `Plan vN` + 直接口头修 bug 开工）与质疑插话精准暂停。
-- [ ] 实现讨论期隔离临时实验 worktree（`run_experiment_in_sandbox`）与 `DD` 验完后 `CC` 本地 `git commit`。
-- [ ] 实现 0ms 撤权停止、进程树强清、无损影子快照回退、本聊天临时切模、以及进程重启后停留在 `interrupted_on_restart` 等“继续”。
-- [ ] **M1 验收**：编写自动化集成脚本跑通 `DESIGN.md` 第 5 节的 5 条验收项（真实临时仓库 + 真实 ACP 进程）。
+- [x] 实现全局角色存储、房间状态机、单写者互斥锁与 `mandate_epoch` 门禁。
+- [x] 实现 `Pinned TaskState` 权威状态头拼装 + `<room_delta>` 增量同步 + 审计真实 Diff 注入。
+- [x] 实现两种开工入口（一键采纳方案 `Plan vN` + 直接口头修 bug 开工）与质疑插话精准暂停。
+- [x] 实现讨论期隔离临时实验 worktree（`run_experiment_in_sandbox`）与 `DD` 验完后 `CC` 本地 `git commit`。
+- [x] 实现 0ms 撤权停止、进程树强清、无损影子快照回退、本聊天临时切模、以及进程重启后停留在 `interrupted_on_restart` 等“继续”。
+- [x] **M1 验收**：编写自动化集成脚本跑通 `DESIGN.md` 第 5 节的 5 条验收项（真实临时仓库 + 真实 ACP 进程）。
+
+**M1 验收命令**：`pnpm typecheck && pnpm m1:accept`。macOS arm64 真机退出 0，实际连接 `agy` 与 Codex ACP。覆盖自然语言开工和流式暂停、房间内切模、真实测试与独立审计提交、Stop 和带暂存区的安全回退、跨房间检索与 Plan v1、强杀重启后等待继续。
 
 ---
 

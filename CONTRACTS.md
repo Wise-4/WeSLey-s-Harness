@@ -7,7 +7,7 @@
 ## 1. 核心领域类型（对应 `packages/shared`）
 
 ```ts
-export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
+export type EffortLevel = string;  // 适配器返回的非空选项 ID，例如 low、xhigh、ultra
 export type SpeedTier = "standard" | "fast";
 export type RoleAccess = "discuss" | "code" | "audit";
 
@@ -44,6 +44,18 @@ export type RoomStatus =
   | "stopping"                    // 正在执行 L1/L2 停止
   | "needs_check";                // 极端情况下子进程退出状态无法确认，锁定写权
 
+export interface GitSnapshot {
+  head: string;
+  worktreeTree: string;
+  indexTree: string;
+}
+
+export interface CommandSpec {
+  command: string;
+  args: string[];
+  timeoutMs?: number;
+}
+
 export interface TaskState {
   roomId: string;
   mandateEpoch: number;           // 每次 Stop / 暂停插话 / 修改方案 +1
@@ -60,8 +72,17 @@ export interface TaskState {
   consecutiveStallCount: number;  // 连续无新进展返工计数（>=2 触发熔断）
   activeWriterRoleId?: string;
   pauseReason?: string;
+  writerRoleId?: string;
+  auditRoleId?: string;
+  test?: CommandSpec;
+  experiment?: CommandSpec;
+  turnSnapshot?: GitSnapshot;
+  stoppedSnapshot?: GitSnapshot;
+  ownedProcessIds?: number[];
 }
 ```
+
+M1 将任务的作者、审核者、验证命令以及回退所需的 `turnSnapshot` 和 `stoppedSnapshot` 持久化到 `task_state_json`。快照为 `{ head, worktreeTree, indexTree }`，分别记录开工时提交、工作目录 Git tree 和真实暂存区 Git tree。停止后记录现场快照，回退请求须提交该快照，且回退前再次核对 HEAD、工作区与暂存区。现场变化返回 `409`，保留现状。审计通过后按被审核的 tree 创建本地提交并以旧 HEAD 为条件更新任务分支。服务在启动 ACP 或验证命令前持久化它拥有的进程组 ID，守护进程异常退出时由 IPC 断连触发子级清理。重启后只探测已记录进程组的存活状态，确认退出前拒绝继续。
 
 ---
 
@@ -73,10 +94,10 @@ export interface TaskState {
 1. **`workspaces`**：`(id PK, name, repo_root UNIQUE, default_branch, created_at)`
 2. **`roles`**：全局角色配置表（对应 `RoleProfile` 字段 + `updated_at`）
 3. **`rooms`**：`(id PK, workspace_id FK, title, status, mandate_epoch, active_plan_version, task_branch, worktree_path, base_commit_sha, task_state_json, created_at, updated_at)`
-4. **`room_role_sessions`**：`(room_id, role_id, acp_session_id, profile_version, override_json, last_seen_event_id, session_status, updated_at, PRIMARY KEY(room_id, role_id))`
+4. **`room_role_sessions`**：`(room_id, role_id, acp_session_id, cwd, profile_version, override_json, last_seen_event_id, session_status, updated_at, PRIMARY KEY(room_id, role_id))`，其中 `cwd` 用于识别可恢复的 ACP 会话。
 5. **`events`**（Append-only 真相源）：
    `(id INTEGER PK AUTOINCREMENT, room_id FK, workspace_id FK, seq, kind, actor_type, actor_id, mandate_epoch, content_text, payload_json, created_at)`
-   - `kind` 枚举：`human_message` | `agent_message` | `plan_adopted` | `direct_start` | `experiment_result` | `handoff_queued` | `code_snapshot` | `audit_verdict` | `commit_created` | `approval_requested` | `approval_resolved` | `paused` | `stopped` | `quota_exhausted` | `model_switched` | `restart_detected`
+   - `kind` 枚举：`human_message` | `agent_message` | `plan_adopted` | `direct_start` | `experiment_result` | `handoff_queued` | `code_snapshot` | `test_result` | `audit_verdict` | `commit_created` | `approval_requested` | `approval_resolved` | `paused` | `stopped` | `quota_exhausted` | `model_switched` | `restart_detected`
 6. **`plans`**：`(id PK, room_id FK, version, source_event_id, summary_md, constraints_json, status, created_at)`
    - `status`: `draft` | `active` | `superseded`
 7. **`memory_items`** + **`memory_fts`**（项目级跨聊天检索）：
@@ -113,9 +134,20 @@ export interface AcpCapabilitiesNormalized {
   systemPromptStrategy: "standard_session" | "antigravity_meta" | "first_turn_block";
   supportsModes: boolean;
   supportedConfigKeys: string[]; // 如 ["model", "effort", "speed"]
+  supportsMcpHttp: boolean;
+}
+
+export interface AcpConfigOptionView {
+  id: string;
+  key?: "model" | "effort" | "speed" | "mode";
+  name: string;
+  category?: string;
+  currentValue: string | boolean;
+  options: Array<{ value: string | boolean; name: string }>;
 }
 
 export interface AcpAdapter {
+  readonly pid: number | undefined;
   start(): Promise<AcpCapabilitiesNormalized>;
   createOrLoadSession(opts: {
     sessionId?: string;
@@ -125,8 +157,17 @@ export interface AcpAdapter {
     model?: string;
     effort?: EffortLevel;
     speedTier?: SpeedTier;
-    mcpServers?: Array<{ name: string; command: string; args: string[]; env?: Record<string, string> }>;
-  }): Promise<{ sessionId: string }>;
+    mcpServers?: Array<
+      | { name: string; command: string; args: string[]; env?: Record<string, string> }
+      | { type: "http"; name: string; url: string; headers: Array<{ name: string; value: string }> }
+    >;
+  }): Promise<{ sessionId: string; configOptions: AcpConfigOptionView[] }>;
+  configure(sessionId: string, settings: {
+    mode?: "readonly" | "edit";
+    model?: string;
+    effort?: EffortLevel;
+    speedTier?: SpeedTier;
+  }): Promise<AcpConfigOptionView[]>;
   prompt(opts: {
     sessionId: string;
     text: string;
@@ -148,7 +189,9 @@ export interface AcpAdapter {
 | `codex-acp` 2.13.0 | 标准文本 `append`。配置 ID 为 `model`、`reasoning_effort`、`fast-mode`。速度为布尔项，探针在 `clientCapabilities.session.configOptions.boolean: {}` 下验证。 | 三项配置可写，模型切换会刷新默认思考档位。角色口令、流式取消、重启后 `session/load` 并续聊均通过。 |
 | `claude-agent-acp` 0.114.0 | 标准文本 `append`，额外声明 `mode.override`。配置 ID 为 `model`、`effort`、`fast`，速度为布尔项。 | 握手、携带追加 Prompt 的 `session/new` 和三项配置写入通过。模型请求返回 `-32000 Authentication required`，独立 CLI 同样出现 OAuth 错误。角色回复、流式取消和实际加载续聊待 Claude 登录可用于模型请求后验证。 |
 
-配置以 `session/new` 返回的 `configOptions` 为入口，`session/set_config_option` 用实际 `configId` 和选项值。布尔值请求带 `type: "boolean"`，用响应中的 `configOptions` 替换旧列表。`RoleProfile` 的 `effort` 和 `speedTier` 是归一化字段，各适配器的 ID、可用值和模型联动由它们返回的选项决定。本机 Codex 还公布了适配器原始值 `ultra`，该值超出当前 `EffortLevel` 枚举。协议形状和供应商扩展可参见 [ACP v1 会话设置](https://agentclientprotocol.com/protocol/v1/session-setup)及 [Antigravity CLI 变更记录](https://prod-20251121t222213-dot-gweb-jetski.appspot.com/docs/changelog)。
+配置以 `session/new` 或 `session/load` 返回的 `configOptions` 为入口，`session/set_config_option` 用实际 `configId` 和选项值。布尔值请求带 `type: "boolean"`，用响应中的 `configOptions` 替换旧列表。M1 在切模后校验并应用该模型公布的思考档位，保留适配器原始选项 ID（例如 Codex 的 `ultra`）。`speedTier` 映射到适配器公开的值。声明了不支持的选项时报告错误，保留人工切模入口。协议形状和供应商扩展可参见 [ACP v1 会话设置](https://agentclientprotocol.com/protocol/v1/session-setup)及 [Antigravity CLI 变更记录](https://prod-20251121t222213-dot-gweb-jetski.appspot.com/docs/changelog)。
+
+Codex 的关联 MCP 审批可能只发送调用 ID、类型和状态。客户端用同一回合、同一调用 ID 的早先工具事件补齐描述，操作员授权只选择一次性允许选项。
 
 ### 内置 MCP 工具（`myharness-mcp`，通过 ACP `mcpServers` 注入）
 - `propose_handoff({ target_handle, task_summary, check_requirements? })` → **非阻塞，<10ms 入队返回 `{ queued: true, handoffId }`**，调用方随即结束本轮 Turn，由顶层状态机拉起目标角色。
@@ -172,6 +215,8 @@ export interface AcpAdapter {
 - `POST /api/rooms/:roomId/roles/:roleId/override`：本聊天临时切换模型/effort/速度（不改全局默认）
 - `POST /api/rooms/:roomId/approvals/:approvalId`：批准或拒绝高危操作确认条
 - `POST /api/workspaces/:wsId/memory/import`：手动导入外部旧对话片段
+
+M1 在回环地址提供 JSON API。工作区注册接收 `{name, repoRoot}`，角色创建和更新接收 `RoleProfile`（`id` 与 `profileVersion` 由服务决定，更新路径为 `/api/roles/:roleId`）。新房间接收 `{title}`。消息接收 `{text, intent?, roleHandle?, auditHandle?, test?, experiment?}`，其中 `intent` 可为 `discuss`、`start`、`interrupt`、`continue`。省略时从正文与当前房间状态识别常见称呼和指令，显式意图供脚本和后续界面使用。计划采纳接收 `{sourceEventId, constraints?, roleHandle?, auditHandle?, test?, experiment?}`。命令形状为 `{command, args, timeoutMs?}`，直接传递 argv。ACP 发来的实验命令须与人工配置的命令一致。覆盖路径接收 `{model?, effort?, speedTier?}`，暂停或等待批准后由人工发送「继续」。回退接收 `{expected: {head, worktreeTree, indexTree}}`。批准接口接收 `{decision: "allow" | "deny"}`。记忆导入接收 `{title, text}`，`GET /api/workspaces/:wsId/memory?query=…` 可检索，`GET /api/workspaces/:wsId/events/:eventId` 返回命中记录的原话。
 
 ### WebSocket 推送事件（`/ws?roomId=...`）
 统一包络：`{ type: string, roomId: string, seq: number, ts: number, payload: unknown }`

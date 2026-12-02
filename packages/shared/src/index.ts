@@ -1,4 +1,4 @@
-export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
+export type EffortLevel = string;
 export type SpeedTier = "standard" | "fast";
 export type RoleAccess = "discuss" | "code" | "audit";
 
@@ -35,6 +35,18 @@ export type RoomStatus =
   | "stopping"
   | "needs_check";
 
+export interface GitSnapshot {
+  head: string;
+  worktreeTree: string;
+  indexTree: string;
+}
+
+export interface CommandSpec {
+  command: string;
+  args: string[];
+  timeoutMs?: number;
+}
+
 export interface TaskState {
   roomId: string;
   mandateEpoch: number;
@@ -51,6 +63,13 @@ export interface TaskState {
   consecutiveStallCount: number;
   activeWriterRoleId?: string;
   pauseReason?: string;
+  writerRoleId?: string;
+  auditRoleId?: string;
+  test?: CommandSpec;
+  experiment?: CommandSpec;
+  turnSnapshot?: GitSnapshot;
+  stoppedSnapshot?: GitSnapshot;
+  ownedProcessIds?: number[];
 }
 
 export type RoomEventKind =
@@ -61,6 +80,7 @@ export type RoomEventKind =
   | "experiment_result"
   | "handoff_queued"
   | "code_snapshot"
+  | "test_result"
   | "audit_verdict"
   | "commit_created"
   | "approval_requested"

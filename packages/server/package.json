@@ -8,6 +8,12 @@
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.12.0",
-    "@myharness/shared": "workspace:*"
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@myharness/shared": "workspace:*",
+    "ws": "8.23.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/ws": "8.18.2"
   }
 }

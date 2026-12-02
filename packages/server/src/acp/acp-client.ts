@@ -1,0 +1,519 @@
+import { extname } from "node:path";
+import { Readable, Writable } from "node:stream";
+import {
+  PROTOCOL_VERSION,
+  RequestError,
+  client,
+  methods,
+  ndJsonStream,
+  type ClientConnection,
+  type InitializeResponse,
+  type LoadSessionRequest,
+  type LoadSessionResponse,
+  type McpServer,
+  type NewSessionRequest,
+  type NewSessionResponse,
+  type PromptRequest,
+  type PromptResponse,
+  type RequestPermissionRequest,
+  type RequestPermissionResponse,
+  type SessionConfigOption,
+  type SessionModeState,
+  type SessionNotification,
+  type SystemPrompt,
+} from "@agentclientprotocol/sdk/unstable";
+import { ProcessSupervisor } from "../process/process-supervisor.js";
+import {
+  AcpConfigurationError,
+  configKey,
+  configValue,
+  configViews,
+  type AcpConfigKey,
+  type AcpConfigOptionView,
+  type AcpSessionSettings,
+} from "./options.js";
+
+export { AcpConfigurationError } from "./options.js";
+export type { AcpConfigOptionView, AcpSessionSettings } from "./options.js";
+
+const methodsSession = methods.agent.session;
+const setupTimeout = 25_000;
+const cancelTimeout = 900;
+
+export interface AcpCapabilitiesNormalized {
+  supportsLoadSession: boolean;
+  systemPromptStrategy: "standard_session" | "antigravity_meta" | "first_turn_block";
+  supportsModes: boolean;
+  supportedConfigKeys: string[];
+  supportsMcpHttp: boolean;
+}
+
+export interface AcpStreamEvent {
+  channel: "text" | "thought" | "tool";
+  delta: string;
+  update?: unknown;
+}
+
+export interface AcpPermissionRequest {
+  sessionId: string;
+  toolCall: {
+    toolCallId: string;
+    name?: string | null;
+    title?: string | null;
+    kind?: string | null;
+    rawInput?: unknown;
+    locations?: Array<{ path: string; line?: number | null }> | null;
+    mcp?: { server: string; tool: string };
+  };
+  options: Array<{ optionId: string; kind: string; name: string }>;
+}
+
+export type AcpMcpServer =
+  | { name: string; command: string; args: string[]; env?: Record<string, string> }
+  | { type: "http"; name: string; url: string; headers: Array<{ name: string; value: string }> };
+
+export interface AcpSessionOptions extends AcpSessionSettings {
+  sessionId?: string;
+  cwd: string;
+  rolePrompt: string;
+  mcpServers?: AcpMcpServer[];
+}
+
+export interface AcpPromptOptions {
+  sessionId: string;
+  text: string;
+  onEvent: (event: AcpStreamEvent) => void;
+  onPermissionRequest: (request: AcpPermissionRequest) => Promise<"allow" | "deny">;
+}
+
+export interface AcpAdapter {
+  readonly pid: number | undefined;
+  start(): Promise<AcpCapabilitiesNormalized>;
+  createOrLoadSession(input: AcpSessionOptions): Promise<{ sessionId: string; configOptions: AcpConfigOptionView[] }>;
+  configure(sessionId: string, settings: AcpSessionSettings): Promise<AcpConfigOptionView[]>;
+  prompt(options: AcpPromptOptions): Promise<{ stopReason: string; finalText: string }>;
+  cancel(sessionId: string): Promise<void>;
+  forceKillTree(): Promise<{ verifiedExited: boolean }>;
+}
+
+export type AcpFailureKind = "quota_exhausted" | "auth_required" | "provider_error";
+
+export class AcpProviderError extends Error {
+  constructor(readonly kind: AcpFailureKind, message: string, readonly code?: number) {
+    super(message);
+    this.name = "AcpProviderError";
+  }
+}
+
+interface Turn {
+  options: AcpPromptOptions;
+  permissions: AbortController;
+  settled: Promise<void>;
+  chunks: string[];
+  toolCalls: Map<string, AcpPermissionRequest["toolCall"]>;
+  cancellation?: Promise<void>;
+}
+
+interface SessionState {
+  options: SessionConfigOption[];
+  modes?: SessionModeState | null;
+  firstTurnRole?: string;
+  configuring?: boolean;
+  turn?: Turn;
+}
+
+const textBlock = (text: string) => ({ type: "text" as const, text });
+
+function requestOptions() {
+  return { cancellationSignal: AbortSignal.timeout(setupTimeout), stopWaitingOnCancel: true };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((complete) => { resolve = complete; });
+  return { promise, resolve };
+}
+
+async function waitWithin<T>(request: Promise<T>, timeout: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([request, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(message)), timeout);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function providerFailure(error: unknown): AcpProviderError {
+  const message = error instanceof Error ? error.message : String(error);
+  if (!(error instanceof RequestError)) return new AcpProviderError("provider_error", message);
+  const code = error.code;
+  const data = record(error.data);
+  const codexError = Object.values(record(data.codexErrorInfo))[0];
+  const status = data.status ?? data.statusCode ?? record(codexError).httpStatusCode;
+  const detail = typeof data.message === "string" ? data.message : message;
+  if (code === RequestError.authRequired().code || code === 401 || status === 401 || data.codexErrorInfo === "unauthorized") {
+    return new AcpProviderError("auth_required", "ACP authentication required", code);
+  }
+  if (code === 429 || status === 429 || data.errorKind === "rate_limit"
+    || data.codexErrorInfo === "usageLimitExceeded" || data.codexErrorInfo === "rateLimitExceeded"
+    || /\b(resource_exhausted|quota exhausted|quota exceeded|usage limit reached|too many requests|rate limit exceeded)\b/i.test(detail)) {
+    return new AcpProviderError("quota_exhausted", detail, code);
+  }
+  return new AcpProviderError("provider_error", detail, code);
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null ? value as Record<string, unknown> : {};
+}
+
+function mcpIdentity(input: unknown): AcpPermissionRequest["toolCall"]["mcp"] {
+  const { server, tool } = record(input);
+  if (typeof server === "string" && server && typeof tool === "string" && tool) return { server, tool };
+}
+
+function enrichPermission(request: RequestPermissionRequest, observed?: AcpPermissionRequest["toolCall"]): AcpPermissionRequest {
+  if (!observed) return request;
+  const call = request.toolCall;
+  const identity = observed.mcp;
+  const requestedIdentity = call.rawInput === undefined ? identity : mcpIdentity(call.rawInput);
+  const mcp = identity && request._meta?.is_mcp_tool_approval === true
+    && requestedIdentity?.server === identity.server && requestedIdentity.tool === identity.tool
+    && (call.name === undefined || call.name === (observed.name ?? identity.tool)) ? identity : undefined;
+  return {
+    ...request,
+    toolCall: {
+      ...call,
+      name: call.name === undefined ? observed.name ?? mcp?.tool : call.name,
+      title: call.title === undefined ? observed.title : call.title,
+      kind: call.kind === undefined ? observed.kind : call.kind,
+      rawInput: call.rawInput === undefined ? observed.rawInput : call.rawInput,
+      locations: call.locations === undefined ? observed.locations : call.locations,
+      mcp,
+    },
+  };
+}
+
+function capabilitiesFrom(response: InitializeResponse): AcpCapabilitiesNormalized {
+  const caps = response.agentCapabilities;
+  const antigravity = (response._meta?.antigravity ?? caps?._meta?.antigravity) as
+    | { systemPrompt?: { append?: boolean } }
+    | undefined;
+  const systemPromptStrategy = caps?.sessionCapabilities?.systemPrompt != null ? "standard_session"
+    : antigravity?.systemPrompt?.append === true ? "antigravity_meta" : "first_turn_block";
+  return {
+    supportsLoadSession: caps?.loadSession === true,
+    systemPromptStrategy,
+    supportsModes: false,
+    supportedConfigKeys: [],
+    supportsMcpHttp: caps?.mcpCapabilities?.http === true,
+  };
+}
+
+function wireMcp(server: AcpMcpServer): McpServer {
+  if ("type" in server) return server;
+  const { env, ...stdio } = server;
+  return { ...stdio, env: Object.entries(env ?? {}).map(([name, value]) => ({ name, value })) };
+}
+
+function roleFields(strategy: AcpCapabilitiesNormalized["systemPromptStrategy"], rolePrompt: string): {
+  systemPrompt?: SystemPrompt;
+  _meta?: { antigravity: { systemPrompt: { append: string } } };
+} {
+  if (!rolePrompt) return {};
+  if (strategy === "standard_session") return { systemPrompt: { mode: "append", content: [textBlock(rolePrompt)] } };
+  if (strategy === "antigravity_meta") return { _meta: { antigravity: { systemPrompt: { append: rolePrompt } } } };
+  return {};
+}
+
+export class AcpClient implements AcpAdapter {
+  private readonly sessions = new Map<string, SessionState>();
+  private supervisor?: ProcessSupervisor;
+  private connection?: ClientConnection;
+  private startup?: Promise<AcpCapabilitiesNormalized>;
+  private capabilities?: AcpCapabilitiesNormalized;
+  private closing?: Promise<{ verifiedExited: boolean }>;
+  private retired = false;
+
+  constructor(private readonly launch: {
+    command: string;
+    args: string[];
+    cwd: string;
+    env?: NodeJS.ProcessEnv;
+    onProcessStart?: (pid: number) => void;
+  }) {}
+
+  get pid(): number | undefined {
+    return this.supervisor?.child.pid;
+  }
+
+  start(): Promise<AcpCapabilitiesNormalized> {
+    if (this.retired) return Promise.reject(new AcpProviderError("provider_error", "ACP process has been retired"));
+    return this.startup ??= this.open();
+  }
+
+  private async open(): Promise<AcpCapabilitiesNormalized> {
+    const { command, args, cwd, env, onProcessStart } = this.launch;
+    if (process.platform === "win32" && [".cmd", ".bat"].includes(extname(command).toLowerCase())) {
+      throw new AcpProviderError("provider_error", "Use an ACP .exe or launch its JavaScript entry with Node on Windows");
+    }
+    try {
+      const supervisor = new ProcessSupervisor(command, args, {
+        cwd, env: { ...process.env, ...env }, watchParent: true, onProcessStart,
+      });
+      this.supervisor = supervisor;
+      const { child } = supervisor;
+      child.stderr.resume();
+      const stream = ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>);
+      const connection = client()
+        .onRequest(methods.client.session.requestPermission, ({ params, signal }) => this.permission(params, signal))
+        .onNotification(methods.client.session.update, ({ params }) => this.update(params))
+        .connect(stream);
+      this.connection = connection;
+      void supervisor.closed.then(
+        ({ code, signal }) => connection.close(new Error(`ACP process exited (code=${code}, signal=${signal})`)),
+        (error: unknown) => connection.close(error),
+      );
+      const response = await connection.agent.request(methods.agent.initialize, {
+        protocolVersion: PROTOCOL_VERSION,
+        clientCapabilities: { session: { configOptions: { boolean: {} } } },
+        clientInfo: { name: "myharness", version: "0.1.0" },
+      }, requestOptions());
+      if (response.protocolVersion !== PROTOCOL_VERSION) throw new Error(`Unsupported ACP version ${response.protocolVersion}`);
+      return this.capabilities = capabilitiesFrom(response);
+    } catch (error) {
+      await this.forceKillTree();
+      throw providerFailure(error);
+    }
+  }
+
+  async createOrLoadSession(input: AcpSessionOptions): Promise<{ sessionId: string; configOptions: AcpConfigOptionView[] }> {
+    const capabilities = await this.start();
+    const agent = this.agent();
+    const { cwd, rolePrompt } = input;
+    const mcpServers = (input.mcpServers ?? []).map(wireMcp);
+    if (!capabilities.supportsMcpHttp && mcpServers.some((server) => "type" in server && server.type === "http")) {
+      throw new AcpProviderError("provider_error", "ACP provider did not advertise HTTP MCP support");
+    }
+    const payload = {
+      cwd,
+      mcpServers,
+      ...roleFields(capabilities.systemPromptStrategy, rolePrompt),
+    };
+    let sessionId = input.sessionId;
+    let response: LoadSessionResponse;
+    try {
+      if (sessionId !== undefined) {
+        if (!capabilities.supportsLoadSession) throw new Error("ACP provider does not support session/load");
+        response = await agent.request<LoadSessionResponse, LoadSessionRequest>(methodsSession.load, { ...payload, sessionId }, requestOptions());
+      } else {
+        const created = await agent.request<NewSessionResponse, NewSessionRequest>(methodsSession.new, payload, requestOptions());
+        response = created;
+        sessionId = created.sessionId;
+      }
+    } catch (error) {
+      throw providerFailure(error);
+    }
+    this.sessions.set(sessionId, {
+      options: response.configOptions ?? [],
+      modes: response.modes,
+      firstTurnRole: input.sessionId === undefined && capabilities.systemPromptStrategy === "first_turn_block" ? rolePrompt : undefined,
+    });
+    this.refreshCapabilities();
+    return { sessionId, configOptions: await this.configure(sessionId, input) };
+  }
+
+  async configure(sessionId: string, settings: AcpSessionSettings): Promise<AcpConfigOptionView[]> {
+    const agent = this.agent();
+    const state = this.sessionState(sessionId);
+    if (state.turn || state.configuring) throw new Error("ACP session is busy");
+    state.configuring = true;
+    const requested: Array<[AcpConfigKey, string | undefined]> = [
+      ["model", settings.model], ["effort", settings.effort], ["speed", settings.speedTier], ["mode", settings.mode],
+    ];
+    try {
+      for (const [key, desired] of requested) {
+        if (desired === undefined) continue;
+        const views = configViews(state.options, state.modes);
+        const option = views.find((view) => view.key === key);
+        const value = option && configValue(option, key, desired);
+        if (value === undefined || !option) throw new AcpConfigurationError(key, desired, views);
+        if (value === option.currentValue) continue;
+
+        const raw = state.options.find((entry) => configKey(entry) === key && entry.id === option.id);
+        if (raw) {
+          const result = await agent.request(methodsSession.setConfigOption, {
+            sessionId,
+            configId: raw.id,
+            ...(typeof value === "boolean" ? { type: "boolean" as const, value } : { value }),
+          }, requestOptions()).catch((error: unknown) => {
+            if (error instanceof RequestError && error.code === RequestError.invalidParams().code) {
+              throw new AcpConfigurationError(key, desired, configViews(state.options, state.modes));
+            }
+            throw providerFailure(error);
+          });
+          state.options = result.configOptions;
+          const views = configViews(state.options, state.modes);
+          if (views.find(({ id }) => id === raw.id)?.currentValue !== value) throw new AcpConfigurationError(key, desired, views);
+        } else {
+          if (!state.modes || typeof value !== "string") throw new AcpConfigurationError(key, desired, views);
+          await agent.request(methodsSession.setMode, { sessionId, modeId: value }, requestOptions())
+            .catch((error: unknown) => { throw providerFailure(error); });
+          state.modes.currentModeId = value;
+        }
+      }
+      return configViews(state.options, state.modes);
+    } finally {
+      state.configuring = false;
+      this.refreshCapabilities();
+    }
+  }
+
+  async prompt(options: AcpPromptOptions): Promise<{ stopReason: string; finalText: string }> {
+    const { sessionId } = options;
+    const agent = this.agent();
+    const state = this.sessionState(sessionId);
+    if (state.turn || state.configuring) throw new Error("ACP session is busy");
+    const { promise: settled, resolve } = deferred<void>();
+    const turn: Turn = { options, permissions: new AbortController(), settled, chunks: [], toolCalls: new Map() };
+    state.turn = turn;
+    const prefix = state.firstTurnRole ? `<role_profile>\n${state.firstTurnRole}\n</role_profile>\n\n` : "";
+    try {
+      const result = await agent.request<PromptResponse, PromptRequest>(methodsSession.prompt, {
+        sessionId, prompt: [textBlock(prefix + options.text)],
+      });
+      if (result.stopReason !== "cancelled") state.firstTurnRole = undefined;
+      return { stopReason: result.stopReason, finalText: turn.chunks.join("") };
+    } catch (error) {
+      throw providerFailure(error);
+    } finally {
+      turn.permissions.abort();
+      state.turn = undefined;
+      resolve();
+    }
+  }
+
+  async cancel(sessionId: string): Promise<void> {
+    const turn = this.sessions.get(sessionId)?.turn;
+    if (!turn) return;
+    turn.permissions.abort();
+    turn.cancellation ??= waitWithin(
+      this.agent().notify(methodsSession.cancel, { sessionId }).then(() => turn.settled),
+      cancelTimeout,
+      "ACP prompt did not settle after session/cancel",
+    );
+    await turn.cancellation;
+  }
+
+  forceKillTree(): Promise<{ verifiedExited: boolean }> {
+    this.retired = true;
+    return this.closing ??= this.close().then((result) => {
+      if (!result.verifiedExited) this.closing = undefined;
+      return result;
+    });
+  }
+
+  private async close(): Promise<{ verifiedExited: boolean }> {
+    for (const state of this.sessions.values()) state.turn?.permissions.abort();
+    const supervisor = this.supervisor;
+    try {
+      await supervisor?.terminate();
+      if (supervisor?.child.pid !== undefined) {
+        await waitWithin(supervisor.closed, 3_000, "ACP process stdio did not close after termination");
+      }
+      return { verifiedExited: true };
+    } catch {
+      return { verifiedExited: false };
+    } finally {
+      this.connection?.close();
+      this.sessions.clear();
+    }
+  }
+
+  private agent() {
+    if (!this.connection || this.retired || this.connection.signal.aborted) {
+      throw new AcpProviderError("provider_error", "ACP connection is unavailable");
+    }
+    return this.connection.agent;
+  }
+
+  private sessionState(sessionId: string): SessionState {
+    const state = this.sessions.get(sessionId);
+    if (!state) throw new Error(`ACP session ${sessionId} is not attached`);
+    return state;
+  }
+
+  private refreshCapabilities(): void {
+    if (!this.capabilities) return;
+    const views = [...this.sessions.values()].flatMap((state) => configViews(state.options, state.modes));
+    this.capabilities.supportsModes = views.some(({ key }) => key === "mode");
+    this.capabilities.supportedConfigKeys = [...new Set(views.flatMap(({ key }) => key && key !== "mode" ? [key] : []))];
+  }
+
+  private update({ sessionId, update }: SessionNotification): void {
+    const state = this.sessions.get(sessionId);
+    if (!state) return;
+    if (update.sessionUpdate === "config_option_update") {
+      state.options = update.configOptions;
+      this.refreshCapabilities();
+    }
+    if (update.sessionUpdate === "current_mode_update" && state.modes) state.modes.currentModeId = update.currentModeId;
+
+    const turn = state.turn;
+    if (!turn) return;
+    if (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") {
+      const channel = update.sessionUpdate === "agent_message_chunk" ? "text" : "thought";
+      const delta = update.content.type === "text" ? update.content.text : "";
+      if (channel === "text" && delta) turn.chunks.push(delta);
+      turn.options.onEvent({ channel, delta, update });
+    } else {
+      let delta = "";
+      if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+        const { toolCallId, status, rawInput } = update;
+        delta = update.title ?? "";
+        if (status === "completed" || status === "failed") {
+          turn.toolCalls.delete(toolCallId);
+        } else {
+          const previous = turn.toolCalls.get(toolCallId);
+          turn.toolCalls.set(toolCallId, {
+            toolCallId,
+            name: update.name ?? previous?.name,
+            title: update.title ?? previous?.title,
+            kind: update.kind ?? previous?.kind,
+            locations: update.locations ?? previous?.locations,
+            rawInput: rawInput === undefined ? previous?.rawInput : rawInput,
+            mcp: rawInput === undefined ? previous?.mcp
+              : update._meta?.is_mcp_tool_call === true ? mcpIdentity(rawInput) : undefined,
+          });
+        }
+      }
+      turn.options.onEvent({ channel: "tool", delta, update });
+    }
+  }
+
+  private async permission(request: RequestPermissionRequest, requestSignal: AbortSignal): Promise<RequestPermissionResponse> {
+    const turn = this.sessions.get(request.sessionId)?.turn;
+    if (!turn) return { outcome: { outcome: "cancelled" } };
+    const signal = AbortSignal.any([requestSignal, turn.permissions.signal]);
+    if (signal.aborted) return { outcome: { outcome: "cancelled" } };
+
+    const { promise: aborted, resolve } = deferred<undefined>();
+    const onAbort = () => resolve(undefined);
+    signal.addEventListener("abort", onAbort, { once: true });
+    try {
+      const approval = enrichPermission(request, turn.toolCalls.get(request.toolCall.toolCallId));
+      const decision = await Promise.race([
+        Promise.resolve().then(() => turn.options.onPermissionRequest(approval)),
+        aborted,
+      ]).catch(() => "deny");
+      if (!signal.aborted && decision) {
+        const option = request.options.find(({ kind }) => kind === (decision === "allow" ? "allow_once" : "reject_once"));
+        if (option) return { outcome: { outcome: "selected", optionId: option.optionId } };
+      }
+      return { outcome: { outcome: "cancelled" } };
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}

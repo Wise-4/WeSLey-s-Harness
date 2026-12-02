@@ -1,0 +1,245 @@
+import { createServer, STATUS_CODES, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import type { Duplex } from "node:stream";
+import { WebSocket, WebSocketServer } from "ws";
+import type { WsEnvelope } from "@myharness/shared";
+import {
+  approvalInput, HttpError, memoryInput, messageInput, overrideInput, planInput, revertInput, roleInput, roomInput,
+  workspaceInput,
+} from "../runtime/inputs.js";
+import type { RoomRuntime } from "../runtime/room-runtime.js";
+
+const bindAddress = "127.0.0.1";
+const loopbackHosts = [bindAddress, "localhost", "[::1]"];
+const maxBodySize = 1024 * 1024;
+
+type McpHandler = (token: string, request: IncomingMessage, response: ServerResponse) => Promise<void>;
+
+function validateRequest(request: IncomingMessage, port: number): URL {
+  const host = request.headers.host?.toLowerCase();
+  if (!host || !loopbackHosts.some((loopback) =>
+    host === `${loopback}:${port}` || (port === 80 && host === loopback))) {
+    throw new HttpError(403, "Host must name this loopback server");
+  }
+  const origin = new URL(`http://${host}`).origin;
+  if (request.headers.origin !== undefined && request.headers.origin !== origin) {
+    throw new HttpError(403, "Cross-origin requests are forbidden");
+  }
+  const path = request.url;
+  if (!path?.startsWith("/") || path.startsWith("//")) throw new HttpError(400, "Invalid request target");
+  const url = new URL(path, origin);
+  if (url.origin !== origin) throw new HttpError(400, "Invalid request target");
+  return url;
+}
+
+export function readJsonBody(request: IncomingMessage): Promise<unknown> {
+  const tooLarge = new HttpError(413, "JSON request body exceeds 1 MiB");
+  if (Number(request.headers["content-length"]) > maxBodySize) {
+    request.resume();
+    return Promise.reject(tooLarge);
+  }
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    function onData(chunk: Buffer) {
+      size += chunk.length;
+      if (size > maxBodySize) {
+        chunks.length = 0;
+        request.off("data", onData);
+        request.resume();
+        reject(tooLarge);
+        return;
+      }
+      chunks.push(chunk);
+    }
+    request.on("data", onData);
+    request.once("error", reject);
+    request.once("end", () => {
+      if (size > maxBodySize) return;
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks, size).toString("utf8")));
+      } catch {
+        reject(new HttpError(400, "Invalid JSON request body"));
+      }
+    });
+  });
+}
+
+function respond(response: ServerResponse, status: number, value: unknown): void {
+  const body = JSON.stringify(value ?? null);
+  response.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    ...(status === 413 && { Connection: "close" }),
+  });
+  response.end(body);
+}
+
+function errorResponse(error: unknown): { status: number; error: string } {
+  if (error instanceof HttpError) return { status: error.status, error: error.message };
+  console.error(error);
+  return { status: 500, error: "Internal server error" };
+}
+
+function rejectUpgrade(socket: Duplex, status: number, error: string): void {
+  const body = JSON.stringify({ error });
+  socket.end(
+    `HTTP/1.1 ${status} ${STATUS_CODES[status]}\r\nConnection: close\r\n` +
+    `Content-Type: application/json; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
+  );
+}
+
+function pathSegments(url: URL): string[] {
+  try {
+    return url.pathname.split("/").slice(1).map(decodeURIComponent);
+  } catch {
+    throw new HttpError(400, "Malformed path encoding");
+  }
+}
+
+async function handleApi(
+  runtime: RoomRuntime, request: IncomingMessage, response: ServerResponse, url: URL, parts: string[],
+): Promise<void> {
+  const [, resource, id, action, key, subAction] = parts;
+  const get = request.method === "GET";
+  const post = request.method === "POST";
+
+  if (resource === "workspaces") {
+    if (parts.length === 2) {
+      if (get) return respond(response, 200, runtime.store.listWorkspaces());
+      if (post) return respond(response, 201, await runtime.registerWorkspace(workspaceInput(await readJsonBody(request))));
+    }
+    if (id) {
+      if (action === "rooms" && parts.length === 4) {
+        if (get) {
+          if (!runtime.store.getWorkspace(id)) throw new HttpError(404, "Workspace not found");
+          return respond(response, 200, runtime.store.listRooms(id));
+        }
+        if (post) return respond(response, 201, await runtime.createRoom(id, roomInput(await readJsonBody(request)).title));
+      }
+      if (action === "memory") {
+        if (get && parts.length === 4) {
+          const query = url.searchParams.get("query");
+          if (!query?.trim()) throw new HttpError(400, "query is required");
+          return respond(response, 200, await runtime.searchMemory(id, query));
+        }
+        if (post && key === "import" && parts.length === 5) {
+          return respond(response, 201, await runtime.importMemory(id, memoryInput(await readJsonBody(request))));
+        }
+      }
+      if (get && action === "events" && key && parts.length === 5) {
+        const eventId = Number(key);
+        if (!/^\d+$/.test(key) || !Number.isSafeInteger(eventId) || eventId <= 0) {
+          throw new HttpError(400, "Invalid event ID");
+        }
+        return respond(response, 200, await runtime.getMemorySource(id, eventId));
+      }
+    }
+  }
+
+  if (resource === "roles") {
+    if (parts.length === 2) {
+      if (get) return respond(response, 200, runtime.store.listRoles());
+      if (post) return respond(response, 201, await runtime.putRole(roleInput(await readJsonBody(request))));
+    }
+    if (request.method === "PUT" && id && parts.length === 3) {
+      return respond(response, 200, await runtime.putRole(roleInput(await readJsonBody(request)), id));
+    }
+  }
+
+  if (resource === "rooms" && id) {
+    if (get && parts.length === 3) return respond(response, 200, await runtime.readRoom(id));
+    if (post && parts.length === 4) {
+      if (action === "messages") {
+        return respond(response, 202, await runtime.sendMessage(id, messageInput(await readJsonBody(request))));
+      }
+      if (action === "stop") return respond(response, 200, await runtime.stop(id));
+      if (action === "revert-turn") {
+        return respond(response, 200, await runtime.revertTurn(id, revertInput(await readJsonBody(request)).expected));
+      }
+    }
+    if (post && action === "plans" && key === "adopt" && parts.length === 5) {
+      return respond(response, 202, await runtime.adoptPlan(id, planInput(await readJsonBody(request))));
+    }
+    if (post && action === "approvals" && key && parts.length === 5) {
+      return respond(response, 200, await runtime.resolveApproval(id, key, approvalInput(await readJsonBody(request)).decision));
+    }
+    if (post && action === "roles" && key && subAction === "override" && parts.length === 6) {
+      return respond(response, 200, await runtime.overrideRole(id, key, overrideInput(await readJsonBody(request))));
+    }
+  }
+
+  throw new HttpError(404, "Route not found");
+}
+
+export async function startHttpServer(runtime: RoomRuntime, onMcp: McpHandler, { port = 0 }: { port?: number } = {}) {
+  const sockets = new WebSocketServer({ noServer: true, maxPayload: maxBodySize });
+  const subscriptions = new Map<WebSocket, string>();
+  const server = createServer((request, response) => {
+    void (async () => {
+      const url = validateRequest(request, listenPort);
+      const parts = pathSegments(url);
+      if (parts[0] === "api") return handleApi(runtime, request, response, url, parts);
+      if (parts[0] === "mcp" && parts[1] && parts.length === 2) return onMcp(parts[1], request, response);
+      throw new HttpError(404, "Route not found");
+    })().catch((error: unknown) => {
+      if (response.writableEnded || response.destroyed) return;
+      if (response.headersSent) {
+        response.destroy();
+        return;
+      }
+      const failure = errorResponse(error);
+      respond(response, failure.status, { error: failure.error });
+    });
+  });
+
+  server.on("upgrade", (request, socket, head) => {
+    try {
+      const url = validateRequest(request, listenPort);
+      if (url.pathname !== "/ws") throw new HttpError(404, "Route not found");
+      const roomId = url.searchParams.get("roomId");
+      if (!roomId) throw new HttpError(400, "roomId is required");
+      const { status, taskState } = runtime.getRoom(roomId);
+      sockets.handleUpgrade(request, socket, head, (client) => {
+        subscriptions.set(client, roomId);
+        client.on("error", () => client.terminate());
+        client.once("close", () => subscriptions.delete(client));
+        const initial: WsEnvelope = { type: "room.state_changed", roomId, seq: 0, ts: Date.now(), payload: { status, taskState } };
+        client.send(JSON.stringify(initial));
+      });
+    } catch (error) {
+      const failure = errorResponse(error);
+      rejectUpgrade(socket, failure.status, failure.error);
+    }
+  });
+
+  const listenPort = await new Promise<number>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, bindAddress, () => {
+      server.off("error", reject);
+      resolve((server.address() as AddressInfo).port);
+    });
+  });
+  const unsubscribe = runtime.subscribe((envelope) => {
+    let encoded: string | undefined;
+    for (const [client, roomId] of subscriptions) {
+      if (roomId === envelope.roomId && client.readyState === WebSocket.OPEN) {
+        client.send(encoded ??= JSON.stringify(envelope));
+      }
+    }
+  });
+
+  let closing: Promise<void> | undefined;
+  return {
+    url: `http://${bindAddress}:${listenPort}`,
+    close(): Promise<void> {
+      return closing ??= new Promise((resolve, reject) => {
+        unsubscribe();
+        for (const client of sockets.clients) client.terminate();
+        sockets.close();
+        server.close((error) => error ? reject(error) : resolve());
+        server.closeAllConnections();
+      });
+    },
+  };
+}

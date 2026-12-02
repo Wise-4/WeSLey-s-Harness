@@ -1,0 +1,84 @@
+import { randomUUID } from "node:crypto";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { fileURLToPath } from "node:url";
+import type { CommandSpec } from "@myharness/shared";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { z } from "zod";
+import type { AcpMcpServer } from "../acp/acp-client.js";
+import { readJsonBody } from "./http-server.js";
+
+export interface TurnTools {
+  handoff(target: string, summary: string, requirements?: string[]): unknown;
+  search(query: string, limit?: number): unknown;
+  source(eventId: number): unknown;
+  experiment(description: string, command?: CommandSpec): Promise<unknown>;
+}
+
+const names = { name: "myharness-mcp", version: "0.1.0" };
+const stdioEntry = fileURLToPath(new URL("./mcp-stdio.mjs", import.meta.url));
+
+function content(value: unknown) {
+  return { content: [{ type: "text" as const, text: JSON.stringify(value) }] };
+}
+
+export class McpBridge {
+  private readonly bindings = new Map<string, TurnTools>();
+  private url?: string;
+
+  setBaseUrl(url: string): void {
+    this.url = url;
+  }
+
+  bind(tools: TurnTools, http: boolean): { server: AcpMcpServer; release: () => void } {
+    if (!this.url) throw new Error("MCP endpoint has not started");
+    const token = randomUUID();
+    const url = new URL("/mcp/" + token, this.url).href;
+    this.bindings.set(token, tools);
+    const server: AcpMcpServer = http
+      ? { type: "http", name: names.name, url, headers: [] }
+      : { name: names.name, command: process.execPath, args: [stdioEntry, url] };
+    return { server, release: () => { this.bindings.delete(token); } };
+  }
+
+  async handle(token: string, request: IncomingMessage, response: ServerResponse): Promise<void> {
+    const tools = this.bindings.get(token);
+    if (!tools) {
+      response.writeHead(404).end();
+      return;
+    }
+    if (request.method !== "POST") {
+      response.writeHead(405, { Allow: "POST" }).end();
+      return;
+    }
+    const body = await readJsonBody(request);
+    const server = new McpServer(names);
+    server.registerTool("propose_handoff", {
+      description: "Queue a permitted handoff and return immediately. The room controller dispatches the next role.",
+      inputSchema: {
+        target_handle: z.string().min(1),
+        task_summary: z.string().min(1),
+        check_requirements: z.array(z.string()).optional(),
+      },
+    }, ({ target_handle, task_summary, check_requirements }) => content(tools.handoff(target_handle, task_summary, check_requirements)));
+    server.registerTool("search_project_memory", {
+      description: "Search this workspace's saved plans and experiments. Use a short keyword such as 空表.",
+      inputSchema: { query: z.string().min(1), limit: z.number().int().min(1).max(20).optional() },
+    }, ({ query, limit }) => content(tools.search(query, limit)));
+    server.registerTool("get_memory_source", {
+      description: "Open the source event referenced by a memory search hit.",
+      inputSchema: { event_id: z.number().int().positive() },
+    }, ({ event_id }) => content(tools.source(event_id)));
+    server.registerTool("run_experiment_in_sandbox", {
+      description: "Run the operator-approved experiment in a disposable Git worktree. Omit command to use the approved argv.",
+      inputSchema: {
+        description: z.string().min(1),
+        command: z.object({ command: z.string(), args: z.array(z.string()) }).optional(),
+      },
+    }, async ({ description, command }) => content(await tools.experiment(description, command)));
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+    response.once("close", () => { void server.close().catch(() => {}); });
+    await server.connect(transport);
+    await transport.handleRequest(request, response, body);
+  }
+}
