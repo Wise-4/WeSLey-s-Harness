@@ -8,6 +8,7 @@ import { processTreeIsAlive, ProcessExitUnconfirmedError, runCommand } from "../
 import { type MemoryHit, type RoomEvent, type RoomEventInput, type RoomRecord, type RoomRoleSessionRecord, Store } from "../storage/store.js";
 import type { McpBridge } from "../transport/mcp-bridge.js";
 import { HttpError, type MessageInput, type OverrideInput, type PlanInput, type RoleInput } from "./inputs.js";
+import { automaticPermission } from "./permission-policy.js";
 
 interface LiveAgent {
   client: AcpClient;
@@ -737,19 +738,7 @@ export class RoomRuntime {
   ): Promise<{ text: string; handoff?: Handoff }> {
     const room = this.current(job);
     const state = room.taskState;
-    const previous = mode === "edit" ? this.store.getRoomRoleSession(room.id, role.id) : undefined;
     const roleSession = this.store.getRoomRoleSession(room.id, role.id);
-    const cursor = roleSession?.lastSeenEventId ?? 0;
-    const delta = this.store.listEvents(room.id, cursor);
-    const history = delta.filter((event) => event.contentText && event.mandateEpoch <= job.epoch)
-      .slice(-20).map(({ id, actorType, contentText }) => "[" + id + " " + actorType + "] " + contentText).join("\n").slice(-24000);
-    const taskHeader = JSON.stringify({
-      mandateEpoch: state.mandateEpoch, planVersion: state.activePlanVersion, summary: state.activePlanSummary,
-      taskBranch: state.taskBranch, baseCommitSha: state.baseCommitSha, openingTree: state.lastShadowTreeSha,
-      lastTestCommand: state.lastTestCommand, lastTestExitCode: state.lastTestExitCode, auditedTree: state.lastAuditedTreeSha,
-    });
-    const prompt = "<pinned_task_state>\n" + taskHeader + "\n</pinned_task_state>\n<room_delta>\n" +
-      history + "\n</room_delta>\n\n" + text;
     let pid: number | undefined;
     const client = new AcpClient({ command: role.acpCommand, args: role.acpArgs, cwd,
       onProcessStart: (id) => { pid = id; this.ownProcess(job, id, true); },
@@ -763,6 +752,19 @@ export class RoomRuntime {
     try {
       const capabilities = await client.start();
       this.current(job);
+      const resumed = mode === "edit" && capabilities.supportsLoadSession &&
+        roleSession?.profileVersion === role.profileVersion && roleSession.cwd === cwd ? roleSession.acpSessionId : undefined;
+      const cursor = resumed ? roleSession?.lastSeenEventId ?? 0 : 0;
+      const delta = this.store.listEvents(room.id, cursor);
+      const history = delta.filter((event) => event.contentText && event.mandateEpoch <= job.epoch)
+        .slice(-20).map(({ id, actorType, contentText }) => "[" + id + " " + actorType + "] " + contentText).join("\n").slice(-24000);
+      const taskHeader = JSON.stringify({
+        mandateEpoch: state.mandateEpoch, planVersion: state.activePlanVersion, summary: state.activePlanSummary,
+        taskBranch: state.taskBranch, baseCommitSha: state.baseCommitSha, openingTree: state.lastShadowTreeSha,
+        lastTestCommand: state.lastTestCommand, lastTestExitCode: state.lastTestExitCode, auditedTree: state.lastAuditedTreeSha,
+      });
+      const prompt = "<pinned_task_state>\n" + taskHeader + "\n</pinned_task_state>\n<room_delta>\n" +
+        history + "\n</room_delta>\n\n" + text;
       binding = this.mcp.bind({
         handoff: (target, summary, requirements) => {
           const current = this.current(job);
@@ -795,11 +797,10 @@ export class RoomRuntime {
           }
         },
       }, capabilities.supportsMcpHttp);
-      const resumed = capabilities.supportsLoadSession && previous?.profileVersion === role.profileVersion && previous.cwd === cwd
-        ? previous.acpSessionId : undefined;
+      const mcpServer = binding.server;
       const config = { model: role.model, effort: role.effort, speedTier: role.speedTier, ...roleSession?.override };
       const created = await client.createOrLoadSession({
-        sessionId: resumed, cwd, rolePrompt: role.rolePrompt, mode, ...config, mcpServers: [binding.server],
+        sessionId: resumed, cwd, rolePrompt: role.rolePrompt, mode, ...config, mcpServers: [mcpServer],
       });
       active.sessionId = created.sessionId;
       this.current(job);
@@ -813,7 +814,14 @@ export class RoomRuntime {
         onEvent: ({ channel, delta }) => {
           if (this.active(job)) this.emit(room.id, "agent.chunk", { roleId: role.id, turnId, channel, delta });
         },
-        onPermissionRequest: (request) => this.requestApproval(job, role, request),
+        onPermissionRequest: async (request) => {
+          if (request.sessionId !== created.sessionId || !this.active(job)) return "deny";
+          const decision = await automaticPermission(request.toolCall, cwd, mode, mcpServer.name);
+          if (!this.active(job)) return "deny";
+          const task = this.getRoom(job.roomId).taskState;
+          if (mode === "edit" && (task.activeWriterRoleId !== role.id || task.worktreePath !== cwd)) return "deny";
+          return decision ?? this.requestApproval(job, role, request);
+        },
       });
       const current = this.getRoom(room.id);
       const event = { kind: "agent_message" as const, actorType: "agent" as const, actorId: role.id,

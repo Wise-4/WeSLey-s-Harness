@@ -193,6 +193,10 @@ export interface AcpAdapter {
 
 Codex 的关联 MCP 审批可能只发送调用 ID、类型和状态。客户端用同一回合、同一调用 ID 的早先工具事件补齐描述，操作员授权只选择一次性允许选项。
 
+权限按当前回合与实际工作目录判断。已绑定的内置 MCP 工具自动放行，工具仍自行校验工作区、交棒授权和实验命令。只读回合的文件变更直接拒绝。只有能确认路径的目录内读取、持写锁时的常规文件编辑和可明确识别的本地单测直接放行。越界、删除、外部操作和无法确认范围的命令走人工审批。ACP 权限请求可附带同回合 diff 路径和变更类型，用于核对适配器公布的完整编辑范围。
+
+只有通过 session/load 复用已保存的 ACP 会话时，房间上下文才从角色上次已读事件继续。新建会话从零游标构造同一长度上限的房间历史窗口，包含该角色自己之前的回复。
+
 ### 内置 MCP 工具（`myharness-mcp`，通过 ACP `mcpServers` 注入）
 - `propose_handoff({ target_handle, task_summary, check_requirements? })` → **非阻塞，<10ms 入队返回 `{ queued: true, handoffId }`**，调用方随即结束本轮 Turn，由顶层状态机拉起目标角色。
 - `search_project_memory({ query, limit? })` → 走 `memory_fts`（限定当前 `workspaceId`），返回 `{ id, roomId, sourceEventId, title, snippet, createdAt }[]`。

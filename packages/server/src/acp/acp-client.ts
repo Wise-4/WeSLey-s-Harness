@@ -21,6 +21,7 @@ import {
   type SessionModeState,
   type SessionNotification,
   type SystemPrompt,
+  type ToolCallContent,
 } from "@agentclientprotocol/sdk/unstable";
 import { ProcessSupervisor } from "../process/process-supervisor.js";
 import {
@@ -64,6 +65,7 @@ export interface AcpPermissionRequest {
     rawInput?: unknown;
     locations?: Array<{ path: string; line?: number | null }> | null;
     mcp?: { server: string; tool: string };
+    fileChanges?: Array<{ path: string; kind: unknown }>;
   };
   options: Array<{ optionId: string; kind: string; name: string }>;
 }
@@ -173,9 +175,14 @@ function mcpIdentity(input: unknown): AcpPermissionRequest["toolCall"]["mcp"] {
   if (typeof server === "string" && server && typeof tool === "string" && tool) return { server, tool };
 }
 
+function fileChanges(content?: ToolCallContent[] | null) {
+  return content?.flatMap((item) => item.type === "diff" ? [{ path: item.path, kind: item._meta?.kind }] : []);
+}
+
 function enrichPermission(request: RequestPermissionRequest, observed?: AcpPermissionRequest["toolCall"]): AcpPermissionRequest {
-  if (!observed) return request;
   const call = request.toolCall;
+  const reported = fileChanges(call.content);
+  if (!observed) return { ...request, toolCall: { ...call, fileChanges: reported } };
   const identity = observed.mcp;
   const requestedIdentity = call.rawInput === undefined ? identity : mcpIdentity(call.rawInput);
   const mcp = identity && request._meta?.is_mcp_tool_approval === true
@@ -191,6 +198,7 @@ function enrichPermission(request: RequestPermissionRequest, observed?: AcpPermi
       rawInput: call.rawInput === undefined ? observed.rawInput : call.rawInput,
       locations: call.locations === undefined ? observed.locations : call.locations,
       mcp,
+      fileChanges: reported?.length ? [...(observed.fileChanges ?? []), ...reported] : observed.fileChanges,
     },
   };
 }
@@ -476,6 +484,7 @@ export class AcpClient implements AcpAdapter {
           turn.toolCalls.delete(toolCallId);
         } else {
           const previous = turn.toolCalls.get(toolCallId);
+          const changes = fileChanges(update.content);
           turn.toolCalls.set(toolCallId, {
             toolCallId,
             name: update.name ?? previous?.name,
@@ -485,6 +494,7 @@ export class AcpClient implements AcpAdapter {
             rawInput: rawInput === undefined ? previous?.rawInput : rawInput,
             mcp: rawInput === undefined ? previous?.mcp
               : update._meta?.is_mcp_tool_call === true ? mcpIdentity(rawInput) : undefined,
+            fileChanges: changes?.length ? changes : previous?.fileChanges,
           });
         }
       }

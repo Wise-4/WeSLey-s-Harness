@@ -16,6 +16,12 @@ export interface TurnTools {
 }
 
 const names = { name: "myharness-mcp", version: "0.1.0" };
+export const builtInMcpTools = {
+  handoff: "propose_handoff",
+  search: "search_project_memory",
+  source: "get_memory_source",
+  experiment: "run_experiment_in_sandbox",
+} as const;
 const stdioEntry = fileURLToPath(new URL("./mcp-stdio.mjs", import.meta.url));
 
 function content(value: unknown) {
@@ -53,7 +59,7 @@ export class McpBridge {
     }
     const body = await readJsonBody(request);
     const server = new McpServer(names);
-    server.registerTool("propose_handoff", {
+    server.registerTool(builtInMcpTools.handoff, {
       description: "Queue a permitted handoff and return immediately. The room controller dispatches the next role.",
       inputSchema: {
         target_handle: z.string().min(1),
@@ -61,15 +67,15 @@ export class McpBridge {
         check_requirements: z.array(z.string()).optional(),
       },
     }, ({ target_handle, task_summary, check_requirements }) => content(tools.handoff(target_handle, task_summary, check_requirements)));
-    server.registerTool("search_project_memory", {
+    server.registerTool(builtInMcpTools.search, {
       description: "Search this workspace's saved plans and experiments. Use a short keyword such as 空表.",
       inputSchema: { query: z.string().min(1), limit: z.number().int().min(1).max(20).optional() },
     }, ({ query, limit }) => content(tools.search(query, limit)));
-    server.registerTool("get_memory_source", {
+    server.registerTool(builtInMcpTools.source, {
       description: "Open the source event referenced by a memory search hit.",
       inputSchema: { event_id: z.number().int().positive() },
     }, ({ event_id }) => content(tools.source(event_id)));
-    server.registerTool("run_experiment_in_sandbox", {
+    server.registerTool(builtInMcpTools.experiment, {
       description: "Run the operator-approved experiment in a disposable Git worktree. Omit command to use the approved argv.",
       inputSchema: {
         description: z.string().min(1),

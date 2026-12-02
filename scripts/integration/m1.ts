@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -39,7 +39,7 @@ const controlledTest = { command: process.execPath, args: ["controlled-test.mjs"
 const experimentMarker = "空表隔离实验结果 M1_EXPERIMENT_" + randomBytes(6).toString("hex");
 const experiment = {
   command: process.execPath,
-  args: ["-e", "const fs=require('node:fs'); fs.writeFileSync('experiment-only.txt','sandbox'); console.log(process.argv[1]);", experimentMarker],
+  args: ["-e", "const fs=require('node:fs'); fs.writeFileSync('experiment-only.txt','sandbox'); console.log('Fixture output '.repeat(24)); console.log(process.argv[1]);", experimentMarker],
 };
 const edit = "Edit export.mjs using your tools. Remove the error for an empty array so it returns an empty array. " +
   "Keep the existing mapping for all nonempty arrays. Only edit export.mjs. Do not commit or launch any commands other than an in-worktree edit/read. " +
@@ -97,35 +97,22 @@ const getRoom = (id: string): Promise<RoomView> => request(roomPath(id));
 const send = (id: string, body: unknown) => request(roomPath(id) + "/messages", body, 202);
 const hasEvent = (room: RoomView, kind: RoomEvent["kind"]) => room.events.some((event) => event.kind === kind);
 
-async function approveFixtureRequest(room: RoomView): Promise<void> {
-  const approval = room.pendingApprovals[0];
-  if (!approval) return;
-  const { kind, name, locations, mcp } = approval.request.toolCall;
-  const task = room.taskState.worktreePath;
-  const onlyFixtureFile = task && (kind === "edit" || kind === "read") && locations?.length &&
-    locations.every(({ path }) => resolve(task, path) === join(task, "export.mjs"));
-  const knownTool = mcp?.server === "myharness-mcp"
-    ? /^(?:run_experiment_in_sandbox|search_project_memory|get_memory_source)$/.test(mcp.tool)
-    : /^mcp_myharness-mcp_(?:run_experiment_in_sandbox|search_project_memory|get_memory_source)$/.test(name ?? "");
-  const allowed = (onlyFixtureFile || knownTool) && approval.request.options.some(({ kind }) => kind === "allow_once");
-  await request(roomPath(room.id) + "/approvals/" + approval.id, { decision: allowed ? "allow" : "deny" }, 200);
-}
-
 async function waitForRoom(id: string, label: string, check: (room: RoomView) => boolean | Promise<boolean>): Promise<RoomView> {
   const deadline = Date.now() + 150_000;
-  let room = await getRoom(id);
-  while (!(await check(room))) {
+  for (;;) {
+    const room = await getRoom(id);
+    const approval = room.events.find(({ kind }) => kind === "approval_requested");
+    const pendingTool = room.pendingApprovals[0]?.request.toolCall;
+    assert(!approval && !pendingTool, `${label} unexpectedly requested approval: ${JSON.stringify(pendingTool ?? approval?.payload)}`);
+    if (await check(room)) return room;
     const waitingForReviewer = label === "precise interrupt" && room.taskState.pauseReason === "Writer interrupted by operator";
-    if (room.status === "awaiting_approval" && room.pendingApprovals.length) await approveFixtureRequest(room);
-    else if (room.status === "needs_check" || room.status === "awaiting_approval" || (room.status === "paused" && !waitingForReviewer)
+    if (room.status === "needs_check" || room.status === "awaiting_approval" || (room.status === "paused" && !waitingForReviewer)
       || Date.now() >= deadline) {
       const recent = room.events.slice(-4).map(({ kind, contentText }) => [kind, contentText?.slice(0, 500)]);
       throw new Error(`${label} blocked (${room.status}): ${room.taskState.pauseReason ?? ""} ${JSON.stringify(recent)}`);
     }
     await delay(300);
-    room = await getRoom(id);
   }
-  return room;
 }
 
 async function readFixturePids(task: string): Promise<number[] | undefined> {
@@ -269,8 +256,9 @@ try {
   const edited = await readFile(join(task, "export.mjs"), "utf8");
   assert(hasEvent(writer, "direct_start"));
   await send(first.id, {
-    text: "@bb 你看看这个做法是不是太复杂了？ Check the 空表 issue now. Call myharness-mcp run_experiment_in_sandbox exactly once; " +
-      "use description 空表隔离实验, omit command and use the operator-approved argv. Report the actual experiment output.",
+    text: "@bb 你看看这个做法是不是太复杂了？ Use only myharness-mcp run_experiment_in_sandbox, exactly once, to investigate 空表. " +
+      "Use description 空表隔离实验, omit command and use the operator-approved argv. Do not use shell, Git, or file tools. " +
+      "Report the actual experiment result, then finish.",
     experiment,
   });
   const paused = await waitForRoom(first.id, "precise interrupt", (room) => room.status === "paused" && hasEvent(room, "experiment_result") &&
@@ -283,8 +271,11 @@ try {
   assert.equal(await git(task, "rev-parse", "HEAD"), baseCommit);
   assert(!writerPids.some(processTreeIsAlive));
   await assert.rejects(readFile(join(task, "experiment-only.txt")), { code: "ENOENT" });
-  const result = paused.events.find((event) => event.kind === "experiment_result");
-  assert(result && JSON.stringify(result).includes(experimentMarker));
+  const result = paused.events.find(({ kind, actorId }) => kind === "experiment_result" && actorId === investigator.id);
+  assert(result);
+  const execution = result.payload as { code: number; output: string };
+  assert.equal(execution.code, 0);
+  assert.equal(execution.output.trimEnd().split(/\r?\n/).at(-1), experimentMarker);
   await request(roomPath(first.id) + `/roles/${author.id}/override`, { model: fallback }, 200);
   assert.equal((await getRoom(first.id)).status, "paused");
   await send(first.id, { text: "继续" });
@@ -302,7 +293,7 @@ try {
   assert.equal(delivered.sessions.find(({ roleId }) => roleId === author.id)?.override?.model, fallback);
   assert.equal((await request<RoleProfile[]>("/api/roles")).find(({ id }) => id === author.id)?.model, selected);
   assert(stream.some(({ type }) => type === "agent.chunk"));
-  console.log(`M1 direct: cancelled an active prompt while retaining its edit, verified isolated experiment, switched ${selected} → ${fallback}, audited ${delivered.taskState.finalCommitSha}`);
+  console.log(`M1 direct: Codex saved an edit without approval before cancellation, Agy ran an isolated experiment without approval, switched ${selected} → ${fallback}, audited ${delivered.taskState.finalCommitSha}`);
 
   const stopRoom = await newRoom("Stop and revert");
   await send(stopRoom.id, { text: "@cc " + fix, intent: "start", roleHandle: author.handle, auditHandle: auditor.handle, test: controlledTest });
@@ -325,12 +316,13 @@ try {
   const hits = await request<MemoryHit[]>(workspace + "/memory?query=" + encodeURIComponent("空表"));
   const match = hits.find(({ sourceEventId }) => sourceEventId === result.id);
   assert(match && match.roomId === first.id);
+  assert(!match.snippet.includes(experimentMarker), "The random marker must be read from the original event");
   const original = await request<RoomEvent>(workspace + "/events/" + match.sourceEventId);
   assert.equal(original.id, result.id);
   await send(knowledge.id, {
     text: "@cc In this read-only turn use the configured myharness-mcp tools only. Call search_project_memory with 空表, " +
       "then call get_memory_source with the source event ID for the prior 空表隔离实验. Do not use any shell, command, URL, or file tools. " +
-      "Quote the entire experiment output line including its identifier verbatim, then propose a short plan to fix export.mjs by removing the error on an empty array while retaining nonempty mapping.",
+      "Quote the last experiment output line including its identifier verbatim, then propose a short plan to fix export.mjs by removing the error on an empty array while retaining nonempty mapping.",
     intent: "discuss", roleHandle: author.handle,
   });
   const planned = await waitForRoom(knowledge.id, "cross-room memory and plan", (room) =>
@@ -348,7 +340,7 @@ try {
   assert.equal(approved.plan?.sourceEventId, planSource.id);
   assert.equal(approved.taskState.lastTestExitCode, 0);
   assert.equal(approved.sessions.find(({ roleId }) => roleId === author.id)?.override?.model, undefined);
-  console.log("M1 memory and plan: new room retrieved a prior experiment with original source and delivered under Plan v1");
+  console.log("M1 memory and plan: Codex searched memory and read the original experiment without approval, then delivered under Plan v1");
 
   await rm(join(stopping.task, ".fixture", "ready.json"));
   await send(stopRoom.id, { text: "继续" });
