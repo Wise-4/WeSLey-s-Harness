@@ -72,7 +72,7 @@ export interface TaskState {
   activePlanSummary: string;      // 当前生效方案与人类补充硬约束
   pendingPlan?: PendingPlan;      // 当前 epoch 的牵头方案草稿
   planApproval?: "confirm" | "delegated";
-  toolPolicy?: "ask_unknown" | "auto_deny"; // 缺省 ask_unknown，仅影响未获信任的未知工具
+  toolPolicy?: "full_auto" | "ask_unknown" | "auto_deny"; // 缺省 full_auto，个人全自主仅守越界写/推送/只读改文件底线
   taskBranch?: string;            // 如 "feat/fix-empty-export"
   worktreePath?: string;          // 独立任务工作目录路径（基于 HEAD 创建）
   baseCommitSha?: string;         // 拉出任务分支时的 HEAD commit
@@ -269,6 +269,7 @@ V4 MCP 的作用域过滤支持 `all`（默认）、`room`、`workspace`、`glob
 - `POST /api/rooms/:roomId/messages`：发送人类消息（支持 `@handle`、直接开工、暂停质疑或回复“继续”）
 - `GET /api/rooms/:roomId/attachments/:attachmentId`：返回该房间已登记的附件原图。使用同源门禁、服务端确定的 MIME 和不可猜测的 ID。
 - `POST /api/rooms/:roomId/plans/adopt`：采纳某条消息为 `Plan vN`。请求可传非空 Markdown `summary` 和补充硬约束。省略 `summary` 时使用原话。采纳后的摘要写入方案、置顶任务状态和项目记忆，`sourceEventId` 仍指向原话。
+- `POST /api/rooms/:roomId/task/reset`：空闲且无活跃任务时清空房间的置顶方案、挂起写手与分支绑定并回到 `idle`（保留全部聊天记录与记忆）。
 - `POST /api/rooms/:roomId/stop`：触发 0ms 撤权 + 三段式停止
 - `POST /api/rooms/:roomId/turns/:turnId/stop`：请求停止单个运行回合。成功返回 `{turnId, stopReason: "cancelled"}`，目标不存在或已结束时返回 404。
 - `POST /api/rooms/:roomId/revert-turn`：将当前任务目录安全退回至本轮编码前影子快照（先校验是否有人类手改冲突）

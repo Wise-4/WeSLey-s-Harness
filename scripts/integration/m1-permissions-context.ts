@@ -165,6 +165,9 @@ try {
   assert(!rejectedPlan.events.some(({ kind }) => kind === "plan_adopted"));
 
   const editing = await request<RoomRecord>(rooms, { title: "Workspace ACP permission decisions" }, 201);
+  assert.equal((await fetch(daemon.url + roomPath(editing.id), {
+    method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ toolPolicy: "ask_unknown" }),
+  })).status, 200);
   await request(roomPath(editing.id) + "/messages", {
     text: "@writer Fix source.txt", auditHandle: writer.handle,
   }, 400);

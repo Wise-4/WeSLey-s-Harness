@@ -422,6 +422,7 @@ export function App() {
     void roomAction(`/turns/${encodeURIComponent(turnId)}/retry`, { trustGrantKey }).catch(() => {});
   };
   const delegatePlan = () => { void roomAction("/messages", { text: "可放权" }).catch(() => {}); };
+  const resetTask = () => { void roomAction("/task/reset", {}, "已清空当前房间的置顶方案与任务状态。").catch(() => {}); };
   const stop = () => { void roomAction("/stop", {}).catch(() => {}); };
   const revert = (expected: GitSnapshot) => { void roomAction("/revert-turn", { expected }, "已退回本轮修改前。").catch(() => {}); };
   const approval = (id: string, decision: "allow" | "deny", scope?: ApprovalScope) => {
@@ -529,6 +530,8 @@ export function App() {
           }}><FolderOpen size={15} aria-hidden="true" />在本地打开目录</button>
           {room.taskState.finalCommitSha && <button type="button" className="button secondary" disabled={busy || room.hasActiveJob}
             onClick={() => setDialog({ kind: "delivery", room })}><GitMerge size={15} aria-hidden="true" />合入默认分支</button>}
+          {(room.plan || room.taskState.activePlanSummary || room.taskState.writerRoleId || room.taskState.taskBranch || room.taskState.pendingPlan) &&
+            <button type="button" className="button secondary" disabled={busy || room.hasActiveJob} onClick={resetTask}>清空任务状态</button>}
           <button type="button" className="button secondary" onClick={() => setDialog({ kind: "worktrees", workspace })}>Worktree 管理</button>
         </div>} />}
       {memoryOpen && workspace && <MemorySearch key={`${workspace.id}:${roomId ?? ""}`} workspace={workspace} rooms={sidebarRooms} roomId={roomId}

@@ -128,7 +128,15 @@ async function verify() {
     assert.equal(resumed.taskState.discussionResume, undefined);
     assert.equal(resumed.continueTarget, undefined);
     await request(path + "/stop", {});
-    console.log("P0 message route OK: actual readonly Q&A, no stale pause, held undo, same-role continued discussion and coding separated");
+    const reset = await request<View>(path + "/task/reset", {});
+    assert.equal(reset.status, "idle");
+    assert.equal(reset.taskState.activePlanSummary, "");
+    assert.equal(reset.taskState.writerRoleId, undefined);
+    assert.equal(reset.taskState.worktreePath, undefined);
+    assert.deepEqual(resolveMessageRoutePreview({ text: "@审计员 修掉空表问题", intent: "start" }, reset, roles), {
+      kind: "start", writerRoleId: auditor.id, auditRoleId: author.id,
+    });
+    console.log("P0 message route OK: actual readonly Q&A, no stale pause, held undo, same-role continued discussion and coding separated, and task reset passed");
   } finally {
     try { await daemon?.close(); } finally { await rm(root, { recursive: true, force: true }); }
   }

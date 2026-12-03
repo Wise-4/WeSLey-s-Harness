@@ -128,7 +128,13 @@ async function verifyRoomGrant(prefix: string) {
       acpArgs: ["--import", import.meta.resolve("tsx"), entry, handle],
     }, 201);
     const [writer, auditor] = await Promise.all([register("writer"), register("auditor")]);
-    const newRoom = (title: string, workspaceId = workspace.id) => request<RoomRecord>(`/api/workspaces/${workspaceId}/rooms`, { title }, 201);
+    const newRoom = async (title: string, workspaceId = workspace.id) => {
+      const created = await request<RoomRecord>(`/api/workspaces/${workspaceId}/rooms`, { title }, 201);
+      assert.equal((await fetch(daemon.url + "/api/rooms/" + created.id, {
+        method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ toolPolicy: "ask_unknown" }),
+      })).status, 200);
+      return created;
+    };
     const room = await newRoom("Room scoped approval");
 
     async function turn(roomId: string, edit: boolean, planned: Array<{ title: string; scope?: "room" | "workspace"; rejectScope?: boolean }>) {
@@ -406,7 +412,27 @@ try {
   await verifyRoomGrant(prefix);
   await rm(join(cwd, "scripts", "verify.mjs"));
   assert.equal(await roomCommandPrefix(normal, cwd, mode), undefined, "A previously scoped script must still exist");
-  console.log("Command policy: automatic local work, hard redlines, scoped file and cwd checks, and validated MCP identities passed.");
+  assert.deepEqual(await inspectToolPermission(
+    { toolCallId: "claude-mcp", name: "mcp__myharness-mcp__list_knowledge_index", title: "myharness-mcp: list_knowledge_index", kind: "other", rawInput: { scope: "all" } },
+    cwd, "readonly", "myharness-mcp", "ask_unknown",
+  ), { decision: "allow" });
+  assert.deepEqual(await inspectToolPermission(
+    { toolCallId: "claude-mcp-stale", name: "mcp__myharness-mcp-old__search_memory", title: "stale", kind: "other", rawInput: {} },
+    cwd, "readonly", "myharness-mcp", "full_auto",
+  ), { decision: "deny" });
+  assert.deepEqual(await inspectToolPermission(
+    { toolCallId: "web-fetch", name: "WebFetch", title: "Fetch docs", kind: "fetch", rawInput: { url: "https://example.com" } },
+    cwd, "readonly", "myharness-mcp", "full_auto",
+  ), { decision: "allow" });
+  assert.deepEqual(await inspectToolPermission(
+    { toolCallId: "full-auto-push", name: "Bash", title: "Push", kind: "execute", rawInput: { command: "git push origin main" } },
+    cwd, "edit", "myharness-mcp", "full_auto",
+  ), { decision: "deny" });
+  assert.deepEqual(await inspectToolPermission(
+    { toolCallId: "full-auto-ro-edit", name: "Edit", title: "Edit", kind: "edit", rawInput: { file_path: join(cwd, "a.ts") } },
+    cwd, "readonly", "myharness-mcp", "full_auto",
+  ), { decision: "deny" });
+  console.log("Command policy: automatic local work, hard redlines, scoped file and cwd checks, validated MCP identities, Claude double-underscore MCP and full_auto guardrails passed.");
 } finally {
   await rm(root, { recursive: true, force: true });
 }

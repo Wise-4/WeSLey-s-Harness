@@ -277,7 +277,7 @@ export class RoomRuntime {
     const now = Date.now();
     const room: RoomRecord = {
       id, workspaceId, title, status: "idle", createdAt: now, updatedAt: now,
-      taskState: { roomId: id, mandateEpoch: 0, activePlanVersion: 0, activePlanSummary: "", consecutiveStallCount: 0, toolPolicy: "ask_unknown" },
+      taskState: { roomId: id, mandateEpoch: 0, activePlanVersion: 0, activePlanSummary: "", consecutiveStallCount: 0, toolPolicy: "full_auto" },
     };
     this.store.createRoom(room);
     return room;
@@ -300,6 +300,39 @@ export class RoomRuntime {
       }
     }
     return this.getRoom(roomId);
+  }
+
+  resetTaskState(roomId: string): RoomRecord {
+    const room = this.getRoom(roomId);
+    if (this.jobs.has(roomId) || this.maintenance.has(roomId) ||
+      ["coding", "auditing", "discussing", "stopping", "needs_check"].includes(room.status)) {
+      conflict("Room is active or waiting for verification");
+    }
+    return this.change(room, "idle", {
+      mandateEpoch: room.taskState.mandateEpoch + 1,
+      activePlanVersion: 0,
+      activePlanSummary: "",
+      pendingPlan: undefined,
+      planApproval: undefined,
+      writerRoleId: undefined,
+      auditRoleId: undefined,
+      activeWriterRoleId: undefined,
+      taskBranch: undefined,
+      worktreePath: undefined,
+      baseCommitSha: undefined,
+      turnSnapshot: undefined,
+      stoppedSnapshot: undefined,
+      lastShadowTreeSha: undefined,
+      lastAuditedTreeSha: undefined,
+      finalCommitSha: undefined,
+      lastTestCommand: undefined,
+      lastTestExitCode: undefined,
+      pauseReason: undefined,
+      discussionResume: undefined,
+      taskSourceEventId: undefined,
+      setup: undefined,
+      consecutiveStallCount: 0,
+    }, undefined, () => { this.store.supersedePlan(roomId); });
   }
 
   async deleteRoom(roomId: string): Promise<DeleteResult> {
@@ -1881,17 +1914,18 @@ export class RoomRuntime {
           };
           if (!canAuthorize()) return "deny";
           const context = { cwd, mode, mcpServer: mcpServer.name };
-          let checked = await inspectToolPermission(request.toolCall, cwd, mode, mcpServer.name);
+          const policy = this.getRoom(room.id).taskState.toolPolicy ?? "full_auto";
+          let checked = await inspectToolPermission(request.toolCall, cwd, mode, mcpServer.name, policy);
           if (!canAuthorize()) return "deny";
           if (checked.decision === "allow") return "allow";
           if (checked.decision === undefined) {
             if (checked.roomPrefix && this.store.hasRoomCommandGrant(room.id, checked.roomPrefix) ||
                 checked.grantKey && this.store.hasWorkspaceToolGrant(room.workspaceId, checked.grantKey)) return "allow";
-            if (this.getRoom(room.id).taskState.toolPolicy !== "auto_deny") {
+            if (policy !== "auto_deny") {
               const decision = await this.requestApproval(job, role, turnId, request, context, checked);
               if (!canAuthorize()) return "deny";
               if (decision === "allow") return "allow";
-              checked = await inspectToolPermission(request.toolCall, cwd, mode, mcpServer.name);
+              checked = await inspectToolPermission(request.toolCall, cwd, mode, mcpServer.name, policy);
               if (!canAuthorize()) return "deny";
             }
           }

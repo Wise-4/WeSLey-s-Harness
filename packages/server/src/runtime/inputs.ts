@@ -161,7 +161,9 @@ export function roomUpdateInput(value: unknown): RoomUpdateInput {
   const data = object(value);
   const title = optional(data.title, "title");
   const { toolPolicy } = data;
-  if (toolPolicy !== undefined && toolPolicy !== "ask_unknown" && toolPolicy !== "auto_deny") throw new HttpError(400, "Invalid tool policy");
+  if (toolPolicy !== undefined && toolPolicy !== "full_auto" && toolPolicy !== "ask_unknown" && toolPolicy !== "auto_deny") {
+    throw new HttpError(400, "Invalid tool policy");
+  }
   if (title === undefined && toolPolicy === undefined) throw new HttpError(400, "No room settings to update");
   return { title, toolPolicy };
 }

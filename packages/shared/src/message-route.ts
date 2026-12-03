@@ -217,7 +217,9 @@ export function resolveMessageRoutePreview(input: MessageRouteInput, room: Messa
       { auditRoleId: state.finalCommitSha ? undefined : state.auditRoleId }, handles);
     if ("kind" in result) return result;
     const [author, auditor] = result;
-    if (writer && !state.finalCommitSha && writer.id !== author.id) return invalid("Continue the current writer or adopt a new plan", 409);
+    if (writer && state.worktreePath && !state.finalCommitSha && writer.id !== author.id) {
+      return invalid(`当前任务工作树由 @${writer.handle} 持有，请继续该角色、采纳新方案或先清空任务状态`, 409);
+    }
     return { kind: "start", writerRoleId: author.id, auditRoleId: auditor.id };
   }
   let names = input.roleHandle ? [input.roleHandle] : handles;

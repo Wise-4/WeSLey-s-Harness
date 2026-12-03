@@ -177,7 +177,7 @@ export interface AdoptPlanInput {
 }
 
 export type ApprovalScope = "once" | "room" | "workspace";
-export type ToolPolicy = "ask_unknown" | "auto_deny";
+export type ToolPolicy = "full_auto" | "ask_unknown" | "auto_deny";
 
 export type MemoryScope = "global" | "workspace" | "room";
 export type MemoryScopeFilter = MemoryScope | "all";

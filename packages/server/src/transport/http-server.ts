@@ -357,6 +357,9 @@ async function handleApi(
     if (post && action === "plans" && key === "adopt" && parts.length === 5) {
       return respond(response, 202, await runtime.adoptPlan(id, planInput(await readJsonBody(request))));
     }
+    if (post && action === "task" && key === "reset" && parts.length === 5) {
+      return respond(response, 200, runtime.resetTaskState(id));
+    }
     if (post && action === "approvals" && key && parts.length === 5) {
       const { decision, scope } = approvalInput(await readJsonBody(request));
       return respond(response, 200, await runtime.resolveApproval(id, key, decision, scope));

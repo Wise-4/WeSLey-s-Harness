@@ -99,9 +99,11 @@ async function verify() {
       "-c", "commit.gpgsign=false", "commit", "-m", "Test repository");
     return request("/api/workspaces", { body: { name, repoRoot: cwd }, status: 201 });
   }
-  async function newRoom(workspaceId: string, title: string): Promise<string> {
+  async function newRoom(workspaceId: string, title: string, toolPolicy: "full_auto" | "ask_unknown" | "auto_deny" = "ask_unknown"): Promise<string> {
     const room = await request<RoomRecord>(`/api/workspaces/${workspaceId}/rooms`, { body: { title }, status: 201 });
-    return "/api/rooms/" + room.id;
+    const path = "/api/rooms/" + room.id;
+    if (toolPolicy !== "full_auto") await request(path, { method: "PATCH", body: { toolPolicy } });
+    return path;
   }
   async function send(path: string, text = "@lookup 查一下") {
     return request(path + "/messages", { body: { text }, status: 202 });

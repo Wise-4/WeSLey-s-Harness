@@ -725,7 +725,7 @@ function PlanForm({ sourceEventId, sourceText, draft, roles, room, actions, onSa
 }
 
 function ToolSettings({ room, actions, onSave }: { room: RoomSummary; actions: FormActions; onSave: DialogsProps["onSaveToolPolicy"] }) {
-  const [policy, setPolicy] = useState<ToolPolicy>(room.taskState.toolPolicy ?? "ask_unknown");
+  const [policy, setPolicy] = useState<ToolPolicy>(room.taskState.toolPolicy ?? "full_auto");
   const [grants, setGrants] = useState<WorkspaceToolGrant[]>();
   const [grantError, setGrantError] = useState("");
   const [attempt, setAttempt] = useState(0);
@@ -754,10 +754,14 @@ function ToolSettings({ room, actions, onSave }: { room: RoomSummary; actions: F
   }
 
   return <form className="harness-dialog-body" onSubmit={actions.submit(() => onSave(room.id, policy))}>
-    <label className="harness-field">未知工具处理方式
-      <select value={policy} onChange={(event) => setPolicy(event.currentTarget.value === "auto_deny" ? "auto_deny" : "ask_unknown")}>
-        <option value="ask_unknown">询问我</option>
-        <option value="auto_deny">自动拒绝</option>
+    <label className="harness-field">工具权限策略
+      <select value={policy} onChange={(event) => {
+        const value = event.currentTarget.value;
+        setPolicy(value === "auto_deny" || value === "ask_unknown" ? value : "full_auto");
+      }}>
+        <option value="full_auto">个人全自主（推荐：仅拦越界写、推送与只读改文件）</option>
+        <option value="ask_unknown">未知工具询问我</option>
+        <option value="auto_deny">未知工具自动拒绝</option>
       </select>
     </label>
     <section className="harness-tool-grants" aria-label="工作区工具信任">
