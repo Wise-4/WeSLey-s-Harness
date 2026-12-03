@@ -2,13 +2,14 @@ import { createServer, STATUS_CODES, type IncomingMessage, type ServerResponse }
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
-import type { WsEnvelope } from "@myharness/shared";
+import type { MemoryContext, MemoryScopeFilter, MemorySectionSelector, WsEnvelope } from "@myharness/shared";
 import {
   approvalInput, deliveryHeadsInput, HttpError, memoryInput, messageInput, overrideInput, planInput, revertInput, roleInput, roomInput,
   retryTurnInput, roomUpdateInput, workspaceInput, workspaceOpenInput, workspaceSettingsInput, worktreeRemovalInput,
 } from "../runtime/inputs.js";
 import type { RoomRuntime } from "../runtime/room-runtime.js";
 import { messageBodyLimit } from "../storage/attachments.js";
+import { importKnowledgePath, knowledgeImportLimits, resyncKnowledgeDoc, saveKnowledgeNote } from "../storage/knowledge-import.js";
 import { rolePresetOptions, rolePresets } from "./role-presets.js";
 import { workspaceDirectories } from "./workspace-directories.js";
 import { readRoomDirectory, readRoomFile, roomFileError, roomFileLimits, roomFileSource, searchRoomFiles } from "./room-files.js";
@@ -61,7 +62,7 @@ export function readJsonBody(request: IncomingMessage, limit = maxBodySize): Pro
     request.once("end", () => {
       if (size > limit) return;
       try {
-        resolve(JSON.parse(Buffer.concat(chunks, size).toString("utf8")));
+        resolve(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size))));
       } catch {
         reject(new HttpError(400, "Invalid JSON request body"));
       }
@@ -101,12 +102,123 @@ function pathSegments(url: URL): string[] {
   }
 }
 
+function memoryString(value: unknown, field: string, maxBytes: number): string {
+  if (typeof value !== "string" || !value.trim() || Buffer.byteLength(value) > maxBytes || /[\p{Cc}\ud800-\udfff]/u.test(value)) {
+    throw new HttpError(400, `Invalid ${field}`);
+  }
+  return value;
+}
+
+function memoryScope(value: unknown, filter = true): MemoryScopeFilter {
+  if (value === "room" || value === "workspace" || value === "global" || filter && value === "all") return value;
+  throw new HttpError(400, "Invalid knowledge scope");
+}
+
+function memoryContext(runtime: RoomRuntime, workspace: unknown, room: unknown, scope: MemoryScopeFilter): MemoryContext {
+  const workspaceId = workspace === undefined ? undefined : memoryString(workspace, "workspaceId", 128);
+  const roomId = room === undefined ? undefined : memoryString(room, "roomId", 128);
+  if ((scope === "workspace" || scope === "room" || roomId) && !workspaceId) throw new HttpError(400, "workspaceId is required");
+  if (scope === "room" && !roomId) throw new HttpError(400, "roomId is required");
+  if (workspaceId && !runtime.store.getWorkspace(workspaceId)) throw new HttpError(404, "Memory context not found");
+  if (roomId && runtime.store.getRoom(roomId)?.workspaceId !== workspaceId) throw new HttpError(404, "Memory context not found");
+  return { workspaceId, roomId };
+}
+
+function memoryNumber(value: string, field: string, minimum: number, maximum = Number.MAX_SAFE_INTEGER): number {
+  const number = Number(value);
+  if (!/^\d+$/u.test(value) || !Number.isSafeInteger(number) || number < minimum || number > maximum) {
+    throw new HttpError(400, `Invalid ${field}`);
+  }
+  return number;
+}
+
+function memoryTags(input: unknown): string[] {
+  if (input === undefined) return [];
+  if (!Array.isArray(input) || input.length > 16) throw new HttpError(400, "Invalid tags");
+  return [...new Set(input.map((tag) => memoryString(tag, "tag", 80).trim()))];
+}
+
+async function handleKnowledgeMemory(runtime: RoomRuntime, request: IncomingMessage, response: ServerResponse, url: URL, parts: string[]) {
+  const [, , action, id, extra] = parts;
+  const query = url.searchParams;
+  const method = request.method;
+  const store = runtime.store;
+  const context = (scope: MemoryScopeFilter = "all") => memoryContext(runtime,
+    query.get("workspaceId") ?? undefined, query.get("roomId") ?? undefined, scope);
+  if (method === "GET" && parts.length === 2) {
+    const scope = memoryScope(query.get("scope") ?? "all");
+    const visible = context(scope);
+    const limit = memoryNumber(query.get("limit") ?? "20", "limit", 1, 100);
+    const offset = memoryNumber(query.get("offset") ?? "0", "offset", 0);
+    const search = query.get("query")?.trim();
+    return respond(response, 200, search
+      ? { hits: store.searchScopedMemory(visible, memoryString(search, "query", 4096), scope, limit, offset) }
+      : { docs: store.listKnowledge(visible, scope, limit, offset) });
+  }
+  if (method === "GET" && action === "section" && parts.length === 3) {
+    const itemId = query.get("itemId");
+    const docId = query.get("docId");
+    const sectionPath = query.get("sectionPath");
+    if ((itemId === null) === (docId === null) || sectionPath !== null && docId === null) {
+      throw new HttpError(400, "Specify itemId or docId with an optional sectionPath");
+    }
+    const selector: MemorySectionSelector = itemId !== null ? { itemId: memoryNumber(itemId, "itemId", 1) } : {
+      docId: memoryString(docId, "docId", 128),
+      sectionPath: sectionPath === null ? undefined : memoryString(sectionPath, "sectionPath", 4096),
+    };
+    const section = store.readMemorySection(context(), selector);
+    if (!section) throw new HttpError(404, "Memory section not found");
+    return respond(response, 200, section);
+  }
+  if (method === "DELETE" && id && parts.length === 4 && (action === "docs" || action === "items")) {
+    const visible = context();
+    const deleted = action === "docs" ? store.deleteKnowledgeDoc(visible, memoryString(id, "docId", 128))
+      : store.deleteMemoryItem(visible, memoryNumber(id, "itemId", 1));
+    if (!deleted) throw new HttpError(404, "Memory entry not found");
+    return respond(response, 200, { deleted: true });
+  }
+  if (method !== "POST") throw new HttpError(404, "Route not found");
+
+  const controller = new AbortController();
+  const cancel = () => { if (!response.writableEnded) controller.abort(); };
+  response.on("close", cancel);
+  try {
+    if (action === "docs" && id && extra === "resync" && parts.length === 5) {
+      return respond(response, 200, await resyncKnowledgeDoc(store, context(), memoryString(id, "docId", 128), controller.signal));
+    }
+    if (parts.length === 3 && (action === "notes" || action === "import-path")) {
+      const value = await readJsonBody(request, action === "notes" ? knowledgeImportLimits.bytes * 6 + 16 * 1024 : 64 * 1024);
+      if (!value || typeof value !== "object" || Array.isArray(value)) throw new HttpError(400, "Expected a JSON object");
+      const body = value as Record<string, unknown>;
+      const scope = memoryScope(body.scope, false);
+      if (scope === "all") throw new HttpError(400, "Invalid import scope");
+      const visible = memoryContext(runtime, body.workspaceId, body.roomId, scope);
+      const target = {
+        scope, workspaceId: scope === "global" ? undefined : visible.workspaceId, roomId: scope === "room" ? visible.roomId : undefined,
+        tags: memoryTags(body.tags),
+      };
+      controller.signal.throwIfAborted();
+      if (action === "notes") {
+        if (typeof body.text !== "string") throw new HttpError(400, "Knowledge text is required");
+        return respond(response, 201, saveKnowledgeNote(store, target, memoryString(body.title, "title", 512).trim(), body.text));
+      }
+      if (scope === "room") throw new HttpError(400, "Invalid import scope");
+      return respond(response, 200, await importKnowledgePath(store, { ...target, scope }, memoryString(body.path, "path", 4096), controller.signal));
+    }
+    throw new HttpError(404, "Route not found");
+  } finally {
+    response.off("close", cancel);
+  }
+}
+
 async function handleApi(
   runtime: RoomRuntime, request: IncomingMessage, response: ServerResponse, url: URL, parts: string[],
 ): Promise<void> {
   const [, resource, id, action, key, subAction] = parts;
   const get = request.method === "GET";
   const post = request.method === "POST";
+
+  if (resource === "memory") return handleKnowledgeMemory(runtime, request, response, url, parts);
 
   if (resource === "workspaces") {
     if (parts.length === 2) {

@@ -87,6 +87,25 @@ export const schema = `
     FOREIGN KEY (room_id, source_event_id) REFERENCES events(room_id, id)
   );
   CREATE UNIQUE INDEX IF NOT EXISTS plans_active_room ON plans(room_id) WHERE status = 'active';
+  CREATE TABLE IF NOT EXISTS knowledge_docs (
+    id TEXT PRIMARY KEY NOT NULL,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    room_id TEXT,
+    scope TEXT NOT NULL CHECK (
+      (scope = 'global' AND workspace_id = '__global__' AND room_id IS NULL) OR
+      (scope = 'workspace' AND workspace_id <> '__global__' AND room_id IS NULL) OR
+      (scope = 'room' AND workspace_id <> '__global__' AND room_id IS NOT NULL)
+    ),
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    tags_json TEXT NOT NULL,
+    source_path TEXT,
+    import_root TEXT CHECK (import_root IS NULL OR source_path IS NOT NULL),
+    content_hash TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE (scope, workspace_id, source_path),
+    FOREIGN KEY (room_id, workspace_id) REFERENCES rooms(id, workspace_id) ON DELETE CASCADE
+  );
   CREATE TABLE IF NOT EXISTS memory_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     workspace_id TEXT NOT NULL REFERENCES workspaces(id),
@@ -115,4 +134,25 @@ export const schema = `
   CREATE TRIGGER IF NOT EXISTS memory_fts_delete AFTER DELETE ON memory_items BEGIN
     INSERT INTO memory_fts (memory_fts, rowid, indexed_text) VALUES ('delete', old.id, old.indexed_text);
   END;
+`;
+
+// Add these columns in place so FTS5's external-content rowids remain stable.
+export const memoryItemColumns: Readonly<Record<string, string>> = {
+  scope: `TEXT NOT NULL DEFAULT 'workspace' CHECK (
+    (scope = 'global' AND workspace_id = '__global__' AND room_id IS NULL) OR
+    (scope = 'workspace' AND workspace_id <> '__global__') OR
+    (scope = 'room' AND workspace_id <> '__global__' AND room_id IS NOT NULL)
+  )`,
+  doc_id: "TEXT REFERENCES knowledge_docs(id) ON DELETE CASCADE",
+  section_path: "TEXT",
+  section_order: "INTEGER",
+  summary: "TEXT",
+};
+
+export const knowledgeIndexes = `
+  CREATE INDEX IF NOT EXISTS knowledge_docs_scope ON knowledge_docs(scope, workspace_id, room_id, updated_at DESC, id);
+  CREATE INDEX IF NOT EXISTS knowledge_docs_import_root ON knowledge_docs(scope, workspace_id, import_root);
+  CREATE INDEX IF NOT EXISTS knowledge_docs_room ON knowledge_docs(room_id) WHERE room_id IS NOT NULL;
+  CREATE UNIQUE INDEX IF NOT EXISTS memory_items_doc_order ON memory_items(doc_id, section_order) WHERE doc_id IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS memory_items_room ON memory_items(room_id) WHERE room_id IS NOT NULL;
 `;

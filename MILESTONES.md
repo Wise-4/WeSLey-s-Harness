@@ -107,3 +107,14 @@ macOS 验收使用 `pnpm typecheck`、`pnpm --filter @myharness/web build` 和 `
 - [x] 角色 Prompt 允许为空，`rolePrompt` 仅校验字符串且不含 `\0`；系统提示词拼接在空 Prompt 时不再产生前导空行。
 
 macOS 验收使用 `pnpm typecheck`、`pnpm --filter @myharness/web build` 和 `pnpm p2:accept`。`ux-v4-prism.ts` 覆盖空 Prompt 角色创建、提示词拼接、精简输入框、左右气泡、个人资料持久化与侧栏折叠。真实浏览器中的中文输入法、光标联想与图片压缩仍待人工走查。
+
+---
+
+## V4 Track 1B：三层知识与记忆
+
+- [x] 旧 SQLite 记忆原位迁移，房间、工作区和全局记忆作用域隔离，保留旧搜索与原话接口。
+- [x] Markdown 标题切片和摘要、粘贴及受限路径导入、幂等重同步、文档与切片删除。
+- [x] MCP 目录、搜索、章节逐级读取。真实 HTTP 与 stdio MCP 回合覆盖跨工作区和跨房间拒绝。
+- [x] 项目记忆页提供作用域切换、目录选择、章节阅读、重同步、删除和原话定位。
+
+验收使用 `pnpm typecheck`、`pnpm --filter @myharness/web build` 和 `pnpm p2:accept`。新增的 `v4:memory:accept` 使用真实旧版 SQLite、临时 Markdown 目录和本地 ACP 测试进程。Chromium 验证三层界面与文档管理。Windows 实机待验证。
