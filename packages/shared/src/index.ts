@@ -49,6 +49,47 @@ export interface CommandSpec {
   timeoutMs?: number;
 }
 
+export interface WorkspaceSettings {
+  symlinkFiles?: string[];
+  setupCommand?: CommandSpec;
+  opener?: "system" | "code" | "agy";
+}
+
+export type WorkspaceSettingsUpdate = Omit<WorkspaceSettings, "setupCommand"> & { setupCommand?: CommandSpec | null };
+
+export interface WorktreeSetup {
+  status: "running" | "passed" | "failed" | "interrupted";
+  exitCode?: number;
+  detail?: string;
+}
+
+export interface ManagedWorktree {
+  id: string;
+  path: string;
+  branch: string;
+  head: string;
+  dirty: boolean;
+  roomId?: string;
+  roomTitle?: string;
+  roomStatus?: RoomStatus;
+  canClean: boolean;
+}
+
+export interface DeliveryPreview {
+  defaultBranch: string;
+  defaultHead: string;
+  taskBranch: string;
+  taskHead: string;
+  mode: "fast_forward" | "merge_commit" | "already_merged" | "conflict";
+  conflicts: string[];
+}
+
+export interface DeliveryResult {
+  defaultBranch: string;
+  commitSha: string;
+  mode: Exclude<DeliveryPreview["mode"], "conflict">;
+}
+
 export type RoomFileSource = "repo" | "task";
 
 export interface RoomFileDirectory {
@@ -206,6 +247,7 @@ export interface TaskState {
   writerRoleId?: string;
   auditRoleId?: string;
   taskSourceEventId?: number;
+  setup?: WorktreeSetup;
   discussionResume?: { sourceEventId: number; roleIds: string[] };
   test?: CommandSpec;
   experiment?: CommandSpec;

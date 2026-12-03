@@ -4,7 +4,8 @@ export const schema = `
     name TEXT NOT NULL,
     repo_root TEXT NOT NULL UNIQUE,
     default_branch TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    settings_json TEXT
   );
   CREATE TABLE IF NOT EXISTS workspace_tool_grants (
     workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,

@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { appendTurnChunk, type AgentChunk, type ContinueTarget, type LiveTurn, type RoomStatus, type TaskState, type WsEnvelope } from "@myharness/shared";
 import { api, errorText, roomPath } from "./api.js";
 import type { Approval, GitDiff, RoomDetail, RoomEvent } from "./types.js";
 
 type Connection = "connecting" | "online" | "reconnecting";
+export type RoomObservation = { room: RoomDetail } | { envelope: WsEnvelope };
 
 function roomUpdate(view: RoomDetail, envelope: WsEnvelope): RoomDetail {
   if (envelope.seq <= view.streamSeq) return view;
@@ -53,13 +54,16 @@ function roomUpdate(view: RoomDetail, envelope: WsEnvelope): RoomDetail {
   }
 }
 
-export function useRoom(id: string | undefined, watchDiff: boolean) {
+export function useRoom(id: string | undefined, watchDiff: boolean, observe?: (observation: RoomObservation) => void) {
   const [view, setView] = useState<RoomDetail>();
   const [connection, setConnection] = useState<Connection>("connecting");
   const [error, setError] = useState("");
   const refreshRef = useRef<() => void>(() => {});
   const refresh = useCallback(() => refreshRef.current(), []);
   const room = view?.id === id ? view : undefined;
+  const observer = useRef(observe);
+
+  useLayoutEffect(() => { observer.current = observe; }, [observe]);
 
   useEffect(() => {
     setConnection("connecting");
@@ -93,6 +97,7 @@ export function useRoom(id: string | undefined, watchDiff: boolean) {
         if (disposed || request !== controller) return;
         current = frames.reduce(roomUpdate, snapshot);
         frames = [];
+        observer.current?.({ room: current });
         setError("");
         publish();
       }).catch((failure: unknown) => {
@@ -138,6 +143,7 @@ export function useRoom(id: string | undefined, watchDiff: boolean) {
           return;
         }
         if (envelope.roomId !== id || !envelope.seq) return;
+        if (envelope.type === "event.appended" || envelope.type === "room.state_changed") observer.current?.({ envelope });
         if (!current || request) frames.push(envelope);
         else {
           current = roomUpdate(current, envelope);

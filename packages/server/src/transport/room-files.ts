@@ -4,6 +4,7 @@ import { lstat, open, opendir, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import type { RoomFileContent, RoomFileDirectory, RoomFileSearch, RoomFileSource } from "@myharness/shared";
+import { isProtectedPath, readProtectedManifest, WorktreeProtectionError } from "../git/worktree-environment.js";
 import { HttpError } from "../runtime/inputs.js";
 
 export const roomFileLimits = { bytes: 256 * 1024, pathBytes: 4096, depth: 64, entries: 512, scanned: 4096, matches: 128, queryBytes: 512 };
@@ -48,6 +49,7 @@ export function roomFilePathParts(path: string, content = false): string[] {
 
 export function roomFileError(error: unknown): never {
   if (error instanceof HttpError) throw error;
+  if (error instanceof WorktreeProtectionError) throw new HttpError(409, "Cannot verify protected workspace files");
   switch ((error as NodeJS.ErrnoException).code) {
     case "ENOENT": throw new HttpError(404, "File or directory not found");
     case "EACCES":
@@ -132,7 +134,8 @@ function inMetadata(metadata: string[], target: string): boolean {
   });
 }
 
-async function visiblePaths(root: string, paths: string[], signal?: AbortSignal): Promise<Set<string>> {
+async function visiblePaths(root: string, paths: string[], protectedPaths: readonly string[], signal?: AbortSignal): Promise<Set<string>> {
+  paths = paths.filter((path) => !isProtectedPath(path, protectedPaths));
   const visible = new Set<string>();
   for (let start = 0; start < paths.length;) {
     let end = start;
@@ -163,9 +166,11 @@ async function visibleFile(root: string, path: string, signal?: AbortSignal) {
   const parts = roomFilePathParts(path, true);
   signal?.throwIfAborted();
   const before = await inspectPath(root, parts, true);
-  if (inMetadata(await metadataRoots(root, signal), before.target)) throw new HttpError(403, "Git metadata is not available");
-  if (!(await visiblePaths(root, [path], signal)).has(path)) throw new HttpError(403, "File is not visible");
-  return { parts, before };
+  const metadata = await metadataRoots(root, signal);
+  if (inMetadata(metadata, before.target)) throw new HttpError(403, "Git metadata is not available");
+  const protectedPaths = await readProtectedManifest(metadata[0]!);
+  if (!(await visiblePaths(root, [path], protectedPaths, signal)).has(path)) throw new HttpError(403, "File is not visible");
+  return { parts, before, protectedPaths };
 }
 
 export async function validateRoomFileReference(root: string, path: string, signal?: AbortSignal): Promise<void> {
@@ -197,6 +202,7 @@ export async function searchRoomFiles(
   const before = await inspectPath(root, []);
   const metadata = await metadataRoots(root, signal);
   if (inMetadata(metadata, before.target)) throw new HttpError(403, "Git metadata is not available");
+  const protectedPaths = await readProtectedManifest(metadata[0]!);
   let truncated = false;
   const listed = await gitPaths(root,
     ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", ...gitSearchPathspec(needle)],
@@ -206,7 +212,7 @@ export async function searchRoomFiles(
     });
   const names = new Set<string>();
   for (const path of listed.split("\0")) {
-    if (!path.toLowerCase().includes(needle) || names.has(path)) continue;
+    if (!path.toLowerCase().includes(needle) || names.has(path) || isProtectedPath(path, protectedPaths)) continue;
     try {
       roomFilePathParts(path, true);
     } catch (error) {
@@ -220,7 +226,7 @@ export async function searchRoomFiles(
     names.add(path);
   }
   const candidates = [...names].sort((left, right) => left.localeCompare(right));
-  const visible = await visiblePaths(root, candidates, signal);
+  const visible = await visiblePaths(root, candidates, protectedPaths, signal);
   const paths: string[] = [];
   for (const path of candidates) {
     signal?.throwIfAborted();
@@ -239,7 +245,7 @@ export async function searchRoomFiles(
       }
     }
   }
-  const confirmed = await visiblePaths(root, paths, signal);
+  const confirmed = await visiblePaths(root, paths, protectedPaths, signal);
   const after = await inspectPath(root, []);
   if (!sameDirectories(before.directories, after.directories)) throw new HttpError(409, "File root changed during search");
   return { source, root, paths: paths.filter((path) => confirmed.has(path)), truncated };
@@ -250,7 +256,8 @@ export async function readRoomDirectory(root: string, source: RoomFileSource, pa
   const before = await inspectPath(root, parts);
   const metadata = await metadataRoots(root, signal);
   if (inMetadata(metadata, before.target)) throw new HttpError(403, "Git metadata is not available");
-  if (path && !(await visiblePaths(root, [path], signal)).has(path)) throw new HttpError(403, "Directory is not visible");
+  const protectedPaths = await readProtectedManifest(metadata[0]!);
+  if (path && !(await visiblePaths(root, [path], protectedPaths, signal)).has(path)) throw new HttpError(403, "Directory is not visible");
   const candidates: RoomFileDirectory["entries"] = [];
   let scanned = 0;
   let truncated = false;
@@ -261,7 +268,7 @@ export async function readRoomDirectory(root: string, source: RoomFileSource, pa
     if (entry.name.toLowerCase() === ".git" || /[\\:\p{Cc}]/u.test(entry.name)) continue;
     if (inMetadata(metadata, join(before.target, entry.name))) continue;
     const child = [...parts, entry.name].join("/");
-    if (Buffer.byteLength(child) > roomFileLimits.pathBytes || parts.length >= roomFileLimits.depth) continue;
+    if (Buffer.byteLength(child) > roomFileLimits.pathBytes || parts.length >= roomFileLimits.depth || isProtectedPath(child, protectedPaths)) continue;
     const info = await lstat(join(before.target, entry.name)).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") return undefined;
       throw error;
@@ -272,7 +279,7 @@ export async function readRoomDirectory(root: string, source: RoomFileSource, pa
         previewable: info.size <= roomFileLimits.bytes && !!fileFormat(child) });
     }
   }
-  const visible = await visiblePaths(root, candidates.map(({ path: child }) => child), signal);
+  const visible = await visiblePaths(root, candidates.map(({ path: child }) => child), protectedPaths, signal);
   const entries = candidates.filter(({ path: child }) => visible.has(child)).sort((left, right) =>
     Number(right.kind === "directory") - Number(left.kind === "directory") || left.name.localeCompare(right.name));
   const after = await inspectPath(root, parts);
@@ -282,7 +289,7 @@ export async function readRoomDirectory(root: string, source: RoomFileSource, pa
 }
 
 export async function readRoomFile(root: string, source: RoomFileSource, path: string, signal?: AbortSignal): Promise<RoomFileContent> {
-  const { parts, before } = await visibleFile(root, path, signal);
+  const { parts, before, protectedPaths } = await visibleFile(root, path, signal);
   const format = fileFormat(path);
   if (!format) throw new HttpError(415, "This file type cannot be previewed");
   if (before.info.size > roomFileLimits.bytes) throw new HttpError(413, "File exceeds the 256 KiB preview limit");
@@ -309,7 +316,7 @@ export async function readRoomFile(root: string, source: RoomFileSource, path: s
       opened.size !== current.size || opened.mtimeMs !== current.mtimeMs || opened.ctimeMs !== current.ctimeMs) {
       throw new HttpError(409, "File changed during reading");
     }
-    if (!(await visiblePaths(root, [path], signal)).has(path)) throw new HttpError(409, "File visibility changed");
+    if (!(await visiblePaths(root, [path], protectedPaths, signal)).has(path)) throw new HttpError(409, "File visibility changed");
     let text: string;
     try { text = new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, size)); }
     catch { throw new HttpError(415, "Binary or non-UTF-8 files cannot be previewed"); }

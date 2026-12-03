@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
-import type { MessageImage, RoleProfile, RoomEventKind, RoomRoleOverride, RoomStatus, TaskState, WorkspaceToolGrant } from "@myharness/shared";
+import type { MessageImage, RoleProfile, RoomEventKind, RoomRoleOverride, RoomStatus, TaskState, WorkspaceSettings, WorkspaceToolGrant } from "@myharness/shared";
 import { tokenizeForMemory } from "./memory-tokenizer.js";
 import { schema } from "./schema.js";
 
@@ -11,6 +11,7 @@ export interface WorkspaceRecord {
   repoRoot: string;
   defaultBranch: string;
   createdAt: number;
+  settings?: WorkspaceSettings;
 }
 
 export interface RoomRecord {
@@ -84,7 +85,10 @@ export interface MemoryHit {
   createdAt: number;
 }
 
-const workspaceColumns = "id, name, repo_root AS repoRoot, default_branch AS defaultBranch, created_at AS createdAt";
+const workspaceColumns = "id, name, repo_root AS repoRoot, default_branch AS defaultBranch, created_at AS createdAt, settings_json AS settingsJson";
+type WorkspaceRow = Omit<WorkspaceRecord, "settings"> & { settingsJson: string | null };
+const decodeWorkspace = ({ settingsJson, ...workspace }: WorkspaceRow): WorkspaceRecord =>
+  ({ ...workspace, settings: settingsJson === null ? undefined : JSON.parse(settingsJson) as WorkspaceSettings });
 const roleColumns = `id, handle, display_name AS displayName, avatar, acp_command AS acpCommand, acp_args_json AS acpArgsJson,
   model, effort, speed_tier AS speedTier, role_prompt AS rolePrompt, profile_version AS profileVersion,
   default_access AS defaultAccess, isolate_host_plugins AS isolateHostPlugins`;
@@ -164,6 +168,9 @@ export class Store {
       this.db.exec("PRAGMA busy_timeout = 3000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
       this.transaction(() => {
         this.db.exec(schema);
+        if (!this.db.prepare("PRAGMA table_info(workspaces)").all().some(({ name }) => name === "settings_json")) {
+          this.db.exec("ALTER TABLE workspaces ADD COLUMN settings_json TEXT");
+        }
         const roleFields = new Set(this.db.prepare("PRAGMA table_info(roles)").all().map(({ name }) => name));
         if (!roleFields.has("avatar")) {
           this.db.exec("ALTER TABLE roles ADD COLUMN avatar TEXT");
@@ -216,19 +223,19 @@ export class Store {
   }
 
   listWorkspaces(): WorkspaceRecord[] {
-    return this.all<WorkspaceRecord>(`SELECT ${workspaceColumns} FROM workspaces ORDER BY created_at, id`)
-      .map((workspace) => ({ ...workspace }));
+    return this.all<WorkspaceRow>(`SELECT ${workspaceColumns} FROM workspaces ORDER BY created_at, id`).map(decodeWorkspace);
   }
 
   getWorkspace(id: string): WorkspaceRecord | undefined {
-    const workspace = this.get<WorkspaceRecord>(`SELECT ${workspaceColumns} FROM workspaces WHERE id = ?`, id);
-    return workspace && { ...workspace };
+    const workspace = this.get<WorkspaceRow>(`SELECT ${workspaceColumns} FROM workspaces WHERE id = ?`, id);
+    return workspace && decodeWorkspace(workspace);
   }
 
-  putWorkspace({ id, name, repoRoot, defaultBranch, createdAt }: WorkspaceRecord): void {
-    this.statement(`INSERT INTO workspaces (id, name, repo_root, default_branch, created_at) VALUES (?, ?, ?, ?, ?)
+  putWorkspace({ id, name, repoRoot, defaultBranch, createdAt, settings }: WorkspaceRecord): void {
+    this.statement(`INSERT INTO workspaces (id, name, repo_root, default_branch, created_at, settings_json) VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT (id) DO UPDATE SET name = excluded.name, repo_root = excluded.repo_root,
-        default_branch = excluded.default_branch`).run(id, name, repoRoot, defaultBranch, createdAt);
+        default_branch = excluded.default_branch, settings_json = excluded.settings_json`)
+      .run(id, name, repoRoot, defaultBranch, createdAt, settings ? JSON.stringify(settings) : null);
   }
 
   listRoles(): RoleProfile[] {

@@ -58,6 +58,13 @@ export interface CommandSpec {
   timeoutMs?: number;
 }
 
+// P2 工作区设置在注册后由操作者显式保存。
+export interface WorkspaceSettings {
+  symlinkFiles?: string[];
+  setupCommand?: CommandSpec;
+  opener?: "system" | "code" | "agy";
+}
+
 export interface TaskState {
   roomId: string;
   mandateEpoch: number;           // 每次 Stop / 暂停插话 / 修改方案 +1
@@ -80,6 +87,7 @@ export interface TaskState {
   writerRoleId?: string;
   auditRoleId?: string;
   taskSourceEventId?: number;     // 任务续写时复用原始图片与路径引用
+  setup?: { status: "running" | "passed" | "failed" | "interrupted"; exitCode?: number; detail?: string };
   discussionResume?: { sourceEventId: number; roleIds: string[] };
   test?: CommandSpec;
   experiment?: CommandSpec;
@@ -98,7 +106,7 @@ M1 将任务的作者、审核者、验证命令以及回退所需的 `turnSnaps
 数据目录默认位于用户主目录 `~/.myharness/data.sqlite`（支持环境变量 `MYHARNESS_DATA_DIR` 覆盖，方便测试隔离）。
 
 ### 核心表结构
-1. **`workspaces`**：`(id PK, name, repo_root UNIQUE, default_branch, created_at)`
+1. **`workspaces`**：`(id PK, name, repo_root UNIQUE, default_branch, created_at, settings_json)`。旧库增加可空 JSON 列，缺省未配置映射和初始化命令。
 2. **`roles`**：全局角色配置表（对应 `RoleProfile` 字段 + `updated_at`）。旧库缺少字段时增补可空 `avatar TEXT` 与 `isolate_host_plugins INTEGER` 列。
 3. **`rooms`**：`(id PK, workspace_id FK, title, status, mandate_epoch, active_plan_version, task_branch, worktree_path, base_commit_sha, task_state_json, created_at, updated_at)`
 4. **`room_role_sessions`**：`(room_id, role_id, acp_session_id, cwd, profile_version, override_json, last_seen_event_id, session_status, updated_at, PRIMARY KEY(room_id, role_id))`，其中 `cwd` 用于识别可恢复的 ACP 会话。
@@ -230,6 +238,10 @@ AGY 热加载时可能保留旧 MCP 工具并生成冲突别名。myHarness 为�
 
 ### REST API（前缀 `/api`）
 - `GET/POST /api/workspaces`：列出/注册本地 Git 仓库工作区
+- `PATCH /api/workspaces/:wsId`：更新 `WorkspaceSettings`，省略字段保留，`setupCommand: null` 清除命令。
+- `POST /api/workspaces/:wsId/open`：接收 `{worktreeId?}`，只打开该工作区的注册仓库或已验证的任务工作树，按工作区的 `opener` 选择系统打开器、`code` 或 `agy`。无需传入客户端路径或命令。
+- `GET /api/workspaces/:wsId/worktrees`：返回 `ManagedWorktree[]`，包含 ID、路径、分支、HEAD、状态与关联房间。只纳入 Git 注册、所有权和目录均一致的持久任务工作树。
+- `DELETE /api/workspaces/:wsId/worktrees/:id`：接收 `{expectedHead, confirmDirty?}`，清理已完成或废弃且无活跃进程的工作树，保留分支与记录。脏工作树二次确认后移至 daemon 同卷归档，返回 `{id, removed, archivePath?}`。
 - `GET /api/workspaces/directories?path=<绝对路径>`：工作区选择器列出当前目录的可见子目录和 Git 标识，默认浏览用户主目录。返回 `{path, name, parent?, isRepository, entries:[{name,path,isRepository}], shortcuts:[{label,path}]}`，选择结果仍由注册接口验证。
 - `GET/POST/PUT /api/roles`：全局角色增删改查（含 Agent、模型、effort、速度、Prompt）
 - `DELETE /api/roles/:roleId`：删除未被运行任务或待续写任务使用的角色及其会话配置。历史事件保留原 actorId。
@@ -237,6 +249,8 @@ AGY 热加载时可能保留旧 MCP 工具并生成冲突别名。myHarness 为�
 - `GET /api/roles/presets/:presetId/options?model=<模型 ID>`：返回 `{configOptions}`，通过所选预设的临时 ACP 会话读取模型、思考深度和速度选项。传模型 ID 时先切换该屏选中的模型，再返回其可用选项。探测只连接预设，不发送模型消息或接触项目目录。成功结果按预设和模型短期缓存，`refresh=1` 强制重拉。
 - `GET/POST /api/workspaces/:wsId/rooms`：列出/新建任务房间
 - `GET /api/rooms/:roomId`：获取房间完整状态（`TaskState`、活跃方案、事件流、角色会话状态、当前 Diff 摘要）
+- `GET /api/rooms/:roomId/delivery/preflight`：对已审计的 `finalCommitSha` 和工作区默认分支执行 `git merge-tree` 预检，返回 `DeliveryPreview`（两端提交、合并方式、冲突路径）。
+- `POST /api/rooms/:roomId/delivery/merge`：接收 `{expectedDefaultHead, expectedTaskHead}`，重复预检并核对两端 ref、索引、默认分支检出状态与主目录现场，只在条件仍满足时执行本地快进或普通合并。冲突或现场变化返回 `409`，保留未提交改动。
 - `GET /api/rooms/:roomId/files?source=repo|task&path=<相对目录>&root=<预期根目录>` 与 `/files/content`：只读目录与源码预览，返回共享 `RoomFileDirectory` 或 `RoomFileContent`。根只能是已注册仓库或受管任务 worktree。拒绝越界、Git 元数据、嵌套仓库、符号链接、硬链接和忽略路径。源码只读 UTF-8 文本，限制 256 KiB。
 - `GET /api/rooms/:roomId/files?source=repo|task&query=<子串>`：返回 `RoomFileSearch`，用同样的可见性边界查找仓库相对文件路径，结果有界。文件引用的 `{source, path}` 在发送时重新校验。
 - `PATCH /api/rooms/:roomId`：用 `{title?, toolPolicy?}` 修改标题或工具策略。
@@ -259,6 +273,12 @@ M1 在回环地址提供 JSON API。工作区注册接收 `{name, repoRoot}`，�
 M2 的房间详情包含 `streamSeq` 和 `liveTurns`。前者是此次快照所包含的房间 WebSocket 游标，后者提供执行中的角色发言、思考和最近工具进度的有界缓冲。浏览器连接或重连时拉取快照，只追加游标之后的推送。已完成的正文由持久化事件提供，事件可附最近的 `activity: {thought, tool}` 供时间线展开。Vite 仅在确认请求来自本机前端同源后，才将 Origin 改写为 daemon 的回环源。
 
 P1 消息可带 `attachments?: [{name, mimeType, data}]` 和 `fileReferences?: [{source, path}]`。`data` 是标准 base64。每条至多 3 张图片，每张最多 5 MiB，仅 PNG、JPEG、WebP、GIF，校验文件签名。原图写入 daemon 数据目录的 `attachments/<roomId>/<id>.<ext>`，人类事件只记录 `{id,name,mimeType,size}`。空正文和至少一张图片可发送为房间记录。每条至多 12 个文件引用，作为路径上下文注入实际回合。任务续写可从 `taskSourceEventId` 找回启动消息的附件与引用。适配器声明图片能力时原图随 ACP `session/prompt` 发送。缺少能力时，发送文字 prompt 前写入 `attachment_notice` 供界面展示，并向模型注明本次图片不可用。
+
+P2 在新建任务工作树和操作者授权的物化实验中复制显式配置的仓库相对文件。跳过不存在项，拒绝 Git 元数据、越界和联接路径，不覆盖版本化文件。工作树私有 Git 元数据保存受保护路径清单，文件只读，快照、差异、审计提交与文件浏览排除这些路径。强制暂存受保护文件会阻止快照或提交。只读讨论与审计副本以及索引级实验不复制这些文件。任务初始化命令仅在新建任务工作树时按显式 argv 运行一次，经进程监管、超时与 Stop 机制。只记录退出状态及安全摘要。命令失败暂停，修正后显式继续不会重跑初始化。工作区文件无法安全复制时，工作树进入待核对状态。
+
+交付要求注册目录是已检出登记默认分支的完整主工作树。暂存区、已跟踪修改或可能被覆盖的未跟踪及忽略文件会阻止操作。无冲突的分叉生成双父提交。交付和清理拒绝会执行外部命令的本地 Git 过滤器或合并驱动配置。
+
+Agent 完成事件可带 `payload.durationMs`。行级批注草稿含文件、变更侧、行号、代码和正文，操作者选择角色并发送。已交付且仍有工作树的批注草稿可携带 `reviewTaskHead`，请求在该已审计提交上继续修改。提交不符或工作树已清理时返回 409。接受后作废旧审计结果，保留同一任务分支并重新审计。浏览器后台且通知已授权时，当前房间的实时事件触发系统通知，顶栏支持静音。
 
 M2 新创建的本地提交事件在 `payload.branch` 记录提交发生的任务分支，`contentText` 仍为完整 commit SHA。
 

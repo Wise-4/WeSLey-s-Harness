@@ -4,6 +4,7 @@ import { devNull, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { GitSnapshot } from "@myharness/shared";
+import { isProtectedPath, readProtectedManifest, WorktreeProtectionError, writeProtectedManifest } from "./worktree-environment.js";
 
 export type { GitSnapshot } from "@myharness/shared";
 
@@ -18,7 +19,7 @@ interface GitOptions {
   isolated?: boolean;
 }
 
-async function git(cwd: string, args: string[], options: GitOptions = {}): Promise<string> {
+export function gitProcess(cwd: string, args: string[], options: GitOptions = {}) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
   env.GIT_OPTIONAL_LOCKS = "0";
   env.GIT_TERMINAL_PROMPT = "0";
@@ -27,15 +28,21 @@ async function git(cwd: string, args: string[], options: GitOptions = {}): Promi
     env.GIT_CONFIG_NOSYSTEM = "1";
     env.GIT_ALLOW_PROTOCOL = "";
     env.GIT_NO_LAZY_FETCH = "1";
+    env.GIT_NO_REPLACE_OBJECTS = "1";
   }
   if (options.indexFile) env.GIT_INDEX_FILE = options.indexFile;
   const config = ["-c", "core.fsmonitor=false"];
   if (options.hooksPath) config.push("-c", `core.hooksPath=${options.hooksPath}`);
-  const { stdout } = await run("git", [...config, ...args], { cwd, env, maxBuffer: 16 * 1024 * 1024, windowsHide: true });
+  return { args: [...config, ...args], options: { cwd, env, windowsHide: true } };
+}
+
+export async function git(cwd: string, args: string[], options: GitOptions = {}): Promise<string> {
+  const command = gitProcess(cwd, args, options);
+  const { stdout } = await run("git", command.args, { ...command.options, maxBuffer: 16 * 1024 * 1024 });
   return stdout;
 }
 
-async function temporaryDirectory<T>(operation: (directory: string) => Promise<T>): Promise<T> {
+export async function temporaryDirectory<T>(operation: (directory: string) => Promise<T>): Promise<T> {
   const directory = await mkdtemp(join(tmpdir(), "myharness-git-"));
   try {
     return await operation(directory);
@@ -83,7 +90,7 @@ interface WorktreeRegistration {
   blocked: boolean;
 }
 
-async function registeredWorktrees(repoRoot: string): Promise<WorktreeRegistration[]> {
+export async function registeredWorktrees(repoRoot: string): Promise<WorktreeRegistration[]> {
   const list = await git(repoRoot, ["worktree", "list", "--porcelain", "-z"]);
   return list.split("\0\0").filter(Boolean).map((entry) => {
     const [root, ...attributes] = entry.split("\0");
@@ -98,6 +105,36 @@ async function registeredWorktrees(repoRoot: string): Promise<WorktreeRegistrati
 
 async function gitDirectory(cwd: string, field: "--show-toplevel" | "--git-common-dir"): Promise<string> {
   return realpath((await git(cwd, ["rev-parse", "--path-format=absolute", field])).trimEnd());
+}
+
+async function worktreeGitDir(cwd: string): Promise<string> {
+  return realpath((await git(cwd, ["rev-parse", "--absolute-git-dir"])).trimEnd());
+}
+
+export async function protectedWorkspacePaths(cwd: string): Promise<string[]> {
+  return readProtectedManifest(await worktreeGitDir(cwd));
+}
+
+function requireUntrackedPaths(names: string, paths: readonly string[]): void {
+  if (names.split("\0").some((name) => !!name && isProtectedPath(name, paths))) {
+    throw new WorktreeProtectionError("A protected workspace file is staged or tracked");
+  }
+}
+
+async function validateProtectedIndex(cwd: string, paths: readonly string[], indexFile?: string): Promise<void> {
+  if (paths.length) requireUntrackedPaths(await git(cwd, ["ls-files", "--cached", "-z"], { indexFile }), paths);
+}
+
+async function validateProtectedTree(cwd: string, tree: string, paths: readonly string[]): Promise<void> {
+  if (paths.length) requireUntrackedPaths(await git(cwd, ["ls-tree", "-r", "--name-only", "-z", tree]), paths);
+}
+
+export async function protectWorkspacePaths(cwd: string, paths: string[]): Promise<void> {
+  if (!paths.length) return;
+  const gitDir = await worktreeGitDir(cwd);
+  if (gitDir === await gitDirectory(cwd, "--git-common-dir")) throw new WorktreeProtectionError("Workspace copies require a linked worktree");
+  await writeProtectedManifest(gitDir, paths);
+  await validateProtectedIndex(cwd, paths);
 }
 
 async function verifyRemovableWorktree(entry: WorktreeRegistration, expectedPath: string, commonDir: string): Promise<void> {
@@ -129,7 +166,8 @@ export async function removeRoomWorktrees(repoRoot: string, dataDir: string, roo
   const matchesRoom = (name: string) => name.startsWith(roomPrefix) && /^\d+$/u.test(name.slice(roomPrefix.length));
   try {
     const configuredRoot = resolve(dataDir, "worktrees");
-    const root = join(await realpath(dataDir), "worktrees");
+    const canonicalData = await realpath(dataDir);
+    const root = join(canonicalData, "worktrees");
     const directory = await lstat(root).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "ENOENT") throw error;
     });
@@ -141,6 +179,9 @@ export async function removeRoomWorktrees(repoRoot: string, dataDir: string, roo
       const inside = [root, configuredRoot].includes(dirname(entry.path));
       const refName = entry.ref?.startsWith(managedRef) ? entry.ref.slice(managedRef.length) : "";
       if (!(inside && matchesRoom(name)) && !matchesRoom(refName)) continue;
+      const archive = dirname(entry.path);
+      if (dirname(archive) === join(canonicalData, "worktree-archive") && refName === name &&
+          basename(archive).startsWith(name + "-") && await realpath(entry.path).catch(() => undefined) === entry.path) continue;
       if (!inside || !matchesRoom(name) || refName !== name || owned.has(name)) {
         throw new GitConflictError(`Unsafe task worktree registration for room ${roomId}`);
       }
@@ -220,19 +261,22 @@ export async function createExperimentWorktree(
 }
 
 async function captureSnapshot(cwd: string, indexFile: string, indexPath: string): Promise<GitSnapshot> {
-  const [head, sparse] = await Promise.all([
+  const [head, sparse, protectedPaths] = await Promise.all([
     currentHead(cwd),
     git(cwd, ["config", "--bool", "--default", "false", "--get", "core.sparseCheckout"]),
+    protectedWorkspacePaths(cwd),
   ]);
   if (sparse.trim() === "true") throw new Error("Git snapshots require a full checkout");
   const stagedIndex = `${indexFile}-staged`;
   await copyFile(indexPath, stagedIndex).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
   });
+  await validateProtectedIndex(cwd, protectedPaths, stagedIndex);
   const indexTree = (await git(cwd, ["write-tree"], { indexFile: stagedIndex })).trim();
   // A fresh index observes tracked files even when users have set assume-unchanged flags.
   await git(cwd, ["read-tree", indexTree], { indexFile });
-  await git(cwd, ["add", "--all", "--"], { indexFile });
+  await git(cwd, ["add", "--all", "--", ...(protectedPaths.length ? [".", ...protectedPaths.map((path) => ":(top,exclude,icase,literal)" + path)] : [])], { indexFile });
+  await validateProtectedIndex(cwd, protectedPaths, indexFile);
   const worktreeTree = (await git(cwd, ["write-tree"], { indexFile })).trim();
   return { head, worktreeTree, indexTree };
 }
@@ -249,6 +293,8 @@ export async function diff(
   const { worktreeTree } = expected ?? await snapshot(cwd);
   const base = (await git(cwd, ["rev-parse", "--verify", "--end-of-options", `${baseSha}^{tree}`])).trim();
   const tree = (await git(cwd, ["rev-parse", "--verify", "--end-of-options", `${worktreeTree}^{tree}`])).trim();
+  const protectedPaths = await protectedWorkspacePaths(cwd);
+  await Promise.all([validateProtectedTree(cwd, base, protectedPaths), validateProtectedTree(cwd, tree, protectedPaths)]);
   const diffArgs = ["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
   const revisions = [base, tree, "--"];
   const [stat, files, patch] = await Promise.all([
@@ -271,14 +317,14 @@ async function taskRef(cwd: string): Promise<string> {
   return ref.trim();
 }
 
-async function withLockedIndex<T>(
+export async function withLockedIndex<T>(
   cwd: string,
   operation: (indexPath: string, prepare: (source: string) => Promise<void>, install: () => Promise<void>) => Promise<T>,
 ): Promise<T> {
   const indexPath = await realIndexPath(cwd);
   const lockPath = `${indexPath}.lock`;
   const lock = await open(lockPath, "wx").catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "EEXIST") throw new GitConflictError("Another Git operation has locked the task index", { cause: error });
+    if (error.code === "EEXIST") throw new GitConflictError("Another Git operation has locked the index", { cause: error });
     throw error;
   });
   let installed = false;
@@ -314,6 +360,9 @@ export async function restore(cwd: string, before: GitSnapshot, expected: GitSna
     const actual = await captureSnapshot(cwd, indexFile, indexPath);
     if (equalSnapshot(actual, before)) return;
     if (!equalSnapshot(actual, expected)) throw new GitConflictError("Task contents changed after the stopped snapshot");
+
+    const protectedPaths = await protectedWorkspacePaths(cwd);
+    await Promise.all([validateProtectedTree(cwd, before.indexTree, protectedPaths), validateProtectedTree(cwd, before.worktreeTree, protectedPaths)]);
 
     const stagedChanged = before.indexTree !== expected.indexTree;
     if (stagedChanged) {
@@ -351,6 +400,7 @@ export async function commitAudited(
     const hooksPath = directory;
     const tree = (await git(cwd, ["rev-parse", "--verify", "--end-of-options", `${expected.worktreeTree}^{tree}`])).trim();
     const head = (await git(cwd, ["rev-parse", "--verify", "--end-of-options", `${expected.head}^{commit}`])).trim();
+    await validateProtectedTree(cwd, tree, await protectedWorkspacePaths(cwd));
     const sha = (await git(cwd, ["commit-tree", "--no-gpg-sign", tree, "-p", head, "-m", message], { hooksPath })).trim();
     const stagedChanged = expected.indexTree !== tree;
     if (stagedChanged) {

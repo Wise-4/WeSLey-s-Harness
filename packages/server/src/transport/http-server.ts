@@ -4,8 +4,8 @@ import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
 import type { WsEnvelope } from "@myharness/shared";
 import {
-  approvalInput, HttpError, memoryInput, messageInput, overrideInput, planInput, revertInput, roleInput, roomInput,
-  retryTurnInput, roomUpdateInput, workspaceInput,
+  approvalInput, deliveryHeadsInput, HttpError, memoryInput, messageInput, overrideInput, planInput, revertInput, roleInput, roomInput,
+  retryTurnInput, roomUpdateInput, workspaceInput, workspaceOpenInput, workspaceSettingsInput, worktreeRemovalInput,
 } from "../runtime/inputs.js";
 import type { RoomRuntime } from "../runtime/room-runtime.js";
 import { messageBodyLimit } from "../storage/attachments.js";
@@ -117,6 +117,19 @@ async function handleApi(
       return respond(response, 200, await workspaceDirectories(url.searchParams.get("path")));
     }
     if (id) {
+      if (request.method === "PATCH" && parts.length === 3) {
+        return respond(response, 200, runtime.updateWorkspace(id, workspaceSettingsInput(await readJsonBody(request))));
+      }
+      if (post && action === "open" && parts.length === 4) {
+        return respond(response, 200, await runtime.openWorkspace(id, workspaceOpenInput(await readJsonBody(request)).worktreeId));
+      }
+      if (action === "worktrees") {
+        if (get && parts.length === 4) return respond(response, 200, await runtime.managedWorktrees(id));
+        if (request.method === "DELETE" && key && parts.length === 5) {
+          const { expectedHead, confirmDirty } = worktreeRemovalInput(await readJsonBody(request));
+          return respond(response, 200, await runtime.removeManagedWorktree(id, key, expectedHead, confirmDirty));
+        }
+      }
       if (action === "tool-grants" && parts.length === 4 && (get || request.method === "DELETE")) {
         if (!runtime.store.getWorkspace(id)) throw new HttpError(404, "Workspace not found");
         if (get) return respond(response, 200, runtime.store.listWorkspaceToolGrants(id));
@@ -167,6 +180,10 @@ async function handleApi(
   }
 
   if (resource === "rooms" && id) {
+    if (action === "delivery" && parts.length === 5) {
+      if (get && key === "preflight") return respond(response, 200, await runtime.deliveryPreflight(id));
+      if (post && key === "merge") return respond(response, 200, await runtime.deliver(id, deliveryHeadsInput(await readJsonBody(request))));
+    }
     if (get && action === "files" && (parts.length === 4 || parts.length === 5 && key === "content")) {
       const source = roomFileSource(url.searchParams.get("source"));
       const expected = url.searchParams.get("root");

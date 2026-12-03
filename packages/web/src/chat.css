@@ -96,6 +96,22 @@
   font: 11px var(--mono);
 }
 
+.mh-turn-duration { color: var(--muted); font: 11px var(--mono); white-space: nowrap; }
+
+.mh-review-base {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 4px 8px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  color: var(--muted);
+  background: var(--accent-soft);
+  font-size: 12px;
+}
+.mh-review-base .icon-button { width: 23px; height: 23px; }
+
 .mh-handle {
   max-width: 100%;
   overflow: hidden;

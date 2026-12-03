@@ -328,3 +328,4 @@
   .mh-inspector { width: 100%; }
   .mh-inspector-content { padding: 12px; }
 }
+.p2-inspector-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-block: 10px; }

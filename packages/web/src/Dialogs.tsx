@@ -1,14 +1,18 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ArrowUp, ChevronRight, Folder, FolderGit2, Plus, Type, X } from "lucide-react";
-import type { PendingPlan, RoleProfile, SpeedTier, ToolPolicy, WorkspaceToolGrant } from "@myharness/shared";
-import { api, errorText, workspaceToolGrants } from "./api.js";
+import type { DeliveryPreview, ManagedWorktree, PendingPlan, RoleProfile, SpeedTier, ToolPolicy,
+  WorkspaceSettingsUpdate, WorkspaceToolGrant } from "@myharness/shared";
+import { api, errorText, roomPath, workspacePath, workspaceToolGrants } from "./api.js";
 import { avatarGlyph, avatarPresets, RoleAvatar } from "./Avatar.js";
-import { currentPendingPlan, roleOptions, type ConfigOption, type DirectoryListing, type OverrideInput, type PlanInput, type RoleInput, type RolePreset, type RoomDetail,
-  type RoomEvent, type RoomSummary } from "./types.js";
+import { currentPendingPlan, roleOptions, statusLabels, type ConfigOption, type DirectoryListing, type OverrideInput, type PlanInput,
+  type RoleInput, type RolePreset, type RoomDetail, type RoomEvent, type RoomSummary, type Workspace } from "./types.js";
 import "./navigation.css";
+import "./delivery.css";
 
 export type DialogRequest =
   | { kind: "workspace" | "room" }
+  | { kind: "workspaceSettings" | "worktrees"; workspace: Workspace }
+  | { kind: "delivery"; room: RoomSummary }
   | { kind: "roles"; roleId?: string }
   | { kind: "renameRoom" | "deleteRoom"; room: RoomSummary }
   | { kind: "toolSettings"; room: RoomSummary }
@@ -27,6 +31,11 @@ interface DialogsProps {
   onRenameRoom(roomId: string, title: string): Promise<void>;
   onDeleteRoom(roomId: string): Promise<void>;
   onSaveToolPolicy(roomId: string, toolPolicy: ToolPolicy): Promise<void>;
+  onSaveWorkspace(workspaceId: string, input: WorkspaceSettingsUpdate): Promise<void>;
+  onOpenDirectory(workspaceId: string, worktreeId?: string): Promise<void>;
+  onWorktreeRemoved(): void;
+  onManageWorktrees(workspace: Workspace): void;
+  onConfirmDelivery(roomId: string, preview: DeliveryPreview): Promise<void>;
   onSaveRole(input: RoleInput, id?: string): Promise<void>;
   onDeleteRole(roleId: string): Promise<void>;
   onRequestDeleteRole(roleId: string): void;
@@ -39,7 +48,7 @@ interface FormActions {
   error: string;
   close(): void;
   clearError(): void;
-  execute(action: () => Promise<void>): void;
+  execute(action: () => Promise<void>, keepOpen?: boolean): void;
   submit(action: (data: FormData) => Promise<void>): (event: FormEvent<HTMLFormElement>) => void;
 }
 
@@ -705,18 +714,168 @@ function ToolSettings({ room, actions, onSave }: { room: RoomSummary; actions: F
   </form>;
 }
 
+function WorkspaceSettingsForm({ workspace, actions, onSave, onOpen, onManage }: {
+  workspace: Workspace; actions: FormActions; onSave: DialogsProps["onSaveWorkspace"];
+  onOpen: DialogsProps["onOpenDirectory"]; onManage: DialogsProps["onManageWorktrees"];
+}) {
+  const settings = workspace.settings;
+  const commonFiles = [".env", ".env.local"];
+  const [command, setCommand] = useState(settings?.setupCommand?.command ?? "");
+  const [args, setArgs] = useState(settings?.setupCommand?.args.join("\n") ?? "");
+  return <form className="harness-dialog-body" onSubmit={actions.submit((data) => onSave(workspace.id, {
+    symlinkFiles: [...new Set([...data.getAll("commonFiles"), ...field(data, "extraFiles").split(/\r?\n/u).map((path) => path.trim())]
+      .filter((path): path is string => typeof path === "string" && !!path))],
+    setupCommand: command.trim() ? { command: command.trim(), args: argv(args), timeoutMs: settings?.setupCommand?.timeoutMs } : null,
+    opener: field(data, "opener") as WorkspaceSettingsUpdate["opener"],
+  }))}>
+    <fieldset className="p2-settings-group">
+      <legend>复制到新 Worktree 的环境文件</legend>
+      <div className="p2-inline-actions">{commonFiles.map((path) => <label key={path}>
+        <input type="checkbox" name="commonFiles" value={path} defaultChecked={settings?.symlinkFiles?.includes(path)} /> <code>{path}</code>
+      </label>)}</div>
+      <label className="harness-field">其他仓库相对路径<textarea name="extraFiles" rows={2} placeholder="每行一个文件"
+        defaultValue={settings?.symlinkFiles?.filter((path) => !commonFiles.includes(path)).join("\n")} /></label>
+    </fieldset>
+    <fieldset className="p2-settings-group">
+      <legend>新任务初始化命令</legend>
+      <div className="p2-inline-actions">
+        <button type="button" className="button secondary" onClick={() => { setCommand("pnpm"); setArgs("install\n--offline"); }}>
+          选用 pnpm 离线安装
+        </button>
+      </div>
+      <label className="harness-field">可执行命令<input value={command} onChange={({ target }) => setCommand(target.value)} placeholder="留空则跳过" /></label>
+      {command.trim() && <label className="harness-field">命令参数<textarea value={args} rows={2} onChange={({ target }) => setArgs(target.value)} placeholder="每行一个参数" /></label>}
+    </fieldset>
+    <label className="harness-field">目录打开方式<select className="field" name="opener" defaultValue={settings?.opener ?? "system"}>
+      <option value="system">系统文件管理器</option><option value="code">VS Code</option><option value="agy">Antigravity</option>
+    </select></label>
+    <div className="p2-inline-actions">
+      <button type="button" className="button secondary" disabled={actions.pending} onClick={() => actions.execute(() => onOpen(workspace.id), true)}>
+        在本地打开目录
+      </button>
+      <button type="button" className="button secondary" disabled={actions.pending} onClick={() => onManage(workspace)}>Worktree 管理</button>
+    </div>
+    <Footer actions={actions} label="保存设置" />
+  </form>;
+}
+
+function WorktreeManager({ workspace, actions, onOpen, onRemoved }: {
+  workspace: Workspace; actions: FormActions; onOpen: DialogsProps["onOpenDirectory"]; onRemoved: DialogsProps["onWorktreeRemoved"];
+}) {
+  const path = workspacePath(workspace.id) + "/worktrees";
+  const [trees, setTrees] = useState<ManagedWorktree[]>();
+  const [confirmation, setConfirmation] = useState<string>();
+  const [archive, setArchive] = useState<string>();
+  const [error, setError] = useState("");
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    void api<ManagedWorktree[]>(path, { signal: controller.signal }).then(setTrees).catch((error: unknown) => {
+      if (!controller.signal.aborted) setError(errorText(error));
+    });
+    return () => controller.abort();
+  }, [path, revision]);
+
+  function clean(tree: ManagedWorktree) {
+    actions.execute(async () => {
+      setConfirmation(undefined);
+      try {
+        const result = await api<{ archivePath?: string }>(path + "/" + encodeURIComponent(tree.id), {
+          method: "DELETE", body: { expectedHead: tree.head, confirmDirty: tree.dirty },
+        });
+        setArchive(result.archivePath);
+        setTrees((current) => current?.filter(({ id }) => id !== tree.id));
+        onRemoved();
+      } finally {
+        setRevision((value) => value + 1);
+      }
+    }, true);
+  }
+
+  return <div className="harness-dialog-body">
+    {error && <p className="harness-dialog-error" role="alert">{error}</p>}
+    {actions.error && <p className="harness-dialog-error" role="alert">{actions.error}</p>}
+    {archive && <p className="harness-dialog-hint" role="status">未提交改动已归档至 <code>{archive}</code></p>}
+    {!trees ? !error && <p role="status">正在读取 Worktree…</p> : !trees.length && <p>当前工作区没有受管 Worktree。</p>}
+    {trees?.length ? <ul className="p2-worktree-list">
+      {trees.map((tree) => <li key={tree.id}>
+        <div className="p2-worktree-meta">
+          <strong>{tree.branch}</strong>
+          <span>{tree.roomTitle ?? "未关联当前任务"} · {tree.roomStatus ? statusLabels[tree.roomStatus] : "废弃"} · {tree.dirty ? "有未提交改动" : "干净"}</span>
+          <code title={tree.path}>{tree.path}</code>
+        </div>
+        <div className="p2-inline-actions">
+          <button type="button" className="button secondary" disabled={actions.pending}
+            onClick={() => actions.execute(() => onOpen(workspace.id, tree.id), true)}>打开</button>
+          <button type="button" className="button secondary" disabled={actions.pending || !tree.canClean}
+            title={tree.canClean ? undefined : "任务尚未完成或工作树正在使用"}
+            onClick={() => tree.dirty ? setConfirmation(tree.id) : clean(tree)}>清理</button>
+        </div>
+        {confirmation === tree.id && <div className="p2-worktree-confirm">
+          <p>该 Worktree 含未提交改动。确认后会把完整现场移到本地归档。</p>
+          <button type="button" className="button secondary" onClick={() => setConfirmation(undefined)}>取消</button>
+          <button type="button" className="button danger" disabled={actions.pending} onClick={() => clean(tree)}>确认归档并清理</button>
+        </div>}
+      </li>)}
+    </ul> : null}
+    <div className="harness-dialog-actions">
+      <button type="button" className="button secondary" disabled={actions.pending} onClick={() => { setError(""); setRevision((value) => value + 1); }}>刷新列表</button>
+      <button type="button" className="button secondary" disabled={actions.pending} onClick={actions.close}>关闭</button>
+    </div>
+  </div>;
+}
+
+const mergeLabels: Record<DeliveryPreview["mode"], string> = {
+  fast_forward: "快进合并", merge_commit: "创建合并提交", already_merged: "已包含该提交", conflict: "有合并冲突",
+};
+
+function DeliveryForm({ roomId, actions, onConfirm }: {
+  roomId: string; actions: FormActions; onConfirm: DialogsProps["onConfirmDelivery"];
+}) {
+  const [preview, setPreview] = useState<DeliveryPreview>();
+  const [error, setError] = useState("");
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    void api<DeliveryPreview>(roomPath(roomId) + "/delivery/preflight", { signal: controller.signal }).then(setPreview)
+      .catch((error: unknown) => { if (!controller.signal.aborted) setError(errorText(error)); });
+    return () => controller.abort();
+  }, [roomId, revision]);
+  return <form className="harness-dialog-body" onSubmit={(event) => {
+    event.preventDefault();
+    if (preview && preview.mode !== "conflict" && preview.mode !== "already_merged") actions.execute(() => onConfirm(roomId, preview));
+  }}>
+    {preview ? <>
+      <dl className="p2-merge-summary">
+        <div><dt>默认分支</dt><dd><code>{preview.defaultBranch} · {preview.defaultHead.slice(0, 12)}</code></dd></div>
+        <div><dt>审计提交</dt><dd><code>{preview.taskBranch} · {preview.taskHead.slice(0, 12)}</code></dd></div>
+        <div><dt>预检结果</dt><dd>{mergeLabels[preview.mode]}</dd></div>
+      </dl>
+      {preview.conflicts.length > 0 && <ul className="p2-conflict-list" aria-label="冲突文件">
+        {preview.conflicts.map((path) => <li key={path}><code>{path}</code></li>)}
+      </ul>}
+      <p className="harness-dialog-hint">确认时会重新检查提交和默认分支工作区，只执行本地合并。</p>
+    </> : error ? <p className="harness-dialog-error" role="alert">{error}</p> : <p role="status">正在预检合并…</p>}
+    {(actions.error || error || preview?.mode === "conflict") && <button type="button" className="button secondary" disabled={actions.pending} onClick={() => {
+      setPreview(undefined); setError(""); actions.clearError(); setRevision((value) => value + 1);
+    }}>重新预检</button>}
+    <Footer actions={actions} disabled={!preview || preview.mode === "conflict" || preview.mode === "already_merged"} label="确认合并" />
+  </form>;
+}
+
 function DialogView({ dialog, roles, presets, room, onClose, onRegisterWorkspace, onCreateRoom, onRenameRoom, onDeleteRoom, onSaveToolPolicy,
+  onSaveWorkspace, onOpenDirectory, onWorktreeRemoved, onManageWorktrees, onConfirmDelivery,
   onSaveRole, onDeleteRole, onRequestDeleteRole, onOverrideRole, onAdoptPlan }: DialogsProps) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
 
-  async function execute(action: () => Promise<void>) {
+  async function execute(action: () => Promise<void>, keepOpen = false) {
     if (pending) return;
     setPending(true);
     setError("");
     try {
       await action();
-      onClose();
+      if (!keepOpen) onClose();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -727,7 +886,7 @@ function DialogView({ dialog, roles, presets, room, onClose, onRegisterWorkspace
   const actions: FormActions = {
     pending, error, close: onClose,
     clearError: () => setError(""),
-    execute: (action) => { void execute(action); },
+    execute: (action, keepOpen) => { void execute(action, keepOpen); },
     submit: (action) => (event) => {
       event.preventDefault();
       const data = new FormData(event.currentTarget);
@@ -753,6 +912,19 @@ function DialogView({ dialog, roles, presets, room, onClose, onRegisterWorkspace
       </Modal>
     );
   }
+
+  if (dialog.kind === "workspaceSettings") return <Modal title="工作区设置" context={dialog.workspace.name} actions={actions}>
+    <WorkspaceSettingsForm workspace={dialog.workspace} actions={actions} onSave={onSaveWorkspace}
+      onOpen={onOpenDirectory} onManage={onManageWorktrees} />
+  </Modal>;
+
+  if (dialog.kind === "worktrees") return <Modal title="Worktree 管理" context={dialog.workspace.name} actions={actions} wide>
+    <WorktreeManager workspace={dialog.workspace} actions={actions} onOpen={onOpenDirectory} onRemoved={onWorktreeRemoved} />
+  </Modal>;
+
+  if (dialog.kind === "delivery") return <Modal title="合入默认分支" context={dialog.room.title} actions={actions}>
+    <DeliveryForm roomId={dialog.room.id} actions={actions} onConfirm={onConfirmDelivery} />
+  </Modal>;
 
   if (dialog.kind === "renameRoom") {
     return (
@@ -836,7 +1008,7 @@ function DialogView({ dialog, roles, presets, room, onClose, onRegisterWorkspace
 
 export function Dialogs(props: DialogsProps) {
   const { dialog } = props;
-  const key = "roleId" in dialog ? dialog.roleId : "room" in dialog ? dialog.room.id : dialog.kind === "plan" ? dialog.event.id
+  const key = "roleId" in dialog ? dialog.roleId : "room" in dialog ? dialog.room.id : "workspace" in dialog ? dialog.workspace.id : dialog.kind === "plan" ? dialog.event.id
     : dialog.kind === "pendingPlan" ? `${dialog.draft.sourceEventId}:${dialog.draft.epoch}` : undefined;
   return <DialogView key={`${dialog.kind}:${key ?? ""}`} {...props} />;
 }

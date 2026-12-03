@@ -3,21 +3,25 @@ import { mkdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { appendTurnChunk, findRoleMentions, heldWriterTarget, normalizeRoleHandle, resolveMessageRoutePreview, resolveMessageTaskRoles,
   type AgentChunk, type AgentToolActivity, type ApprovalScope, type CommandSpec, type ContinueTarget, type DeleteResult, type DeniedTool,
-  type EmptyFailure, type GitSnapshot, type LiveTurn, type MessageMedia, type MessageRoutePreview, type PendingPlan, type PlanApproval, type RoleProfile, type RoomStatus, type RoomUpdateInput,
-  type RoomFileReference, type RoomFileSource, type StopTurnResult, type TaskState, type WsEnvelope } from "@myharness/shared";
+  type EmptyFailure, type GitSnapshot, type LiveTurn, type ManagedWorktree, type MessageMedia, type MessageRoutePreview, type PendingPlan, type PlanApproval, type RoleProfile, type RoomStatus, type RoomUpdateInput,
+  type RoomFileReference, type RoomFileSource, type StopTurnResult, type TaskState, type WorkspaceSettingsUpdate, type WorktreeSetup, type WsEnvelope } from "@myharness/shared";
 import { AcpClient, AcpConfigurationError, AcpProviderError, type AcpPermissionRequest } from "../acp/acp-client.js";
 import { AcpSessionPool, type AcpLease, type AcpPoolKey } from "../acp/acp-session-pool.js";
 import { roleLaunchArgs } from "../acp/launch-args.js";
 import { commitAudited, createExperimentWorktree, createTaskWorktree, currentHead, diff, GitConflictError,
-  inspectRepository, removeRoomWorktrees, restore, roomTaskFileRoot, snapshot } from "../git/git-guard.js";
+  inspectRepository, protectWorkspacePaths, removeRoomWorktrees, restore, roomTaskFileRoot, snapshot } from "../git/git-guard.js";
+import { copyLocalWorkspaceFiles, WorktreeProtectionError } from "../git/worktree-environment.js";
+import { cleanOwnedWorktree, deliveryPreflight, mergeDelivery, openWorkspacePath, ownedWorktrees,
+  type DeliveryHeads, type OwnedWorktree } from "../git/delivery.js";
 import { processTreeIsAlive, ProcessExitUnconfirmedError, runCommand } from "../process/process-supervisor.js";
 import { AttachmentStore, attachmentIdPattern } from "../storage/attachments.js";
-import { type MemoryHit, type MemoryItemInput, type RoomEvent, type RoomEventInput, type RoomRecord, type RoomRoleSessionRecord, Store } from "../storage/store.js";
+import { type MemoryHit, type MemoryItemInput, type RoomEvent, type RoomEventInput, type RoomRecord, type RoomRoleSessionRecord, Store, type WorkspaceRecord } from "../storage/store.js";
 import type { McpBridge } from "../transport/mcp-bridge.js";
 import { roomFileError, validateRoomFileReference } from "../transport/room-files.js";
 import { HttpError, type MessageInput, type OverrideInput, type PlanInput, type RoleInput } from "./inputs.js";
 import { inspectToolPermission, type ToolPermissionCheck } from "./permission-policy.js";
 import { prepareAutonomousExperiment } from "./experiment-policy.js";
+import { workspaceSetupCommand } from "./workspace-setup.js";
 
 interface LiveAgent {
   client: AcpClient;
@@ -44,6 +48,8 @@ interface Job {
   retries: Map<string, TurnRetry>;
   unverified: boolean;
   created?: Awaited<ReturnType<typeof createTaskWorktree>>;
+  setupRequested?: boolean;
+  protectionFailed?: boolean;
   finished: Promise<void>;
 }
 
@@ -132,6 +138,12 @@ class TurnCancelledError extends Error {
   }
 }
 
+class WorkspaceProvisioningError extends WorktreeProtectionError {
+  constructor() {
+    super("Could not safely provision protected workspace files");
+  }
+}
+
 class EmptyTurnError extends Error {
   constructor(readonly turnId: string, readonly failure: EmptyFailure) {
     super("ACP ended the turn without a reply after a tool failure");
@@ -150,6 +162,7 @@ export class RoomRuntime {
   private readonly readonlyCopies = new Map<string, ReadonlyCopy>();
   private readonly approvals = new Map<string, Approval>();
   private readonly maintenance = new Set<string>();
+  private readonly delivering = new Set<string>();
   private readonly changingRoles = new Set<string>();
   private readonly listeners = new Set<(event: WsEnvelope) => void>();
   private readonly sequences = new Map<string, number>();
@@ -194,6 +207,17 @@ export class RoomRuntime {
     }
     this.store.putWorkspace(workspace);
     return workspace;
+  }
+
+  updateWorkspace(id: string, patch: WorkspaceSettingsUpdate) {
+    const workspace = this.workspace(id);
+    const settings = { ...workspace.settings };
+    if (patch.symlinkFiles !== undefined) settings.symlinkFiles = patch.symlinkFiles;
+    if (patch.setupCommand !== undefined) settings.setupCommand = patch.setupCommand ?? undefined;
+    if (patch.opener !== undefined) settings.opener = patch.opener;
+    const updated = { ...workspace, settings };
+    this.store.putWorkspace(updated);
+    return updated;
   }
 
   async putRole(input: RoleInput, roleId?: string): Promise<RoleProfile> {
@@ -299,6 +323,118 @@ export class RoomRuntime {
     }
     await this.changeRole(roleId, () => this.store.deleteRole(roleId));
     return { id: roleId, deleted: true };
+  }
+
+  private deliveryTask(room: RoomRecord) {
+    const { taskBranch, finalCommitSha, lastAuditedTreeSha } = room.taskState;
+    if (!taskBranch || !finalCommitSha || !lastAuditedTreeSha || !taskBranch.startsWith("feat/myharness-" + room.id + "-")) {
+      conflict("Room has no audited task commit to deliver");
+    }
+    return { taskBranch, finalCommitSha, lastAuditedTreeSha };
+  }
+
+  async deliveryPreflight(roomId: string) {
+    const room = this.getRoom(roomId);
+    try {
+      return await deliveryPreflight(this.workspace(room.workspaceId), this.deliveryTask(room));
+    } catch (error) {
+      if (error instanceof GitConflictError) conflict(error.message);
+      throw error;
+    }
+  }
+
+  async deliver(roomId: string, heads: DeliveryHeads) {
+    const room = this.getRoom(roomId);
+    const workspace = this.workspace(room.workspaceId);
+    this.available(room);
+    if (this.jobs.has(roomId) || room.status !== "idle" || this.delivering.has(workspace.id)) conflict("Room or workspace is busy");
+    this.maintenance.add(roomId);
+    this.delivering.add(workspace.id);
+    try {
+      const task = this.deliveryTask(room);
+      await this.retirePool((key) => key.roomId === roomId);
+      if (this.getRoom(roomId).taskState.ownedProcessIds?.some(processTreeIsAlive)) conflict("Room processes still need verification");
+      return await mergeDelivery(workspace, task, heads);
+    } catch (error) {
+      if (error instanceof GitConflictError || error instanceof ProcessExitUnconfirmedError) conflict(error.message);
+      throw error;
+    } finally {
+      this.delivering.delete(workspace.id);
+      this.maintenance.delete(roomId);
+    }
+  }
+
+  private cleanableWorktree(target: OwnedWorktree, room: RoomRecord | undefined): boolean {
+    if (this.closing || this.jobs.has(target.roomId) || this.maintenance.has(target.roomId)) return false;
+    return !room || room.status === "idle" && !pendingPlan(room) &&
+      (room.taskState.worktreePath !== target.path || !!room.taskState.finalCommitSha);
+  }
+
+  private async lookupWorktree(workspaceId: string, id: string): Promise<OwnedWorktree> {
+    const workspace = this.workspace(workspaceId);
+    if (!/^[a-z0-9_-]+-\d+$/iu.test(id)) throw new HttpError(400, "Invalid managed worktree ID");
+    const [target] = await ownedWorktrees(workspace.repoRoot, this.dataDir, id);
+    if (!target) throw new HttpError(404, "Managed worktree not found");
+    const room = this.store.getRoom(target.roomId);
+    if (room && room.workspaceId !== workspaceId) throw new HttpError(404, "Managed worktree not found");
+    return target;
+  }
+
+  async managedWorktrees(workspaceId: string): Promise<ManagedWorktree[]> {
+    const workspace = this.workspace(workspaceId);
+    try {
+      return (await ownedWorktrees(workspace.repoRoot, this.dataDir)).flatMap((target) => {
+        const room = this.store.getRoom(target.roomId);
+        if (room && room.workspaceId !== workspaceId) return [];
+        return [{ ...target, roomTitle: room?.title, roomStatus: room?.status, canClean: this.cleanableWorktree(target, room) }];
+      });
+    } catch (error) {
+      if (error instanceof GitConflictError) conflict(error.message);
+      throw error;
+    }
+  }
+
+  async removeManagedWorktree(workspaceId: string, id: string, expectedHead: string, confirmDirty: boolean) {
+    const workspace = this.workspace(workspaceId);
+    let target: OwnedWorktree | undefined;
+    let maintaining = false;
+    try {
+      target = await this.lookupWorktree(workspaceId, id);
+      if (target.head !== expectedHead) conflict("Task worktree HEAD changed");
+      const room = this.store.getRoom(target.roomId);
+      if (!this.cleanableWorktree(target, room) || this.delivering.has(workspaceId)) conflict("Worktree is active or can still be resumed");
+      this.maintenance.add(target.roomId);
+      maintaining = true;
+      await this.retirePool((key) => key.roomId === target!.roomId);
+      const current = this.store.getRoom(target.roomId);
+      if (current?.taskState.ownedProcessIds?.some(processTreeIsAlive) || current && current.status !== "idle") {
+        conflict("Room processes still need verification");
+      }
+      const result = await cleanOwnedWorktree(workspace.repoRoot, this.dataDir, target, expectedHead, confirmDirty);
+      if (current && current.taskState.worktreePath === target.path) this.change(current, current.status, { worktreePath: undefined });
+      return result;
+    } catch (error) {
+      if (error instanceof GitConflictError || error instanceof ProcessExitUnconfirmedError) conflict(error.message);
+      throw error;
+    } finally {
+      if (maintaining) this.maintenance.delete(target!.roomId);
+    }
+  }
+
+  async openWorkspace(workspaceId: string, worktreeId?: string) {
+    const workspace = this.workspace(workspaceId);
+    try {
+      const target = worktreeId ? await this.lookupWorktree(workspaceId, worktreeId) : undefined;
+      if (target && this.maintenance.has(target.roomId)) conflict("Worktree is waiting for Git maintenance");
+      const path = target?.path ?? (await inspectRepository(workspace.repoRoot)).repoRoot;
+      if (!worktreeId && path !== workspace.repoRoot) conflict("Registered repository root changed");
+      await openWorkspacePath(path, workspace.settings?.opener);
+      return { opened: true, path };
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      if (error instanceof GitConflictError) conflict(error.message);
+      throw new HttpError(409, "Could not open the verified workspace using its selected opener");
+    }
   }
 
   async fileRoot(roomId: string, source: RoomFileSource): Promise<string> {
@@ -513,11 +649,12 @@ export class RoomRuntime {
         if (error instanceof ProcessExitUnconfirmedError) throw error;
         return;
       }
-      const unverified = error instanceof ProcessExitUnconfirmedError;
+      const unverified = error instanceof ProcessExitUnconfirmedError || error instanceof WorkspaceProvisioningError;
       const provider = error instanceof AcpProviderError;
       const blocked = provider && error.kind === "quota_exhausted";
       this.change(current, unverified ? "needs_check" : blocked ? "awaiting_approval" : "paused", {
         activeWriterRoleId: undefined, pauseReason: errorMessage(error),
+        ...(job.protectionFailed && job.created && { ...this.taskLocation(job.created), setup: { status: "failed", detail: errorMessage(error) } }),
       }, system(blocked ? "quota_exhausted" : "paused", errorMessage(error),
         error instanceof AcpConfigurationError ? { configOptions: error.configOptions } : undefined));
     }).finally(() => {
@@ -538,10 +675,17 @@ export class RoomRuntime {
   }
 
   async sendMessage(roomId: string, input: MessageInput): Promise<RoomEvent> {
-    const { fileReferences, attachments } = input;
-    if (!fileReferences?.length && !attachments?.length) return this.dispatchMessage(roomId, input, {});
+    const { fileReferences, attachments, reviewTaskHead } = input;
+    if (!fileReferences?.length && !attachments?.length && !reviewTaskHead) return this.dispatchMessage(roomId, input, {});
     const opening = this.getRoom(roomId);
     this.available(opening);
+    if (reviewTaskHead) {
+      if (opening.taskState.finalCommitSha !== reviewTaskHead || !opening.taskState.worktreePath || this.jobs.has(roomId)) {
+        conflict("The reviewed task commit is no longer available");
+      }
+      const root = await this.fileRoot(roomId, "task");
+      if (await currentHead(root) !== reviewTaskHead) conflict("The task branch changed after review");
+    }
     if (fileReferences) {
       for (const reference of fileReferences) await this.validateFileReference(roomId, reference);
     }
@@ -624,9 +768,11 @@ export class RoomRuntime {
       case "start": {
         const author = this.role(route.writerRoleId);
         const auditor = this.role(route.auditRoleId);
-        const event = record({ intent: "start", roleHandle: author.handle });
+        const review = input.reviewTaskHead;
+        const event = record({ intent: "start", roleHandle: author.handle, reviewTaskHead: review });
         const reset = state.finalCommitSha ? {
-          taskBranch: undefined, worktreePath: undefined, baseCommitSha: undefined, finalCommitSha: undefined, lastAuditedTreeSha: undefined,
+          finalCommitSha: undefined, lastAuditedTreeSha: undefined,
+          ...(!review && { taskBranch: undefined, worktreePath: undefined, baseCommitSha: undefined, setup: undefined }),
         } : {};
         const updated = this.change(room, room.status, {
           ...reset, mandateEpoch: state.mandateEpoch + 1, activePlanVersion: 0, activePlanSummary: input.text,
@@ -635,7 +781,7 @@ export class RoomRuntime {
           writerRoleId: author.id, auditRoleId: auditor.id, test: input.test ?? state.test,
           experiment: input.experiment ?? state.experiment, consecutiveStallCount: 0,
         }, system("direct_start", input.text, { sourceEventId: event.id }), () => { this.store.supersedePlan(room.id); });
-        this.launchWriter(updated, author, auditor, input.text);
+        this.launchWriter(updated, author, auditor, input.text, event.id, review);
         return event;
       }
       case "coordinate": {
@@ -696,7 +842,15 @@ export class RoomRuntime {
       void this.drain(job).then(() => this.retirePool((key) => key.roomId === roomId)).then(() => {
         const current = this.getRoom(roomId);
         if (current.taskState.mandateEpoch !== updated.taskState.mandateEpoch) return;
+        if (job.protectionFailed) throw new WorkspaceProvisioningError();
         this.retireSessions(roomId);
+        if (current.taskState.setup?.status === "running" || !current.taskState.setup && job.created && job.setupRequested) {
+          const reason = "Workspace setup was interrupted; verify the setup and send Continue";
+          this.change(current, "paused", {
+            ...(job.created && this.taskLocation(job.created)), setup: { status: "interrupted", detail: reason }, pauseReason: reason,
+          }, system("paused", reason));
+          return;
+        }
         const recovered = !current.taskState.worktreePath && job.created
           ? this.change(current, current.status, this.taskLocation(job.created)) : current;
         this.launchWriter(recovered, author, auditor, plan.summaryMd);
@@ -877,7 +1031,7 @@ export class RoomRuntime {
 
   private backgroundFailure(roomId: string, error: unknown): void {
     const room = this.getRoom(roomId);
-    const unverified = error instanceof ProcessExitUnconfirmedError;
+    const unverified = error instanceof ProcessExitUnconfirmedError || error instanceof WorkspaceProvisioningError;
     this.change(room, unverified ? "needs_check" : "paused", {
       pauseReason: errorMessage(error), activeWriterRoleId: undefined,
     }, system("paused", errorMessage(error)));
@@ -887,6 +1041,7 @@ export class RoomRuntime {
     const updated = this.change(room, "stopping", {
       mandateEpoch: room.taskState.mandateEpoch + 1, activeWriterRoleId: undefined, pauseReason: reason, stoppedSnapshot: undefined,
       pendingPlan: undefined,
+      ...(room.taskState.setup?.status === "running" && { setup: { status: "interrupted", detail: reason } }),
     }, system("stopped", reason));
     const job = this.jobs.get(room.id);
     if (job) this.signalRevocation(job);
@@ -899,9 +1054,12 @@ export class RoomRuntime {
     const room = this.getRoom(roomId);
     const location = !room.taskState.worktreePath && job?.created ? this.taskLocation(job.created) : {};
     const state = { ...room.taskState, ...location };
+    if (job?.protectionFailed) throw new WorkspaceProvisioningError();
     if (state.ownedProcessIds?.some(processTreeIsAlive)) throw new ProcessExitUnconfirmedError("An owned process is still alive");
     const stoppedSnapshot = state.worktreePath ? await snapshot(state.worktreePath) : undefined;
-    const paused = this.change(room, "paused", { ...location, stoppedSnapshot, pauseReason: reason, ownedProcessIds: undefined },
+    const paused = this.change(room, "paused", { ...location, stoppedSnapshot, pauseReason: reason, ownedProcessIds: undefined,
+      ...(state.setup === undefined && job?.created && job.setupRequested && { setup: { status: "interrupted", detail: reason } }),
+    },
       system("paused", reason, stoppedSnapshot), () => { this.retireSessions(roomId); });
     if (state.worktreePath && state.baseCommitSha) this.emit(roomId, "diff.updated", await diff(state.worktreePath, state.baseCommitSha, stoppedSnapshot));
     return paused;
@@ -1002,6 +1160,7 @@ export class RoomRuntime {
       this.change(room, "interrupted_on_restart", {
         mandateEpoch: state.mandateEpoch + 1, activeWriterRoleId: undefined,
         ownedProcessIds: alive?.length ? alive : undefined, pauseReason: "Daemon restarted; send Continue to resume",
+        ...(state.setup?.status === "running" && { setup: { status: "interrupted", detail: "Daemon restarted during workspace setup" } }),
       }, system("restart_detected", "Daemon restarted; no work was resumed", {
         previousStatus: room.status, diff: summary, testCommand: state.lastTestCommand, testExitCode: state.lastTestExitCode,
       }), () => { this.retireSessions(room.id); });
@@ -1026,12 +1185,13 @@ export class RoomRuntime {
       .map(([roomId]) => this.disposeReadonlyCopy(roomId)));
   }
 
-  private launchWriter(room: RoomRecord, author: RoleProfile, auditor: RoleProfile, task: string, sourceEventId = room.taskState.taskSourceEventId): void {
+  private launchWriter(room: RoomRecord, author: RoleProfile, auditor: RoleProfile, task: string,
+    sourceEventId = room.taskState.taskSourceEventId, reviewTaskHead?: string): void {
     const coding = this.change(room, "coding", {
       activeWriterRoleId: author.id, pauseReason: undefined, stoppedSnapshot: undefined, discussionResume: undefined,
       taskSourceEventId: sourceEventId,
     });
-    this.begin(coding, (job) => this.runWriter(job, author, auditor, task), [author.id, auditor.id], sourceEventId);
+    this.begin(coding, (job) => this.runWriter(job, author, auditor, task, "idle", reviewTaskHead), [author.id, auditor.id], sourceEventId);
   }
 
   private coordinationFromRoute(route: Extract<MessageRoutePreview, { kind: "coordinate" }>): Coordination {
@@ -1197,16 +1357,61 @@ export class RoomRuntime {
     this.change(this.current(job), "idle", {});
   }
 
-  private async runWriter(job: Job, author: RoleProfile, auditor: RoleProfile, task: string, afterDelivery: "idle" | "discussing" = "idle"): Promise<void> {
+  private async initializeTaskWorktree(job: Job, workspace: WorkspaceRecord, created: NonNullable<Job["created"]>): Promise<RoomRecord> {
+    const location = this.taskLocation(created);
+    if (!job.setupRequested) return this.change(this.current(job), "coding", location);
+
+    const paths = workspace.settings?.symlinkFiles ?? [];
+    const setupCommand = workspace.settings?.setupCommand;
+    const signal = job.controller.signal;
+    try {
+      await protectWorkspacePaths(created.worktreePath, paths);
+    } catch {
+      job.protectionFailed = true;
+      throw new WorkspaceProvisioningError();
+    }
+    this.change(this.current(job), "coding", { ...location, setup: { status: "running" } });
+    try {
+      await copyLocalWorkspaceFiles(workspace.repoRoot, created.worktreePath, paths, signal);
+    } catch (error) {
+      if (signal.aborted && !(error instanceof WorktreeProtectionError)) throw error;
+      job.protectionFailed = true;
+      throw new WorkspaceProvisioningError();
+    }
+
+    let setup: WorktreeSetup = { status: "passed" };
+    if (setupCommand) {
+      try {
+        const result = await this.execute(job, created.worktreePath, await workspaceSetupCommand(setupCommand));
+        setup = result.timedOut ? { status: "failed", detail: "Workspace initialization timed out" }
+          : result.code === 0 ? { status: "passed", exitCode: 0 }
+          : { status: "failed", exitCode: result.code ?? undefined, detail: "Workspace initialization command failed" };
+      } catch (error) {
+        if (signal.aborted) throw error;
+        setup = { status: "failed", detail: "Workspace initialization command could not run" };
+        if (error instanceof ProcessExitUnconfirmedError) {
+          this.change(this.current(job), "coding", { setup });
+          throw error;
+        }
+      }
+    }
+    const room = this.change(this.current(job), "coding", { setup });
+    if (setup.status === "failed") throw new Error(setup.detail);
+    return room;
+  }
+
+  private async runWriter(job: Job, author: RoleProfile, auditor: RoleProfile, task: string,
+    afterDelivery: "idle" | "discussing" = "idle", reviewTaskHead?: string): Promise<void> {
     let room = this.current(job);
     const workspace = this.workspace(room.workspaceId);
     if (!room.taskState.worktreePath) {
+      job.setupRequested = !!(workspace.settings?.symlinkFiles?.length || workspace.settings?.setupCommand);
       const parent = join(this.dataDir, "worktrees");
       await mkdir(parent, { recursive: true });
       this.current(job);
       const name = room.id + "-" + job.epoch;
       job.created = await createTaskWorktree(workspace.repoRoot, join(parent, name), "feat/myharness-" + name);
-      room = this.change(this.current(job), "coding", this.taskLocation(job.created));
+      room = await this.initializeTaskWorktree(job, workspace, job.created);
     }
     const cwd = room.taskState.worktreePath!;
     const base = room.taskState.baseCommitSha!;
@@ -1216,6 +1421,7 @@ export class RoomRuntime {
     for (let round = 1; round <= auditRounds; round++) {
       const before = await snapshot(cwd);
       room = this.current(job);
+      if (round === 1 && reviewTaskHead && before.head !== reviewTaskHead) throw new GitConflictError("Task HEAD changed after inline review");
       this.change(room, "coding", {
         activeWriterRoleId: author.id, lastShadowTreeSha: before.worktreeTree, turnSnapshot: before,
         lastAuditedTreeSha: undefined, lastTestCommand: undefined, lastTestExitCode: undefined,
@@ -1621,6 +1827,7 @@ export class RoomRuntime {
       };
       job.liveTurns.set(turnId, turn);
       prompting = true;
+      const started = performance.now();
       const result = await client.prompt({
         sessionId: created.sessionId, text: prompt, images,
         onEvent: ({ channel, delta, toolUpdate }) => {
@@ -1673,6 +1880,7 @@ export class RoomRuntime {
       }).finally(() => {
         prompting = false;
       });
+      const durationMs = Math.round(performance.now() - started);
       const current = this.getRoom(room.id);
       const cancelled = !turnActive();
       const stopReason = cancelled ? "cancelled" : result.stopReason;
@@ -1684,7 +1892,7 @@ export class RoomRuntime {
         ? { reason: deniedTools.size ? "tool_denied" : "tools_failed", deniedTools: [...deniedTools.values()] } : undefined;
       const event = { kind: "agent_message" as const, actorType: "agent" as const, actorId: role.id,
         mandateEpoch: job.epoch, contentText: finalText,
-        payload: { turnId, stopReason, requestEventId: job.sourceEventId, configOptions: created.configOptions, memorySources: [...sources.values()],
+        payload: { turnId, stopReason, durationMs, requestEventId: job.sourceEventId, configOptions: created.configOptions, memorySources: [...sources.values()],
           ...(emptyFailure && { emptyFailure }),
           ...(thought || tool.length || toolActivity?.length ? { activity: { thought, tool, toolActivity } } : {}) } };
       if (!this.active(job)) {
@@ -1744,12 +1952,21 @@ export class RoomRuntime {
     this.current(job);
     const copy = await createExperimentWorktree(scene.repoRoot, scene.head, scene.tree, { indexOnly: !authorized });
     let result: Awaited<ReturnType<RoomRuntime["execute"]>>;
+    let canRemove = true;
     try {
       turnSignal?.throwIfAborted();
+      if (authorized) {
+        const paths = this.workspace(current.workspaceId).settings?.symlinkFiles ?? [];
+        await protectWorkspacePaths(copy.path, paths);
+        await copyLocalWorkspaceFiles(scene.repoRoot, copy.path, paths, turnSignal ?? job.controller.signal);
+      }
       const executable = authorized ?? await prepareAutonomousExperiment(copy.path, requested);
       result = await this.execute(job, copy.path, executable, turnSignal);
+    } catch (error) {
+      if (error instanceof ProcessExitUnconfirmedError) canRemove = false;
+      throw error;
     } finally {
-      await copy.cleanup();
+      if (canRemove) await copy.cleanup();
     }
     const payload = { ...result, command: requested, worktreePath: copy.path, autonomous: !authorized };
     const text = description + "\n" + result.output;

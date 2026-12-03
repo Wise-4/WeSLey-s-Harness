@@ -9,11 +9,12 @@ export interface MessageRouteInput extends CoordinationFields {
   auditHandle?: string;
   planApproval?: PlanApproval;
   continueAction?: ContinueTarget["action"];
+  reviewTaskHead?: string;
 }
 
 export interface MessageRouteContext {
   status: RoomStatus;
-  taskState: Pick<TaskState, "mandateEpoch" | "pendingPlan" | "writerRoleId" | "auditRoleId" | "activeWriterRoleId" | "taskBranch" | "finalCommitSha">;
+  taskState: Pick<TaskState, "mandateEpoch" | "pendingPlan" | "writerRoleId" | "auditRoleId" | "activeWriterRoleId" | "taskBranch" | "worktreePath" | "finalCommitSha">;
   continueTarget?: ContinueTarget;
   hasActiveJob?: boolean;
 }
@@ -161,6 +162,9 @@ export function resolveMessageRoutePreview(input: MessageRouteInput, room: Messa
       const request = raw.replace(leadingGrant, "").replace(leadingMentions, "").trim().replace(leadingGrant, "");
       intent = /^(?:(?:请|帮我|麻烦|please|can you)\s*)*(?:修|改|补|实现|fix\b|patch\b|implement\b)/i.test(request) ? "start" : "discuss";
     }
+  }
+  if (input.reviewTaskHead && (intent !== "start" || input.reviewTaskHead !== state.finalCommitSha || !state.worktreePath)) {
+    return invalid("审阅所对应的任务提交已变更或工作树已清理，请刷新改动后重新确认。", 409);
   }
   const release = draft && !input.intent && approval === "delegated" ? grantPlan.exec(input.text.trim()) : null;
   if (draft && release) {

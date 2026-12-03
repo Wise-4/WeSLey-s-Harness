@@ -76,3 +76,14 @@ macOS 验收使用 `pnpm typecheck`、`pnpm --filter @myharness/web build` 和 `
 - [x] ACP 热续轮、全局容量与 LRU 淘汰、空闲回收、Stop 和配置变更时核查进程树退出。
 
 macOS 验收使用 `pnpm typecheck`、`pnpm --filter @myharness/web build` 和 `pnpm p1:accept`。本机 AGY 在同一 PID 的两轮中分别识别两张不同的图片，Stop 后确认退出。Chromium 验证粘贴、拖放、缩略图、中文文件路径联想与文字降级提示。Windows 实机回归见 M4。
+
+---
+
+## P2：审阅与本地交付
+
+- [x] 工作区可配置受保护的只读文件复制和一次性初始化命令，显示执行、失败与中断状态。
+- [x] 安全打开本地目录、确认后合并已审计提交、管理和归档受管工作树。
+- [x] Diff 行级批注生成待发送草稿，已审计任务可在原工作树继续修改并重新审计。
+- [x] 房间后台通知、静音设置与 Agent 实际回合时长。
+
+macOS 验收使用 `pnpm typecheck`、`pnpm --filter @myharness/web build` 和 `pnpm p2:accept`。真实 Git 验证快进、双父合并、冲突与未提交改动护栏，真实进程验证初始化 Stop 和硬杀恢复。Chromium 验证合并确认、脏工作树归档、批注和后台通知触发。通知测试捕获浏览器调用，系统横幅与 Windows 实机待验证。

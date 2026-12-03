@@ -22,6 +22,7 @@ interface SidebarProps {
   onWorkspaceChange(id: string): void;
   onRoomChange(id: string): void;
   onAddWorkspace(): void;
+  onWorkspaceSettings(workspace: Workspace): void;
   onAddRoom(): void;
   onManageRoles(): void;
   onRenameRoom(room: RoomSummary): void;
@@ -123,7 +124,7 @@ function NavigationMenu({ menu, label, items, onDismiss }: { menu: OpenMenu; lab
 
 export function Sidebar({
   workspaces, rooms, roles, activeRoleIds, approvalCount, theme, workspaceId, roomId, onWorkspaceChange, onRoomChange,
-  onAddWorkspace, onAddRoom, onManageRoles, onRenameRoom, onDeleteRoom, onMention, onConfigureRole, onThemeChange,
+  onAddWorkspace, onWorkspaceSettings, onAddRoom, onManageRoles, onRenameRoom, onDeleteRoom, onMention, onConfigureRole, onThemeChange,
 }: SidebarProps) {
   const [menu, setMenu] = useState<OpenMenu>();
   const closeMenu = useCallback(() => setMenu(undefined), []);
@@ -139,6 +140,7 @@ export function Sidebar({
   const items: MenuItem[] = menu?.kind === "workspace" ? [
     ...workspaces.map((item) => ({ key: item.id, label: item.name, detail: item.defaultBranch, Icon: FolderGit2,
       selected: item.id === workspaceId, run: () => onWorkspaceChange(item.id) })),
+    ...(workspace ? [{ key: "workspace-settings", label: "工作区设置", Icon: Settings2, run: () => onWorkspaceSettings(workspace) }] : []),
     { key: "add-workspace", label: "添加工作区", Icon: Plus, run: onAddWorkspace },
   ] : menu?.kind === "theme" ? themes.map((item) => ({ key: item.id, label: item.label, swatch: item.swatch,
     selected: item.id === theme, run: () => onThemeChange(item.id) })) : menuRoom ? [

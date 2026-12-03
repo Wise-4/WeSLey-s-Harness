@@ -1,6 +1,7 @@
 import { imageMimeTypes, isRoleHandle, messageMediaLimits, normalizeRoleHandle, type AdoptPlanInput, type ApprovalDecisionInput, type CommandSpec,
   type GitSnapshot, type ImageMimeType, type MessageImageInput, type MessageRouteInput, type RoleProfile, type RoomFileReference,
-  type RoomRenameInput, type RoomRoleOverride, type RoomUpdateInput, type SpeedTier } from "@myharness/shared";
+  type RoomRenameInput, type RoomRoleOverride, type RoomUpdateInput, type SpeedTier, type WorkspaceSettingsUpdate } from "@myharness/shared";
+import { mappedPathKey, validMappedPath } from "../git/worktree-environment.js";
 
 export class HttpError extends Error {
   constructor(readonly status: number, message: string) {
@@ -98,6 +99,27 @@ export function workspaceInput(value: unknown) {
   return { name: required(data.name, "name"), repoRoot: required(data.repoRoot, "repoRoot") };
 }
 
+export function workspaceSettingsInput(value: unknown): WorkspaceSettingsUpdate {
+  const data = object(value);
+  const paths = data.symlinkFiles === undefined ? undefined : strings(data.symlinkFiles, "symlinkFiles");
+  if (paths?.some((path) => !validMappedPath(path)) || paths && new Set(paths.map(mappedPathKey)).size !== paths.length) {
+    throw new HttpError(400, "Provide distinct repository-relative workspace file paths");
+  }
+  const setupCommand = data.setupCommand === null ? null : command(data.setupCommand);
+  if (setupCommand) {
+    const executable = setupCommand.command.split(/[\\/]/u).at(-1)!;
+    if (/\.(?:cmd|bat)$/iu.test(executable) || /^(?:sh|bash|dash|zsh|fish|cmd|powershell|pwsh)(?:\.exe)?$/iu.test(executable)) {
+      throw new HttpError(400, "Workspace setup requires a direct executable and argv");
+    }
+    if (setupCommand.timeoutMs !== undefined && setupCommand.timeoutMs > 2_147_483_647) throw new HttpError(400, "Workspace setup timeout is too large");
+  }
+  const { opener } = data;
+  if (opener !== undefined && opener !== "system" && opener !== "code" && opener !== "agy") {
+    throw new HttpError(400, "Workspace opener must be system, code or agy");
+  }
+  return { symlinkFiles: paths, setupCommand, opener };
+}
+
 export function roleInput(value: unknown): RoleInput {
   const data = object(value);
   const handle = checkedHandle(data.handle, "role handle");
@@ -163,7 +185,9 @@ export function messageInput(value: unknown): MessageInput {
   });
   const text = typeof data.text === "string" && !data.text.trim() && attachments?.length ? "" : required(data.text, "text");
   if (Buffer.byteLength(text) > 1024 * 1024) throw new HttpError(413, "Message text exceeds 1 MiB");
-  const message: MessageInput = { ...task(data), text, intent, planApproval, continueAction, attachments, fileReferences };
+  const reviewTaskHead = optional(data.reviewTaskHead, "review task commit");
+  if (reviewTaskHead && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(reviewTaskHead)) throw new HttpError(400, "Invalid review task commit");
+  const message: MessageInput = { ...task(data), text, intent, planApproval, continueAction, attachments, fileReferences, reviewTaskHead };
   if (continueAction && (intent !== "continue" || !message.roleHandle)) throw new HttpError(400, "Choose a role for the requested continue action");
   if (intent !== "coordinate") return message;
   const coordinatorHandle = checkedHandle(data.coordinatorHandle, "coordinatorHandle");
@@ -196,14 +220,33 @@ export function overrideInput(value: unknown): OverrideInput {
   return { model: optional(data.model, "model"), effort: optional(data.effort, "effort"), speedTier: speed(data.speedTier) };
 }
 
+function gitOid(value: unknown, field: string): string {
+  const oid = required(value, field);
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(oid)) throw new HttpError(400, "Invalid " + field);
+  return oid;
+}
+
+export function deliveryHeadsInput(value: unknown) {
+  const data = object(value);
+  return { expectedDefaultHead: gitOid(data.expectedDefaultHead, "expectedDefaultHead"), expectedTaskHead: gitOid(data.expectedTaskHead, "expectedTaskHead") };
+}
+
+export function worktreeRemovalInput(value: unknown) {
+  const { expectedHead, confirmDirty } = object(value);
+  if (confirmDirty !== undefined && typeof confirmDirty !== "boolean") throw new HttpError(400, "Invalid confirmDirty");
+  return { expectedHead: gitOid(expectedHead, "expectedHead"), confirmDirty: confirmDirty ?? false };
+}
+
+export function workspaceOpenInput(value: unknown) {
+  const data = object(value);
+  if (Object.keys(data).some((key) => key !== "worktreeId")) throw new HttpError(400, "Only worktreeId is supported");
+  return { worktreeId: optional(data.worktreeId, "worktreeId") };
+}
+
 export function revertInput(value: unknown): { expected: GitSnapshot } {
   const expected = object(object(value).expected);
-  function tree(key: string) {
-    const oid = required(expected[key], key);
-    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(oid)) throw new HttpError(400, "Invalid " + key);
-    return oid;
-  }
-  return { expected: { head: tree("head"), worktreeTree: tree("worktreeTree"), indexTree: tree("indexTree") } };
+  return { expected: { head: gitOid(expected.head, "head"), worktreeTree: gitOid(expected.worktreeTree, "worktreeTree"),
+    indexTree: gitOid(expected.indexTree, "indexTree") } };
 }
 
 export function approvalInput(value: unknown): ApprovalDecisionInput {

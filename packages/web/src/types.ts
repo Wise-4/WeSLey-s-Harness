@@ -1,5 +1,5 @@
 import type { AcpConfigOptionView, AdoptPlanInput, CommandSpec, ContinueTarget, CoordinationFields, MessageImageInput, MessageIntent, PlanApproval,
-  RoleProfile, RoomEventKind, RoomFileReference, RoomRoleOverride, RoomStatus, TaskState } from "@myharness/shared";
+  RoleProfile, RoomEventKind, RoomFileReference, RoomRoleOverride, RoomStatus, TaskState, WorkspaceSettings } from "@myharness/shared";
 import type { LiveTurn } from "@myharness/shared";
 
 export type { LiveTurn };
@@ -20,6 +20,7 @@ export interface Workspace {
   repoRoot: string;
   defaultBranch: string;
   createdAt: number;
+  settings?: WorkspaceSettings;
 }
 
 export interface DirectoryListing {
@@ -120,6 +121,7 @@ export interface RoomDetail extends RoomSummary {
 
 export interface MessageDraft extends CoordinationFields {
   text: string;
+  reviewTaskHead?: string;
   attachments?: MessageImageInput[];
   fileReferences?: RoomFileReference[];
   intent?: MessageIntent;

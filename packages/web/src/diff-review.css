@@ -1,0 +1,53 @@
+.mh-inspector-patch-line { white-space: pre; }
+.mh-diff-gutter {
+  align-self: start;
+  width: 100%;
+  padding: 0 2px;
+  border: 0;
+  border-radius: 2px;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  line-height: inherit;
+  cursor: pointer;
+}
+.mh-diff-gutter:hover, .mh-diff-gutter:focus-visible, .mh-diff-gutter[data-commented="true"] {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.mh-diff-comment, .mh-diff-review {
+  display: grid;
+  gap: 6px;
+  white-space: normal;
+  font: 12px/1.45 var(--sans, system-ui, sans-serif);
+}
+.mh-diff-comment {
+  box-sizing: border-box;
+  position: sticky;
+  left: 0;
+  margin-block: 4px;
+  padding: 6px 8px;
+  border-left: 2px solid var(--accent);
+  color: var(--text);
+  background: var(--raised);
+}
+.mh-inspector-patch > .mh-diff-comment {
+  width: min(100%, calc(var(--mh-inspector-width, 408px) - 42px), calc(100vw - 42px));
+  justify-self: start;
+}
+.mh-diff-comment p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.mh-diff-comment pre { margin: 0; overflow-x: auto; color: var(--muted); font: 11px/1.5 var(--mono); }
+.mh-diff-comment form { display: grid; gap: 6px; }
+.mh-diff-comment textarea { min-width: 0; max-width: 100%; resize: vertical; }
+.mh-diff-comment-head, .mh-diff-comment-actions, .mh-diff-review-heading, .mh-diff-review-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.mh-diff-comment-head > code { min-width: 0; overflow: hidden; margin-right: auto; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
+.mh-diff-comment-head > .icon-button { flex: none; width: 22px; height: 22px; }
+.mh-diff-comment-actions { justify-content: flex-end; }
+.mh-diff-review { margin-bottom: 10px; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
+.mh-diff-review-heading small, .mh-diff-moved { color: var(--muted); }
+.mh-diff-moved > summary { cursor: pointer; }
+.mh-diff-review-controls > select { flex: 1; min-width: 0; }

@@ -1,10 +1,10 @@
 import {
   AtSign, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, CircleAlert, ClipboardCheck, Code2, Copy,
   FileCode2, FlaskConical, GitCommitHorizontal, ListChecks, MessageSquare, Network, RotateCcw, ShieldCheck, ShieldX, SlidersHorizontal,
-  Sparkles, Square, Terminal, Wrench,
+  Sparkles, Square, Terminal, Wrench, X,
 } from "lucide-react";
 import {
-  isValidElement, memo, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState,
+  isValidElement, memo, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState,
   type FormEvent, type KeyboardEvent, type ReactNode, type Ref, type UIEvent,
 } from "react";
 import Markdown, { type Components } from "react-markdown";
@@ -114,6 +114,22 @@ function Timestamp({ at }: { at: number }) {
   return <time dateTime={date.toISOString()} title={date.toLocaleString("zh-CN")}>{timeFormat.format(date)}</time>;
 }
 
+function TurnDuration({ ms }: { ms: number }) {
+  const seconds = Math.floor(Math.max(0, ms) / 1000);
+  const minutes = Math.floor(seconds / 60);
+  const label = minutes ? `${minutes} 分 ${seconds % 60} 秒` : `${seconds} 秒`;
+  return <span className="mh-turn-duration" title="本轮用时" aria-label={`本轮用时 ${label}`}>{label}</span>;
+}
+
+function LiveDuration({ startedAt }: { startedAt: number }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return <TurnDuration ms={now - startedAt} />;
+}
+
 function ConfigBadges({ options }: { options?: ConfigOption[] }) {
   const model = options?.find(({ key }) => key === "model")?.currentValue;
   const effort = options?.find(({ key }) => key === "effort")?.currentValue;
@@ -207,6 +223,7 @@ function LiveMessage({ turn, role, rolesByHandle, stopping, onStop }: {
     <RoleAvatar role={author} active />
     <div className="mh-message-content">
       <MessageHeading role={role} at={turn.startedAt} options={turn.configOptions} live>
+        <LiveDuration startedAt={turn.startedAt} />
         <button className="mh-turn-stop" type="button" aria-label={role ? `停止 @${role.handle}` : "停止回合"}
           title="仅停止此回合" disabled={stopping} onClick={onStop}>
           <Square size={11} aria-hidden="true" /> {stopping ? "停止中" : "停止"}
@@ -268,7 +285,7 @@ function ChatMessage({ event, role, rolesByHandle, adopted, focused, onAdopt, on
 }) {
   const human = event.kind === "human_message";
   const payload = event.payload as (MessageMedia & {
-    configOptions?: ConfigOption[]; stopReason?: string; activity?: Activity; emptyFailure?: EmptyFailure; turnId?: string;
+    configOptions?: ConfigOption[]; stopReason?: string; activity?: Activity; emptyFailure?: EmptyFailure; turnId?: string; durationMs?: number;
   }) | undefined;
   const body = event.contentText;
   const sources = memorySources(event);
@@ -282,7 +299,9 @@ function ChatMessage({ event, role, rolesByHandle, adopted, focused, onAdopt, on
     data-role-tone={author ? roleTone(author) : undefined} className={`mh-message mh-message--${human ? "human" : "agent"}`}>
     <RoleAvatar role={author} />
     <div className="mh-message-content">
-      <MessageHeading role={role} human={human} at={event.createdAt} options={payload?.configOptions} />
+      <MessageHeading role={role} human={human} at={event.createdAt} options={payload?.configOptions}>
+        {!human && typeof payload?.durationMs === "number" && <TurnDuration ms={payload.durationMs} />}
+      </MessageHeading>
       {body && (human ? <div className="mh-human-text"><MentionText text={body} roles={rolesByHandle} /></div> : <MessageMarkdown text={body} roles={rolesByHandle} />)}
       {hasMedia && <StoredMessageMedia roomId={event.roomId} attachments={payload?.attachments ?? []} references={payload?.fileReferences ?? []} />}
       {payload?.emptyFailure && <FailedReply failure={payload.emptyFailure} turnId={turnId} busy={retryBusy}
@@ -544,6 +563,7 @@ function CommandInputs({ label, value, onChange }: {
 
 export interface ComposerHandle {
   insertMention(handle: string): void;
+  insertReviewDraft(text: string, taskHead?: string): void;
 }
 
 interface ComposerProps {
@@ -592,6 +612,7 @@ export function Composer(props: ComposerProps) {
 function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: ComposerProps) {
   const [text, setText] = useState("");
   const [mode, setMode] = useState<ComposerMode>("auto");
+  const [reviewTaskHead, setReviewTaskHead] = useState<string>();
   const [delivery, setDelivery] = useState(emptyDelivery);
   const [delegatedPlan, setDelegatedPlan] = useState(false);
   const [test, setTest] = useState(emptyCommand);
@@ -638,6 +659,7 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
   const hasContent = hasText || media.images.length > 0;
   const draft: MessageDraft = {
     text, test: commandFrom(test), experiment: commandFrom(experiment),
+    ...(reviewTaskHead && { reviewTaskHead }),
     ...(media.references.length > 0 && { fileReferences: media.references }),
     ...(mode === "coordinate" ? { intent: "coordinate", coordinatorHandle: first, targetHandles: handles.slice(1),
       ...(grantsWrite && { roleHandle: delivery.writer, auditHandle: delivery.auditor, ...(delegatedPlan && { planApproval: "delegated" }) }) }
@@ -652,6 +674,7 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
   function updateText(value: string, position: number) {
     draftRevision.current++;
     setText(value);
+    if (!value.trim()) setReviewTaskHead(undefined);
     setCaret(position);
     setIndex(0);
     setDismissed(false);
@@ -732,7 +755,17 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
     insertAtCaret(`@${role.handle} `, token);
   }
 
-  useImperativeHandle(ref, () => ({ insertMention }));
+  function insertReviewDraft(value: string, taskHead?: string) {
+    const next = text.startsWith(value) ? text : text.trim() ? `${value}\n\n---\n\n${text}` : value;
+    setMode("auto");
+    setReviewTaskHead(taskHead);
+    updateText(next, value.length);
+    setDelivery(emptyDelivery);
+    setDelegatedPlan(false);
+    placeCaret(value.length);
+  }
+
+  useImperativeHandle(ref, () => ({ insertMention, insertReviewDraft }));
 
   async function submit() {
     if (!hasContent || invalidRoute || sending || composing || submitting.current) return;
@@ -828,7 +861,14 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
       <div className="mh-route-bar">
         <div className="mh-composer-modes" role="group" aria-label="消息模式">
           {composerModes.map(({ id, label, Icon }) => <button type="button" key={id} aria-pressed={mode === id}
-            onClick={() => { if (mode === id) return; draftRevision.current++; setMode(id); setDelivery(emptyDelivery); setDelegatedPlan(false); }}>
+            onClick={() => {
+              if (mode === id) return;
+              draftRevision.current++;
+              setMode(id);
+              if (id !== "auto" && id !== "start") setReviewTaskHead(undefined);
+              setDelivery(emptyDelivery);
+              setDelegatedPlan(false);
+            }}>
             <Icon size={13} aria-hidden="true" />{label}
           </button>)}
         </div>
@@ -836,6 +876,13 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
           {!invalidRoute && <ArrowRight size={12} aria-hidden="true" />}{hint}
         </p>}
       </div>
+      {reviewTaskHead && <div className="mh-review-base">
+        <span>基于本任务提交 <code title={reviewTaskHead}>{reviewTaskHead.slice(0, 12)}</code> 修订</span>
+        <button type="button" className="icon-button" aria-label="取消沿用当前任务提交" title="取消沿用当前任务提交" onClick={() => {
+          draftRevision.current++;
+          setReviewTaskHead(undefined);
+        }}><X size={13} aria-hidden="true" /></button>
+      </div>}
       <div className="mh-composer-preview-bar">
         <button type="button" aria-pressed={preview} disabled={composing} onClick={togglePreview}>
           <BookOpen size={14} aria-hidden="true" /> {preview ? "返回编辑" : "Markdown 预览"}

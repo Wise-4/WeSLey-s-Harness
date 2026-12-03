@@ -1,12 +1,13 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import { AlertTriangle, Check, ChevronRight, CircleAlert, ClipboardCheck, FolderGit2, GitBranch, Menu, MessageSquare, PanelRight, Play, RefreshCw, Search, ShieldCheck, Square, X } from "lucide-react";
+import { AlertTriangle, Check, ChevronRight, CircleAlert, ClipboardCheck, FolderGit2, FolderOpen, GitBranch, GitMerge, Menu, MessageSquare, PanelRight, Play, RefreshCw, Search, ShieldCheck, Square, X } from "lucide-react";
 import { resolveMessageRoutePreview, type ApprovalScope, type ContinueTarget, type DeleteResult, type GitSnapshot, type PendingPlan, type RoleProfile,
-  type RoomStatus, type StopTurnResult, type ToolPolicy } from "@myharness/shared";
-import { api, ApiError, errorText, roomPath, workspaceRooms } from "./api.js";
+  type DeliveryPreview, type DeliveryResult, type RoomStatus, type StopTurnResult, type ToolPolicy, type WorkspaceSettingsUpdate } from "@myharness/shared";
+import { api, ApiError, errorText, roomPath, workspacePath, workspaceRooms } from "./api.js";
 import { ChatTimeline, Composer, type ComposerHandle } from "./Chat.js";
 import type { DialogRequest } from "./Dialogs.js";
 import { Inspector } from "./Inspector.js";
 import { MemorySearch } from "./Memory.js";
+import { RoomNotificationButton, useRoomNotifications } from "./RoomNotifications.js";
 import { Sidebar } from "./Sidebar.js";
 import { applyTheme, readTheme, type Theme } from "./themes.js";
 import { currentPendingPlan, statusLabels, type MemoryHit, type MessageDraft, type OverrideInput, type PlanInput, type RoleInput, type RolePreset,
@@ -177,7 +178,8 @@ export function App() {
   const selectedRoom = rooms.find(({ id }) => id === selection.roomId) ?? rooms[0];
   const source = focusedSource?.workspaceId === workspaceId && focusedSource?.roomId === selection.roomId ? focusedSource : undefined;
   const roomId = source?.roomId ?? selectedRoom?.id;
-  const { room, connection, error: roomError, refresh } = useRoom(roomId, inspector);
+  const notifications = useRoomNotifications(roomId);
+  const { room, connection, error: roomError, refresh } = useRoom(roomId, inspector, notifications.observe);
   const visibleRoom = useRef(roomId);
 
   useEffect(() => { visibleRoom.current = roomId; }, [roomId]);
@@ -327,6 +329,23 @@ export function App() {
     if (visibleRoom.current === id) refresh();
   }
 
+  async function saveWorkspaceSettings(id: string, input: WorkspaceSettingsUpdate) {
+    const updated = await api<Workspace>(workspacePath(id), { method: "PATCH", body: input });
+    setWorkspaces((values) => values.map((item) => item.id === id ? updated : item));
+  }
+
+  async function openDirectory(id: string, worktreeId?: string) {
+    await api(workspacePath(id) + "/open", { body: { worktreeId } });
+  }
+
+  async function confirmDelivery(id: string, preview: DeliveryPreview) {
+    const result = await api<DeliveryResult>(roomPath(id) + "/delivery/merge", {
+      body: { expectedDefaultHead: preview.defaultHead, expectedTaskHead: preview.taskHead },
+    });
+    if (visibleRoom.current === id) refresh();
+    setAlert({ tone: "success", text: `已合入 ${result.defaultBranch} · ${result.commitSha.slice(0, 12)}` });
+  }
+
   async function deleteRoom(id: string) {
     await api<DeleteResult>(roomPath(id), { method: "DELETE" });
     setRoomLists((current) => current && ({ ...current, rooms: current.rooms.filter((item) => item.id !== id) }));
@@ -396,6 +415,7 @@ export function App() {
         onWorkspaceChange={(id) => { if (id !== workspaceId) selectRoom({ workspaceId: id }); }}
         onRoomChange={(id) => { selectRoom({ workspaceId, roomId: id }); setNav(false); }}
         onAddWorkspace={() => setDialog({ kind: "workspace" })}
+        onWorkspaceSettings={(workspace) => setDialog({ kind: "workspaceSettings", workspace })}
         onAddRoom={() => setDialog({ kind: "room" })}
         onRenameRoom={(room) => setDialog({ kind: "renameRoom", room })}
         onDeleteRoom={(room) => setDialog({ kind: "deleteRoom", room })}
@@ -422,6 +442,7 @@ export function App() {
             {(running || pendingPlan) && <button className="button stop-button" type="button" onClick={stop} disabled={busy || headerRoom?.status === "stopping"}>
               <Square size={12} fill="currentColor" />{pendingPlan && !running ? "取消草稿" : "全部停止"}
             </button>}
+            <RoomNotificationButton controls={notifications} />
             {room && <button className="icon-button" type="button" aria-label="工具权限设置" title="工具权限设置"
               onClick={() => setDialog({ kind: "toolSettings", room })}><ShieldCheck size={18} /></button>}
             {room && <button className="icon-button inspection-toggle" type="button" onClick={() => { setNav(false); setInspector(!inspector); }}
@@ -460,7 +481,20 @@ export function App() {
         )}
       </main>
 
-      {inspector && room && <Inspector room={room} onClose={() => setInspector(false)} onRevert={revert} onOpenSource={openMemoryBadge} busy={busy} />}
+      {inspector && room && <Inspector room={room} onClose={() => setInspector(false)} onRevert={revert} onOpenSource={openMemoryBadge} busy={busy}
+        roles={roles} onComposeReview={(text) => {
+          composer.current?.insertReviewDraft(text, room.taskState.worktreePath ? room.taskState.finalCommitSha : undefined);
+          if (window.matchMedia("(max-width: 900px)").matches) setInspector(false);
+        }}
+        deliveryActions={workspace && <div className="p2-inspector-actions">
+          <button type="button" className="button secondary" onClick={() => {
+            const id = room.taskState.worktreePath?.split(/[\\/]/u).at(-1);
+            void openDirectory(workspace.id, id).catch((error: unknown) => setAlert({ tone: "error", text: errorText(error) }));
+          }}><FolderOpen size={15} aria-hidden="true" />在本地打开目录</button>
+          {room.taskState.finalCommitSha && <button type="button" className="button secondary" disabled={busy || room.hasActiveJob}
+            onClick={() => setDialog({ kind: "delivery", room })}><GitMerge size={15} aria-hidden="true" />合入默认分支</button>}
+          <button type="button" className="button secondary" onClick={() => setDialog({ kind: "worktrees", workspace })}>Worktree 管理</button>
+        </div>} />}
       {memoryOpen && workspace && <MemorySearch key={workspace.id} workspace={workspace} rooms={sidebarRooms}
         onClose={() => setMemoryOpen(false)} onOpen={openMemorySource} />}
       {dialog && <Suspense fallback={null}>
@@ -468,6 +502,9 @@ export function App() {
           onRegisterWorkspace={registerWorkspace} onCreateRoom={createRoom} onSaveRole={saveRole} onOverrideRole={overrideRole} onAdoptPlan={adoptPlan}
           onRenameRoom={renameRoom} onDeleteRoom={deleteRoom} onDeleteRole={deleteRole}
           onSaveToolPolicy={saveToolPolicy}
+          onSaveWorkspace={saveWorkspaceSettings} onOpenDirectory={openDirectory}
+          onWorktreeRemoved={() => { refresh(); setRoomsAttempt((value) => value + 1); }}
+          onManageWorktrees={(workspace) => setDialog({ kind: "worktrees", workspace })} onConfirmDelivery={confirmDelivery}
           onRequestDeleteRole={(roleId) => setDialog({ kind: "deleteRole", roleId })} />
       </Suspense>}
     </div>
