@@ -73,6 +73,8 @@ export interface TaskState {
   pendingPlan?: PendingPlan;      // 当前 epoch 的牵头方案草稿
   planApproval?: "confirm" | "delegated";
   toolPolicy?: "full_auto" | "ask_unknown" | "auto_deny"; // 缺省 full_auto，个人模式保留显式外发与 Git 元数据红线
+  leaderRoleId?: string;          // 可选房间 Leader 角色 ID
+  leaderAutoApprove?: boolean;    // 缺省 false，开启后 Leader 交付方案自动采纳
   taskBranch?: string;            // 如 "feat/fix-empty-export"
   worktreePath?: string;          // 独立任务工作目录路径（基于 HEAD 创建）
   baseCommitSha?: string;         // 拉出任务分支时的 HEAD commit
@@ -235,7 +237,7 @@ AGY 热加载时可能保留旧 MCP 工具并生成冲突别名。myHarness 为�
 - `delegate_readonly_batch({ tasks: [{target_handle, task_summary}] })` → `{queued: true, count}`。每批 1–4 个不同于当前发起者的角色，发起回合结束后并发只读调查。Leader 工作流另外回收带状态的调查报告。
 - `delegate_execution({ writer_handle, auditor_handle, plan_summary, check_requirements? })` → `{queued: true}`。两角色必须存在且彼此不同。回合结束后记录 `plan_proposed`，按确认或放权门禁进入同一单写者和审计提交链路。审计通过后交回 Leader 汇总。
 
-任意角色可通过正文点名或 `propose_handoff` 顺序交棒，也可调用 `delegate_readonly_batch` 并发安排 1–4 位不同角色。正文排除代码、引用和自己，按首次点名顺序调度。每个普通回合最多登记一种工具委派，工具委派优先于正文点名；每次用户请求最多追加八个自动接力轮次，一批只读并发计一轮。上限暂停，用户发送新请求或 Stop 会撤销当前 epoch，并在核查退出后处理新请求。普通 `full_auto` 写接力顺序复用房间任务工作树，必要时从 HEAD 创建；用户要求只读、明确待确认和受管审计仍约束改动。显式 `delegate_execution` 继续使用 Leader 方案与独立审计流程。Leader 专用调查流程沿用六波上限和 4000 字报告。
+任意角色可通过正文点名或 `propose_handoff` 顺序交棒，也可调用 `delegate_readonly_batch` 并发安排 1–4 位不同角色。正文排除代码、引用和自己，按首次点名顺序调度。每个普通回合最多登记一种工具委派，工具委派优先于正文点名；每次用户请求最多追加八个自动接力轮次，一批只读并发计一轮。上限暂停，Stop、显式停止写手或显式中断撤销当前 epoch；其余活跃期消息按 V7 路由走并行旁聊或队列。普通 `full_auto` 写接力顺序复用房间任务工作树，必要时从 HEAD 创建；用户要求只读、明确待确认和受管审计仍约束改动。显式 `delegate_execution` 继续使用 Leader 方案与独立审计流程。Leader 专用调查流程沿用六波上限和 4000 字报告。
 - `search_project_memory({ query, limit? })` → 转发到 `search_memory` 的工作区作用域，返回原有字段 `{ id, roomId, sourceEventId, sourceKind, title, snippet, createdAt }[]`。
 - `get_memory_source({ event_id })` → 返回对应原始消息上下文。
 - `list_knowledge_index({ scope?, limit? })` → 返回 `KnowledgeDocIndex[]`，只含 `docId`、`scope`、`title`、`sectionCount`、`summary`、`tags` 和 `updatedAt`。

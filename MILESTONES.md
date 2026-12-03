@@ -172,3 +172,13 @@ macOS arm64、Node.js v24.10.0 实测 `pnpm typecheck`、`pnpm --filter @myharne
 - [x] 31 个集成脚本默认四并发执行，独立临时目录与子进程监管，支持串行模式和完整失败日志。
 
 macOS arm64 上 `pnpm typecheck`、Web 构建、两条 V7 集成脚本和 `pnpm p2:accept` 通过。旧版串行基线 28 个脚本用时 301.53 秒，V7 四并发 30/30 通过，用时 110.38 秒。Chromium 验证并行对话、滚动锚定、未读、终端、回滚和批量清理。Windows 实机待验证。
+
+---
+
+## V6–V7 总合入与并发收口（2026-12-03）
+
+- [x] 将 V6 自主活记忆（`preference.md` / `facts.md`）、Prism UI 重塑、个人直通权限与时序三档消息流、以及 V7 并行旁聊/队列/终端/Checkpoint/批量清理统一合入 `main`（`b5a9fa9`）。
+- [x] 修复 `git-guard.ts` `createExperimentWorktree` 并发清理同名 `worktree` 触发 `.git/worktrees/worktree/commondir` 竞态与临时目录残留问题，改为唯一目录名并加 prune 兜底。
+- [x] 全局文档（`README.md`、`CHANGELOG.md`、`docs/ARCHITECTURE.md`、`CONTRACTS.md`、`scripts/integration/README.md`、`AGENTS.md`）完成对齐整理。
+
+macOS arm64、Node.js v24.10.0 上 `pnpm typecheck`、`pnpm --filter @myharness/web build`（主入口 313.60 kB）与 31 套并发集成测试通过（修复竞态后复测 `coordination-routing.ts` 与 `git-process.ts` 全绿）。Windows 实机与原生系统通知横幅待验证。

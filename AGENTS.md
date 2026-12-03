@@ -25,9 +25,9 @@
 4. **分支与提交纪律**：每个 Milestone 在独立 `feat/<milestone>` 分支开发；改动保持简洁克制，无死代码、无过度抽象、无遗留临时文件。
 5. **验收后更新进度**：完成验收后在 `MILESTONES.md` 勾选对应条目，汇报时固定给出：改动文件清单、实测命令与输出、已知未覆盖边界（例如尚待 Windows 实机验证项）。
 
-## 4. P0–P2 回归
+## 4. 回归与文档同步
 
-- 收口验收运行 `pnpm typecheck`、`pnpm --filter @myharness/web build` 与 `pnpm p2:accept`。`p2:accept` 包含 P0、P1 及 V3 路由、文件与 Markdown 回归。
+- 收口验收运行 `pnpm typecheck`、`pnpm --filter @myharness/web build` 与 `pnpm p2:accept`。`p2:accept` 默认 4 并发执行全部 31 套集成回归（覆盖 P0–P2、V3–V7 与个人模式）。
 - 日常开发用独立数据目录和本地 ACP 测试进程。真实适配器验收尽量复用符合用例的会话或使用独立的测试配置目录，减少日常 Codex Recents 中的测试会话。
 - 复用现有权限门禁与共享消息解析器。Git 交付须经操作者确认。保持 MCP 轮次令牌、进程退出核查、环境文件隔离、默认分支 SHA 复核和脏工作树归档边界。
-- 新增文档同步维护 `README.md`、`CONTRACTS.md` 和 `docs/ARCHITECTURE.md`。更新 `MILESTONES.md` 时保留已有验收记录并追加结果。
+- 改动功能或契约时同步维护 `README.md`、`CHANGELOG.md`、`CONTRACTS.md`、`docs/ARCHITECTURE.md` 与 `scripts/integration/README.md`。更新 `MILESTONES.md` 时保留已有验收记录并追加结果。
