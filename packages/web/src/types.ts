@@ -1,5 +1,5 @@
 import type { AcpConfigOptionView, AdoptPlanInput, CommandSpec, ContinueTarget, CoordinationFields, MessageImageInput, MessageIntent, PlanApproval,
-  RoleProfile, RoomEventKind, RoomFileReference, RoomRoleOverride, RoomStatus, TaskState, WorkspaceSettings } from "@myharness/shared";
+  RoleProfile, RoomQueueItem, RoomEventKind, RoomFileReference, RoomRoleOverride, RoomStatus, TaskState, WorkspaceSettings } from "@myharness/shared";
 import type { LiveTurn } from "@myharness/shared";
 
 export type { LiveTurn };
@@ -40,6 +40,7 @@ export interface RoomSummary {
   taskState: TaskState;
   createdAt: number;
   updatedAt: number;
+  lastActivityId?: number;
 }
 
 export interface RoomEvent {
@@ -105,6 +106,11 @@ export interface GitDiff {
   patch: string;
 }
 
+export interface RoomHistoryPage {
+  events: RoomEvent[];
+  hasMoreEvents: boolean;
+}
+
 export interface RoomDetail extends RoomSummary {
   plan?: Plan;
   events: RoomEvent[];
@@ -116,6 +122,9 @@ export interface RoomDetail extends RoomSummary {
   retryableTurnIds?: string[];
   streamSeq: number;
   liveTurns: LiveTurn[];
+  activeRoleIds?: string[];
+  queue?: RoomQueueItem[];
+  hasMoreEvents?: boolean;
 }
 
 export interface MessageDraft extends CoordinationFields {

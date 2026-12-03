@@ -297,7 +297,7 @@ export async function createExperimentWorktree(
   const options = { isolated: indexOnly };
   const base = (await git(repoRoot, ["rev-parse", "--verify", "--end-of-options", rev + "^{commit}"], options)).trim();
   const directory = await mkdtemp(join(tmpdir(), "myharness-experiment-"));
-  const path = join(directory, "worktree");
+  const path = join(directory, basename(directory));
   let registered = false;
   async function cleanup(): Promise<void> {
     if (registered) {
@@ -305,7 +305,14 @@ export async function createExperimentWorktree(
         if (error.code !== "ENOENT") throw error;
       });
       if (hasGit) await removeProtectedWorkspaceFiles(path);
-      await git(repoRoot, ["worktree", "remove", "--force", "--", path], { ...options, hooksPath: directory });
+      try {
+        await git(repoRoot, ["worktree", "remove", "--force", "--", path], { ...options, hooksPath: directory });
+      } catch (error) {
+        await rm(directory, { recursive: true, force: true });
+        await git(repoRoot, ["worktree", "prune"], { ...options, hooksPath: directory }).catch(() => {});
+        const exists = await lstat(path).then(() => true, () => false);
+        if (exists) throw error;
+      }
       registered = false;
     }
     await rm(directory, { recursive: true, force: true });
@@ -474,6 +481,21 @@ export async function diff(cwd: string, baseSha: string, expected?: GitSnapshot)
   ]);
   await Promise.all([validateProtectedTree(cwd, base, protectedPaths), validateProtectedTree(cwd, tree, protectedPaths)]);
   return compareDiff(cwd, [base, tree]);
+}
+
+export async function updateCheckpointRefs(cwd: string, id: string, snapshot: GitSnapshot, remove = false): Promise<void> {
+  const base = "refs/myharness/checkpoints/" + id;
+  const operation = remove ? "delete" : "create";
+  await temporaryDirectory(async (hooksPath) => {
+    const command = gitProcess(cwd, ["update-ref", "--stdin"], { hooksPath, isolated: true });
+    const pending = run("git", command.args, command.options);
+    pending.child.stdin?.on("error", () => undefined);
+    pending.child.stdin?.end(
+      operation + " " + base + "/worktree " + snapshot.worktreeTree + "\n" +
+      operation + " " + base + "/index " + snapshot.indexTree + "\n",
+    );
+    await pending;
+  });
 }
 
 async function taskRef(cwd: string): Promise<string> {

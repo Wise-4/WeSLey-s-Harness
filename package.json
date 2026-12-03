@@ -14,7 +14,7 @@
     "m3:accept": "tsx scripts/integration/coordination-routing.ts && tsx scripts/integration/m3.ts",
     "p0:accept": "pnpm ux:v1:accept && tsx scripts/integration/task-tool-autonomy.ts && tsx scripts/integration/ux-diff-parser.ts && tsx scripts/integration/p0-trust-and-clarity.ts && tsx scripts/integration/p0-message-route.ts",
     "p1:accept": "pnpm p0:accept && tsx scripts/integration/ux-v3-files.ts && tsx scripts/integration/ux-v3-markdown.ts && tsx scripts/integration/p1-message-media.ts && tsx scripts/integration/p1-acp-pool.ts",
-    "p2:accept": "pnpm p1:accept && tsx scripts/integration/ux-v3-coordination.ts && tsx scripts/integration/p2-workspace-setup.ts && tsx scripts/integration/p2-git-delivery.ts && tsx scripts/integration/p2-diff-review.ts && tsx scripts/integration/p2-review-worktree.ts && tsx scripts/integration/ux-v4-prism.ts && pnpm v4:memory:accept && tsx scripts/integration/v5-diff-decouple.ts && pnpm v5:leader:accept && pnpm v6:memory:accept && tsx scripts/integration/personal-room.ts",
+    "p2:accept": "tsx scripts/run-integration.ts",
     "v4:memory:accept": "tsx scripts/integration/v4-markdown-chunker.ts && tsx scripts/integration/v4-knowledge-memory.ts",
     "v5:leader:accept": "tsx scripts/integration/v5-leader-autonomy.ts",
     "v6:memory:accept": "tsx scripts/integration/v6-auto-memory.ts",

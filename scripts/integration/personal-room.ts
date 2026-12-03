@@ -221,17 +221,16 @@ async function verify() {
     assert.equal(replies(loop).length, 9);
     assert.match(loop.taskState.pauseReason!, /8 轮/u);
 
-    for (const stop of [false, true]) {
-      const hold = await room("HOLD");
-      const running = await hold.wait((view) => view.liveTurns.some(({ text }) => text === "等待操作者"));
-      if (stop) await hold.stop();
-      else await hold.send("@旁观 NEXT");
-      const ended = await hold.wait(done);
-      assert(ended.taskState.mandateEpoch > running.taskState.mandateEpoch);
-      assert(!actors(ended).includes(roles.get("丙")!));
-      if (stop) assert.equal(ended.status, "paused");
-      else assert(replies(ended).some(({ contentText }) => contentText === "Operator took over"));
-    }
+    const hold = await room("HOLD");
+    const running = await hold.wait((view) => view.liveTurns.some(({ text }) => text === "等待操作者"));
+    await hold.send("@旁观 NEXT");
+    const parallel = await hold.wait((view) => replies(view).some(({ contentText }) => contentText === "Operator took over"));
+    assert.equal(parallel.taskState.mandateEpoch, running.taskState.mandateEpoch);
+    await hold.stop();
+    const ended = await hold.wait(done);
+    assert(ended.taskState.mandateEpoch > running.taskState.mandateEpoch);
+    assert(!actors(ended).includes(roles.get("丙")!));
+    assert.equal(ended.status, "paused");
 
     const crash = await (await room("CRASH")).wait(done);
     assert.equal(crash.status, "paused");

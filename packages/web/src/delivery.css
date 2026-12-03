@@ -34,3 +34,6 @@
 .p2-merge-summary dt { color: var(--muted); }
 .p2-merge-summary dd { margin: 0; overflow-wrap: anywhere; }
 .p2-conflict-list { margin-block: 0; padding-inline-start: 1.3em; overflow-wrap: anywhere; }
+
+.p2-worktree-group h3 { margin: 0 0 6px; font-size: var(--fs-control); }
+.p2-worktree-group h3 span { color: var(--muted); font-size: var(--fs-meta); margin-inline-start: 3px; }

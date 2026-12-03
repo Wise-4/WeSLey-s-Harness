@@ -37,6 +37,8 @@ pnpm dev
 
 接力改代码时，角色顺序复用房间任务工作树。连续 8 轮自动接力后暂停，发送新消息或点「全部停止」可撤销当前轮次。聊天顶部可切换「时间线」「精简」「完整」，浏览器记住上次选择。关闭网页时守护进程继续运行，重启后等待操作者继续。桌面通知需要授权，在当前房间打开且页面处于后台时生效。
 
+编码期间可以点名其他角色并行问答，忙碌角色的消息会排队。用 `Cmd+J` 或 `Ctrl+J` 打开终端，在当前任务工作树执行单条命令。任务 Diff 提供历史节点回滚，Worktree 管理提供闲置工作树批量清理。
+
 ## 验证与文档
 
 ```text
@@ -45,7 +47,7 @@ pnpm --filter @myharness/web build
 pnpm p2:accept
 ```
 
-`p2:accept` 包含 P0–P2、多源 Diff、Leader 交付及个人模式的权限、接力、流式消息与 ACP 诊断回归。常规验收使用本地 ACP 测试进程、临时 Git 仓库和 SQLite。`m1:accept`、`m3:accept` 和 `probe:acp` 另有真实适配器调用，需要本机登录与可用模型。
+`p2:accept` 默认以并发 4 执行全部回归，包含 P0–P2、多源 Diff、Leader 交付、个人模式权限与时序消息流以及 V7 群聊与工作台工具。传入 `--serial` 可串行排查，也可用 `--concurrency=N` 调整并发。常规验收使用本地 ACP 测试进程、临时 Git 仓库和 SQLite。`m1:accept`、`m3:accept` 和 `probe:acp` 另有真实适配器调用，需要本机登录与可用模型。
 
 - [架构和数据流](docs/ARCHITECTURE.md)
 - [接口契约](CONTRACTS.md)与[里程碑和实测边界](MILESTONES.md)

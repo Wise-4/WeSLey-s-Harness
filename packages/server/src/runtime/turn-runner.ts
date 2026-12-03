@@ -35,6 +35,7 @@ export interface LiveAgent {
 export interface Job {
   roomId: string;
   sourceEventId?: number;
+  side?: boolean;
   epoch: number;
   controller: AbortController;
   roleIds: Set<string>;
@@ -79,6 +80,7 @@ interface Approval {
   epoch: number;
   roleId: string;
   turnId: string;
+  job: Job;
   request: AcpPermissionRequest;
   workspaceScopeAvailable?: true;
   context: { cwd: string; mode: "readonly" | "edit"; mcpServer: string; leaderAuthorized: boolean; batchAuthorized: boolean; protectedReadonly: boolean };
@@ -152,6 +154,8 @@ interface TurnContext extends RoomStateOperations {
   seq(id: string): number;
   getMemorySource(workspaceId: string, eventId: number): RoomEvent;
   backgroundFailure(roomId: string, error: unknown): void;
+  waitForRole(job: Job, roleId: string): Promise<void>;
+  jobForProcess(roomId: string, pid: number): Job | undefined;
   runExperiment: DeliveryService["runExperiment"];
 }
 
@@ -162,13 +166,9 @@ export class TurnRunner {
   constructor(private readonly store: Store, private readonly dataDir: string, private readonly mcp: McpBridge,
     private readonly attachments: AttachmentStore, private readonly memoryProfiles: MemoryProfiles, private readonly room: TurnContext) {}
 
-  hasRoomApproval(roomId: string): boolean {
-    return [...this.approvals.values()].some((approval) => approval.roomId === roomId);
-  }
-
   roomApprovals(roomId: string) {
     return [...this.approvals.values()].filter((approval) => approval.roomId === roomId)
-      .map(({ answer: _, context: _context, ...approval }) => approval);
+      .map(({ answer: _, context: _context, job: _job, ...approval }) => approval);
   }
 
   denyRoomApprovals(roomId: string, epoch: number): void {
@@ -196,8 +196,8 @@ export class TurnRunner {
     }
     const context = approval.context;
     const checkActive = () => {
-      const job = this.room.job(roomId);
-      const turn = job?.agents.get(approval.turnId);
+      const { job } = approval;
+      const turn = job.agents.get(approval.turnId);
       const task = this.room.getRoom(roomId).taskState;
       if (this.approvals.get(approvalId) !== approval || task.mandateEpoch !== approval.epoch || !job || !this.room.active(job) ||
           !turn || turn.controller.signal.aborted || turn.sessionId !== approval.request.sessionId ||
@@ -226,16 +226,18 @@ export class TurnRunner {
   ): Promise<"allow" | "deny"> {
     if (!this.room.active(job)) return Promise.resolve("deny");
     const room = this.room.getRoom(job.roomId);
-    const earlier = [...this.approvals.values()].find((item) => item.roomId === room.id);
+    const earlier = [...this.approvals.values()].find((item) => item.job === job);
     const id = randomUUID();
     const payload = {
       id, roleId: role.id, turnId, request, epoch: job.epoch,
       ...(checked.grantKey && { workspaceScopeAvailable: true as const }),
     };
     return new Promise((answer) => {
-      this.approvals.set(id, { ...payload, context, roomId: room.id,
+      this.approvals.set(id, { ...payload, context, roomId: room.id, job,
         previous: earlier?.previous ?? room.status, answer });
-      this.room.change(room, "awaiting_approval", {}, system("approval_requested", permissionLabel(request), payload));
+      const event = system("approval_requested", permissionLabel(request), payload);
+      if (job.side) this.room.append(room, event);
+      else this.room.change(room, "awaiting_approval", {}, event);
       this.room.emit(room.id, "approval.requested", payload);
     });
   }
@@ -249,9 +251,9 @@ export class TurnRunner {
     const payload = { id: approval.id, decision: live ? decision : "deny", epoch: approval.epoch,
       ...(granted && grantKey ? { scope: "workspace", grantKey } : {}) };
     const event = { ...system("approval_resolved", undefined, payload), mandateEpoch: approval.epoch };
-    const others = [...this.approvals.values()].some((item) => item.id !== approval.id && item.roomId === room.id && item.epoch === approval.epoch);
+    const others = [...this.approvals.values()].some((item) => item.id !== approval.id && item.job === approval.job);
     const persist = granted && grantKey ? () => this.store.putWorkspaceToolGrant(room.workspaceId, grantKey, permissionLabel(approval.request)) : undefined;
-    if (live && !others && room.status === "awaiting_approval") this.room.change(room, approval.previous, {}, event, persist);
+    if (live && !approval.job.side && !others && room.status === "awaiting_approval") this.room.change(room, approval.previous, {}, event, persist);
     else if (persist) {
       const recorded = this.store.transaction(() => {
         persist();
@@ -266,7 +268,9 @@ export class TurnRunner {
 
   signalRevocation(job: Job): void {
     job.controller.abort();
-    this.denyRoomApprovals(job.roomId, job.epoch);
+    for (const approval of this.approvals.values()) {
+      if (approval.job === job) this.finishApproval(approval, "deny");
+    }
   }
 
   denyTurnApprovals(turnId: string): void {
@@ -324,8 +328,9 @@ export class TurnRunner {
       }
       return;
     }
-    const job = this.room.job(roomId);
+    const job = (pid === undefined ? undefined : this.room.jobForProcess(roomId, pid)) ?? this.room.job(roomId);
     if (job) job.unverified = true;
+    if (job?.side) return;
     if (room.status !== "stopping" && room.status !== "needs_check") {
       this.room.backgroundFailure(roomId, new ProcessExitUnconfirmedError("Could not verify ACP process tree exited"));
       if (job) {
@@ -344,6 +349,7 @@ export class TurnRunner {
     text: string,
     options: TurnOptions = {},
   ): Promise<TurnResult> {
+    await this.room.waitForRole(job, role.id);
     let retriedAttach = false;
     for (;;) {
       this.room.current(job);
@@ -554,9 +560,9 @@ export class TurnRunner {
       active.sessionId = created.sessionId;
       currentTurn();
       const cursor = resumed ? roleSession?.lastSeenEventId ?? 0 : 0;
-      const delta = this.store.listEvents(room.id, cursor);
-      const history = delta.filter((event) => event.contentText && event.mandateEpoch <= job.epoch)
-        .slice(-20).map(({ id, actorType, contentText }) => "[" + id + " " + actorType + "] " + contentText).join("\n").slice(-24000);
+      const checkpointCursor = this.store.roomEventCursor(room.id);
+      const delta = this.store.promptEvents(room.id, cursor, job.epoch);
+      const history = delta.map(({ id, actorType, contentText }) => "[" + id + " " + actorType + "] " + contentText).join("\n").slice(-24000);
       const taskHeader = JSON.stringify({
         mandateEpoch: state.mandateEpoch, planVersion: state.activePlanVersion, summary: state.activePlanSummary,
         taskBranch: state.taskBranch, baseCommitSha: state.baseCommitSha, openingTree: state.lastShadowTreeSha,
@@ -600,6 +606,11 @@ export class TurnRunner {
       const started = performance.now();
       const result = await client.prompt({
         sessionId: created.sessionId, text: prompt, images,
+        onSilence: (silentMs) => {
+          if (!turnActive()) return;
+          this.room.append(this.room.current(job), system("agent_silent", `@${role.handle} 已 ${Math.round(silentMs / 1000)} 秒无 ACP 更新。可继续等待，或点击停止。`,
+            { turnId, roleId: role.id, silentMs, startedAt: turn.startedAt }));
+        },
         onEvent: ({ channel, delta, toolUpdate, previousToolCategory }) => {
           if ((!delta && !toolUpdate) || !turnActive()) return;
           if (toolUpdate && (toolUpdate.status || !toolStatuses.has(toolUpdate.id))) {
@@ -671,7 +682,7 @@ export class TurnRunner {
         throw new Error("Turn was revoked");
       }
       this.store.putRoomRoleSession({
-        ...checkpoint, lastSeenEventId: delta.at(-1)?.id ?? (cursor || undefined),
+        ...checkpoint, lastSeenEventId: checkpointCursor || cursor || undefined,
         ...(emptyFailure && { acpSessionId: undefined }),
         sessionStatus: cancelled || emptyFailure ? "interrupted" : "idle", updatedAt: Date.now(),
       });

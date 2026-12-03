@@ -8,6 +8,7 @@ import { decodeKnowledgeDoc, decodeKnowledgeIndex, decodeKnowledgeSource, decode
   memoryOwner, memoryProfileDocPrefix, sectionResult, visibleMemory, type KnowledgeDocInput, type KnowledgeDocRow, type KnowledgeDocSource,
   type ScopedMemoryRow, type SectionIndexItem } from "./knowledge.js";
 import { tokenizeForMemory } from "./memory-tokenizer.js";
+import { roomActivityKinds } from "@myharness/shared";
 import { knowledgeIndexes, memoryItemColumns, schema } from "./schema.js";
 
 export type { KnowledgeDocInput, KnowledgeDocSource } from "./knowledge.js";
@@ -292,12 +293,18 @@ export class Store {
     });
   }
 
+  listRooms(): RoomRecord[];
+  listRooms(workspaceId: string): Array<RoomRecord & { lastActivityId: number }>;
   listRooms(workspaceId?: string): RoomRecord[] {
+    if (workspaceId === undefined) {
+      return this.all<RoomRow>(`SELECT ${roomColumns} FROM rooms ORDER BY created_at, id`).map(decodeRoom);
+    }
     if (workspaceId === globalMemoryWorkspace) return [];
-    const rows = workspaceId === undefined
-      ? this.all<RoomRow>(`SELECT ${roomColumns} FROM rooms ORDER BY created_at, id`)
-      : this.all<RoomRow>(`SELECT ${roomColumns} FROM rooms WHERE workspace_id = ? ORDER BY created_at, id`, workspaceId);
-    return rows.map(decodeRoom);
+    type ListedRoom = RoomRow & { lastActivityId: number };
+    const activity = `COALESCE((SELECT id FROM events WHERE room_id = rooms.id AND kind IN
+      (${roomActivityKinds.map(() => "?").join(",")}) ORDER BY id DESC LIMIT 1), 0) AS lastActivityId`;
+    return this.all<ListedRoom>(`SELECT ${roomColumns}, ${activity} FROM rooms WHERE workspace_id = ? ORDER BY created_at, id`,
+      ...roomActivityKinds, workspaceId).map(({ lastActivityId, ...room }) => ({ ...decodeRoom(room), lastActivityId }));
   }
 
   getRoom(id: string): RoomRecord | undefined {
@@ -344,6 +351,40 @@ export class Store {
   listEvents(roomId: string, afterId = 0): RoomEvent[] {
     return this.all<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND id > ? ORDER BY id`, roomId, afterId)
       .map(decodeEvent);
+  }
+
+  listRoomEventsByKind(roomId: string, kind: RoomEventKind): RoomEvent[] {
+    return this.all<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND kind = ? ORDER BY id DESC`, roomId, kind)
+      .map(decodeEvent);
+  }
+
+  roomEventPage(roomId: string, beforeId: number | undefined, limit: number): { events: RoomEvent[]; hasMoreEvents: boolean } {
+    const rows = beforeId === undefined
+      ? this.all<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? ORDER BY id DESC LIMIT ?`, roomId, limit + 1)
+      : this.all<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND id < ? ORDER BY id DESC LIMIT ?`, roomId, beforeId, limit + 1);
+    return { events: rows.slice(0, limit).reverse().map(decodeEvent), hasMoreEvents: rows.length > limit };
+  }
+
+  roomEventCursor(roomId: string): number {
+    return this.get<{ id: number }>("SELECT id FROM events WHERE room_id = ? ORDER BY id DESC LIMIT 1", roomId)?.id ?? 0;
+  }
+
+  promptEvents(roomId: string, afterId: number, throughEpoch: number): RoomEvent[] {
+    return this.all<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND id > ? AND mandate_epoch <= ?
+      AND content_text <> '' ORDER BY id DESC LIMIT 20`, roomId, afterId, throughEpoch).reverse().map(decodeEvent);
+  }
+
+  readonlyResumeSource(roomId: string): RoomEvent | undefined {
+    const row = this.get<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND
+      (kind IN ('direct_start', 'plan_adopted', 'commit_created') OR kind = 'human_message' AND
+      json_extract(payload_json, '$.intent') IN ('discuss', 'coordinate', 'interrupt', 'leader')) ORDER BY id DESC LIMIT 1`, roomId);
+    return row && decodeEvent(row);
+  }
+
+  latestRestart(roomId: string): RoomEvent | undefined {
+    const row = this.get<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND kind = 'restart_detected'
+      ORDER BY id DESC LIMIT 1`, roomId);
+    return row && decodeEvent(row);
   }
 
   getEvent(workspaceId: string, eventId: number): RoomEvent | undefined {

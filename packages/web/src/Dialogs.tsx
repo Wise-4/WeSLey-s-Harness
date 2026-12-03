@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ArrowUp, ChevronRight, Folder, FolderGit2, Plus, Type, X } from "lucide-react";
 import type { DeliveryPreview, ManagedWorktree, PendingPlan, RoleProfile, SpeedTier, ToolPolicy,
-  WorkspaceSettingsUpdate, WorkspaceToolGrant } from "@myharness/shared";
+  WorkspaceSettingsUpdate, WorkspaceToolGrant, WorktreePruneResult } from "@myharness/shared";
 import { api, errorText, roomPath, workspacePath, workspaceToolGrants } from "./api.js";
 import { avatarGlyph, avatarPresets, RoleAvatar } from "./Avatar.js";
 import { currentPendingPlan, roleOptions, statusLabels, type ConfigOption, type DirectoryListing, type OverrideInput, type PlanInput,
@@ -838,6 +838,20 @@ function WorkspaceSettingsForm({ workspace, actions, onSave, onOpen, onManage }:
   </form>;
 }
 
+const worktreeGroups = [
+  { id: "active", title: "活跃" },
+  { id: "merged", title: "已合入" },
+  { id: "idle", title: "可回收" },
+  { id: "undelivered", title: "未交付" },
+] as const;
+
+function worktreeGroup(tree: ManagedWorktree) {
+  switch (tree.category) {
+    case "active": case "merged": case "idle": return tree.category;
+    default: return "undelivered";
+  }
+}
+
 function WorktreeManager({ workspace, actions, onOpen, onRemoved }: {
   workspace: Workspace; actions: FormActions; onOpen: DialogsProps["onOpenDirectory"]; onRemoved: DialogsProps["onWorktreeRemoved"];
 }) {
@@ -845,6 +859,9 @@ function WorktreeManager({ workspace, actions, onOpen, onRemoved }: {
   const [trees, setTrees] = useState<ManagedWorktree[]>();
   const [confirmation, setConfirmation] = useState<string>();
   const [archive, setArchive] = useState<string>();
+  const [confirmPrune, setConfirmPrune] = useState(false);
+  const [pruned, setPruned] = useState<WorktreePruneResult>();
+  const eligible = trees?.filter(({ canPrune }) => canPrune).length ?? 0;
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
   useEffect(() => {
@@ -871,33 +888,66 @@ function WorktreeManager({ workspace, actions, onOpen, onRemoved }: {
     }, true);
   }
 
+  function prune() {
+    actions.execute(async () => {
+      setConfirmPrune(false);
+      setPruned(undefined);
+      try {
+        const result = await api<WorktreePruneResult>(path + "/prune", { body: {} });
+        setPruned(result);
+        setTrees((current) => current?.filter(({ id }) => !result.removed.includes(id)));
+        if (result.removed.length) onRemoved();
+      } finally {
+        setRevision((value) => value + 1);
+      }
+    }, true);
+  }
+
   return <div className="harness-dialog-body">
     {error && <p className="harness-dialog-error" role="alert">{error}</p>}
     {actions.error && <p className="harness-dialog-error" role="alert">{actions.error}</p>}
     {archive && <p className="harness-dialog-hint" role="status">未提交改动已归档至 <code>{archive}</code></p>}
     {!trees ? !error && <p role="status">正在读取 Worktree…</p> : !trees.length && <p>当前工作区没有受管 Worktree。</p>}
-    {trees?.length ? <ul className="p2-worktree-list">
-      {trees.map((tree) => <li key={tree.id}>
-        <div className="p2-worktree-meta">
-          <strong>{tree.branch}</strong>
-          <span>{tree.roomTitle ?? "未关联当前任务"} · {tree.roomStatus ? statusLabels[tree.roomStatus] : "废弃"} · {tree.dirty ? "有未提交改动" : "干净"}</span>
-          <code title={tree.path}>{tree.path}</code>
-        </div>
-        <div className="p2-inline-actions">
-          <button type="button" className="button secondary" disabled={actions.pending}
-            onClick={() => actions.execute(() => onOpen(workspace.id, tree.id), true)}>打开</button>
-          <button type="button" className="button secondary" disabled={actions.pending || !tree.canClean}
-            title={tree.canClean ? undefined : "任务尚未完成或工作树正在使用"}
-            onClick={() => tree.dirty ? setConfirmation(tree.id) : clean(tree)}>清理</button>
-        </div>
-        {confirmation === tree.id && <div className="p2-worktree-confirm">
-          <p>该 Worktree 含未提交改动。确认后会把完整现场移到本地归档。</p>
-          <button type="button" className="button secondary" onClick={() => setConfirmation(undefined)}>取消</button>
-          <button type="button" className="button danger" disabled={actions.pending} onClick={() => clean(tree)}>确认归档并清理</button>
-        </div>}
-      </li>)}
-    </ul> : null}
+    {pruned && <div role="status" className="harness-dialog-hint">
+      已清理 {pruned.removed.length} 项{pruned.skipped.length > 0 ? `，跳过 ${pruned.skipped.length} 项。` : "。"}
+      {pruned.skipped.map(({ id, reason }) => <p key={id}>{reason}</p>)}
+    </div>}
+    {worktreeGroups.map(({ id, title }) => {
+      const group = trees?.filter((tree) => worktreeGroup(tree) === id);
+      if (!group?.length) return null;
+      return <section className="p2-worktree-group" key={id} aria-label={title}>
+        <h3>{title} <span>{group.length}</span></h3>
+        <ul className="p2-worktree-list">
+          {group.map((tree) => <li key={tree.id}>
+            <div className="p2-worktree-meta">
+              <strong>{tree.branch}</strong>
+              <span>{tree.roomTitle ?? "未关联当前任务"} · {tree.roomStatus ? statusLabels[tree.roomStatus] : "废弃"} · {tree.dirty ? "有未提交改动" : "干净"}</span>
+              <code title={tree.path}>{tree.path}</code>
+            </div>
+            <div className="p2-inline-actions">
+              <button type="button" className="button secondary" disabled={actions.pending}
+                onClick={() => actions.execute(() => onOpen(workspace.id, tree.id), true)}>打开</button>
+              <button type="button" className="button secondary" disabled={actions.pending || !tree.canClean}
+                title={tree.canClean ? undefined : "任务尚未完成或工作树正在使用"}
+                onClick={() => tree.dirty ? setConfirmation(tree.id) : clean(tree)}>清理</button>
+            </div>
+            {confirmation === tree.id && <div className="p2-worktree-confirm">
+              <p>该 Worktree 含未提交改动。确认后会把完整现场移到本地归档。</p>
+              <button type="button" className="button secondary" onClick={() => setConfirmation(undefined)}>取消</button>
+              <button type="button" className="button danger" disabled={actions.pending} onClick={() => clean(tree)}>确认归档并清理</button>
+            </div>}
+          </li>)}
+        </ul>
+      </section>;
+    })}
+    {confirmPrune && <div className="p2-worktree-confirm">
+      <p>清理已合入或闲置的干净工作树。保留本地分支与未交付改动。</p>
+      <button type="button" className="button secondary" disabled={actions.pending} onClick={() => setConfirmPrune(false)}>取消</button>
+      <button type="button" className="button danger" disabled={actions.pending} onClick={prune}>确认清理</button>
+    </div>}
     <div className="harness-dialog-actions">
+      <button type="button" className="button secondary" disabled={actions.pending || !eligible}
+        onClick={() => { actions.clearError(); setConfirmPrune(true); }}>清理闲置工作树</button>
       <button type="button" className="button secondary" disabled={actions.pending} onClick={() => { setError(""); setRevision((value) => value + 1); }}>刷新列表</button>
       <button type="button" className="button secondary" disabled={actions.pending} onClick={actions.close}>关闭</button>
     </div>

@@ -256,6 +256,7 @@ try {
   const edited = await readFile(join(task, "export.mjs"), "utf8");
   assert(hasEvent(writer, "direct_start"));
   await send(first.id, {
+    intent: "interrupt",
     text: "@bb 你看看这个做法是不是太复杂了？ Use only myharness-mcp run_experiment_in_sandbox, exactly once, to investigate 空表. " +
       "Use description 空表隔离实验, omit command and use the operator-approved argv. Do not use shell, Git, or file tools. " +
       "Report the actual experiment result, then finish.",

@@ -4,7 +4,7 @@ import {
   GitCommitHorizontal, ListChecks, MessageSquare, Network, RotateCcw, ShieldCheck, ShieldX, Sparkles, Square, Terminal, X,
 } from "lucide-react";
 import {
-  memo, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState,
+  memo, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState,
   type FormEvent, type KeyboardEvent, type ReactNode, type Ref, type UIEvent,
 } from "react";
 import Markdown, { type Components } from "react-markdown";
@@ -33,7 +33,7 @@ const timeFormat = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "
 const visibleEvents = new Set<RoomEvent["kind"]>([
   "human_message", "agent_message", "experiment_result", "test_result",
   "audit_verdict", "commit_created", "plan_adopted", "restart_detected", "handoff_queued", "quota_exhausted", "paused",
-  "plan_proposed", "tool_denied", "attachment_notice", "worktree_missing", "memory.updated",
+  "plan_proposed", "tool_denied", "attachment_notice", "worktree_missing", "memory.updated", "agent_silent",
 ]);
 const markdownPlugins = [remarkGfm];
 
@@ -367,6 +367,11 @@ function TimelineEvent({ event, roles, rolesByHandle, display, operator, adopted
       return <EvidenceCard event={event} focused={focused} Icon={CircleAlert} title="任务工作树已缺失，已使用主仓库" tone="warn">
         {event.contentText && <p>{event.contentText}</p>}
       </EvidenceCard>;
+    case "agent_silent":
+      return <EvidenceCard event={event} focused={focused} Icon={CircleAlert} title="角色仍在运行" tone="warn"
+        result={role ? `@${role.handle}` : undefined}>
+        {event.contentText && <p>{event.contentText}</p>}
+      </EvidenceCard>;
     case "restart_detected":
       return <EvidenceCard event={event} focused={focused} Icon={RotateCcw} title="守护进程重启，等待继续" tone="warn" />;
     case "paused":
@@ -400,7 +405,7 @@ function TimelineEvent({ event, roles, rolesByHandle, display, operator, adopted
   }
 }
 
-export function ChatTimeline({ room, roles, display = "timeline", operator = defaultOperatorProfile, focusedSource, onOpenSource, onAdopt, onStopTurn, stoppingTurnIds, onRetry, retryBusy }: {
+export function ChatTimeline({ room, roles, display = "timeline", operator = defaultOperatorProfile, focusedSource, onOpenSource, onAdopt, onStopTurn, stoppingTurnIds, onRetry, retryBusy, onLoadHistory }: {
   room: RoomDetail;
   roles: RoleProfile[];
   display?: ChatDisplay;
@@ -412,10 +417,20 @@ export function ChatTimeline({ room, roles, display = "timeline", operator = def
   stoppingTurnIds?: ReadonlySet<string>;
   onRetry: RetryTurn;
   retryBusy: boolean;
+  onLoadHistory?(until?: number, signal?: AbortSignal): Promise<boolean>;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
   const followTail = useRef(true);
   const [showLatest, setShowLatest] = useState(false);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [historyError, setHistoryError] = useState("");
+  const anchor = useRef<{ first?: number; height: number } | undefined>(undefined);
+  const historyRequest = useRef<AbortController | undefined>(undefined);
+  const firstEventId = room.events[0]?.id;
+  const source = focusedSource?.roomId === room.id ? focusedSource : undefined;
+  const seekingSource = source !== undefined && firstEventId !== undefined && source.id < firstEventId &&
+    room.hasMoreEvents && !!onLoadHistory;
+  const target = !seekingSource || historyError ? source : undefined;
   const roleById = useMemo(() => new Map(roles.map((role) => [role.id, role])), [roles]);
   const roleByHandle = useMemo(() => new Map(roles.map((role) => [normalizeRoleHandle(role.handle), role])), [roles]);
   const pendingPlan = currentPendingPlan(room);
@@ -427,34 +442,72 @@ export function ChatTimeline({ room, roles, display = "timeline", operator = def
     if (view) view.scrollTop = view.scrollHeight;
   }
 
+  async function readMore() {
+    if (!onLoadHistory || !room.hasMoreEvents || historyRequest.current || seekingSource && !historyError) return;
+    const view = scroller.current;
+    if (!view) return;
+    const request = new AbortController();
+    historyRequest.current = request;
+    if (!seekingSource) anchor.current = { first: firstEventId, height: view.scrollHeight };
+    followTail.current = false;
+    setLoadingHistory(true);
+    setHistoryError("");
+    try {
+      const added = await onLoadHistory(seekingSource ? source.id : undefined, request.signal);
+      if (!added) anchor.current = undefined;
+      else if (anchor.current) anchor.current.height = view.scrollHeight;
+    } catch (error) {
+      if (!request.signal.aborted) setHistoryError(errorText(error));
+      anchor.current = undefined;
+    } finally {
+      if (historyRequest.current === request) historyRequest.current = undefined;
+      if (!request.signal.aborted) setLoadingHistory(false);
+    }
+  }
+
+  useEffect(() => () => historyRequest.current?.abort(), []);
+  useEffect(() => {
+    if (!seekingSource || !onLoadHistory || !source) return;
+    const request = new AbortController();
+    setHistoryError("");
+    void onLoadHistory(source.id, request.signal).catch((error: unknown) => {
+      if (!request.signal.aborted) setHistoryError(errorText(error));
+    });
+    return () => request.abort();
+  }, [seekingSource, onLoadHistory, source, firstEventId]);
+
   useLayoutEffect(() => {
     followTail.current = true;
     setShowLatest(false);
   }, [room.id]);
   useLayoutEffect(() => {
     const view = scroller.current;
-    if (view && followTail.current) view.scrollTop = view.scrollHeight;
-  }, [room.id, room.events, room.liveTurns, room.retryableTurnIds]);
+    if (!view) return;
+    if (anchor.current && anchor.current.first !== firstEventId) {
+      view.scrollTop += view.scrollHeight - anchor.current.height;
+      anchor.current = undefined;
+    } else if (followTail.current && !seekingSource) view.scrollTop = view.scrollHeight;
+  }, [room.id, room.events, room.liveTurns, room.retryableTurnIds, firstEventId, seekingSource]);
 
   useLayoutEffect(() => {
-    if (!focusedSource || focusedSource.roomId !== room.id) return;
+    if (!target) return;
     const view = scroller.current;
-    const element = document.getElementById(`event-${focusedSource.id}`);
+    const element = document.getElementById(`event-${target.id}`);
     if (!view || !element || !view.contains(element)) return;
     followTail.current = false;
     const bounds = element.getBoundingClientRect();
     view.scrollTop += bounds.top - view.getBoundingClientRect().top - Math.max(12, (view.clientHeight - bounds.height) / 3);
     element.focus({ preventScroll: true });
     setShowLatest(view.scrollHeight - view.scrollTop - view.clientHeight >= 64);
-  }, [focusedSource, room.id]);
+  }, [target, room.id]);
 
   function trackScroll({ currentTarget }: UIEvent<HTMLDivElement>) {
+    if (currentTarget.scrollTop < 72 && !historyError) void readMore();
     const nearTail = currentTarget.scrollHeight - currentTarget.scrollTop - currentTarget.clientHeight < 64;
     followTail.current = nearTail;
     setShowLatest(!nearTail);
   }
 
-  const target = focusedSource?.roomId === room.id ? focusedSource : undefined;
   const { events, undoneMemory } = useMemo(() => {
     const list: RoomEvent[] = [];
     const undoneMemory = new Set<number>();
@@ -468,6 +521,12 @@ export function ChatTimeline({ room, roles, display = "timeline", operator = def
   return <section className="mh-timeline" aria-label="房间消息">
     <div className="mh-timeline-scroll" ref={scroller} onScroll={trackScroll} tabIndex={0}>
       <div className="mh-timeline-content">
+        {room.hasMoreEvents && onLoadHistory && <div className="mh-history-start">
+          <button type="button" className="button secondary" disabled={loadingHistory || !!seekingSource && !historyError} onClick={() => { void readMore(); }}>
+            {loadingHistory || seekingSource && !historyError ? "正在加载历史…" : "加载更早消息"}
+          </button>
+          {historyError && <p role="alert">{historyError}</p>}
+        </div>}
         {events.length === 0 && room.liveTurns.length === 0 && <div className="mh-chat-empty">
           <span><MessageSquare size={22} aria-hidden="true" /></span>
           <strong>发一条消息开始协作</strong>
@@ -520,6 +579,7 @@ interface ComposerProps {
   roles: RoleProfile[];
   sending: boolean;
   onSend: (draft: MessageDraft) => Promise<void>;
+  onCancelQueued?(id?: string): void;
   ref?: Ref<ComposerHandle>;
 }
 
@@ -532,15 +592,16 @@ const composerModes = [
 type ComposerMode = typeof composerModes[number]["id"];
 const emptyDelivery = { writer: "", auditor: "" };
 
-function routeHint(route: MessageRoutePreview, roles: readonly RoleProfile[], text: string) {
+function routeHint(route: MessageRoutePreview, roles: readonly RoleProfile[], text: string, writerId?: string) {
   const name = (id: string) => `@${roles.find((role) => role.id === id)?.handle ?? id}`;
   const names = (ids: string[]) => ids.map(name).join("、");
   switch (route.kind) {
     case "note": return "仅记录消息";
-    case "takeover": return "停止当前回合，处理这条消息";
     case "leader": return `Leader 接单 · ${name(route.leaderRoleId)} · ${leaderExecutionForbidden(text) ? "只读调查"
       : route.planApproval === "delegated" ? "开工方案自动采纳" : "开工方案待确认"}`;
     case "discuss": return `讨论 · ${names(route.roleIds)}`;
+    case "side_discuss": return `并行对话 ${names(route.roleIds)}${writerId ? `（不中断 ${name(writerId)}）` : ""}`;
+    case "queue": return route.roleIds.length ? `排队等待 ${names(route.roleIds)}` : "排队等待当前任务完成";
     case "start": return `直接开工 · ${name(route.writerRoleId)} 写入 · ${name(route.auditRoleId)} 审计`;
     case "coordinate": {
       const lead = `牵头交付 · ${name(route.coordinatorRoleId)} 牵头`;
@@ -549,6 +610,7 @@ function routeHint(route: MessageRoutePreview, roles: readonly RoleProfile[], te
         ? `${lead}${review} · ${route.planApproval === "delegated" ? "自动采纳" : "待确认"}后 ${name(route.writerRoleId)} 写入 · ${name(route.auditRoleId)} 审计`
         : `${lead}${review} · 只读`;
     }
+    case "stop_writer": return `停止 ${name(route.writerRoleId)} 的编码回合`;
     case "interrupt": return `暂停编码，交给 ${name(route.reviewerRoleId)} 只读复核${route.autoContinue ? "，复核后自动继续" : ""}`;
     case "continue": return `继续 ${names(route.target.roleIds)} 的${route.target.action === "code" ? "编码任务" : "只读回合"}`;
     case "delegate_plan": return "采纳待确认方案并开工";
@@ -560,7 +622,7 @@ export function Composer(props: ComposerProps) {
   return <RoomComposer key={props.room.id} {...props} />;
 }
 
-function RoomComposer({ room, roles, sending, onSend, ref }: ComposerProps) {
+function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: ComposerProps) {
   const [text, setText] = useState("");
   const [mode, setMode] = useState<ComposerMode>("auto");
   const [reviewTaskHead, setReviewTaskHead] = useState<string>();
@@ -616,7 +678,7 @@ function RoomComposer({ room, roles, sending, onSend, ref }: ComposerProps) {
   const staleReview = route?.kind === "invalid" && route.reason === "review_stale";
   const invalidRoute = needsRoles || invalidDelivery || route?.kind === "invalid";
   const hint = needsRoles ? "请点名至少两位已配置的角色。"
-    : invalidDelivery ? "请指定两位不同的写入和审计角色。" : route ? routeHint(route, roles, text) : "";
+    : invalidDelivery ? "请指定两位不同的写入和审计角色。" : route ? routeHint(route, roles, text, room.taskState.activeWriterRoleId ?? room.taskState.writerRoleId) : "";
   const showHint = !!hint && (hasContent || invalidRoute || !!reviewTaskHead);
   const lastHumanText = useMemo(() =>
     room.events.findLast((event) => event.kind === "human_message" && !!event.contentText?.trim())?.contentText ?? "", [room.events]);
@@ -824,6 +886,17 @@ function RoomComposer({ room, roles, sending, onSend, ref }: ComposerProps) {
   }
 
   return <div className="mh-composer-wrap">
+    {!!room.queue?.length && onCancelQueued && <section className="mh-queued-messages" aria-label="消息队列">
+      <div><strong>排队 {room.queue.length}</strong>
+        <button type="button" className="button secondary" disabled={sending} onClick={() => onCancelQueued()}>清空队列</button>
+      </div>
+      <ol>{room.queue.map((item) => <li key={item.id}>
+        <span title={item.text}>{item.text || "含附件的消息"}</span>
+        <small>{item.roleIds.map((id) => `@${roles.find((role) => role.id === id)?.handle ?? id}`).join("、")}</small>
+        <button type="button" className="icon-button" disabled={sending} aria-label={`取消排队消息 ${item.text || "含附件的消息"}`}
+          title="取消排队" onClick={() => onCancelQueued(item.id)}><X size={13} aria-hidden="true" /></button>
+      </li>)}</ol>
+    </section>}
     <form className="mh-composer" onSubmit={handleSubmit} data-image-drag={dragging || undefined}
       onPaste={(event) => {
         const { clipboardData } = event;

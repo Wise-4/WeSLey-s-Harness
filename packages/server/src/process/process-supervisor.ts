@@ -55,7 +55,7 @@ export class ProcessSupervisor {
   // The target can finish before its watcher has cleaned up the group and closed stdio.
   readonly exited: Promise<ProcessExit>;
 
-  constructor(command: string, args: string[], { watchParent, onProcessStart, ...options }: SupervisorOptions = {}) {
+  constructor(command: string, args: string[], { watchParent, onProcessStart, windowsVerbatimArguments, ...options }: SupervisorOptions = {}) {
     if (isWindows && /\.(cmd|bat)$/i.test(command)) {
       throw new Error("Use a native executable or pass the JavaScript entry point to Node on Windows");
     }
@@ -63,7 +63,7 @@ export class ProcessSupervisor {
     const spawnOptions = { ...options, detached: !isWindows, windowsHide: true, shell: false };
     this.child = watched
       ? spawn(process.execPath, [watcher, command, ...args], { ...spawnOptions, stdio: ["pipe", "pipe", "pipe", "ipc"] }) as ChildProcessWithoutNullStreams
-      : spawn(command, args, { ...spawnOptions, stdio: "pipe" });
+      : spawn(command, args, { ...spawnOptions, stdio: "pipe", windowsVerbatimArguments });
 
     let reportedExit: ProcessExit | undefined;
     let reportedError: Error | undefined;
@@ -95,7 +95,7 @@ export class ProcessSupervisor {
     if (watched && this.child.pid !== undefined) {
       try {
         onProcessStart?.(this.child.pid);
-        this.child.send("start", (error) => {
+        this.child.send({ type: "start", windowsVerbatimArguments }, (error) => {
           if (error && this.child.connected) this.child.disconnect();
         });
       } catch (error) {

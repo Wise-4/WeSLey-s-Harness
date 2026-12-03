@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { allowsHandoffEdits, findRoleMentions, requestsHandoffEdit, heldWriterTarget, leaderExecutionForbidden, normalizeRoleHandle, resolveMessageRoutePreview, resolveMessageTaskRoles,
   type ApprovalScope, type CommandSpec, type ContinueTarget, type DeleteResult, type DiffSourceKind, type GitSnapshot, type MessageMedia,
   type MessageRoutePreview, type PendingPlan, type PlanApproval, type RoleProfile, type RoomStatus, type RoomUpdateInput,
-  type RoomFileReference, type RoomFileSource, type StopTurnResult, type TaskState, type WorkspaceSettingsUpdate, type WsEnvelope } from "@myharness/shared";
+  type RoomFileReference, type RoomFileSource, type RoomQueueItem, type StopTurnResult, type TaskState, type WorkspaceSettingsUpdate, type WsEnvelope } from "@myharness/shared";
 import { AcpConfigurationError, AcpProviderError } from "../acp/acp-client.js";
 import { currentHead, diff, GitConflictError, inspectRepository } from "../git/git-guard.js";
 import type { DeliveryHeads } from "../git/delivery.js";
@@ -17,6 +17,7 @@ import { formatTeamRoster, runLeaderOrchestration, type LeaderAction } from "./l
 import { DeliveryService, taskLocation, WorkspaceProvisioningError } from "./delivery-service.js";
 import { acpConfig, acpConfigKeys, TurnCancelledError, TurnRunner, type Job, type LiveAgent, type TurnOptions } from "./turn-runner.js";
 import { conflict, errorMessage, pendingPlan, system } from "./room-state.js";
+import { TerminalService } from "./terminal-service.js";
 
 export { composeRolePrompt } from "./turn-runner.js";
 
@@ -26,17 +27,25 @@ interface Coordination {
   delivery?: { author: RoleProfile; auditor: RoleProfile };
 }
 
+type MessageResult = RoomEvent | { queued: true; item: RoomQueueItem };
+type QueuedMessage = { item: RoomQueueItem; input: MessageInput };
+const maximumQueueSize = 16;
+const maximumQueuedImageBytes = 24 * 1024 * 1024;
 const interrupted = new Set<RoomStatus>(["discussing", "coding", "auditing", "stopping", "awaiting_approval"]);
 const mentions = (text: string) => [...new Set(findRoleMentions(text).map(({ handle }) => handle))];
 export class RoomRuntime {
   private readonly jobs = new Map<string, Job>();
+  private readonly sideJobs = new Map<string, Set<Job>>();
+  private readonly pendingMessages = new Map<string, QueuedMessage[]>();
+  private readonly drainingQueues = new Map<string, boolean>();
   private readonly maintenance = new Set<string>();
   private readonly changingRoles = new Set<string>();
   private readonly listeners = new Set<(event: WsEnvelope) => void>();
   private readonly sequences = new Map<string, number>();
   private readonly attachments: AttachmentStore;
   readonly memoryProfiles: MemoryProfiles;
-  private readonly delivery: DeliveryService;
+  readonly delivery: DeliveryService;
+  readonly terminal: TerminalService;
   private readonly turns: TurnRunner;
   private closing = false;
 
@@ -46,7 +55,7 @@ export class RoomRuntime {
     const state = {
       getRoom: (id: string) => this.getRoom(id),
       workspace: (id: string) => this.workspace(id),
-      job: (id: string) => this.jobs.get(id),
+      job: (id: string) => this.roomJobs(id)[0],
       active: (job: Job) => this.active(job),
       current: (job: Job) => this.current(job),
       available: (room: RoomRecord) => this.available(room),
@@ -60,6 +69,9 @@ export class RoomRuntime {
       seq: (id) => this.sequences.get(id) ?? 0,
       getMemorySource: this.getMemorySource.bind(this),
       backgroundFailure: this.backgroundFailure.bind(this),
+      waitForRole: (job, roleId) => this.waitForSideRole(job, roleId),
+      jobForProcess: (roomId, pid) => this.roomJobs(roomId).find((job) =>
+        [...job.agents.values()].some((agent) => agent.client.pid === pid)),
       runExperiment: (...args) => this.delivery.runExperiment(...args),
     });
     this.delivery = new DeliveryService(store, dataDir, this.turns, this.maintenance, {
@@ -69,6 +81,9 @@ export class RoomRuntime {
       queueControllerHandoff: this.queueControllerHandoff.bind(this),
       runHandoffs: this.runHandoffs.bind(this),
     });
+    this.terminal = new TerminalService({
+      ...state, fileRoot: this.fileRoot.bind(this),
+    }, this.maintenance);
   }
 
   subscribe(listener: (event: WsEnvelope) => void): () => void {
@@ -150,7 +165,7 @@ export class RoomRuntime {
 
   private async changeRole(roleId: string, apply: () => void): Promise<void> {
     if (this.changingRoles.has(roleId)) conflict("This role is changing its ACP configuration");
-    if ([...this.jobs.values()].some((job) => job.roleIds.has(roleId))) conflict("Stop the role's active turns before changing its ACP configuration");
+    if (this.roleAssigned(roleId)) conflict("Stop the role's active turns before changing its ACP configuration");
     this.changingRoles.add(roleId);
     try {
       await this.turns.retirePool((key) => key.roleId === roleId);
@@ -180,7 +195,7 @@ export class RoomRuntime {
     const leaderChanged = leaderRoleId !== state.leaderRoleId;
     const leaderAutoApprove = leaderRoleId ? input.leaderAutoApprove ?? (!leaderChanged && state.leaderAutoApprove === true) : undefined;
     const leadershipChanged = leaderChanged || leaderAutoApprove !== state.leaderAutoApprove;
-    if (leadershipChanged && (this.jobs.has(roomId) || pendingPlan(room))) conflict("Finish or stop the current plan before changing Leader settings");
+    if (leadershipChanged && (this.roomJobs(roomId).length || pendingPlan(room))) conflict("Finish or stop the current plan before changing Leader settings");
     if (leaderChanged && leaderRoleId) this.role(leaderRoleId);
     const updated = {
       ...room, title: input.title ?? room.title, updatedAt: Date.now(),
@@ -188,7 +203,7 @@ export class RoomRuntime {
     };
     this.store.updateRoom(updated);
     if (input.toolPolicy || leadershipChanged) {
-      this.emit(roomId, "room.state_changed", { status: updated.status, taskState: updated.taskState });
+      this.publishState(updated);
       if (input.toolPolicy === "auto_deny") this.turns.denyRoomApprovals(roomId, updated.taskState.mandateEpoch);
     }
     return this.getRoom(roomId);
@@ -196,7 +211,7 @@ export class RoomRuntime {
 
   async deleteRoom(roomId: string): Promise<DeleteResult> {
     const room = this.getRoom(roomId);
-    if (this.jobs.has(roomId) || this.maintenance.has(roomId) ||
+    if (this.roomJobs(roomId).length || this.maintenance.has(roomId) ||
       ["coding", "auditing", "discussing", "stopping", "needs_check"].includes(room.status)) {
       conflict("Room is active or its processes need verification");
     }
@@ -207,6 +222,8 @@ export class RoomRuntime {
       await this.delivery.removeWorktrees(room);
       await this.attachments.deleteRoom(roomId);
       this.store.deleteRoom(roomId);
+      this.pendingMessages.delete(roomId);
+      this.terminal.forget(roomId);
       this.sequences.delete(roomId);
       return { id: roomId, deleted: true };
     } catch (error) {
@@ -219,7 +236,7 @@ export class RoomRuntime {
 
   async deleteRole(roleId: string): Promise<DeleteResult> {
     this.role(roleId);
-    if ([...this.jobs.values()].some((job) => job.roleIds.has(roleId)) ||
+    if (this.roleAssigned(roleId) ||
       this.store.listRooms().some((room) => {
         const plan = pendingPlan(room);
         return room.taskState.leaderRoleId === roleId || plan && [plan.coordinatorRoleId, plan.writerRoleId, plan.auditRoleId].includes(roleId) ||
@@ -241,7 +258,11 @@ export class RoomRuntime {
   fileRoot(roomId: string, source: RoomFileSource) { return this.delivery.fileRoot(roomId, source); }
   listBranches(workspaceId: string) { return this.delivery.listBranches(workspaceId); }
   inspectDiff(roomId: string, source: DiffSourceKind, ref?: string) { return this.delivery.inspectDiff(roomId, source, ref); }
-  resetTask(roomId: string) { return this.delivery.resetTask(roomId); }
+  async resetTask(roomId: string) {
+    const result = await this.delivery.resetTask(roomId);
+    this.clearQueue(roomId);
+    return result;
+  }
   revertTurn(roomId: string, expected: GitSnapshot) { return this.delivery.revertTurn(roomId, expected); }
   resolveApproval(roomId: string, approvalId: string, decision: "allow" | "deny", scope?: ApprovalScope) {
     return this.turns.resolveApproval(roomId, approvalId, decision, scope);
@@ -258,21 +279,27 @@ export class RoomRuntime {
     }
   }
 
-  async readRoom(roomId: string) {
+  roomEvents(roomId: string, beforeId?: number, limit = 50) {
+    this.getRoom(roomId);
+    return this.store.roomEventPage(roomId, beforeId, limit);
+  }
+
+  async readRoom(roomId: string, includeDiff = true) {
     const room = this.getRoom(roomId);
-    const openingDiff = await this.delivery.taskDiff(room);
+    const openingDiff = includeDiff ? await this.delivery.taskDiff(room) : undefined;
     const latest = this.getRoom(roomId);
     const currentDiff = latest.taskState.worktreePath === room.taskState.worktreePath &&
       latest.taskState.baseCommitSha === room.taskState.baseCommitSha ? openingDiff : undefined;
-    const job = this.jobs.get(roomId);
-    const events = this.store.listEvents(roomId);
+    const jobs = this.roomJobs(roomId).filter((job) => job.epoch === latest.taskState.mandateEpoch);
+    const page = this.store.roomEventPage(roomId, undefined, 60);
     return {
-      ...latest, plan: this.store.getPlan(roomId), events,
+      ...latest, plan: this.store.getPlan(roomId), ...page,
       sessions: this.store.listRoomRoleSessions(roomId), diff: currentDiff,
-      hasActiveJob: !!job, continueTarget: this.continueTarget(latest, !!job, events),
+      hasActiveJob: !!jobs.length, continueTarget: this.continueTarget(latest, !!jobs.length),
+      activeRoleIds: this.activeRoles(latest, jobs), queue: this.queueItems(roomId),
       streamSeq: this.sequences.get(roomId) ?? 0,
-      retryableTurnIds: job && job.epoch === latest.taskState.mandateEpoch ? [...job.retries.keys()] : [],
-      liveTurns: job && job.epoch === latest.taskState.mandateEpoch ? [...job.liveTurns.values()] : [],
+      retryableTurnIds: jobs.flatMap((job) => [...job.retries.keys()]),
+      liveTurns: jobs.flatMap((job) => [...job.liveTurns.values()]),
       pendingApprovals: this.turns.roomApprovals(roomId),
     };
   }
@@ -336,11 +363,7 @@ export class RoomRuntime {
       persist?.();
       return event && this.persistEvent(updated, event);
     });
-    const hasActiveJob = ["discussing", "coding", "auditing", "stopping"].includes(status) ||
-      status === "awaiting_approval" && this.turns.hasRoomApproval(room.id);
-    this.emit(room.id, "room.state_changed", {
-      status, taskState: updated.taskState, hasActiveJob, continueTarget: this.continueTarget(updated, hasActiveJob),
-    });
+    this.publishState(updated);
     if (recorded) this.emit(room.id, "event.appended", recorded);
     return updated;
   }
@@ -349,7 +372,7 @@ export class RoomRuntime {
     if (this.closing || this.maintenance.has(room.id) || room.status === "stopping" || room.status === "needs_check") {
       conflict("Room is waiting for process or Git verification");
     }
-    if (room.taskState.ownedProcessIds?.some((pid) => !this.turns.owns(room.id, pid) && processTreeIsAlive(pid)) && !this.jobs.has(room.id)) {
+    if (room.taskState.ownedProcessIds?.some((pid) => !this.turns.owns(room.id, pid) && processTreeIsAlive(pid)) && !this.roomJobs(room.id).length) {
       conflict("The previous daemon's processes are still shutting down");
     }
   }
@@ -364,12 +387,11 @@ export class RoomRuntime {
     return result;
   }
 
-  private readonlyResume(room: RoomRecord, events?: RoomEvent[]): { source: RoomEvent; roleIds: string[] } | undefined {
+  private readonlyResume(room: RoomRecord): { source: RoomEvent; roleIds: string[] } | undefined {
     if (!["paused", "interrupted_on_restart", "awaiting_approval"].includes(room.status)) return;
     const checkpoint = room.taskState.discussionResume;
     if (checkpoint) {
-      const source = events?.find(({ id }) => id === checkpoint.sourceEventId) ??
-        this.store.getEvent(room.workspaceId, checkpoint.sourceEventId);
+      const source = this.store.getEvent(room.workspaceId, checkpoint.sourceEventId);
       if (source?.roomId === room.id && source.kind === "human_message" && source.contentText &&
         checkpoint.roleIds.length && checkpoint.roleIds.every((id) => this.store.getRole(id))) {
         return { source, roleIds: checkpoint.roleIds };
@@ -380,16 +402,11 @@ export class RoomRuntime {
     // Older rooms stored the request only in their event stream.
     const held = heldWriterTarget(room);
     if (held && room.status !== "interrupted_on_restart") return;
-    const history = events ?? this.store.listEvents(room.id);
     if (held) {
-      const recovered = history.findLast(({ kind }) => kind === "restart_detected")?.payload as { previousStatus?: RoomStatus } | undefined;
+      const recovered = this.store.latestRestart(room.id)?.payload as { previousStatus?: RoomStatus } | undefined;
       if (recovered?.previousStatus !== "discussing") return;
     }
-    const source = history.findLast((event) => {
-      if (event.kind === "direct_start" || event.kind === "plan_adopted" || event.kind === "commit_created") return true;
-      const intent = (event.payload as { intent?: string } | undefined)?.intent;
-      return event.kind === "human_message" && (intent === "discuss" || intent === "coordinate" || intent === "interrupt" || intent === "leader");
-    });
+    const source = this.store.readonlyResumeSource(room.id);
     if (source?.kind !== "human_message" || !source.contentText) return;
     const input = source.payload as Partial<MessageInput> | undefined;
     const handles = input?.intent === "coordinate" && input.coordinatorHandle
@@ -401,12 +418,120 @@ export class RoomRuntime {
     return { source, roleIds: resolved.map((role) => role!.id) };
   }
 
-  private continueTarget(room: RoomRecord, active: boolean, events?: RoomEvent[]): ContinueTarget | undefined {
+  private continueTarget(room: RoomRecord, active: boolean): ContinueTarget | undefined {
     if (active || pendingPlan(room)) return;
-    const readonly = this.readonlyResume(room, events);
+    const readonly = this.readonlyResume(room);
     if (readonly) return { roleIds: readonly.roleIds, action: "discuss" };
     const held = heldWriterTarget(room);
     return held && this.store.getRole(held.roleIds[0]!) && this.store.getRole(room.taskState.auditRoleId!) ? held : undefined;
+  }
+
+  private roomJobs(roomId: string): Job[] {
+    const main = this.jobs.get(roomId);
+    return [...(main ? [main] : []), ...(this.sideJobs.get(roomId) ?? [])];
+  }
+
+  private roleAssigned(roleId: string): boolean {
+    return [...this.jobs.values(), ...[...this.sideJobs.values()].flatMap((jobs) => [...jobs])]
+      .some((job) => job.roleIds.has(roleId));
+  }
+
+  private async waitForSideRole(job: Job, roleId: string): Promise<void> {
+    if (job.side) return;
+    const reserved = job.roleIds.has(roleId);
+    job.roleIds.add(roleId);
+    if (!reserved) this.publishState(this.current(job));
+    const overlapping = [...(this.sideJobs.get(job.roomId) ?? [])].filter((side) => side.roleIds.has(roleId));
+    if (overlapping.length) await Promise.all(overlapping.map((side) => side.finished));
+  }
+
+  private activeRoles(room: RoomRecord, jobs = this.roomJobs(room.id)): string[] {
+    return [...new Set([...(room.taskState.activeWriterRoleId ? [room.taskState.activeWriterRoleId] : []),
+      ...jobs.filter((job) => job.epoch === room.taskState.mandateEpoch).flatMap((job) => [...job.roleIds])])];
+  }
+
+  private publishState(room: RoomRecord): void {
+    const jobs = this.roomJobs(room.id).filter((job) => job.epoch === room.taskState.mandateEpoch);
+    const hasActiveJob = !!jobs.length || ["discussing", "coding", "auditing", "stopping"].includes(room.status);
+    this.emit(room.id, "room.state_changed", {
+      status: room.status, taskState: room.taskState, hasActiveJob,
+      activeRoleIds: this.activeRoles(room, jobs), continueTarget: this.continueTarget(room, hasActiveJob),
+    });
+  }
+
+  private preview(room: RoomRecord, input: MessageInput): MessageRoutePreview {
+    const hasActiveJob = this.roomJobs(room.id).length > 0;
+    return resolveMessageRoutePreview(input, { ...room, hasActiveJob, activeRoleIds: this.activeRoles(room),
+      continueTarget: this.continueTarget(room, hasActiveJob) }, this.store.listRoles());
+  }
+
+  private queueItems(roomId: string): RoomQueueItem[] {
+    return (this.pendingMessages.get(roomId) ?? []).map(({ item }) => item);
+  }
+
+  private updateQueue(roomId: string, messages: QueuedMessage[]): RoomQueueItem[] {
+    if (messages.length) this.pendingMessages.set(roomId, messages);
+    else this.pendingMessages.delete(roomId);
+    const queue = messages.map(({ item }) => item);
+    this.emit(roomId, "room.queue_changed", { queue });
+    return queue;
+  }
+
+  private clearQueue(roomId: string): void {
+    if (this.pendingMessages.has(roomId)) this.updateQueue(roomId, []);
+  }
+
+  cancelQueued(roomId: string, id?: string): { queue: RoomQueueItem[] } {
+    this.getRoom(roomId);
+    const entries = this.pendingMessages.get(roomId) ?? [];
+    if (id !== undefined && !entries.some(({ item }) => item.id === id)) throw new HttpError(404, "Queued message not found");
+    const queue = this.updateQueue(roomId, id === undefined ? [] : entries.filter(({ item }) => item.id !== id));
+    this.drainQueue(roomId);
+    return { queue };
+  }
+
+  private enqueue(roomId: string, input: MessageInput, roleIds: string[], previous?: RoomQueueItem): MessageResult {
+    const prior = this.pendingMessages.get(roomId) ?? [];
+    if (prior.length >= maximumQueueSize) conflict("Room message queue is full");
+    const imageBytes = [input, ...prior.map((message) => message.input)].reduce((total, message) =>
+      total + (message.attachments?.reduce((size, image) => size + image.data.length, 0) ?? 0), 0);
+    if (imageBytes > maximumQueuedImageBytes) conflict("Queued images exceed the room queue limit");
+    const item = previous ?? { id: randomUUID(), text: input.text, roleIds, createdAt: Date.now() };
+    const entry = { item, input };
+    this.updateQueue(roomId, previous ? [entry, ...prior] : [...prior, entry]);
+    return { queued: true, item };
+  }
+
+  private drainQueue(roomId: string): void {
+    if (this.closing || !this.pendingMessages.has(roomId)) return;
+    if (this.drainingQueues.has(roomId)) {
+      this.drainingQueues.set(roomId, true);
+      return;
+    }
+    this.drainingQueues.set(roomId, false);
+    void (async () => {
+      for (let entry = this.pendingMessages.get(roomId)?.[0]; entry; entry = this.pendingMessages.get(roomId)?.[0]) {
+        const room = this.store.getRoom(roomId);
+        if (!room || this.closing || this.maintenance.has(roomId) || pendingPlan(room) ||
+          ["stopping", "needs_check", "interrupted_on_restart"].includes(room.status) ||
+          room.status === "awaiting_approval" && !this.jobs.has(roomId)) return;
+        const route = this.preview(room, entry.input);
+        if (route.kind === "queue" || room.status === "paused" && route.kind !== "side_discuss") return;
+        this.updateQueue(roomId, this.pendingMessages.get(roomId)!.slice(1));
+        try {
+          if ("queued" in await this.sendMessage(roomId, entry.input, entry.item)) return;
+        } catch (error) {
+          const current = this.store.getRoom(roomId);
+          if (current && current.taskState.mandateEpoch === room.taskState.mandateEpoch) {
+            this.append(current, system("stopped", "Queued message could not be sent: " + errorMessage(error), { queueItemId: entry.item.id }));
+          }
+        }
+      }
+    })().finally(() => {
+      const rerun = this.drainingQueues.get(roomId);
+      this.drainingQueues.delete(roomId);
+      if (rerun) this.drainQueue(roomId);
+    }).catch(() => undefined);
   }
 
   private active(job: Job): boolean {
@@ -418,13 +543,18 @@ export class RoomRuntime {
     return this.getRoom(job.roomId);
   }
 
-  private begin(room: RoomRecord, work: (job: Job) => Promise<void>, roleIds: string[], sourceEventId?: number): void {
-    if (this.jobs.has(room.id)) conflict("A room turn is already running");
+  private begin(room: RoomRecord, work: (job: Job) => Promise<void>, roleIds: string[], sourceEventId?: number, side = false): void {
+    if (!side && this.roomJobs(room.id).length) conflict("A room turn is already running");
     const job: Job = {
-      roomId: room.id, sourceEventId, epoch: room.taskState.mandateEpoch, controller: new AbortController(), roleIds: new Set(roleIds),
+      roomId: room.id, sourceEventId, side, epoch: room.taskState.mandateEpoch, controller: new AbortController(), roleIds: new Set(roleIds),
       handoffs: [], handoffRounds: 0, agents: new Map(), effects: new Set(), liveTurns: new Map(), retries: new Map(), unverified: false, finished: Promise.resolve(),
     };
-    this.jobs.set(room.id, job);
+    if (side) {
+      const ongoing = this.sideJobs.get(room.id) ?? new Set<Job>();
+      ongoing.add(job);
+      this.sideJobs.set(room.id, ongoing);
+    } else this.jobs.set(room.id, job);
+    this.publishState(room);
     job.finished = Promise.resolve().then(async () => {
       try {
         await work(job);
@@ -435,6 +565,13 @@ export class RoomRuntime {
       }
     }).catch((error: unknown) => {
       const current = this.getRoom(job.roomId);
+      if (job.side) {
+        if (this.active(job) && !(error instanceof TurnCancelledError)) {
+          this.append(current, system("paused", "Read-only side discussion ended: " + errorMessage(error), { sideDiscussion: true }));
+        }
+        if (error instanceof ProcessExitUnconfirmedError) throw error;
+        return;
+      }
       if (!this.active(job)) {
         this.append(current, { ...system("stopped", "Old turn ended after authorization was revoked"), mandateEpoch: job.epoch });
         if (error instanceof ProcessExitUnconfirmedError) throw error;
@@ -449,7 +586,14 @@ export class RoomRuntime {
       }, system(blocked ? "quota_exhausted" : "paused", errorMessage(error),
         error instanceof AcpConfigurationError ? { configOptions: error.configOptions } : undefined));
     }).finally(() => {
-      if (this.jobs.get(room.id) === job) this.jobs.delete(room.id);
+      if (job.side) {
+        const ongoing = this.sideJobs.get(room.id);
+        ongoing?.delete(job);
+        if (!ongoing?.size) this.sideJobs.delete(room.id);
+      } else if (this.jobs.get(room.id) === job) this.jobs.delete(room.id);
+      const current = this.store.getRoom(room.id);
+      if (current) this.publishState(current);
+      this.drainQueue(room.id);
     });
     void job.finished.catch(() => {});
   }
@@ -465,16 +609,23 @@ export class RoomRuntime {
     return event.kind === "human_message" ? event.id : (event.payload as { requestEventId?: number } | undefined)?.requestEventId;
   }
 
-  async sendMessage(roomId: string, input: MessageInput): Promise<RoomEvent> {
+  async sendMessage(roomId: string, input: MessageInput, queued?: RoomQueueItem): Promise<MessageResult> {
     const { fileReferences, attachments, reviewTaskHead } = input;
-    if (!fileReferences?.length && !attachments?.length && !reviewTaskHead) return this.dispatchMessage(roomId, input, {});
     const opening = this.getRoom(roomId);
     this.available(opening);
+    const route = this.preview(opening, input);
+    if (route.kind === "invalid") throw new HttpError(route.status, route.message);
+    if (route.kind === "queue") return this.enqueue(roomId, input, route.roleIds, queued);
+    const dispatching = this.drainingQueues.has(roomId);
+    const preserveOrder = dispatching || route.kind !== "side_discuss" && this.pendingMessages.has(roomId);
+    if (!queued && preserveOrder && !["note", "interrupt", "stop_writer", "continue", "delegate_plan"].includes(route.kind)) {
+      const roleIds = route.kind === "discuss" || route.kind === "side_discuss" ? route.roleIds :
+        route.kind === "leader" ? [route.leaderRoleId] : route.kind === "start" ? [route.writerRoleId] :
+        route.kind === "coordinate" ? [route.coordinatorRoleId, ...route.reviewerRoleIds] : [];
+      return this.enqueue(roomId, input, roleIds);
+    }
+    if (!fileReferences?.length && !attachments?.length && !reviewTaskHead) return this.dispatchMessage(roomId, input, {}, undefined, queued);
     if (reviewTaskHead) {
-      const busy = this.jobs.has(roomId);
-      const route = resolveMessageRoutePreview(input, { ...opening, hasActiveJob: busy,
-        continueTarget: this.continueTarget(opening, busy) }, this.store.listRoles());
-      if (route.kind === "invalid") throw new HttpError(route.status, route.message);
       const root = await this.fileRoot(roomId, "task");
       if (await currentHead(root) !== reviewTaskHead) conflict("The task branch changed after review");
     }
@@ -489,19 +640,19 @@ export class RoomRuntime {
         conflict("Room changed while preparing attachment or file references. Send the message again.");
       }
       const media = { ...(saved.length && { attachments: saved }), ...(fileReferences?.length && { fileReferences }) };
-      return await this.dispatchMessage(roomId, input, media, () => { recorded = true; });
+      return this.dispatchMessage(roomId, input, media, () => { recorded = true; }, queued);
     } finally {
       if (!recorded) await this.attachments.discard(roomId, saved);
     }
   }
 
-  private async dispatchMessage(roomId: string, input: MessageInput, media: MessageMedia, onRecord?: () => void): Promise<RoomEvent> {
+  private dispatchMessage(roomId: string, input: MessageInput, media: MessageMedia, onRecord?: () => void, queued?: RoomQueueItem): MessageResult {
     const room = this.getRoom(roomId);
     this.available(room);
     const job = this.jobs.get(room.id);
     const state = room.taskState;
     const roles = this.store.listRoles();
-    const route = resolveMessageRoutePreview(input, { ...room, hasActiveJob: !!job, continueTarget: this.continueTarget(room, !!job) }, roles);
+    const route = this.preview(room, input);
     if (route.kind === "invalid") throw new HttpError(route.status, route.message);
 
     const record = (payload: Record<string, unknown> = {}) => {
@@ -514,19 +665,30 @@ export class RoomRuntime {
     };
     const hasMedia = !!(media.attachments?.length || media.fileReferences?.length);
     switch (route.kind) {
-      case "takeover": {
-        const reason = "Operator replaced the active turn";
-        this.revoke(room, reason);
-        try {
-          await this.seal(room.id, job, reason);
-        } catch (error) {
-          this.backgroundFailure(room.id, error);
-          throw error;
-        }
-        return this.dispatchMessage(roomId, input, media, onRecord);
+      case "queue":
+        return this.enqueue(roomId, input, route.roleIds, queued);
+      case "side_discuss": {
+        const participants = route.roleIds.map((id) => this.role(id));
+        const event = record({ intent: "side_discuss", roleIds: route.roleIds });
+        const task = "Read-only side discussion. The active room task continues independently. Do not take over or delegate it.\n\n" + input.text;
+        this.begin(room, async (job) => {
+          const scene = await this.delivery.scene(this.current(job));
+          const results = await Promise.allSettled(participants.map((role) => this.discussTurn(job, role, task, input.experiment, undefined, true,
+            { readonlyScene: scene, skipEmptyRetry: true, explicitExperimentOnly: true })));
+          const failure = results.find((result) => result.status === "rejected" && !(result.reason instanceof TurnCancelledError));
+          if (failure?.status === "rejected") throw failure.reason;
+        }, route.roleIds, event.id, true);
+        return event;
       }
       case "note":
         return record();
+      case "stop_writer": {
+        const event = record({ intent: "stop_writer", roleHandle: this.role(route.writerRoleId).handle });
+        const reason = "Writer stopped by operator";
+        this.revoke(room, reason);
+        void this.seal(roomId, job, reason).catch((error: unknown) => this.backgroundFailure(roomId, error));
+        return event;
+      }
       case "delegate_plan": {
         if (route.constraints.some(leaderExecutionForbidden)) conflict("The constraints prohibit a write task");
         const event = record();
@@ -634,6 +796,7 @@ export class RoomRuntime {
   adoptPlan(roomId: string, input: PlanInput, approval: PlanApproval = "confirm") {
     const room = this.getRoom(roomId);
     this.available(room);
+    if (this.sideJobs.get(roomId)?.size) conflict("Wait for the read-only side discussion to end before starting a write task");
     const source = this.store.getEvent(room.workspaceId, input.sourceEventId);
     if (source?.roomId !== roomId || !source.contentText) throw new HttpError(400, "Choose a message in this room");
     const state = room.taskState;
@@ -724,7 +887,7 @@ export class RoomRuntime {
   async overrideRole(roomId: string, roleId: string, input: OverrideInput) {
     const room = this.getRoom(roomId);
     this.available(room);
-    if (this.jobs.has(roomId)) conflict("Pause the active turn before changing model settings");
+    if (this.roomJobs(roomId).length) conflict("Pause the active turn before changing model settings");
     const role = this.role(roleId);
     const previous = this.store.getRoomRoleSession(roomId, roleId);
     const override = Object.values(input).some((value) => value !== undefined) ? input : undefined;
@@ -773,13 +936,15 @@ export class RoomRuntime {
       pendingPlan: undefined,
       ...(room.taskState.setup?.status === "running" && { setup: { status: "interrupted", detail: reason } }),
     }, system("stopped", reason));
-    const job = this.jobs.get(room.id);
-    if (job) this.turns.signalRevocation(job);
+    for (const job of this.roomJobs(room.id)) this.turns.signalRevocation(job);
     return updated;
   }
 
   private async seal(roomId: string, job: Job | undefined, reason: string, target?: LiveAgent): Promise<RoomRecord> {
-    if (job) await this.drain(job, target);
+    const writerWasActive = job && (target?.mode === "edit" || [...job.agents.values()].some((agent) => agent.mode === "edit"));
+    const active = this.roomJobs(roomId);
+    if (job && !active.includes(job)) active.push(job);
+    await Promise.all(active.map((candidate) => this.drain(candidate, candidate === job ? target : undefined)));
     await this.turns.retirePool((key) => key.roomId === roomId);
     const room = this.getRoom(roomId);
     const location = !room.taskState.worktreePath && job?.created ? taskLocation(job.created) : {};
@@ -787,6 +952,11 @@ export class RoomRuntime {
     if (job?.protectionFailed) throw new WorkspaceProvisioningError();
     if (state.ownedProcessIds?.some(processTreeIsAlive)) throw new ProcessExitUnconfirmedError("An owned process is still alive");
     const stoppedSnapshot = await this.delivery.taskSnapshot(state.worktreePath);
+    if (writerWasActive && job && state.writerRoleId && stoppedSnapshot) {
+      await this.delivery.captureStoppedCheckpoint({ ...room, taskState: state }, state.writerRoleId, stoppedSnapshot, job.epoch).catch((error: unknown) => {
+        this.append(this.getRoom(roomId), system("stopped", "Could not capture the stopped writer checkpoint: " + errorMessage(error)));
+      });
+    }
     const paused = this.change(room, "paused", { ...location, stoppedSnapshot, pauseReason: reason, ownedProcessIds: undefined,
       ...(state.setup === undefined && job?.created && job.setupRequested && { setup: { status: "interrupted", detail: reason } }),
     },
@@ -798,8 +968,11 @@ export class RoomRuntime {
   }
 
   async stop(roomId: string): Promise<RoomRecord> {
+    this.getRoom(roomId);
+    await this.terminal.stop(roomId);
     const room = this.getRoom(roomId);
     if (!this.closing) this.available(room);
+    this.clearQueue(roomId);
     const job = this.jobs.get(roomId);
     this.revoke(room, "Stopped by operator");
     try {
@@ -812,7 +985,7 @@ export class RoomRuntime {
 
   async stopTurn(roomId: string, turnId: string): Promise<StopTurnResult> {
     const room = this.getRoom(roomId);
-    const job = this.jobs.get(roomId);
+    const job = this.roomJobs(roomId).find((candidate) => candidate.agents.has(turnId));
     const agent = job?.agents.get(turnId);
     if (agent?.stopped) return agent.stopped;
     if (!job || !agent || !job.liveTurns.has(turnId) || !this.active(job)) {
@@ -836,7 +1009,7 @@ export class RoomRuntime {
         }
         return { turnId, stopReason: "cancelled" };
       } catch (error) {
-        if (agent.mode === "edit" || this.active(job)) {
+        if (!job.side && (agent.mode === "edit" || this.active(job))) {
           this.backgroundFailure(roomId, error);
           if (error instanceof ProcessExitUnconfirmedError && agent.mode === "readonly") {
             agent.unverified = job.unverified = true;
@@ -886,7 +1059,8 @@ export class RoomRuntime {
 
   async close(): Promise<void> {
     this.closing = true;
-    await Promise.all([...this.jobs.keys()].map((roomId) => this.stop(roomId)));
+    await this.terminal.close();
+    await Promise.all([...new Set([...this.jobs.keys(), ...this.sideJobs.keys()])].map((roomId) => this.stop(roomId)));
     await this.turns.close();
     await this.delivery.close();
   }

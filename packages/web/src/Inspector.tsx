@@ -3,7 +3,7 @@ import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, use
   type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { heldWriterTarget, type DiffSourceKind, type DiffSourceResult, type GitSnapshot, type LocalBranches, type RoleProfile } from "@myharness/shared";
+import { heldWriterTarget, type DiffSourceKind, type DiffSourceResult, type GitSnapshot, type LocalBranches, type RoleProfile, type TaskCheckpoint } from "@myharness/shared";
 import { api, errorText, roomPath, workspacePath } from "./api.js";
 import { DiffReviewActions, PatchView, readDiffView, saveDiffView, useDiffComments, type DiffView } from "./DiffReview.js";
 import { MarkdownLink } from "./MarkdownLink.js";
@@ -261,7 +261,76 @@ function RuntimePanel({ room, onOpenSource, deliveryActions }: { room: RoomDetai
   </>;
 }
 
-function InspectorTabs({ room, onOpenSource, onClose, roles, onComposeReview, deliveryActions, sourceRequest }: {
+const checkpointTime = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "short" });
+
+function TaskCheckpoints({ room, roles, busy, onRestored }: {
+  room: RoomDetail; roles: RoleProfile[]; busy: boolean; onRestored?(): void;
+}) {
+  const path = roomPath(room.id) + "/checkpoints";
+  const [open, setOpen] = useState(false);
+  const [items, setItems] = useState<TaskCheckpoint[]>();
+  const [selected, setSelected] = useState<TaskCheckpoint>();
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const [revision, setRevision] = useState(0);
+  const lastCheckpoint = room.events.findLast(({ kind }) => kind === "checkpoint.created")?.id;
+
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    void api<TaskCheckpoint[]>(path, { signal: controller.signal }).then((value) => {
+      if (!controller.signal.aborted) { setItems(value); setError(""); }
+    }).catch((cause: unknown) => {
+      if (!controller.signal.aborted) setError(errorText(cause));
+    });
+    return () => controller.abort();
+  }, [open, path, lastCheckpoint, revision]);
+
+  async function restore(checkpoint: TaskCheckpoint) {
+    if (pending || busy || room.hasActiveJob) return;
+    setPending(true);
+    setError("");
+    try {
+      await api(`${path}/${checkpoint.id}/restore`, { body: {} });
+      setSelected(undefined);
+      setRevision((value) => value + 1);
+      onRestored?.();
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return <details className="mh-checkpoints" onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <summary>历史节点（Checkpoints）</summary>
+    {open && <div>
+      {error && <p className="mh-inspector-error" role="alert">{error}</p>}
+      {!items && !error && <p role="status">正在加载…</p>}
+      {items?.length === 0 && <p>此任务还没有历史节点。</p>}
+      {!!items?.length && <ul>{items.map((checkpoint) => {
+        const role = roles.find(({ id }) => id === checkpoint.roleId);
+        return <li key={checkpoint.id}>
+          <span title={checkpoint.summary}>
+            <time dateTime={new Date(checkpoint.createdAt).toISOString()}>{checkpointTime.format(checkpoint.createdAt)}</time>
+            {" · "}{role ? `@${role.handle}` : "历史角色"}
+          </span>
+          <button type="button" className="button secondary" disabled={busy || pending || room.hasActiveJob}
+            onClick={() => { setSelected(checkpoint); setError(""); }}>回滚</button>
+        </li>;
+      })}</ul>}
+      {selected && <div className="mh-checkpoint-confirm">
+        <p>确认回滚到 {checkpointTime.format(selected.createdAt)}？当前工作目录与暂存区将恢复到该节点。</p>
+        <button type="button" className="button secondary" disabled={pending} onClick={() => setSelected(undefined)}>取消</button>
+        <button type="button" className="button danger" disabled={busy || pending || room.hasActiveJob} onClick={() => { void restore(selected); }}>
+          {pending ? "回滚中…" : "确认回滚"}
+        </button>
+      </div>}
+    </div>}
+  </details>;
+}
+
+function InspectorTabs({ room, onOpenSource, onClose, roles, onComposeReview, deliveryActions, sourceRequest, busy, onRestored }: {
   deliveryActions?: ReactNode;
   room: RoomDetail;
   onOpenSource(hit: MemoryHit): void;
@@ -269,6 +338,8 @@ function InspectorTabs({ room, onOpenSource, onClose, roles, onComposeReview, de
   roles: RoleProfile[];
   onComposeReview(text: string): void;
   sourceRequest?: { source: DiffSourceKind; roomId: string; nonce: number };
+  busy: boolean;
+  onRestored?(): void;
 }) {
   const id = useId();
   const scroller = useRef<HTMLDivElement>(null);
@@ -374,9 +445,12 @@ function InspectorTabs({ room, onOpenSource, onClose, roles, onComposeReview, de
   const empty = source === "task" ? (hasTask ? "任务工作区暂无改动" : "房间还没有任务工作树")
     : source === "working_tree" ? "主仓库没有未提交改动"
     : branch ? "所选分支没有可显示的差异" : "选择一个本地分支进行对比";
-  const sourcePicker = <DiffSourcePicker source={source} onSourceChange={setSource} hasTask={hasTask}
-    branches={branches} branch={branch} onBranchChange={setBranch} branchesError={branchesError}
-    loading={remoteLoading} onRefresh={() => setRemoteAttempt((attempt) => attempt + 1)} />;
+  const sourcePicker = <>
+    <DiffSourcePicker source={source} onSourceChange={setSource} hasTask={hasTask}
+      branches={branches} branch={branch} onBranchChange={setBranch} branchesError={branchesError}
+      loading={remoteLoading} onRefresh={() => setRemoteAttempt((attempt) => attempt + 1)} />
+    {source === "task" && hasTask && tab === "diff" && <TaskCheckpoints room={room} roles={roles} busy={busy} onRestored={onRestored} />}
+  </>;
 
   return <>
     <div className="mh-inspector-bar">
@@ -409,7 +483,7 @@ function InspectorTabs({ room, onOpenSource, onClose, roles, onComposeReview, de
   </>;
 }
 
-export function Inspector({ room, onClose, onRevert, onOpenSource, busy, roles, onComposeReview, deliveryActions, sourceRequest }: {
+export function Inspector({ room, onClose, onRevert, onOpenSource, busy, roles, onComposeReview, deliveryActions, sourceRequest, onRestored }: {
   deliveryActions?: ReactNode;
   room: RoomDetail;
   onClose(): void;
@@ -419,6 +493,7 @@ export function Inspector({ room, onClose, onRevert, onOpenSource, busy, roles, 
   roles: RoleProfile[];
   onComposeReview(text: string): void;
   sourceRequest?: { source: DiffSourceKind; roomId: string; nonce: number };
+  onRestored?(): void;
 }) {
   const [requestedWidth, setRequestedWidth] = useState(savedWidth);
   const [viewport, setViewport] = useState(() => window.innerWidth);
@@ -478,7 +553,7 @@ export function Inspector({ room, onClose, onRevert, onOpenSource, busy, roles, 
       onPointerDown={beginResize} onPointerMove={moveResize} onPointerUp={endResize} onPointerCancel={endResize}
       onLostPointerCapture={endResize} onKeyDown={resizeWithKeys} />
     <InspectorTabs key={room.id} room={room} onClose={onClose} onOpenSource={onOpenSource} roles={roles}
-      onComposeReview={onComposeReview} deliveryActions={deliveryActions} sourceRequest={sourceRequest} />
+      onComposeReview={onComposeReview} deliveryActions={deliveryActions} sourceRequest={sourceRequest} busy={busy} onRestored={onRestored} />
     {stopped && <div className="mh-inspector-footer">
       <button type="button" className="button secondary" disabled={busy} onClick={() => onRevert(stopped)}>
         <Undo2 size={16} aria-hidden="true" />退回本轮修改前
