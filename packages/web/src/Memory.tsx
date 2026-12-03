@@ -1,9 +1,9 @@
-import { ArrowUpRight, FolderOpen, Link2, Plus, Search, Upload, X } from "lucide-react";
+import { ArrowUpRight, FolderOpen, Plus, Search, Upload, X } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import type { KnowledgeDoc, KnowledgeImportResult, MemoryScope, MemoryScopeFilter,
   MemorySectionResult, MemorySectionSelector, ScopedMemoryHit } from "@myharness/shared";
 import { api, errorText } from "./api.js";
-import type { DirectoryListing, MemoryHit, RoomEvent, RoomSummary, Workspace } from "./types.js";
+import type { DirectoryListing, MemoryHit, RoomSummary, Workspace } from "./types.js";
 import "./memory.css";
 
 const dateFormat = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" });
@@ -12,24 +12,6 @@ const scopeLabels: Record<MemoryScopeFilter, string> = {
 };
 const scopes = ["room", "workspace", "global", "all"] as const;
 const pageSize = 20;
-
-export function memorySources(event: RoomEvent): MemoryHit[] {
-  if (event.kind !== "agent_message") return [];
-  const sources = (event.payload as { memorySources?: MemoryHit[] } | undefined)?.memorySources;
-  return Array.isArray(sources) ? sources : [];
-}
-
-export function MemorySourceBadges({ hits, onOpen }: { hits: MemoryHit[]; onOpen(hit: MemoryHit): void }) {
-  const sources = [...new Map(hits.filter(({ sourceEventId }) => sourceEventId !== undefined).map((hit) => [hit.sourceEventId, hit])).values()];
-  if (!sources.length) return null;
-  return <ul className="mh-memory-badges" aria-label="记忆来源">
-    {sources.map((hit) => <li key={hit.sourceEventId}>
-      <button type="button" className="mh-memory-badge" aria-label={`查看原话 ${hit.title}`} title={`查看原话 · ${hit.title}`} onClick={() => onOpen(hit)}>
-        <Link2 size={13} aria-hidden="true" /> <span>{hit.title}</span>
-      </button>
-    </li>)}
-  </ul>;
-}
 
 function MemoryDirectoryPicker({ start, onSelect, onClose }: {
   start: string; onSelect(path: string): void; onClose(): void;

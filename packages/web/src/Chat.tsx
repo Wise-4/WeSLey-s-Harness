@@ -17,7 +17,7 @@ import {
 import { RoleAvatar, roleTone } from "./Avatar.js";
 import { errorText } from "./api.js";
 import { MarkdownLink } from "./MarkdownLink.js";
-import { MemorySourceBadges, memorySources } from "./Memory.js";
+import { MemorySourceBadges, memorySources } from "./MemorySourceBadges.js";
 import { AddImagesButton, DraftMedia, StoredMessageMedia, fileSourceLabel, useComposerMedia, useFileSuggestions } from "./MessageMedia.js";
 import { defaultOperatorProfile, type OperatorProfile } from "./preferences.js";
 import { currentPendingPlan, type ConfigOption, type LiveTurn, type MemoryHit, type MessageDraft, type RoomDetail, type RoomEvent } from "./types.js";
@@ -27,7 +27,7 @@ const timeFormat = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "
 const visibleEvents = new Set<RoomEvent["kind"]>([
   "human_message", "agent_message", "experiment_result", "test_result",
   "audit_verdict", "commit_created", "plan_adopted", "restart_detected", "handoff_queued", "quota_exhausted", "paused",
-  "plan_proposed", "tool_denied", "attachment_notice",
+  "plan_proposed", "tool_denied", "attachment_notice", "worktree_missing",
 ]);
 const markdownPlugins = [remarkGfm];
 
@@ -421,6 +421,10 @@ function TimelineEvent({ event, roles, rolesByHandle, operator, adopted, current
       </EvidenceCard>;
     case "attachment_notice":
       return <EvidenceCard event={event} focused={focused} Icon={CircleAlert} title="图片未发送给角色" tone="warn">
+        {event.contentText && <p>{event.contentText}</p>}
+      </EvidenceCard>;
+    case "worktree_missing":
+      return <EvidenceCard event={event} focused={focused} Icon={CircleAlert} title="任务工作树已缺失，已使用主仓库" tone="warn">
         {event.contentText && <p>{event.contentText}</p>}
       </EvidenceCard>;
     case "restart_detected":

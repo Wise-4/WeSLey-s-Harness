@@ -1,5 +1,5 @@
-import { Activity, CheckCircle2, ChevronRight, ClipboardCheck, FileCode2, GitBranch, GitCommitHorizontal, PanelRightClose, Terminal, Undo2 } from "lucide-react";
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
+import { Activity, CheckCircle2, ChevronRight, ClipboardCheck, FileCode2, GitBranch, GitCommitHorizontal, PanelRightClose, RefreshCw, Terminal, Undo2 } from "lucide-react";
+import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
   type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -7,11 +7,12 @@ import { heldWriterTarget, type DiffSourceKind, type DiffSourceResult, type GitS
 import { api, errorText, roomPath, workspacePath } from "./api.js";
 import { DiffReviewActions, PatchLines, useDiffComments } from "./DiffReview.js";
 import { MarkdownLink } from "./MarkdownLink.js";
-import { MemorySourceBadges, memorySources } from "./Memory.js";
+import { MemorySourceBadges, memorySources } from "./MemorySourceBadges.js";
 import { parsePatch, type PatchFile } from "./patch.js";
-import { FileBrowser } from "./FileBrowser.js";
 import { currentPendingPlan, statusLabels, type MemoryHit, type RoomDetail } from "./types.js";
 import "./inspector.css";
+
+const FileBrowser = lazy(() => import("./FileBrowser.js").then(({ FileBrowser }) => ({ default: FileBrowser })));
 
 const widthStorageKey = "myharness.inspector.width";
 const initialWidth = 408;
@@ -61,7 +62,7 @@ function ReadonlyPatchLines({ file }: { file: PatchFile }) {
   </div>;
 }
 
-function DiffSourcePicker({ source, onSourceChange, hasTask, branches, branch, onBranchChange, branchesError }: {
+function DiffSourcePicker({ source, onSourceChange, hasTask, branches, branch, onBranchChange, branchesError, onRefresh, loading }: {
   source: DiffSourceKind;
   onSourceChange(source: DiffSourceKind): void;
   hasTask: boolean;
@@ -69,6 +70,8 @@ function DiffSourcePicker({ source, onSourceChange, hasTask, branches, branch, o
   branch?: string;
   onBranchChange(branch: string): void;
   branchesError?: string;
+  onRefresh(): void;
+  loading: boolean;
 }) {
   return <div className="mh-inspector-diff-source">
     <label>对比源
@@ -85,7 +88,13 @@ function DiffSourcePicker({ source, onSourceChange, hasTask, branches, branch, o
         {branches?.branches.map((name) => <option key={name} value={name}>{name}{name === branches.current ? "（当前）" : ""}</option>)}
       </select>
     </label>}
-    {source !== "task" && <span className="mh-inspector-readonly">只读</span>}
+    {source !== "task" && <>
+      <button type="button" className="button secondary mh-inspector-diff-refresh"
+        disabled={loading || (source === "branch" && !branch && !branchesError)} onClick={onRefresh}>
+        <RefreshCw size={14} aria-hidden="true" />刷新
+      </button>
+      <span className="mh-inspector-readonly">只读</span>
+    </>}
   </div>;
 }
 
@@ -261,6 +270,7 @@ function InspectorTabs({ room, onOpenSource, onClose, roles, onComposeReview, de
   const [remote, setRemote] = useState<{ source: DiffSourceKind; ref?: string; value: DiffSourceResult }>();
   const [remoteError, setRemoteError] = useState("");
   const [remoteLoading, setRemoteLoading] = useState(false);
+  const [remoteAttempt, setRemoteAttempt] = useState(0);
   const taskDiff = room.diff && "patch" in room.diff ? room.diff : undefined;
   const taskError = room.diff && "error" in room.diff ? room.diff.error : undefined;
   const remoteMatches = remote?.source === source && (source !== "branch" || remote.ref === branch);
@@ -281,7 +291,7 @@ function InspectorTabs({ room, onOpenSource, onClose, roles, onComposeReview, de
       .then((value) => { if (!controller.signal.aborted) setBranches(value); })
       .catch((error: unknown) => { if (!controller.signal.aborted) setBranchesError(errorText(error)); });
     return () => controller.abort();
-  }, [source, branches, room.workspaceId]);
+  }, [source, branches, room.workspaceId, remoteAttempt]);
 
   useEffect(() => {
     if (source !== "branch" || branch || !branches) return;
@@ -322,7 +332,7 @@ function InspectorTabs({ room, onOpenSource, onClose, roles, onComposeReview, de
         if (!controller.signal.aborted) setRemoteLoading(false);
       });
     return () => controller.abort();
-  }, [room.id, source, branch]);
+  }, [room.id, source, branch, remoteAttempt]);
 
   useLayoutEffect(() => {
     if (scroller.current) scroller.current.scrollTop = 0;
@@ -346,7 +356,8 @@ function InspectorTabs({ room, onOpenSource, onClose, roles, onComposeReview, de
     : source === "working_tree" ? "主仓库没有未提交改动"
     : branch ? "所选分支没有可显示的差异" : "选择一个本地分支进行对比";
   const sourcePicker = <DiffSourcePicker source={source} onSourceChange={setSource} hasTask={hasTask}
-    branches={branches} branch={branch} onBranchChange={setBranch} branchesError={branchesError} />;
+    branches={branches} branch={branch} onBranchChange={setBranch} branchesError={branchesError}
+    loading={remoteLoading} onRefresh={() => setRemoteAttempt((attempt) => attempt + 1)} />;
 
   return <>
     <div className="mh-inspector-bar">
@@ -370,7 +381,9 @@ function InspectorTabs({ room, onOpenSource, onClose, roles, onComposeReview, de
           roomId={room.id} files={files} error={activeError} loading={source !== "task" && remoteLoading}
           empty={empty} meta={sourceMeta} scroller={scroller} roles={roles} onComposeReview={onComposeReview}
           readOnly={source !== "task"} sourcePicker={sourcePicker} />}
-        {value === "files" && index === current && <FileBrowser room={room} />}
+        {value === "files" && index === current && <Suspense fallback={<p className="mh-inspector-empty" role="status">正在打开文件浏览器…</p>}>
+          <FileBrowser room={room} />
+        </Suspense>}
         {value === "status" && index === current && <RuntimePanel room={room} onOpenSource={onOpenSource} deliveryActions={deliveryActions} />}
       </div>)}
     </div>

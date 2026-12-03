@@ -1,5 +1,5 @@
 import type { DiffSourceKind, DiffSourceResult } from "@myharness/shared";
-import { diff, git, GitConflictError } from "./git-guard.js";
+import { compareDiff, diff, git, GitConflictError, workingTreeDiff } from "./git-guard.js";
 
 export type DiffSourceFailure = "invalid_ref" | "missing_ref" | "invalid_source";
 
@@ -44,16 +44,6 @@ async function resolveBase(repoRoot: string, baseRef: string | undefined): Promi
   }
 }
 
-async function compare(repoRoot: string, revision: string): Promise<Pick<DiffSourceResult, "stat" | "files" | "patch">> {
-  const args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
-  const [stat, files, patch] = await Promise.all([
-    git(repoRoot, [...args, "--stat", revision, "--"], { isolated: true }),
-    git(repoRoot, [...args, "--name-only", "-z", revision, "--"], { isolated: true }),
-    git(repoRoot, [...args, "--patch", revision, "--"], { isolated: true }),
-  ]);
-  return { stat: stat.trimEnd(), files: files.split("\0").filter(Boolean), patch };
-}
-
 export async function listLocalBranches(repoRoot: string): Promise<{ current?: string; branches: string[] }> {
   const output = await git(repoRoot, ["for-each-ref", "--format=%(refname:short)%00%(HEAD)", "refs/heads"], { isolated: true });
   const branches: string[] = [];
@@ -78,14 +68,14 @@ export async function inspectDiffSource(repoRoot: string, options: DiffSourceOpt
     }
     case "working_tree": {
       const head = await headCommit(repoRoot);
-      const change = await diff(repoRoot, head);
+      const change = await workingTreeDiff(repoRoot, head);
       return { source: "working_tree", base: head, target: "worktree", ...change, reviewable: false };
     }
     case "branch": {
       if (!options.ref) throw new DiffSourceError("invalid_ref", "Choose a local branch to compare");
       const base = await resolveBase(repoRoot, options.baseRef);
       const target = await resolveLocalBranch(repoRoot, options.ref, "branch ref");
-      const change = await compare(repoRoot, `${base.sha}...${target}`);
+      const change = await compareDiff(repoRoot, [`${base.sha}...${target}`], { isolated: true });
       return { source: "branch", base: base.name, target: options.ref, ...change, reviewable: false };
     }
     default:

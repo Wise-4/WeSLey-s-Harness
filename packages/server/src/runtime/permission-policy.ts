@@ -390,7 +390,7 @@ async function headFile(root: string, filePath: string): Promise<string> {
 }
 
 async function declaredPackageManifest(cwd: string, base: string, root: string, packageFilter?: string) {
-  if (packageFilter) return filteredWorkspaceManifest(cwd, base, packageFilter);
+  if (packageFilter) return filteredWorkspaceManifest(root, base, packageFilter);
   const manifest = resolve(base, "package.json");
   if (!await scopedPaths(cwd, base, [manifest]) || !(await lstat(manifest)).isFile()) return;
   const [currentText, headText] = await Promise.all([readFile(manifest, "utf8"), headFile(root, manifest)]);
@@ -481,7 +481,7 @@ async function ordinaryCommand(call: ToolCall, cwd: string, mode: "readonly" | "
   return !!script && await scopedPaths(cwd, base, locations) && declaredScript(cwd, base, script);
 }
 
-export async function roomCommandPrefix(call: ToolCall, cwd: string, mode: "readonly" | "edit"): Promise<string | undefined> {
+async function workspaceCommandGrantKey(call: ToolCall, cwd: string, mode: "readonly" | "edit"): Promise<string | undefined> {
   if (mode !== "edit") return;
   const command = literalCommand(call, cwd);
   if (!command) return;
@@ -502,26 +502,29 @@ export async function roomCommandPrefix(call: ToolCall, cwd: string, mode: "read
     }
     const scriptPath = "./" + relative(root, script).split(sep).join("/");
     const workdir = relative(root, directory).split(sep).join("/");
-    return "node " + JSON.stringify(scriptPath) + (workdir ? " (cwd " + JSON.stringify(workdir) + ")" : "");
+    return "command:node " + JSON.stringify(scriptPath) + (workdir ? " (cwd " + JSON.stringify(workdir) + ")" : "");
   } catch {
     return;
   }
 }
 
 function matchesBuiltInMcp(call: ToolCall, mcpServer: string, leaderAuthorized: boolean): "allow" | "deny" | undefined {
-  if (call.mcp) {
-    if (call.mcp.server === mcpServer && mcpTools.has(call.mcp.tool)) return leaderTools.has(call.mcp.tool) && !leaderAuthorized ? "deny" : "allow";
-    if (call.mcp.server === myHarnessMcpName || call.mcp.server.startsWith(myHarnessMcpName + "-")) return "deny";
-    return;
+  const name = call.name ?? "";
+  const single = `mcp_${mcpServer}_`;
+  const double = `mcp__${mcpServer}__`;
+  const flatTool = name.startsWith(single) ? name.slice(single.length) : name.startsWith(double) ? name.slice(double.length) : undefined;
+  const tool = call.mcp ? call.mcp.server === mcpServer ? call.mcp.tool : undefined : flatTool;
+  if (tool && mcpTools.has(tool)) {
+    if (call.mcp && name.startsWith("mcp_") && flatTool !== tool) return "deny";
+    if (leaderTools.has(name) && name !== tool) return "deny";
+    return leaderTools.has(tool) && !leaderAuthorized ? "deny" : "allow";
   }
-  const name = call.name;
-  if (!name) return;
-  for (const prefix of ["mcp_" + mcpServer + "_", "mcp__" + mcpServer + "__"]) {
-    const tool = name.slice(prefix.length);
-    if (name.startsWith(prefix) && mcpTools.has(tool)) return leaderTools.has(tool) && !leaderAuthorized ? "deny" : "allow";
-  }
-  if (name.startsWith(`mcp_${myHarnessMcpName}_`) || name.startsWith(`mcp_${myHarnessMcpName}-`) ||
-      name.startsWith(`mcp__${myHarnessMcpName}__`) || name.startsWith(`mcp__${myHarnessMcpName}-`)) return "deny";
+  if (call.mcp && (call.mcp.server === myHarnessMcpName || call.mcp.server.startsWith(myHarnessMcpName + "-") ||
+      leaderTools.has(call.mcp.tool))) return "deny";
+  const reportedTool = inputOf(call.rawInput).tool;
+  if (leaderTools.has(name) || typeof reportedTool === "string" && leaderTools.has(reportedTool) ||
+      /^mcp_{1,2}myharness-mcp[_-]/u.test(name) ||
+      name.startsWith("mcp_") && [...leaderTools].some((tool) => name.endsWith(`_${tool}`))) return "deny";
 }
 
 function commandText(call: ToolCall, raw: Record<string, unknown>): string {
@@ -530,6 +533,7 @@ function commandText(call: ToolCall, raw: Record<string, unknown>): string {
   if (Array.isArray(argv)) return argv.map(String).join(" ");
   if (Array.isArray(command)) return command.map(String).join(" ");
   if (typeof command === "string") return Array.isArray(args) ? [command, ...args.map(String)].join(" ") : command;
+  if (typeof input.CommandLine === "string") return input.CommandLine;
   return "";
 }
 
@@ -552,24 +556,26 @@ async function fullAutoPermission(
     destructiveTool(name) || !!call.fileChanges?.length;
   if (mode === "readonly" && isMutation) return "deny";
 
-  const base = raw.cwd ?? raw.Cwd ?? cwd;
+  const base = raw.cwd ?? raw.Cwd ?? mcpArgs.cwd ?? mcpArgs.Cwd ?? cwd;
   if (typeof base !== "string" || !isAbsolute(base)) return "deny";
-  if (isMutation) {
-    const paths = [
-      ...(call.locations?.map(({ path }) => path) ?? []),
-      ...(call.fileChanges?.map(({ path }) => path) ?? []),
-      ...explicitPaths(raw), ...explicitPaths(mcpArgs),
-    ];
-    if (!await scopedPaths(cwd, base, paths, true)) return "deny";
-  }
+  const paths = [
+    ...(call.locations?.map(({ path }) => path) ?? []),
+    ...(call.fileChanges?.map(({ path }) => path) ?? []),
+    ...explicitPaths(raw), ...explicitPaths(mcpArgs),
+  ];
+  if ((isMutation || paths.length || base !== cwd) && !await scopedPaths(cwd, base, paths, isMutation)) return "deny";
 
-  if (kind === "execute" || raw.command !== undefined || raw.argv !== undefined || raw.CommandLine !== undefined) {
-    const text = commandText(call, raw);
-    if (!await scopedPaths(cwd, base, [])) return "deny";
-    if (remotePushOrPublish(text)) return "deny";
-    if (mode === "readonly" && /\b(?:rm|rmdir|mv|chmod|chown|git\s+(?:commit|checkout|reset|clean|rebase|cherry-pick|branch\s+-[dDmM]))\b/iu.test(text)) {
-      return "deny";
+  const command = raw.command !== undefined || raw.argv !== undefined || raw.CommandLine !== undefined;
+  const structuredCommand = mcpArgs.command !== undefined || mcpArgs.argv !== undefined || mcpArgs.CommandLine !== undefined;
+  if (mode === "readonly") {
+    if (kind === "execute" || command || structuredCommand) {
+      if (command && structuredCommand) return "deny";
+      const input = commandInput(call, structuredCommand ? mcpArgs : raw);
+      return await ordinaryCommand({ ...call, kind: "execute", rawInput: { ...input, cwd: input.cwd ?? base } }, cwd, mode) ? "allow" : "deny";
     }
+  } else if ((command && remotePushOrPublish(commandText(call, raw))) ||
+    (structuredCommand && remotePushOrPublish(commandText(call, mcpArgs)))) {
+    return "deny";
   }
   return "allow";
 }
@@ -577,6 +583,8 @@ async function fullAutoPermission(
 export async function automaticPermission(
   call: ToolCall, cwd: string, mode: "readonly" | "edit", mcpServer: string, leaderAuthorized = false,
 ): Promise<"allow" | "deny" | undefined> {
+  const builtIn = matchesBuiltInMcp(call, mcpServer, leaderAuthorized);
+  if (builtIn) return builtIn;
   const raw = inputOf(call.rawInput);
   const mcpArgs = inputOf(raw.arguments);
   const kind = toolKind(call);
@@ -604,9 +612,6 @@ export async function automaticPermission(
   ];
   if (!await scopedPaths(cwd, base, paths, kind === "edit")) return "deny";
 
-  const builtIn = matchesBuiltInMcp(call, mcpServer, leaderAuthorized);
-  if (builtIn) return builtIn;
-
   if (call.mcp || call.name?.startsWith("mcp_")) {
     if (raw.command !== undefined || raw.argv !== undefined || raw.CommandLine !== undefined ||
       mcpArgs.command !== undefined || mcpArgs.argv !== undefined || mcpArgs.CommandLine !== undefined ||
@@ -628,7 +633,6 @@ export async function automaticPermission(
 
 export interface ToolPermissionCheck {
   decision?: "allow" | "deny";
-  roomPrefix?: string;
   grantKey?: string;
 }
 
@@ -641,6 +645,6 @@ export async function inspectToolPermission(
   const server = mcpServerIdentity(call);
   if (server && mcpReadLike(call) &&
       !call.fileChanges?.length && !mutationKinds.has(toolKind(call) ?? "")) return { decision, grantKey: "mcp:" + server };
-  const roomPrefix = await roomCommandPrefix({ ...call, kind: toolKind(call) }, cwd, mode);
-  return { decision, roomPrefix, ...(roomPrefix && { grantKey: "command:" + roomPrefix }) };
+  const grantKey = await workspaceCommandGrantKey({ ...call, kind: toolKind(call) }, cwd, mode);
+  return { decision, ...(grantKey && { grantKey }) };
 }

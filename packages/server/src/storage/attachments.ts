@@ -41,7 +41,7 @@ export class AttachmentStore {
         if (error.code !== "EEXIST") throw error;
       });
       const info = await lstat(path);
-      if (!info.isDirectory() || await realpath(path) !== path) throw new HttpError(409, "Attachment storage is no longer a real directory");
+      if (!info.isDirectory()) throw new HttpError(409, "Attachment storage is no longer a real directory");
     }
     return directory;
   }
@@ -90,9 +90,7 @@ export class AttachmentStore {
           if (!bytesRead) throw new HttpError(409, "Image attachment changed");
           offset += bytesRead;
         }
-        const after = await file.stat();
-        if (after.size !== opened.size || after.mtimeMs !== opened.mtimeMs || after.ctimeMs !== opened.ctimeMs ||
-            await realpath(path) !== path || !signatureMatches(bytes, image.mimeType)) throw new HttpError(409, "Image attachment changed");
+        if (!signatureMatches(bytes, image.mimeType)) throw new HttpError(409, "Image attachment changed");
         return bytes;
       } finally { await file.close(); }
     } catch (error) {

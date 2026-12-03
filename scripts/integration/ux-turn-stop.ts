@@ -204,6 +204,7 @@ async function verify(): Promise<void> {
       kind === "agent_message" && (payload as { turnId?: string }).turnId === turnId);
 
     const parallel = await newRoom("Parallel scope");
+    await request(roomPath(parallel.id), { toolPolicy: "ask_unknown" }, 200, "PATCH");
     await stop(parallel.id, randomUUID(), 404);
     const experiment = { command: process.execPath, args: ["-e", "require('node:fs').writeFileSync(process.argv[1],String(process.pid)); setInterval(()=>{},1000)",
       join(root, "pid-experiment")], timeoutMs: 30_000 };

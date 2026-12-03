@@ -263,7 +263,7 @@ export function revertInput(value: unknown): { expected: GitSnapshot } {
 export function approvalInput(value: unknown): ApprovalDecisionInput {
   const { decision, scope } = object(value);
   if (decision !== "allow" && decision !== "deny") throw new HttpError(400, "Invalid approval decision");
-  if (scope !== undefined && scope !== "once" && scope !== "room" && scope !== "workspace") throw new HttpError(400, "Invalid approval scope");
+  if (scope !== undefined && scope !== "once" && scope !== "workspace") throw new HttpError(400, "Invalid approval scope");
   return { decision, scope };
 }
 

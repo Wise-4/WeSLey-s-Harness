@@ -195,7 +195,7 @@ export interface AdoptPlanInput {
   experiment?: CommandSpec;
 }
 
-export type ApprovalScope = "once" | "room" | "workspace";
+export type ApprovalScope = "once" | "workspace";
 export type ToolPolicy = "full_auto" | "ask_unknown" | "auto_deny";
 
 export type MemoryScope = "global" | "workspace" | "room";
@@ -354,6 +354,7 @@ export type RoomEventKind =
   | "stopped"
   | "quota_exhausted"
   | "model_switched"
+  | "worktree_missing"
   | "restart_detected";
 
 export interface AcpConfigOptionView {
@@ -432,3 +433,5 @@ export { findRoleMentions, maskRoleMentionCode, isRoleHandle, normalizeRoleHandl
 
 export { heldWriterTarget, leaderExecutionForbidden, resolveMessageRoutePreview, resolveMessageTaskRoles,
   type MessageRouteContext, type MessageRouteInput, type MessageRoutePreview } from "./message-route.js";
+
+export { parsePatch, type PatchFile, type PatchLine } from "./patch.js";

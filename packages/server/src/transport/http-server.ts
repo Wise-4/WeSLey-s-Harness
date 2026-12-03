@@ -322,10 +322,6 @@ async function handleApi(
         const result = query !== null ? await searchRoomFiles(root, source, query, controller.signal)
           : key === "content" ? await readRoomFile(root, source, path, controller.signal)
           : await readRoomDirectory(root, source, path, controller.signal);
-        if (await runtime.fileRoot(id, source) !== root ||
-            (source === "task" && runtime.getRoom(id).taskState.worktreePath !== root)) {
-          throw new HttpError(409, "Room file root changed during reading");
-        }
         return respond(response, 200, result);
       } catch (error) {
         roomFileError(error);

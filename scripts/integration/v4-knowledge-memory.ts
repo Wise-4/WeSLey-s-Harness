@@ -95,6 +95,8 @@ async function fixture(expected: FixtureChecks) {
 
         const legacy = await call<MemoryHit[]>("search_project_memory", { query: "空表" });
         assert.equal(legacy[0]?.id, legacyId);
+        const workspaceHits = await call<ScopedMemoryHit[]>("search_memory", { query: "空表", scope: "workspace", limit: 10 });
+        assert.deepEqual(legacy, workspaceHits.map(({ scope, docId, sectionId, sectionPath, ...hit }) => hit));
         assert.equal((await call<RoomEvent>("get_memory_source", { event_id: expected.sourceEvent })).contentText, oldText);
         const unavailable = await mcpClient!.callTool({ name: "read_memory_section", arguments: { doc_id: randomUUID() } });
         assert.equal(unavailable.isError, true);

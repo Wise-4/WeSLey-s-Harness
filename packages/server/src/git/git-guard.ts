@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
-import { copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, readlink, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { devNull, tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
-import type { GitSnapshot } from "@myharness/shared";
+import { parsePatch, type GitSnapshot } from "@myharness/shared";
 import { copyLocalWorkspaceFiles, isProtectedPath, mappedPathKey, readProtectedManifest, verifyWorkspaceCopies, WorktreeProtectionError,
   writeProtectedManifest } from "./worktree-environment.js";
 
@@ -11,6 +12,7 @@ export type { GitSnapshot } from "@myharness/shared";
 
 const run = promisify(execFile);
 const taskRefPrefix = "refs/heads/feat/";
+const diffOutputLimit = 16 * 1024 * 1024;
 
 export class GitConflictError extends Error {}
 
@@ -39,7 +41,7 @@ export function gitProcess(cwd: string, args: string[], options: GitOptions = {}
 
 export async function git(cwd: string, args: string[], options: GitOptions = {}): Promise<string> {
   const command = gitProcess(cwd, args, options);
-  const { stdout } = await run("git", command.args, { ...command.options, maxBuffer: 16 * 1024 * 1024 });
+  const { stdout } = await run("git", command.args, { ...command.options, maxBuffer: diffOutputLimit });
   return stdout;
 }
 
@@ -168,10 +170,12 @@ export async function removeProtectedWorkspaceFiles(cwd: string): Promise<void> 
   }
 }
 
-export async function worktreeHasUnprotectedChanges(cwd: string, options: GitOptions = {}): Promise<boolean> {
+export async function worktreeHasUnprotectedChanges(
+  cwd: string, { includeIgnored = true, ...options }: GitOptions & { includeIgnored?: boolean } = {},
+): Promise<boolean> {
   const [status, ignored, indexFlags] = await Promise.all([
     git(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"], options),
-    git(cwd, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"], options),
+    includeIgnored ? git(cwd, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"], options) : "",
     git(cwd, ["ls-files", "-v", "-z"], options),
   ]);
   if (indexFlags.split("\0").some((line) => /^[a-zS] /u.test(line))) return true;
@@ -269,11 +273,16 @@ export async function roomTaskFileRoot(
     taskBranch !== "feat/myharness-" + name || !(await lstat(root)).isDirectory() || await realpath(root) !== root) {
     throw new GitConflictError("Cannot verify the room task directory");
   }
-  const entry = (await registeredWorktrees(repoRoot)).find(({ path }) => path === root);
-  if (!entry || entry.blocked || entry.ref !== "refs/heads/" + taskBranch ||
-    !(await lstat(join(root, ".git"))).isFile() ||
-    await gitDirectory(root, "--show-toplevel") !== root ||
-    await gitDirectory(root, "--git-common-dir") !== await gitDirectory(repoRoot, "--git-common-dir")) {
+  if (!(await lstat(join(root, ".git"))).isFile()) throw new GitConflictError("Cannot verify the room task worktree registration");
+  const [entries, verification, expectedCommonDir] = await Promise.all([
+    registeredWorktrees(repoRoot),
+    git(root, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"]),
+    gitDirectory(repoRoot, "--git-common-dir"),
+  ]);
+  const entry = entries.find(({ path }) => path === root);
+  const [topLevel, commonDir] = verification.trimEnd().split(/\r?\n/u);
+  if (!entry || entry.blocked || entry.ref !== "refs/heads/" + taskBranch || !topLevel || !commonDir ||
+    await realpath(topLevel) !== root || await realpath(commonDir) !== expectedCommonDir) {
     throw new GitConflictError("Cannot verify the room task worktree registration");
   }
   return root;
@@ -357,24 +366,114 @@ export function snapshot(cwd: string): Promise<GitSnapshot> {
   return temporaryDirectory(async (directory) => captureSnapshot(cwd, join(directory, "work"), await realIndexPath(cwd)));
 }
 
-export async function diff(
-  cwd: string,
-  baseSha: string,
-  expected?: GitSnapshot,
-): Promise<{ stat: string; files: string[]; patch: string }> {
-  const { worktreeTree } = expected ?? await snapshot(cwd);
-  const base = (await git(cwd, ["rev-parse", "--verify", "--end-of-options", `${baseSha}^{tree}`])).trim();
-  const tree = (await git(cwd, ["rev-parse", "--verify", "--end-of-options", `${worktreeTree}^{tree}`])).trim();
-  const protectedPaths = await protectedWorkspacePaths(cwd);
-  await Promise.all([validateProtectedTree(cwd, base, protectedPaths), validateProtectedTree(cwd, tree, protectedPaths)]);
-  const diffArgs = ["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
-  const revisions = [base, tree, "--"];
-  const [stat, files, patch] = await Promise.all([
-    git(cwd, [...diffArgs, "--stat", ...revisions]),
-    git(cwd, [...diffArgs, "--name-only", "-z", ...revisions]),
-    git(cwd, [...diffArgs, "--patch", ...revisions]),
+const diffArgs = ["-c", "core.quotePath=true", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+  "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "--patch"];
+
+function patchSummary(patch: string): { stat: string; files: string[]; patch: string } {
+  const files = parsePatch(patch, [], false);
+  if (!files.length) return { stat: "", files: [], patch };
+  let additions = 0;
+  let deletions = 0;
+  const stats = files.map((file) => {
+    additions += file.additions;
+    deletions += file.deletions;
+    const path = patchPath(file.path);
+    const name = file.previousPath ? patchPath(file.previousPath) + " => " + path : path;
+    return " " + name + " | " + (file.binary ? "Bin" : `${file.additions + file.deletions} +${file.additions} -${file.deletions}`);
+  });
+  stats.push(` ${files.length} ${files.length === 1 ? "file" : "files"} changed, ${additions} insertion(s)(+), ${deletions} deletion(s)(-)`);
+  return { stat: stats.join("\n"), files: files.map(({ path }) => path), patch };
+}
+
+export async function compareDiff(cwd: string, revisions: string[], options: GitOptions = {}): Promise<ReturnType<typeof patchSummary>> {
+  return patchSummary(await git(cwd, [...diffArgs, "--end-of-options", ...revisions, "--"], options));
+}
+
+function patchPath(path: string): string {
+  if (!/[^ -~]|["\\]/u.test(path)) return path;
+  const bytes = Buffer.from(path);
+  return '"' + Array.from(bytes, (byte) =>
+    byte >= 32 && byte < 127 && byte !== 34 && byte !== 92 ? String.fromCharCode(byte) : "\\" + byte.toString(8).padStart(3, "0")).join("") + '"';
+}
+
+async function untrackedPatch(cwd: string, path: string): Promise<string> {
+  const target = join(cwd, path);
+  const info = await lstat(target).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (!info?.isFile() && !info?.isSymbolicLink()) return "";
+  const mode = info.isSymbolicLink() ? "120000" : info.mode & 0o111 ? "100755" : "100644";
+  const before = patchPath("a/" + path);
+  const after = patchPath("b/" + path);
+  const header = `diff --git ${before} ${after}\nnew file mode ${mode}\n`;
+  if (!info.size) return header;
+
+  let content: Buffer;
+  if (info.isSymbolicLink()) {
+    content = await readlink(target, { encoding: "buffer" });
+  } else {
+    const within = relative(cwd, await realpath(target));
+    if (!within || isAbsolute(within) || within === ".." || within.startsWith(".." + sep)) {
+      throw new GitConflictError("Untracked diff path leaves its workspace");
+    }
+    const file = await open(target, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    try {
+      const sample = Buffer.allocUnsafe(Math.min(8000, info.size));
+      const { bytesRead } = await file.read(sample, 0, sample.length, 0);
+      if (sample.subarray(0, bytesRead).includes(0)) return header + `Binary files /dev/null and ${after} differ\n`;
+      if (info.size > diffOutputLimit) throw new GitConflictError("Working tree diff exceeds the 16 MiB preview limit");
+      content = await file.readFile();
+    } finally {
+      await file.close();
+    }
+  }
+  if (!content.length) return header;
+  const text = content.toString("utf8");
+  const endsWithNewline = text.endsWith("\n");
+  const body = endsWithNewline ? text.slice(0, -1) : text;
+  let lines = 1;
+  const added = body.replaceAll("\n", () => { lines++; return "\n+"; });
+  return header + `--- /dev/null\n+++ ${after}\n@@ -0,0 +1,${lines} @@\n+${added}\n` +
+    (endsWithNewline ? "" : "\\ No newline at end of file\n");
+}
+
+export async function workingTreeDiff(cwd: string, head: string): Promise<ReturnType<typeof patchSummary>> {
+  const options = { isolated: true };
+  const [tracked, status, gitDirs] = await Promise.all([
+    git(cwd, [...diffArgs, "--end-of-options", head, "--"], options),
+    git(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], options),
+    git(cwd, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"], options),
   ]);
-  return { stat: stat.trimEnd(), files: files.split("\0").filter(Boolean), patch };
+  const directories = await Promise.all(gitDirs.trimEnd().split(/\r?\n/u).map((path) => realpath(path)));
+  const metadata = directories.map((path) => relative(cwd, path)).filter((path) =>
+    path && !isAbsolute(path) && !path.startsWith(".." + sep) && path !== "..").map((path) => mappedPathKey(path.split(sep).join("/")));
+  const protectedPaths = await readProtectedManifest(directories[0]!);
+  if (protectedPaths.length) {
+    await Promise.all([validateProtectedIndex(cwd, protectedPaths), validateProtectedTree(cwd, head, protectedPaths)]);
+  }
+  const files = status.split("\0").filter((entry) => entry.startsWith("?? ")).map((entry) => entry.slice(3));
+  const patches = [tracked];
+  let outputBytes = Buffer.byteLength(tracked);
+  for (const path of files) {
+    const key = mappedPathKey(path);
+    if (path.endsWith("/") || isProtectedPath(path, protectedPaths) || metadata.some((dir) => key === dir || key.startsWith(dir + "/"))) continue;
+    const patch = await untrackedPatch(cwd, path);
+    outputBytes += Buffer.byteLength(patch);
+    if (outputBytes > diffOutputLimit) throw new GitConflictError("Working tree diff exceeds the 16 MiB preview limit");
+    patches.push(patch);
+  }
+  return patchSummary(patches.join(""));
+}
+
+export async function diff(cwd: string, baseSha: string, expected?: GitSnapshot): Promise<ReturnType<typeof patchSummary>> {
+  const { worktreeTree } = expected ?? await snapshot(cwd);
+  const [base, tree, protectedPaths] = await Promise.all([
+    git(cwd, ["rev-parse", "--verify", "--end-of-options", `${baseSha}^{tree}`]).then((value) => value.trim()),
+    git(cwd, ["rev-parse", "--verify", "--end-of-options", `${worktreeTree}^{tree}`]).then((value) => value.trim()),
+    protectedWorkspacePaths(cwd),
+  ]);
+  await Promise.all([validateProtectedTree(cwd, base, protectedPaths), validateProtectedTree(cwd, tree, protectedPaths)]);
+  return compareDiff(cwd, [base, tree]);
 }
 
 async function taskRef(cwd: string): Promise<string> {

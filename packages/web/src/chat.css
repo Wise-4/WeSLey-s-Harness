@@ -628,3 +628,32 @@
   .mh-mode-pill select { max-width: 68px; }
   .mh-message--human .mh-message-content { max-width: 86%; }
 }
+
+.mh-memory-badges { display: flex; flex-wrap: wrap; gap: 5px; margin: 8px 0 0; padding: 0; list-style: none; }
+.mh-memory-badges li { min-width: 0; max-width: 100%; }
+.mh-inspector .mh-memory-badges { margin-top: 0; }
+
+.mh-memory-badge {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-height: 24px;
+  padding: 2px 6px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  text-align: left;
+  font-size: 12px;
+}
+
+.mh-memory-badge:hover { border-color: var(--accent); }
+.mh-memory-badge svg { flex: none; }
+.mh-memory-badge span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.mh-timeline [data-memory-target="true"] {
+  border-radius: 6px;
+  outline: 2px solid var(--accent);
+  outline-offset: 5px;
+}

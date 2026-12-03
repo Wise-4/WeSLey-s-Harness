@@ -241,6 +241,7 @@
   padding: 4px 7px;
   font-size: 12px;
 }
+.mh-inspector-diff-source .mh-inspector-diff-refresh { min-height: 30px; padding: 4px 8px; }
 .mh-inspector-readonly {
   align-self: center;
   padding: 2px 7px;

@@ -140,3 +140,14 @@ macOS 验收使用 `pnpm typecheck`、`pnpm --filter @myharness/web build` 和 `
 - [x] 既有权限和 epoch 门禁、独立 Stop、全局 Stop 及六波熔断回归。
 
 `pnpm v5:leader:accept` 使用真实本地 ACP stdio 进程、临时 Git 和 SQLite，已挂入 `pnpm p2:accept`。Chromium 验证设置、路由预览和真实分派。Windows 实机待验证。
+
+---
+
+## Wave 2 合入与工程瘦身（2026-12-03）
+
+- [x] 合入多源 Diff 和 Leader 编排。三种 MCP 标识统一执行 Leader 门禁，新房间默认 `full_auto`，工具审批保留单次和工作区作用域。
+- [x] 统一任务重置。拒绝现存工作树的未交付改动，忽略的构建产物保留在原目录。外部删除工作树后仍可讨论、记录一次提示并重置，WebSocket 推送空 Diff。
+- [x] 同场景的 Leader 并发调查共用只读副本，单份汇报最多 4000 字并保留 Markdown。复用补丁解析器生成 Diff 统计，工作区预览直接读取 Git Diff 和状态。
+- [x] `RoomRuntime` 从 2217 行减至 1103 行，交付和工作树逻辑由 `DeliveryService` 管理，ACP 与工具审批由 `TurnRunner` 管理。前台使用 WebSocket 与轻量 Diff 轮询，后台暂停轮询，低频界面按需加载。
+
+macOS arm64、Node.js v24.10.0 上，`pnpm typecheck`、`pnpm --filter @myharness/web build`、`pnpm p2:accept` 均退出 0。Vite 主入口为 304.69 kB（gzip 96.48 kB），无 chunk 体积警告。两条 V5 套件使用真实本地 ACP stdio 进程、临时 Git 仓库、HTTP/WebSocket 与 SQLite。Chromium 生产构建冒烟覆盖多源 Diff 手动刷新、按需加载、模拟页面可见性切换和审计提交。Windows 实机与外部模型请求未在本轮验证。

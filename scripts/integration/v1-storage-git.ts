@@ -92,18 +92,8 @@ function verifyStorage(root: string): void {
     const ftsRows = () => database.prepare("SELECT rowid FROM memory_fts WHERE memory_fts MATCH ?").all('"抹除"').map(({ rowid }) => rowid);
     assert.deepEqual(ftsRows(), [erased]);
 
-    const prefix = "node --test";
-    function approval(kind: "approval_requested" | "approval_resolved", decision: "allow" | "deny", scope: "once" | "room") {
-      store.appendEvent(removed, { kind, actorType: "human", actorId: "operator", payload: { decision, scope, commandPrefix: prefix } });
-    }
-    approval("approval_requested", "allow", "room");
-    approval("approval_resolved", "allow", "once");
-    approval("approval_resolved", "deny", "room");
-    assert.equal(store.hasRoomCommandGrant(removed.id, prefix), false);
-    approval("approval_resolved", "allow", "room");
-    assert.equal(store.hasRoomCommandGrant(removed.id, prefix), true);
-    assert.equal(store.hasRoomCommandGrant(removed.id, "node"), false);
-    assert.equal(store.hasRoomCommandGrant(retained.id, prefix), false);
+    const legacyApproval = store.appendEvent(removed, { kind: "approval_resolved", actorType: "human", actorId: "operator",
+      payload: { decision: "allow", scope: "room", commandPrefix: "node --test" } });
 
     store.deleteRole("prior-role");
     store.deleteRole("prior-role");
@@ -118,7 +108,7 @@ function verifyStorage(root: string): void {
     assert.throws(() => store.deleteRoom(removed.id), /test rollback/u);
     assert.deepEqual(store.getRoom(removed.id), removed);
     assert.deepEqual(ftsRows(), [erased]);
-    assert.equal(store.hasRoomCommandGrant(removed.id, prefix), true);
+    assert.deepEqual(store.listEvents(removed.id).at(-1), legacyApproval);
     database.exec("DROP TRIGGER reject_room_delete");
 
     store.deleteRoom(removed.id);
@@ -127,7 +117,6 @@ function verifyStorage(root: string): void {
     assert.equal(store.getPlan(removed.id), undefined);
     assert.deepEqual(store.listRoomRoleSessions(removed.id), []);
     assert.deepEqual(store.listEvents(removed.id), []);
-    assert.equal(store.hasRoomCommandGrant(removed.id, prefix), false);
     assert.deepEqual(ftsRows(), []);
     assert.deepEqual(store.listWorkspaces().map(({ id }) => id), ["alpha", "beta"]);
     assert.equal(store.getEvent("alpha", events[1]!.id)?.actorId, "prior-role");
@@ -230,7 +219,7 @@ async function verifyGit(root: string): Promise<void> {
 const root = await mkdtemp(join(tmpdir(), "myharness-v1-regression-"));
 try {
   verifyStorage(root);
-  console.log("V1 storage OK: legacy avatar migration, exact grants, transactional dependency cleanup, FTS removal, preserved history");
+  console.log("V1 storage OK: legacy avatar migration, transactional dependency cleanup, FTS removal, preserved history");
   await verifyGit(root);
   console.log("V1 Git OK: safe multi-worktree removal, preserved refs and unrelated paths, refused hidden and uncommitted data");
 } finally {

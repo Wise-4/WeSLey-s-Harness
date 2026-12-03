@@ -43,6 +43,8 @@ try {
   assert(/rename to "src\/\\[0-7]{3}/.test(patch), "Fixture must exercise Git's C-quoted file names");
   const paths = names.split("\0").filter(Boolean);
   const files = parsePatch(patch, paths);
+  const summary = parsePatch(patch, [], false);
+  assert.deepEqual(summary, files.map((file) => ({ ...file, lines: [] })));
   assert.deepEqual(files.map(({ path }) => path), paths);
   const byName = new Map(files.map((file) => [file.path, file]));
   const renamed = byName.get(newName)!;

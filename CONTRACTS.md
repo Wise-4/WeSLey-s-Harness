@@ -112,7 +112,7 @@ M1 将任务的作者、审核者、验证命令以及回退所需的 `turnSnaps
 4. **`room_role_sessions`**：`(room_id, role_id, acp_session_id, cwd, profile_version, override_json, last_seen_event_id, session_status, updated_at, PRIMARY KEY(room_id, role_id))`，其中 `cwd` 用于识别可恢复的 ACP 会话。
 5. **`events`**（Append-only 真相源）：
    `(id INTEGER PK AUTOINCREMENT, room_id FK, workspace_id FK, seq, kind, actor_type, actor_id, mandate_epoch, content_text, payload_json, created_at)`
-   - `kind` 枚举：`human_message` | `agent_message` | `attachment_notice` | `plan_proposed` | `plan_adopted` | `tool_denied` | `direct_start` | `experiment_result` | `handoff_queued` | `code_snapshot` | `test_result` | `audit_verdict` | `commit_created` | `approval_requested` | `approval_resolved` | `paused` | `stopped` | `quota_exhausted` | `model_switched` | `restart_detected`
+   - `kind` 枚举：`human_message` | `agent_message` | `attachment_notice` | `plan_proposed` | `plan_adopted` | `tool_denied` | `direct_start` | `experiment_result` | `handoff_queued` | `code_snapshot` | `test_result` | `audit_verdict` | `commit_created` | `approval_requested` | `approval_resolved` | `paused` | `stopped` | `quota_exhausted` | `model_switched` | `restart_detected` | `worktree_missing`
 6. **`plans`**：`(id PK, room_id FK, version, source_event_id, summary_md, constraints_json, status, created_at)`
    - `status`: `draft` | `active` | `superseded`
 7. **`memory_items`** + **`memory_fts`**（跨聊天与文档检索）：
@@ -216,9 +216,9 @@ export interface AcpAdapter {
 
 Codex 的关联 MCP 审批可能只发送调用 ID、类型和状态。客户端用同一回合、同一调用 ID 的早先工具事件补齐描述，操作员授权只选择一次性允许选项。
 
-权限按当前回合与实际工作目录判断。已绑定的内置 MCP、可确认范围的读取、持锁编辑、已校验的只读 Git / rg 和本地验证直接放行。写手可以运行与 `HEAD` 对应 `package.json` 一致的项目脚本（含受控 `pnpm --filter <workspacePkg> <knownScript>`）及受控的 `go test`、`pytest`、`mvn test`、`cargo test`、`vitest`、`jest`。路径越界、`.git`、悬空符号链接、只读变更、破坏性外部操作、批量删除和 Git push / merge 硬拒并记 `tool_denied`。其余未知请求按当前房间策略决定是否询问。ACP 权限请求可附带同回合 diff 路径和变更类型，用于核对适配器公布的完整编辑范围。
+权限按当前回合与实际工作目录判断。已绑定的内置 MCP、可确认范围的读取、持锁编辑、已校验的只读 Git / rg 和本地验证直接放行。只读回合的命令执行须通过 Git / rg 检查，操作者已授权的实验通过独立沙箱 MCP 执行。越界、`.git`、只读变更和远端外发请求硬拒并记 `tool_denied`。`ask_unknown` 和 `auto_deny` 还校验命令白名单，并自动放行参数受控的测试，以及与 `HEAD` 的 `package.json` 一致的项目脚本。ACP 权限请求可携带同回合的变更文件和类型。
 
-`pnpm --filter` 仅接受工作树根执行的一次精确包名选择，支持已知脚本简写或 `run <knownScript>`，不接受追加参数。工作树的 `pnpm-workspace.yaml`、包路径与包名必须同 `HEAD` 一致，映射支持仓库相对目录或单层 `目录/*`。包名有歧义、脚本或前后置 hook 已改、包清单或本地依赖不可核对时直接拒绝。已安装的依赖不得解析到工作树外，显式工作区依赖只接受指向对应包的内部 pnpm 链接。
+`pnpm --filter` 在工作树根精确选择一个无歧义的包，接受已知脚本简写或 `run <knownScript>`。目录从当前 `pnpm-workspace.yaml` 的相对路径和单层 `目录/*` 解析，目标包、本地依赖和已安装依赖的链接都须留在工作树内。受信任的脚本及其前后置 hook 与目标包的 `HEAD` 清单核对。
 
 角色启用 `isolateHostPlugins` 时，`agy acp` 启动参数使用 `--include-default-customizations=false`，并将 `--gemini-dir` 指向 daemon 数据目录下该角色的独立配置目录。实测 `agy` 1.5.21 仅关闭默认自定义项时仍会加载宿主的 `agy-fast` 插件。该适配器的扁平只读 ACP 工具名 `mcp_agy-fast_fast_batch_search`、`mcp_agy-fast_fast_quick_outline` 与 `mcp_agy-fast_fast_read_slices`（`kind: "other" | "search" | "read"` 且匹配工作目录作用域）会映射至 `mcp:agy-fast_fast`，编辑或命令执行类工具（如 `apply_edits` / `run_checks`）仍按未信任处理且在只读模式下硬拒。改变开关会更新 `profileVersion`，使旧会话失效。工具被拒或已报告的工具全部失败后，如果 ACP 以 `end_turn` 返回空白正文，`agent_message.payload.emptyFailure` 记录 `{reason: "tool_denied" | "tools_failed", deniedTools: [{label, grantKey?}]}`，该回合按失败结束，不继续自动派单或形成结论。
 
@@ -232,13 +232,13 @@ P1 ACP 池按房间、角色、真实 cwd、角色版本及有效模型/effort/�
 
 ### 内置 MCP 工具（`myharness-mcp`，通过 ACP `mcpServers` 注入）
 
-AGY 热加载时可能保留旧 MCP 工具并生成冲突别名。myHarness 为每个 AGY 回合绑定唯一服务名和令牌，提示词指定当前服务。权限只接受当前服务的精确名称和内置工具名，旧名称与冲突别名直接拒绝。
+AGY 热加载时可能保留旧 MCP 工具并生成冲突别名。myHarness 为每个 AGY 回合绑定唯一服务名和令牌，提示词指定当前服务。权限只接受当前服务的精确名称和内置工具名，支持单下划线、Claude 的双下划线和结构化 MCP 标识。旧名称与冲突别名直接拒绝。委派工具仅允许已授权的 Leader 回合使用，各房间权限策略均执行此门禁。
 - `propose_handoff({ target_handle, task_summary, check_requirements? })` → **非阻塞返回 `{ queued: true, handoffId }`**，调用方随即结束本轮 Turn，由顶层状态机拉起目标角色。入队事件记录来源、目标与 epoch，一轮最多接受一棒。
 - `delegate_readonly_batch({ tasks: [{target_handle, task_summary}] })` → `{queued: true, count}`。每批 1–4 个不同的非 Leader 角色，Leader 回合结束后并发只读调查。所有回合结算后向 Leader 返回带状态的结论。
 - `delegate_execution({ writer_handle, auditor_handle, plan_summary, check_requirements? })` → `{queued: true}`。两角色必须存在且彼此不同。回合结束后记录 `plan_proposed`，按确认或放权门禁进入同一单写者和审计提交链路。审计通过后交回 Leader 汇总。
 
-V5 编排工具只在有权进行编排的 Leader 回合公布和放行，每回合只接受一次。子回合与最终汇总不能派发。花名册使用 `<team_roster>` 提供其他角色的 handle、名称、模型和最多 120 字角色说明。每次请求最多六波，排队及回收均核对当前 epoch，达到上限仍需下一波时进入 `awaiting_approval`。批次入队用 `handoff_queued` 记录目标、摘要和波次。单回合 Stop 只结束目标只读子任务，全局 Stop 作废所有待执行工作。
-- `search_project_memory({ query, limit? })` → 走 `memory_fts`（限定当前 `workspaceId`），返回 `{ id, roomId, sourceEventId, sourceKind, title, snippet, createdAt }[]`。
+V5 编排工具只在有权进行编排的 Leader 回合公布和放行，每回合只接受一次。子回合与最终汇总不能派发。花名册使用 `<team_roster>` 提供其他角色的 handle、名称、模型和最多 120 字角色说明。每次请求最多六波，排队及回收均核对当前 epoch，达到上限仍需下一波时进入 `awaiting_approval`。同一房间同一 `(repoRoot, head, tree)` 复用只读副本。每份子回合报告保留换行与 Markdown，最多 4000 字。批次入队用 `handoff_queued` 记录目标、摘要和波次。单回合 Stop 只结束目标只读子任务，全局 Stop 作废所有待执行工作。
+- `search_project_memory({ query, limit? })` → 转发到 `search_memory` 的工作区作用域，返回原有字段 `{ id, roomId, sourceEventId, sourceKind, title, snippet, createdAt }[]`。
 - `get_memory_source({ event_id })` → 返回对应原始消息上下文。
 - `list_knowledge_index({ scope?, limit? })` → 返回 `KnowledgeDocIndex[]`，只含 `docId`、`scope`、`title`、`sectionCount`、`summary`、`tags` 和 `updatedAt`。
 - `search_memory({ query, scope?, limit? })` → 返回 `ScopedMemoryHit[]`，包含来源定位、作用域、文档和章节 ID、标题路径及片段。
@@ -266,7 +266,7 @@ V4 MCP 的作用域过滤支持 `all`（默认）、`room`、`workspace`、`glob
 - `GET/POST /api/workspaces/:wsId/rooms`：列出/新建任务房间
 - `GET /api/rooms/:roomId`：获取房间完整状态（`TaskState`、活跃方案、事件流、角色会话状态、当前任务 Diff 摘要）
 - `GET /api/rooms/:roomId/diffs?source=task|working_tree|branch&ref=<本地分支>`：只读对比源。`task` 返回当前房间任务 Worktree 相对 `baseCommitSha` 的 Diff，支持行内批注；`working_tree` 返回主仓库工作目录（暂存与未暂存）相对 `HEAD` 的 Diff；`branch` 返回主仓库默认分支（或 `HEAD`）与所选本地分支的三点 Diff。响应为 `DiffSourceResult`：`{source, base, target, stat, files, patch, reviewable}`。`ref` 仅用于 `branch`，先经 `check-ref-format --branch` 与 `--end-of-options` 校验，只接受本地分支名，拒绝选项注入与任意 rev 表达式。非 `task` 源 `reviewable: false`。
-- `POST /api/rooms/:roomId/task/reset`：解绑当前任务上下文并准备新任务。仅在房间 `idle`、无活跃任务或维护操作、且已有 `finalCommitSha` 或任务 Worktree 已清理时允许。清空任务分支、Worktree、基准/最终提交、审计树、方案版本与摘要、初始化状态、测试与快照等任务字段，保留全部聊天事件和记忆；`mandateEpoch` 递增。返回更新后的房间记录。
+- `POST /api/rooms/:roomId/task/reset`：无活跃任务时清空任务上下文并回到 `idle`。保留房间设置、聊天历史和记忆，递增 `mandateEpoch` 并广播空 `diff.updated`。若现存任务工作树包含未交付改动，返回 `409`。目录已从磁盘删除时允许解绑。
 - `GET /api/rooms/:roomId/delivery/preflight`：对已审计的 `finalCommitSha` 和工作区默认分支执行 `git merge-tree` 预检，返回 `DeliveryPreview`（两端提交、合并方式、冲突路径）。
 - `POST /api/rooms/:roomId/delivery/merge`：接收 `{expectedDefaultHead, expectedTaskHead}`，重复预检并核对两端 ref、索引、默认分支检出状态与主目录现场，只在条件仍满足时执行本地快进或普通合并。冲突或现场变化返回 `409`，保留未提交改动。
 - `GET /api/rooms/:roomId/files?source=repo|task&path=<相对目录>&root=<预期根目录>` 与 `/files/content`：只读目录与源码预览，返回共享 `RoomFileDirectory` 或 `RoomFileContent`。根只能是已注册仓库或受管任务 worktree。拒绝越界、Git 元数据、嵌套仓库、符号链接、硬链接和忽略路径。源码只读 UTF-8 文本，限制 256 KiB。
@@ -276,12 +276,11 @@ V4 MCP 的作用域过滤支持 `all`（默认）、`room`、`workspace`、`glob
 - `POST /api/rooms/:roomId/messages`：发送人类消息（支持 `@handle`、直接开工、暂停质疑或回复“继续”）
 - `GET /api/rooms/:roomId/attachments/:attachmentId`：返回该房间已登记的附件原图。使用同源门禁、服务端确定的 MIME 和不可猜测的 ID。
 - `POST /api/rooms/:roomId/plans/adopt`：采纳某条消息为 `Plan vN`。请求可传非空 Markdown `summary` 和补充硬约束。省略 `summary` 时使用原话。采纳后的摘要写入方案、置顶任务状态和项目记忆，`sourceEventId` 仍指向原话。
-- `POST /api/rooms/:roomId/task/reset`：空闲且无活跃任务时清空房间的置顶方案、挂起写手与分支绑定并回到 `idle`（保留全部聊天记录与记忆）。
 - `POST /api/rooms/:roomId/stop`：触发 0ms 撤权 + 三段式停止
 - `POST /api/rooms/:roomId/turns/:turnId/stop`：请求停止单个运行回合。成功返回 `{turnId, stopReason: "cancelled"}`，目标不存在或已结束时返回 404。
 - `POST /api/rooms/:roomId/revert-turn`：将当前任务目录安全退回至本轮编码前影子快照（先校验是否有人类手改冲突）
 - `POST /api/rooms/:roomId/roles/:roleId/override`：本聊天临时切换模型/effort/速度（不改全局默认）
-- `POST /api/rooms/:roomId/approvals/:approvalId`：接收 `{decision: "allow" | "deny", scope?: "once" | "room" | "workspace"}`。`workspaceScopeAvailable: true` 表示待批请求可持久化工作区信任。
+- `POST /api/rooms/:roomId/approvals/:approvalId`：接收 `{decision: "allow" | "deny", scope?: "once" | "workspace"}`。`workspaceScopeAvailable: true` 表示待批请求可持久化工作区信任。
 - `GET /api/workspaces/:wsId/tool-grants`：返回当前工作区的 `[{workspaceId, grantKey, label, createdAt}]`。
 - `DELETE /api/workspaces/:wsId/tool-grants?grantKey=…`：撤销当前工作区指定的信任，返回 `{grantKey, deleted}`。
 - `POST /api/rooms/:roomId/turns/:turnId/retry`：接收 `{trustGrantKey?}`，重试已清理子进程的失败回合，成功返回 `202 {turnId}`。信任键必须来自该回合的合规拒绝记录。重试以原角色、原提示和现行 epoch 继续，重试前不运行后续步骤。Stop 或守护进程重启作废待重试回合。房间快照包含 `retryableTurnIds`。
@@ -319,15 +318,13 @@ M2 新创建的本地提交事件在 `payload.branch` 记录提交发生的任�
 
 V1 消息可显式传入 `intent: "coordinate"`、`coordinatorHandle` 和有序的 `targetHandles`。需在本次接力中写入时，须用 `roleHandle` 指定目标名单中的作者，并用 `auditHandle` 指定另一位角色。审计者可以是指挥官或名单中的其他目标。识别支持「可以，@aa 你指挥 @bb」「@aa 交给 @bb 做」「@aa 好的，让 @bb 负责」和「@aa 你负责代码审计，指挥@bb 去落地实现」。角色 handle 允许汉字、英文字母、数字、下划线和连字符，首字符为汉字、字母或数字。点名跳过邮箱和代码区域。
 
-角色更新省略 `avatar` 或 `isolateHostPlugins` 时保留原值。传 `avatar: null` 清除头像。工具审批默认 `once`。旧 `room` 作用域只接受可安全复查的命令前缀，在同房间后续受控写手回合重新校验命令和路径。
-
-V2 的待审批快照与 `approval.requested` 可附 `roomScopeAvailable: true`，表示请求已通过房间命令前缀检查。实际授予房间权限时仍再次校验当时的授权、路径和命令。
+角色更新省略 `avatar` 或 `isolateHostPlugins` 时保留原值。传 `avatar: null` 清除头像。工具审批默认 `once`，也可选择可用的工作区信任。
 
 V2 的 `agent.chunk` 可附 `toolUpdate`，包含 ACP 工具调用 `id`、`updatedAt`，以及适配器给出的 `title`、`kind`、`status` 和 `locations` 路径。以 ID 合并更新，状态可为 `pending`、`in_progress`、`completed` 或 `failed`。活跃回合的 `toolActivity` 和终态消息的 `activity.toolActivity` 保存最近 30 项工具记录。旧的 `activity.tool` 纯文本记录继续可读。工具展示字段不含 ACP 原始命令输入或输出。
 
 牵头交付在开启写权限前用指挥官交棒的摘要生成 `plan_proposed`。默认在 `TaskState.pendingPlan` 记录草稿、原始请求、作者、审计者和 epoch，等待采纳。普通「继续」无法打开写权限。消息可显式给出 `planApproval: "delegated"` 或由操作员在同一条指令中说「可放权」，让本次已授权的牵头交付自动采纳方案。对正在等待的方案，可回复「可放权」，也可同时补充「但不许……」等限制，补充内容写入方案约束。显式直接开工沿用已有入口。放权仍要求作者与审计者分别明确，原始人类要求保留在方案和角色上下文中。停止或替换任务作废待确认方案。执行中 `TaskState.planApproval` 表示方案确认方式。
 
-正常启动的守护进程自动放行已校验的任务内动作。非红线未知工具先查工作区信任，默认首次确认。房间设为 `auto_deny` 时直接拒绝未信任的未知请求。工作区信任不会覆盖硬拒规则，也不会随方案放权自动授予。旧房间级命令信任继续可复查使用。
+新房间默认使用 `full_auto`，按当前回合自动放行未触碰只读、目录范围、Git 元数据或远端外发边界的工具。`ask_unknown` 先查工作区信任，再询问操作者。`auto_deny` 直接拒绝无信任的未知请求。工作区信任不会覆盖硬拒规则，也不会随方案放权自动授予。
 
 房间快照提供当前可继续的 `continueTarget: {roleIds, action: "code" | "discuss"}`。单独的挂起编码任务由现有作者和任务分支标识。只读讨论启动时用可选 `task_state_json.discussionResume: {sourceEventId, roleIds}` 记录原始人类请求和当次角色。讨论成功完成后清除该指针，保留已挂起编码任务。明确的 `{intent: "continue", roleHandle}` 指定要恢复的角色。同一角色同时有编码和只读讨论待恢复时，可用 `continueAction: "code" | "discuss"` 指定恢复范围。前端发送前和控制面接收时使用共享 `resolveMessageRoutePreview`，同样的消息、房间状态与角色表产生同一意图、执行者和校验结果。
 
@@ -338,6 +335,7 @@ V2 的 `agent.chunk` 可附 `toolUpdate`，包含 ACP 工具调用 `id`、`updat
 - `room.state_changed`：`TaskState`、`RoomStatus`、`hasActiveJob` 和可选 `continueTarget` 快照更新。
 - `event.appended`：新增持久化事件（聊天消息、采纳方案、实验结果、commit 等）
 - `agent.chunk`：流式增量输出（`{ roleId, turnId, channel: "text" | "thought" | "tool", delta, startedAt?, configOptions? }`），首个分片携带回合开始时间与实际配置。
-- `diff.updated`：任务工作区最新变更文件列表与统计
+- `diff.updated`：任务工作区最新变更文件列表与统计，任务重置时推送空结果。
+- `event.appended` 内的 `worktree_missing`：任务目录缺失时记录一次系统提示。只读对话从已注册仓库的 HEAD 获取快照。
 - `turn.retries_changed`：`{retryableTurnIds}`，可重试的空回复失败回合。
 - `approval.requested` / `approval.resolved`：工具确认事件。

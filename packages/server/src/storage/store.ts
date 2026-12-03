@@ -137,8 +137,6 @@ type SessionRow = Omit<RoomRoleSessionRecord, "acpSessionId" | "cwd" | "override
   overrideJson: string | null;
   lastSeenEventId: number | null;
 };
-type MemoryHitRow = Omit<MemoryHit, "roomId" | "sourceEventId"> & { roomId: string | null; sourceEventId: number | null };
-
 function decodeRole({ avatar, isolateHostPlugins, acpArgsJson, model, effort, speedTier, ...fields }: RoleRow): RoleProfile {
   return {
     ...fields,
@@ -359,12 +357,6 @@ export class Store {
     return row && JSON.parse(row.value) as MessageImage;
   }
 
-  hasRoomCommandGrant(roomId: string, prefix: string): boolean {
-    return this.statement(`SELECT 1 FROM events WHERE room_id = ? AND kind = 'approval_resolved'
-      AND json_extract(payload_json, '$.decision') = 'allow' AND json_extract(payload_json, '$.scope') = 'room'
-      AND json_extract(payload_json, '$.commandPrefix') = ? LIMIT 1`).get(roomId, prefix) !== undefined;
-  }
-
   putWorkspaceToolGrant(workspaceId: string, grantKey: string, label: string): void {
     this.statement(`INSERT INTO workspace_tool_grants (workspace_id, grant_key, label, created_at)
       VALUES (?, ?, ?, ?) ON CONFLICT (workspace_id, grant_key) DO NOTHING`).run(workspaceId, grantKey, label, Date.now());
@@ -454,17 +446,8 @@ export class Store {
   }
 
   searchMemory(workspaceId: string, query: string, limit = 10): MemoryHit[] {
-    const match = memoryMatch(query);
-    if (!match) return [];
-    return this.all<MemoryHitRow>(`SELECT ${memoryHitColumns}
-      FROM memory_fts JOIN memory_items AS item ON item.id = memory_fts.rowid
-      WHERE memory_fts MATCH ? AND item.scope = 'workspace' AND item.workspace_id = ?
-      ORDER BY bm25(memory_fts), item.id DESC LIMIT ?`, match, workspaceId, limit)
-      .map(({ roomId, sourceEventId, ...fields }) => ({
-        ...fields,
-        ...(roomId !== null && { roomId }),
-        ...(sourceEventId !== null && { sourceEventId }),
-      }));
+    return this.searchScopedMemory({ workspaceId }, query, "workspace", limit)
+      .map(({ scope, docId, sectionId, sectionPath, ...hit }) => hit);
   }
 
   private knowledgeRows(context: MemoryContext, scope: MemoryScopeFilter, limit: number, offset: number): KnowledgeDocRow[] {

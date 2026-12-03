@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import type { RoleProfile } from "../../packages/shared/src/index.js";
 import type { AcpPermissionRequest } from "../../packages/server/src/acp/acp-client.js";
 import { startDaemon } from "../../packages/server/src/index.js";
-import { automaticPermission, inspectToolPermission, roomCommandPrefix } from "../../packages/server/src/runtime/permission-policy.js";
+import { automaticPermission, inspectToolPermission } from "../../packages/server/src/runtime/permission-policy.js";
 import type { RoomEvent, RoomRecord, WorkspaceRecord } from "../../packages/server/src/storage/store.js";
 
 const run = promisify(execFile);
@@ -73,6 +73,8 @@ async function verifyFilteredPnpm() {
   assert.deepEqual(await inspect(), { decision: "deny" });
   await writePackage(web, "@fixture/web", manifest);
   await writeFile(yaml, mapping + "# unreviewed mapping change\n");
+  assert.deepEqual(await inspect(), { decision: "allow" }, "A workspace comment does not change package scope");
+  await writeFile(yaml, mapping + '  - "../external package"\n');
   assert.deepEqual(await inspect(), { decision: "deny" });
   await writeFile(yaml, mapping);
   const duplicate = join(packages, "duplicate");
@@ -104,12 +106,12 @@ async function verifyFilteredPnpm() {
   assert.deepEqual(await inspect(), { decision: "allow" }, "An internal pnpm workspace link keeps its existing scope");
 }
 
-async function verifyRoomGrant(prefix: string) {
+async function verifyApprovalScopes(grantKey: string) {
   const state = join(root, "state");
   let daemon = await startDaemon(state, 0);
   type Room = RoomRecord & {
     events: RoomEvent[];
-    pendingApprovals: Array<{ id: string; request: AcpPermissionRequest; roomScopeAvailable?: true }>;
+    pendingApprovals: Array<{ id: string; request: AcpPermissionRequest; workspaceScopeAvailable?: true }>;
   };
   async function request<T>(path: string, body?: unknown, expectedStatus = 200): Promise<T> {
     const signal = AbortSignal.timeout(5000);
@@ -121,7 +123,7 @@ async function verifyRoomGrant(prefix: string) {
     return JSON.parse(result) as T;
   }
   try {
-    const workspace = await request<WorkspaceRecord>("/api/workspaces", { name: "Room scope fixture", repoRoot: cwd }, 201);
+    const workspace = await request<WorkspaceRecord>("/api/workspaces", { name: "Command approval fixture", repoRoot: cwd }, 201);
     const entry = fileURLToPath(new URL("./ux-command-acp-fixture.ts", import.meta.url));
     const register = (handle: string) => request<RoleProfile>("/api/roles", {
       handle, displayName: handle, rolePrompt: "Deterministic room command fixture", acpCommand: process.execPath,
@@ -135,9 +137,9 @@ async function verifyRoomGrant(prefix: string) {
       })).status, 200);
       return created;
     };
-    const room = await newRoom("Room scoped approval");
+    const room = await newRoom("Per-call approval");
 
-    async function turn(roomId: string, edit: boolean, planned: Array<{ title: string; scope?: "room" | "workspace"; rejectScope?: boolean }>) {
+    async function turn(roomId: string, edit: boolean, planned: Array<{ title: string; scope?: "once" | "workspace"; rejectLegacyScope?: boolean }>) {
       const path = "/api/rooms/" + roomId;
       const input = await request<RoomEvent>(path + "/messages", {
         intent: edit ? "start" : "discuss", text: edit ? "Verify the fixture in the assigned worktree" : "Review without writing",
@@ -151,13 +153,14 @@ async function verifyRoomGrant(prefix: string) {
         for (const approval of view.pendingApprovals) {
           const expected = planned[next++];
           assert.equal(approval.request.toolCall.title, expected?.title);
-          assert.equal(approval.roomScopeAvailable, edit && ["verify-base", "verify-operand"].includes(expected?.title ?? "") ? true : undefined);
+          assert.equal(approval.workspaceScopeAvailable, edit && ["verify-base", "verify-operand"].includes(expected?.title ?? "") ? true : undefined);
           const endpoint = path + "/approvals/" + approval.id;
-          if (expected?.rejectScope) {
+          if (expected?.rejectLegacyScope) {
             await request(endpoint, { decision: "allow", scope: "room" }, 400);
           }
           const body = expected?.scope ? { decision: "allow", scope: expected.scope } : { decision: "deny" };
-          assert.deepEqual(await request(endpoint, body), { id: approval.id, ...body });
+          assert.deepEqual(await request(endpoint, body), { id: approval.id, decision: body.decision,
+            ...(expected?.scope === "workspace" && { scope: "workspace" }) });
         }
         const answer = view.events.find(({ id, kind, actorId }) => id > input.id && kind === "agent_message" && actorId === writer.id);
         if (view.status === "idle" && answer?.contentText) {
@@ -166,24 +169,20 @@ async function verifyRoomGrant(prefix: string) {
         }
         await delay(30);
       }
-      throw new Error("Room scope fixture did not finish");
+      throw new Error("Command approval fixture did not finish");
     }
 
     const expectedAllowed = {
       mode: "edit", decisions: { "verify-base": "allow", "verify-operand": "allow", "verify-option": "deny" },
       outputs: ["verified", "verified"],
     };
-    const grant = await turn(room.id, true, [{ title: "verify-base", scope: "room" }, { title: "verify-option", rejectScope: true }]);
-    assert.deepEqual(grant.reply, expectedAllowed);
-    const resolved = grant.view.events.filter(({ kind }) => kind === "approval_resolved").map(({ payload }) =>
-      payload as { decision?: string; scope?: string; commandPrefix?: string });
-    assert.deepEqual(resolved.filter(({ scope }) => scope === "room").map(({ decision, commandPrefix }) =>
-      [decision, commandPrefix]), [["allow", prefix]]);
-
-    await daemon.close();
-    daemon = await startDaemon(state, 0);
-    const preserved = await turn(room.id, true, [{ title: "verify-option" }]);
-    assert.deepEqual(preserved.reply, expectedAllowed, "Another writer turn in this room should inherit the persisted allowance");
+    const grantedOnce = await turn(room.id, true, [
+      { title: "verify-base", scope: "once", rejectLegacyScope: true },
+      { title: "verify-operand" }, { title: "verify-option" },
+    ]);
+    assert.deepEqual(grantedOnce.reply, {
+      mode: "edit", decisions: { "verify-base": "allow", "verify-operand": "deny", "verify-option": "deny" }, outputs: ["verified"],
+    });
     const readonly = await turn(room.id, false, []);
     assert.deepEqual(readonly.reply, { mode: "readonly", decisions: { "verify-base": "deny" }, outputs: [] });
     const other = await newRoom("Separate room before approval");
@@ -197,7 +196,7 @@ async function verifyRoomGrant(prefix: string) {
     const workspaceGrant = await turn(shared.id, true, [{ title: "verify-base", scope: "workspace" }, { title: "verify-option" }]);
     assert.deepEqual(workspaceGrant.reply, expectedAllowed);
     assert(workspaceGrant.view.events.some(({ kind, payload }) => kind === "approval_resolved" &&
-      (payload as { grantKey?: string }).grantKey === "command:" + prefix));
+      (payload as { grantKey?: string }).grantKey === grantKey));
     await daemon.close();
     daemon = await startDaemon(state, 0);
     const sameWorkspace = await newRoom("Reuse workspace grant");
@@ -209,7 +208,7 @@ async function verifyRoomGrant(prefix: string) {
     assert.deepEqual((await turn(separateRoom.id, true, [
       { title: "verify-base" }, { title: "verify-operand" }, { title: "verify-option" },
     ])).reply, denied.reply);
-    console.log("Real ACP command grants: scoped positional variants reused after restart, workspace grants crossed rooms, and readonly/other workspaces did not inherit writer grants.");
+    console.log("Real ACP command grants: legacy room scope rejected, one-shot approval consumed, and workspace grant reused across rooms after restart.");
   } finally {
     await daemon.close();
   }
@@ -310,21 +309,23 @@ try {
   assert.equal(await approval("pnpm typecheck"), "allow");
 
   const normal = command("node ./scripts/verify.mjs");
-  const prefix = await roomCommandPrefix(normal, cwd, mode);
-  assert.equal(prefix, 'node "./scripts/verify.mjs"');
-  assert.equal(await roomCommandPrefix(command(["node", "scripts/verify.mjs"]), cwd, mode), prefix);
-  assert.equal(await roomCommandPrefix(normal, cwd, "readonly"), undefined);
-  assert.notEqual(await roomCommandPrefix(command("node ./scripts/other.mjs"), cwd, mode), prefix);
-  assert.notEqual(await roomCommandPrefix(command(["node", "verify.mjs"], join(cwd, "scripts")), cwd, mode), prefix);
-  assert.equal(await roomCommandPrefix(command(["node", "./scripts/verify.mjs", "scripts/other.mjs"]), cwd, mode), prefix);
-  assert.equal(await roomCommandPrefix(command(["node", "./scripts/verify.mjs", "./package.json"]), cwd, mode), prefix);
+  const workspaceGrant = async (call: AcpPermissionRequest["toolCall"], access: "edit" | "readonly" = mode) =>
+    (await inspectToolPermission(call, cwd, access, mcpServer)).grantKey;
+  const grantKey = 'command:node "./scripts/verify.mjs"';
+  assert.equal(await workspaceGrant(normal), grantKey);
+  assert.equal(await workspaceGrant(command(["node", "scripts/verify.mjs"])), grantKey);
+  assert.equal(await workspaceGrant(normal, "readonly"), undefined);
+  assert.notEqual(await workspaceGrant(command("node ./scripts/other.mjs")), grantKey);
+  assert.notEqual(await workspaceGrant(command(["node", "verify.mjs"], join(cwd, "scripts"))), grantKey);
+  assert.equal(await workspaceGrant(command(["node", "./scripts/verify.mjs", "scripts/other.mjs"])), grantKey);
+  assert.equal(await workspaceGrant(command(["node", "./scripts/verify.mjs", "./package.json"])), grantKey);
   for (const args of [
     "git push", "git status", "node -e x", "node ./scripts/verify.mjs --fix", "node ./scripts/verify.mjs && git push",
     ["node", "./scripts/verify.mjs", outside], ["node", "./scripts/verify.mjs", ".git/config"],
     ["node", "./scripts/verify.mjs", "./missing.txt"], ["node", "./scripts/verify.mjs", "./scripts"],
     ["node", "./scripts/verify.mjs", "package.json"], ["node", "./scripts/verify.mjs", "publish"], ["node", "../outside.mjs"],
   ]) {
-    assert.equal(await roomCommandPrefix(command(args), cwd, mode), undefined, JSON.stringify(args));
+    assert.equal(await workspaceGrant(command(args)), undefined, JSON.stringify(args));
   }
 
   const escape = join(cwd, "scripts", "escape.mjs");
@@ -339,8 +340,8 @@ try {
   if (linked) {
     assert.equal(await approval(["rg", "console", "scripts/escape.mjs"]), "deny");
     assert.equal(await approval(["git", "diff", "--", "scripts/escape.mjs"]), "deny");
-    assert.equal(await roomCommandPrefix(command(["node", escape]), cwd, mode), undefined);
-    assert.equal(await roomCommandPrefix(command(["node", "scripts/verify.mjs", escape]), cwd, mode), undefined);
+    assert.equal(await workspaceGrant(command(["node", escape])), undefined);
+    assert.equal(await workspaceGrant(command(["node", "scripts/verify.mjs", escape])), undefined);
     const dangling = join(cwd, "scripts", "dangling");
     await symlink(join(root, "missing-parent"), dangling, "file");
     assert.equal(await automaticPermission({ toolCallId: "dangling", kind: "edit",
@@ -403,15 +404,15 @@ try {
   const ambiguousRead = { toolCallId: "ambiguous", kind: "read", name: "mcp_unknown_read_file",
     rawInput: { cwd, path: "scripts/verify.mjs" } };
   assert.deepEqual(await inspectToolPermission(ambiguousRead, cwd, "readonly", mcpServer), {
-    decision: undefined, roomPrefix: undefined,
+    decision: undefined,
   });
   assert.equal(await automaticPermission({ ...ambiguousRead, kind: "other", name: "write_special" },
     cwd, "readonly", mcpServer), "deny");
 
   await verifyFilteredPnpm();
-  await verifyRoomGrant(prefix);
+  await verifyApprovalScopes(grantKey);
   await rm(join(cwd, "scripts", "verify.mjs"));
-  assert.equal(await roomCommandPrefix(normal, cwd, mode), undefined, "A previously scoped script must still exist");
+  assert.equal(await workspaceGrant(normal), undefined, "A previously scoped script must still exist");
   assert.deepEqual(await inspectToolPermission(
     { toolCallId: "claude-mcp", name: "mcp__myharness-mcp__list_knowledge_index", title: "myharness-mcp: list_knowledge_index", kind: "other", rawInput: { scope: "all" } },
     cwd, "readonly", "myharness-mcp", "ask_unknown",
@@ -429,9 +430,40 @@ try {
     cwd, "edit", "myharness-mcp", "full_auto",
   ), { decision: "deny" });
   assert.deepEqual(await inspectToolPermission(
+    { toolCallId: "full-auto-mcp-publish", mcp: { server: "fixture", tool: "run" },
+      rawInput: { arguments: { command: "pnpm publish" } } },
+    cwd, "edit", "myharness-mcp", "full_auto",
+  ), { decision: "deny" });
+  assert.deepEqual(await inspectToolPermission(
     { toolCallId: "full-auto-ro-edit", name: "Edit", title: "Edit", kind: "edit", rawInput: { file_path: join(cwd, "a.ts") } },
     cwd, "readonly", "myharness-mcp", "full_auto",
   ), { decision: "deny" });
+  const fullAutoRead = (call: AcpPermissionRequest["toolCall"]) =>
+    inspectToolPermission(call, cwd, "readonly", mcpServer, "full_auto");
+  for (const args of [["git", "status", "--short"], ["rg", "--no-config", "verified", "scripts"]]) {
+    assert.deepEqual(await fullAutoRead(command(args)), { decision: "allow" });
+  }
+  for (const args of [["touch", "new.txt"], ["node", "scripts/other.mjs"], "echo changed > package.json"]) {
+    assert.deepEqual(await fullAutoRead(command(args)), { decision: "deny" });
+  }
+  assert.deepEqual(await fullAutoRead({ toolCallId: "full-auto-mcp-execute", kind: "other",
+    mcp: { server: "fixture", tool: "run" }, rawInput: { arguments: { command: ["mkdir", "new"] } } }), { decision: "deny" });
+  assert.deepEqual(await fullAutoRead({ toolCallId: "full-auto-experiment", kind: "execute",
+    name: "mcp__myharness-mcp__run_experiment_in_sandbox", rawInput: { command: { command: "git", args: ["ls-files"] } } }), { decision: "allow" });
+  assert.deepEqual(await inspectToolPermission(command(["touch", "new.txt"]), cwd, "edit", mcpServer, "full_auto"), { decision: "allow" });
+  for (const path of [outside, ".git/config"]) {
+    const call = { toolCallId: "full-auto-scope", rawInput: { path } };
+    assert.deepEqual(await inspectToolPermission({ ...call, name: "read_file" }, cwd, "readonly", mcpServer, "full_auto"), { decision: "deny" });
+    assert.deepEqual(await inspectToolPermission({ ...call, name: "write_file" }, cwd, "edit", mcpServer, "full_auto"), { decision: "deny" });
+  }
+  for (const policy of ["full_auto", "ask_unknown", "auto_deny"] as const) {
+    const execution = { toolCallId: "leader-execution", name: "mcp__myharness-mcp__delegate_execution", kind: "other" };
+    const readonlyBatch = { toolCallId: "leader-readonly", name: "mcp__myharness-mcp__delegate_readonly_batch", kind: "other" };
+    assert.deepEqual(await inspectToolPermission(execution, cwd, "readonly", mcpServer, policy), { decision: "deny" });
+    assert.deepEqual(await inspectToolPermission(readonlyBatch, cwd, "readonly", mcpServer, policy, true), { decision: "allow" });
+    assert.deepEqual(await inspectToolPermission({ ...execution, name: "delegate_execution", mcp: { server: "other", tool: "delegate_execution" } },
+      cwd, "readonly", mcpServer, policy, true), { decision: "deny" });
+  }
   console.log("Command policy: automatic local work, hard redlines, scoped file and cwd checks, validated MCP identities, Claude double-underscore MCP and full_auto guardrails passed.");
 } finally {
   await rm(root, { recursive: true, force: true });

@@ -86,7 +86,6 @@ export interface RoleSession {
 export interface Approval {
   id: string;
   roleId: string;
-  roomScopeAvailable?: boolean;
   workspaceScopeAvailable?: boolean;
   request: {
     toolCall: {

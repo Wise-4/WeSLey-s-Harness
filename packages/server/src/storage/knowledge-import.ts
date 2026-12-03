@@ -85,37 +85,24 @@ async function inspectPath(path: string): Promise<FileIdentity> {
   return { path: resolved, info };
 }
 
-function sameIdentity(left: BigIntStats, right: BigIntStats, content: boolean): boolean {
+function sameIdentity(left: BigIntStats, right: BigIntStats): boolean {
   return left.dev === right.dev && left.ino === right.ino && left.mode === right.mode && left.nlink === right.nlink &&
-    (!content || left.size === right.size && left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs);
+    left.size === right.size && left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs;
 }
 
-async function verify(identity: FileIdentity, content: boolean): Promise<void> {
-  const current = await inspectPath(identity.path);
-  if (!sameIdentity(identity.info, current.info, content)) throw changed();
-}
-
-async function choosePath(input: string, allowMissing: boolean): Promise<{ selected?: FileIdentity; ancestors: FileIdentity[] }> {
+async function choosePath(input: string, allowMissing: boolean): Promise<FileIdentity | undefined> {
   assertAbsolutePath(input);
-  const root = normalize(parse(input).root);
-  let target = await inspectPath(root);
-  const ancestors: FileIdentity[] = [];
+  let target = await inspectPath(normalize(parse(input).root));
   for (const part of pathParts(input)) {
     if (!target.info.isDirectory()) throw new HttpError(409, "A parent component is no longer a directory");
-    ancestors.push(target);
-    const candidate = join(target.path, part);
     try {
-      target = await inspectPath(candidate);
+      target = await inspectPath(join(target.path, part));
     } catch (error) {
-      if (!allowMissing || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      for (const ancestor of ancestors) await verify(ancestor, false);
-      if (await lstat(candidate).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") throw error;
-      })) throw changed();
-      return { ancestors };
+      if (allowMissing && (error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
     }
   }
-  return { selected: target, ancestors };
+  return target;
 }
 
 function checkedText(text: string): string {
@@ -131,7 +118,7 @@ async function readFile(entry: FileIdentity, signal: AbortSignal): Promise<{ fil
   const buffer = Buffer.allocUnsafe(knowledgeImportLimits.bytes + 1);
   let size = 0;
   try {
-    if (!sameIdentity(entry.info, await handle.stat({ bigint: true }), true)) throw changed();
+    if (!sameIdentity(entry.info, await handle.stat({ bigint: true }))) throw changed();
     while (size < buffer.length) {
       signal.throwIfAborted();
       const { bytesRead } = await handle.read(buffer, size, buffer.length - size);
@@ -139,8 +126,7 @@ async function readFile(entry: FileIdentity, signal: AbortSignal): Promise<{ fil
       size += bytesRead;
     }
     if (size === buffer.length) limited("A knowledge file is larger than 512 KiB");
-    if (!sameIdentity(entry.info, await handle.stat({ bigint: true }), true)) throw changed();
-    await verify(entry, true);
+    if (!sameIdentity(entry.info, await handle.stat({ bigint: true }))) throw changed();
   } finally {
     await handle.close();
   }
@@ -156,19 +142,17 @@ async function readFile(entry: FileIdentity, signal: AbortSignal): Promise<{ fil
 async function scanImport(input: string, signal: AbortSignal, resync = false): Promise<{ root?: string; files: SourceFile[] }> {
   try {
     signal.throwIfAborted();
-    const { selected, ancestors } = await choosePath(input, resync);
+    const selected = await choosePath(input, resync);
     if (!selected) return { files: [] };
     if (resync && !selected.info.isFile()) throw new HttpError(409, "The original source is no longer a file");
 
     const files: SourceFile[] = [];
-    const inspected: FileIdentity[] = [];
     let entries = 0;
     let bytes = 0;
     async function scan(entry: FileIdentity, depth: number) {
       signal.throwIfAborted();
       if (entry.info.isDirectory()) {
         if (depth > knowledgeImportLimits.depth) limited("Import directory is deeper than 16 levels");
-        inspected.push(entry);
         for await (const child of await opendir(entry.path)) {
           signal.throwIfAborted();
           if (++entries > knowledgeImportLimits.entries) limited("Import contains more than 4096 entries");
@@ -191,15 +175,9 @@ async function scanImport(input: string, signal: AbortSignal, resync = false): P
       const result = await readFile(entry, signal);
       bytes += result.bytes;
       if (bytes > knowledgeImportLimits.totalBytes) limited("Import is larger than 8 MiB");
-      inspected.push(entry);
       files.push(result.file);
     }
     await scan(selected, 0);
-    for (const entry of inspected) {
-      signal.throwIfAborted();
-      await verify(entry, true);
-    }
-    for (const ancestor of ancestors) await verify(ancestor, false);
     signal.throwIfAborted();
     files.sort((left, right) => left.sourcePath.localeCompare(right.sourcePath));
     return { root: selected.info.isDirectory() ? selected.path : undefined, files };

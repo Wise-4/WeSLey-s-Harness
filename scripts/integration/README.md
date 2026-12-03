@@ -13,7 +13,7 @@ pnpm p2:accept
 | `pnpm ux:v1:accept` | 中文记忆、Git 影子快照、进程树、单回合 Stop、权限、角色与房间管理 |
 | `pnpm p0:accept` | 包含 UX V1，并覆盖 `task-tool-autonomy`、空回复重试、工作区信任、继续目标和 Diff 解析 |
 | `pnpm p1:accept` | 包含 P0，并覆盖 V3 文件范围和 Markdown、图片存储与真实 ACP 传递、进程池 |
-| `pnpm p2:accept` | 包含 P1，并覆盖 V3 指挥官路由、环境保护和清理、Git 交付、Diff 批注、同工作树审计修订、V4 记忆与 V5 多源 Diff/任务解绑 |
+| `pnpm p2:accept` | 包含 P1，并覆盖 V3 指挥官路由、环境保护和清理、Git 交付、Diff 批注、同工作树审计修订、V4 记忆及 Wave 2 多源 Diff、任务解绑和 Leader 编排 |
 
 ## 定向回归
 

@@ -9,10 +9,10 @@ import { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { agent, methods, ndJsonStream } from "@agentclientprotocol/sdk/unstable";
+import { agent, methods, ndJsonStream, type RequestPermissionRequest } from "@agentclientprotocol/sdk/unstable";
 import type { LiveTurn, RoleProfile } from "../../packages/shared/src/index.js";
 import { startDaemon } from "../../packages/server/src/index.js";
-import type { RoomEvent, RoomRecord, WorkspaceRecord } from "../../packages/server/src/storage/store.js";
+import { Store, type RoomEvent, type RoomRecord, type WorkspaceRecord } from "../../packages/server/src/storage/store.js";
 
 const run = promisify(execFile);
 const fixtureFlag = "--v5-leader-acp";
@@ -89,9 +89,21 @@ async function fixture(handle: string, root: string) {
       const emit = (text: string) => client.notify(methods.client.session.update, {
         sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
       });
-      const permission = async (toolCall: { name?: string; kind: "other" | "edit" }, expected: "allow" | "deny") => {
+      const permission = async (
+        toolCall: Pick<RequestPermissionRequest["toolCall"], "name" | "kind" | "_meta" | "rawInput">,
+        expected: "allow" | "deny", meta?: RequestPermissionRequest["_meta"],
+      ) => {
+        const toolCallId = randomUUID();
+        const correlated = meta?.is_mcp_tool_approval === true;
+        if (correlated) {
+          await client.notify(methods.client.session.update, { sessionId, update: {
+            sessionUpdate: "tool_call", status: "pending", title: toolCall.name ?? "MCP tool", ...toolCall,
+            toolCallId, _meta: { is_mcp_tool_call: true },
+          } });
+        }
         const { outcome } = await client.request(methods.client.session.requestPermission, {
-          sessionId, toolCall: { toolCallId: randomUUID(), title: toolCall.name ?? "Edit sample", ...toolCall,
+          sessionId, _meta: meta, toolCall: { toolCallId, title: toolCall.name ?? "Edit sample",
+            ...(correlated ? { kind: toolCall.kind } : toolCall),
             ...(toolCall.kind === "edit" && { locations: [{ path: join(cwd, "sample.txt") }], rawInput: { path: join(cwd, "sample.txt") } }) },
           options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }],
         });
@@ -120,6 +132,11 @@ async function fixture(handle: string, root: string) {
           assert(!roster.includes("DESCRIPTION_MUST_END_BEFORE_THIS"));
           assert.equal(await readFile(join(cwd, "sample.txt"), "utf8"), original);
           await permission({ name: "mcp_myharness-mcp_" + readonlyTool, kind: "other" }, "allow");
+          await permission({ name: "mcp__myharness-mcp__" + readonlyTool, kind: "other" }, "allow");
+          await permission({ name: readonlyTool, kind: "other",
+            _meta: { claudeCode: { mcpServer: { name: "myharness-mcp" } } } }, "allow");
+          await permission({ name: readonlyTool, kind: "other", rawInput: { server: "myharness-mcp", tool: readonlyTool } }, "allow",
+            { is_mcp_tool_approval: true });
           await permission({ kind: "edit" }, "deny");
           await log("leader");
           if (scenario === "direct") {
@@ -128,7 +145,13 @@ async function fixture(handle: string, root: string) {
             await call(executionTool, execution, false);
             await emit("READONLY_REPLY");
           } else if (scenario === "auto" || scenario === "inline" || scenario === "manual" && prompt.includes("ARCH_FINISHED")) {
-            if (scenario === "manual") assert(prompt.includes("SCAN_FINISHED"));
+            if (scenario === "manual") {
+              const reports = prompt.slice(prompt.indexOf("Settled investigations"));
+              assert.match(reports, /## Evidence\n- observed\n/u);
+              assert(reports.includes("REPORT_BEYOND_1800"));
+              assert(!reports.includes("REPORT_BEYOND_4000"));
+              assert(reports.includes("SCAN_FINISHED"));
+            }
             await call(executionTool, { ...execution, auditor_handle: execution.writer_handle }, false);
             assert.deepEqual(await call(executionTool, execution), { queued: true });
             await call(readonlyTool, { tasks: [{ target_handle: "arch", task_summary: "late request" }] }, false);
@@ -178,11 +201,17 @@ async function fixture(handle: string, root: string) {
           for (const tool of [readonlyTool, executionTool]) {
             await permission({ name: "mcp_myharness-mcp_" + tool, kind: "other" }, "deny");
           }
+          await permission({ name: "mcp__myharness-mcp__" + executionTool, kind: "other" }, "deny");
+          await permission({ name: executionTool, kind: "other",
+            _meta: { claudeCode: { mcpServer: { name: "myharness-mcp" } } } }, "deny");
+          await permission({ name: executionTool, kind: "other", rawInput: { server: "myharness-mcp", tool: executionTool } }, "deny",
+            { is_mcp_tool_approval: true });
           await call(executionTool, execution, false);
           await emit(handle === "arch" ? "ARCH_RUNNING" : "SCAN_RUNNING");
           if (scenario === "manual" || scenario === "cancel" || scenario === "stop") await gate("release-" + handle);
           await log("readonly-end");
-          await emit(handle === "arch" ? "ARCH_FINISHED" : "SCAN_FINISHED");
+          await emit(handle === "arch" ? "ARCH_FINISHED\n\n## Evidence\n- observed\n" + "a".repeat(2200) +
+            "\nREPORT_BEYOND_1800\n" + "b".repeat(2100) + "\nREPORT_BEYOND_4000" : "SCAN_FINISHED");
         }
         return { stopReason: "end_turn" };
       } catch (error) {
@@ -232,6 +261,7 @@ async function verify() {
       await mkdir(control);
       await writeFile(join(root, "scene.json"), JSON.stringify({ scenario, control } satisfies Scene));
       const initial = await api<RoomRecord>("/workspaces/" + workspace.id + "/rooms", 201, { title: scenario });
+      assert.equal(initial.taskState.toolPolicy, "full_auto");
       const path = "/rooms/" + initial.id;
       const configured = await api<RoomRecord>(path, 200, {
         leaderRoleId: roles.get("lead")!.id, ...(autoApprove && { leaderAutoApprove: true }),
@@ -258,13 +288,21 @@ async function verify() {
     }
 
     const manual = await scene("manual");
+    const store = new Store(join(root, "state", "data.sqlite"));
+    try {
+      store.updateRoom({ ...manual.configured, taskState: {
+        ...manual.configured.taskState, writerRoleId: roles.get("writer")!.id,
+      } });
+    } finally {
+      store.close();
+    }
     await manual.send("完成这项实现，先调查风险再提出执行方案", true);
     const running = await manual.readyBatch();
     assert.equal(running.status, "discussing");
     assert.equal(running.taskState.activeWriterRoleId, undefined);
     const children = (await manual.logs()).filter(({ phase }) => phase === "readonly-start");
     assert.equal(children.length, 2, JSON.stringify(await manual.logs()));
-    assert.notEqual(children[0]!.cwd, children[1]!.cwd);
+    assert.equal(children[0]!.cwd, children[1]!.cwd);
     assert(children.every(({ cwd }) => cwd !== repo));
     await Promise.all([manual.release("arch"), manual.release("小鲸鱼")]);
     const pending = await manual.wait("plan confirmation", (room) => room.status === "awaiting_approval" && !!room.taskState.pendingPlan && !room.hasActiveJob);
@@ -347,7 +385,7 @@ async function verify() {
     }
     assert.equal(await git(repo, "rev-parse", "HEAD"), base);
     assert.equal(await git(repo, "status", "--porcelain"), "");
-    console.log("V5 Leader: implicit and sole-mention routing, roster, overlapping readonly worktrees, isolated and global Stop, manual/room/inline approval, repair and audit commit, final summary, tool gates and six-wave fuse passed.");
+    console.log("V5 Leader: routing, shared overlapping readonly turns, Markdown reports, stale writer recovery, Stop, plan approval, repair and audit commit, final summary, tool gates and six-wave fuse passed.");
   } finally {
     await daemon?.close();
     await rm(root, { recursive: true, force: true });

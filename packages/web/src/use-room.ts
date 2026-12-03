@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { appendTurnChunk, type AgentChunk, type ContinueTarget, type LiveTurn, type RoomStatus, type TaskState, type WsEnvelope } from "@myharness/shared";
+import { appendTurnChunk, type AgentChunk, type ContinueTarget, type DiffSourceResult, type LiveTurn, type RoomStatus, type TaskState, type WsEnvelope } from "@myharness/shared";
 import { api, errorText, roomPath } from "./api.js";
 import type { Approval, GitDiff, RoomDetail, RoomEvent } from "./types.js";
 
@@ -59,6 +59,7 @@ export function useRoom(id: string | undefined, watchDiff: boolean, observe?: (o
   const [connection, setConnection] = useState<Connection>("connecting");
   const [error, setError] = useState("");
   const refreshRef = useRef<() => void>(() => {});
+  const refreshDiffRef = useRef<((signal: AbortSignal) => Promise<void>) | undefined>(undefined);
   const refresh = useCallback(() => refreshRef.current(), []);
   const room = view?.id === id ? view : undefined;
   const observer = useRef(observe);
@@ -79,6 +80,7 @@ export function useRoom(id: string | undefined, watchDiff: boolean, observe?: (o
     let scheduled: number | undefined;
     let paint: number | undefined;
     let delay = 400;
+    let diffRevision = 0;
 
     function publish() {
       if (paint !== undefined) return;
@@ -90,6 +92,7 @@ export function useRoom(id: string | undefined, watchDiff: boolean, observe?: (o
 
     function replaceSnapshot(force = false) {
       if (disposed || (request && !force)) return;
+      diffRevision++;
       request?.abort();
       const controller = new AbortController();
       request = controller;
@@ -111,6 +114,20 @@ export function useRoom(id: string | undefined, watchDiff: boolean, observe?: (o
       }).finally(() => {
         if (request === controller) request = undefined;
       });
+    }
+
+    async function refreshDiff(signal: AbortSignal): Promise<void> {
+      if (disposed || request || !current || current.status !== "coding") return;
+      const { worktreePath, mandateEpoch } = current.taskState;
+      if (!worktreePath) return;
+      const revision = diffRevision;
+      const { files, stat, patch } = await api<DiffSourceResult>(roomPath(id!) + "/diffs?source=task", { signal });
+      if (disposed || signal.aborted || revision !== diffRevision || !current || current.status !== "coding" ||
+        current.taskState.worktreePath !== worktreePath || current.taskState.mandateEpoch !== mandateEpoch) return;
+      const previous = current.diff;
+      if (previous && "patch" in previous && previous.patch === patch && previous.stat === stat) return;
+      current = { ...current, diff: { files, stat, patch } };
+      publish();
     }
 
     function refreshSoon() {
@@ -143,6 +160,7 @@ export function useRoom(id: string | undefined, watchDiff: boolean, observe?: (o
           return;
         }
         if (envelope.roomId !== id || !envelope.seq) return;
+        if (envelope.type === "diff.updated") diffRevision++;
         if (envelope.type === "event.appended" || envelope.type === "room.state_changed") observer.current?.({ envelope });
         if (!current || request) frames.push(envelope);
         else {
@@ -164,10 +182,12 @@ export function useRoom(id: string | undefined, watchDiff: boolean, observe?: (o
     }
 
     refreshRef.current = replaceSnapshot;
+    refreshDiffRef.current = refreshDiff;
     connect();
     return () => {
       disposed = true;
       refreshRef.current = () => {};
+      refreshDiffRef.current = undefined;
       request?.abort();
       window.clearTimeout(retry);
       window.clearTimeout(scheduled);
@@ -182,9 +202,35 @@ export function useRoom(id: string | undefined, watchDiff: boolean, observe?: (o
 
   useEffect(() => {
     if (!watchDiff || !room?.taskState.worktreePath || room.status !== "coding") return;
-    const timer = window.setInterval(refresh, 1600);
-    return () => window.clearInterval(timer);
-  }, [refresh, room?.status, room?.taskState.worktreePath, watchDiff]);
+    let request: AbortController | undefined;
+    let timer: number | undefined;
+    function poll() {
+      const refreshDiff = refreshDiffRef.current;
+      if (!refreshDiff || request || document.visibilityState === "hidden") return;
+      const controller = new AbortController();
+      request = controller;
+      void refreshDiff(controller.signal).catch(() => {}).finally(() => {
+        if (request === controller) request = undefined;
+      });
+    }
+    function updatePolling(event?: Event) {
+      window.clearInterval(timer);
+      if (document.visibilityState === "hidden") {
+        request?.abort();
+        request = undefined;
+        return;
+      }
+      if (event) poll();
+      timer = window.setInterval(poll, 4500);
+    }
+    updatePolling();
+    document.addEventListener("visibilitychange", updatePolling);
+    return () => {
+      request?.abort();
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", updatePolling);
+    };
+  }, [id, room?.status, room?.taskState.worktreePath, watchDiff]);
 
   return { room, connection, error, refresh };
 }

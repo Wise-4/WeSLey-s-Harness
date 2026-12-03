@@ -16,7 +16,6 @@ export interface LeaderDelegationTools {
 
 export interface TurnTools {
   handoff(target: string, summary: string, requirements?: string[]): unknown;
-  search(query: string, limit?: number): unknown;
   source(eventId: number): unknown;
   listKnowledge(scope: MemoryScopeFilter, limit: number): KnowledgeDocIndex[];
   searchMemory(query: string, scope: MemoryScopeFilter, limit: number): ScopedMemoryHit[];
@@ -124,9 +123,10 @@ export class McpBridge {
         content(leader.execution(normalizeHandle(writer_handle), normalizeHandle(auditor_handle), plan_summary, check_requirements)));
     }
     server.registerTool(builtInMcpTools.search, {
-      description: "Search this workspace's saved plans and experiments. Use a short keyword such as 空表.",
+      description: "Compatibility alias for search_memory restricted to this workspace.",
       inputSchema: { query: z.string().min(1), limit: z.number().int().min(1).max(20).optional() },
-    }, ({ query, limit }) => content(tools.search(query, limit)));
+    }, ({ query, limit = 10 }) => content(tools.searchMemory(query, "workspace", limit)
+      .map(({ scope, docId, sectionId, sectionPath, ...hit }) => hit)));
     server.registerTool(builtInMcpTools.source, {
       description: "Open the source event referenced by a memory search hit.",
       inputSchema: { event_id: z.number().int().positive() },

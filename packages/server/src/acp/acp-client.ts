@@ -181,15 +181,14 @@ function mcpIdentity(input: unknown): AcpPermissionRequest["toolCall"]["mcp"] {
 function claudeMcpIdentity(meta: unknown, fallbackName?: string | null): AcpPermissionRequest["toolCall"]["mcp"] {
   const claude = record(record(meta).claudeCode);
   const toolName = typeof claude.toolName === "string" ? claude.toolName : fallbackName;
-  if (typeof toolName !== "string" || !toolName.startsWith("mcp__")) return;
+  const declared = typeof claude.mcpServer === "string" ? claude.mcpServer : record(claude.mcpServer).name;
+  const server = typeof declared === "string" && declared ? declared : undefined;
+  if (typeof toolName !== "string" || !toolName) return;
+  if (!toolName.startsWith("mcp__")) return server && !toolName.startsWith("mcp_") ? { server, tool: toolName } : undefined;
   const rest = toolName.slice("mcp__".length);
   const separator = rest.indexOf("__");
   if (separator <= 0 || separator + 2 >= rest.length) return;
-  const declared = record(claude.mcpServer).name;
-  return {
-    server: typeof declared === "string" && declared ? declared : rest.slice(0, separator),
-    tool: rest.slice(separator + 2),
-  };
+  return { server: server ?? rest.slice(0, separator), tool: rest.slice(separator + 2) };
 }
 
 function fileChanges(content?: ToolCallContent[] | null) {
@@ -199,21 +198,22 @@ function fileChanges(content?: ToolCallContent[] | null) {
 function enrichPermission(request: RequestPermissionRequest, observed?: AcpPermissionRequest["toolCall"]): AcpPermissionRequest {
   const call = request.toolCall;
   const reported = fileChanges(call.content);
-  const claudeMcp = claudeMcpIdentity(call._meta, call.name ?? observed?.name) ?? observed?.mcp;
-  if (!observed) {
-    return { ...request, toolCall: { ...call, ...(claudeMcp && { mcp: claudeMcp }), fileChanges: reported } };
-  }
-  const identity = observed.mcp;
+  const name = call.name === undefined ? observed?.name : call.name;
+  const claudeMcp = claudeMcpIdentity(call._meta, name) ?? claudeMcpIdentity(request._meta, name);
+  const identity = observed?.mcp;
   const requestedIdentity = call.rawInput === undefined ? identity : mcpIdentity(call.rawInput);
-  const codexMcp = identity && request._meta?.is_mcp_tool_approval === true
-    && requestedIdentity?.server === identity.server && requestedIdentity.tool === identity.tool
-    && (call.name === undefined || call.name === (observed.name ?? identity.tool)) ? identity : undefined;
-  const mcp = codexMcp ?? claudeMcpIdentity(call._meta, call.name ?? observed.name);
+  const codexMcp = identity && request._meta?.is_mcp_tool_approval === true &&
+    requestedIdentity?.server === identity.server && requestedIdentity.tool === identity.tool &&
+    (call.name === undefined || call.name === (observed?.name ?? identity.tool)) ? identity : undefined;
+  const mcp = codexMcp ?? claudeMcp;
+  if (!observed) {
+    return { ...request, toolCall: { ...call, mcp, fileChanges: reported } };
+  }
   return {
     ...request,
     toolCall: {
       ...call,
-      name: call.name === undefined ? observed.name ?? mcp?.tool : call.name,
+      name: name ?? mcp?.tool,
       title: call.title === undefined ? observed.title : call.title,
       kind: call.kind === undefined ? observed.kind : call.kind,
       rawInput: call.rawInput === undefined ? observed.rawInput : call.rawInput,

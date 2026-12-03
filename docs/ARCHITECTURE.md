@@ -7,8 +7,10 @@ flowchart LR
     Web[React Web UI] -->|同源 HTTP 和 WebSocket| HTTP[回环守护进程]
     HTTP --> Runtime[RoomRuntime]
     Runtime --> Store[SQLite 与原图附件]
-    Runtime --> Git[Git 工作树与本地交付]
-    Runtime --> Pool[ACP 进程池]
+    Runtime --> Delivery[DeliveryService]
+    Runtime --> Turns[TurnRunner]
+    Delivery --> Git[Git 工作树与本地交付]
+    Turns --> Pool[ACP 进程池]
     Pool --> ACP[本机 ACP 适配器]
     ACP -->|回合独立令牌| MCP[myHarness MCP]
     MCP --> Runtime
@@ -55,6 +57,10 @@ flowchart LR
 
 - `git/diff-sources.ts` 提供三种只读对比源：房间任务 Worktree、主仓库工作目录和本地分支三点 Diff。本地分支名先经 `check-ref-format --branch` 与 `--end-of-options` 校验，Git 调用使用隔离环境变量，不经过 shell。
 - 检视台收敛为「改动 Diff」「文件 Files」「状态与方案」三栏。Diff 顶部切换对比源；非任务源只读渲染，不绑定行内批注和 `reviewTaskHead`。方案卡片仅在存在草稿、已采纳方案或任务摘要时出现。
-- `POST /api/rooms/:roomId/task/reset` 在房间空闲且任务已提交或工作树已清理时清空任务上下文，保留事件与记忆并递增 `mandateEpoch`。合并成功提示和状态面板提供「开始新任务 / 解绑分支」入口。侧栏只为实际挂接任务分支的房间显示分支徽章。
+- `delivery-service.ts` 管理工作树、审计交付、Diff 源和任务解绑。`turn-runner.ts` 负责 ACP 借用、MCP 回合绑定、审批、prompt 和空回复重试。`room-runtime.ts` 保留状态机、消息路由和编排。
+- 任务重置在无活跃回合时退休空闲 ACP 会话，保留房间设置、事件和记忆，并清空 Diff。现存工作树含未交付改动时拒绝解绑。任务目录缺失时，只读讨论使用主仓库 HEAD 并记录系统提示。
+- 工作区 Diff 用 `git diff` 和 porcelain 状态读取未提交现场，按需追加未跟踪文件的补丁。统计和文件列表共同从补丁解析。任务审计继续使用精确 Git tree 快照。
+- 房间内同一场景的 Leader 并发调查共享一份只读副本。文件预览只解析一次根目录，路径校验保留链接、忽略规则和 Git 元数据边界。
+- Web 优先使用 `diff.updated`。写入期间前台以轻量任务 Diff 补充刷新，后台暂停 Diff 和房间列表轮询。记忆页、文件浏览器、个人资料与 Leader 设置按需加载。
 
 安装、启动和验收入口见 [README.md](../README.md)。协议与持久化字段以 [CONTRACTS.md](../CONTRACTS.md) 为准。
