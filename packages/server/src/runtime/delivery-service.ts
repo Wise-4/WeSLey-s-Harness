@@ -1,15 +1,17 @@
+import { randomUUID } from "node:crypto";
 import { lstat, mkdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { heldWriterTarget, type CommandSpec, type DiffSourceKind, type DiffSourceResult, type GitSnapshot,
-  type LocalBranches, type ManagedWorktree, type RoleProfile, type RoomFileSource, type TaskState, type WorktreeSetup } from "@myharness/shared";
+  type LocalBranches, type ManagedWorktree, type RoleProfile, type RoomFileSource, type TaskCheckpoint, type TaskState,
+  type WorktreePruneResult, type WorktreeSetup } from "@myharness/shared";
 import { commitAudited, copyProtectedWorkspaceFiles, createExperimentWorktree, createTaskWorktree, currentHead, diff, GitConflictError,
-  inspectRepository, protectWorkspacePaths, removeRoomWorktrees, restore, roomTaskFileRoot, snapshot, worktreeHasUnprotectedChanges } from "../git/git-guard.js";
+  inspectRepository, protectWorkspacePaths, removeRoomWorktrees, restore, roomTaskFileRoot, snapshot, updateCheckpointRefs, worktreeHasUnprotectedChanges } from "../git/git-guard.js";
 import { DiffSourceError, inspectDiffSource, listLocalBranches } from "../git/diff-sources.js";
 import { WorktreeProtectionError } from "../git/worktree-environment.js";
-import { cleanOwnedWorktree, deliveryPreflight, mergeDelivery, openWorkspacePath, ownedWorktrees,
+import { cleanOwnedWorktree, deliveryPreflight, isGitAncestor, mergeDelivery, openWorkspacePath, ownedWorktrees, registeredDefaultHead,
   type DeliveryHeads, type OwnedWorktree } from "../git/delivery.js";
 import { processTreeIsAlive, ProcessExitUnconfirmedError, type runCommand } from "../process/process-supervisor.js";
-import type { RoomRecord, Store, WorkspaceRecord } from "../storage/store.js";
+import type { RoomEvent, RoomRecord, Store, WorkspaceRecord } from "../storage/store.js";
 import { HttpError } from "./inputs.js";
 import { prepareAutonomousExperiment } from "./experiment-policy.js";
 import { workspaceSetupCommand } from "./workspace-setup.js";
@@ -27,6 +29,13 @@ interface ReadonlyCopy {
   ready: ReturnType<typeof createExperimentWorktree>;
   users: number;
   retired: boolean;
+}
+
+interface RecordedCheckpoint {
+  taskBranch: string;
+  worktreePath: string;
+  snapshot: GitSnapshot;
+  before: GitSnapshot;
 }
 
 const auditRounds = 5;
@@ -155,18 +164,43 @@ export class DeliveryService {
   async managedWorktrees(workspaceId: string): Promise<ManagedWorktree[]> {
     const workspace = this.room.workspace(workspaceId);
     try {
-      return (await ownedWorktrees(workspace.repoRoot, this.dataDir)).flatMap((target) => {
+      const [targets, defaultHead] = await Promise.all([ownedWorktrees(workspace.repoRoot, this.dataDir), registeredDefaultHead(workspace)]);
+      const verified = await Promise.all(targets.map(async (target): Promise<ManagedWorktree | undefined> => {
         const room = this.store.getRoom(target.roomId);
-        if (room && room.workspaceId !== workspaceId) return [];
-        return [{ ...target, roomTitle: room?.title, roomStatus: room?.status, canClean: this.cleanableWorktree(target, room) }];
-      });
+        if (room && room.workspaceId !== workspaceId) return;
+        const canClean = this.cleanableWorktree(target, room);
+        const category = !canClean ? "active" : target.dirty ? "dirty" :
+          !defaultHead || !await isGitAncestor(workspace.repoRoot, target.head, defaultHead) ? "unmerged" :
+          room?.taskState.finalCommitSha === target.head ? "merged" : "idle";
+        return { ...target, roomTitle: room?.title, roomStatus: room?.status, canClean, category,
+          canPrune: category === "merged" || category === "idle" };
+      }));
+      return verified.filter((target) => target !== undefined);
     } catch (error) {
       if (error instanceof GitConflictError) conflict(error.message);
       throw error;
     }
   }
 
-  async removeManagedWorktree(workspaceId: string, id: string, expectedHead: string, confirmDirty: boolean) {
+  async pruneWorktrees(workspaceId: string): Promise<WorktreePruneResult> {
+    const result: WorktreePruneResult = { removed: [], skipped: [] };
+    for (const target of await this.managedWorktrees(workspaceId)) {
+      if (!target.canPrune) {
+        result.skipped.push({ id: target.id, reason: target.category ?? "unavailable" });
+        continue;
+      }
+      try {
+        await this.removeManagedWorktree(workspaceId, target.id, target.head, false, true);
+        result.removed.push(target.id);
+      } catch (error) {
+        if (!(error instanceof HttpError) || error.status !== 404 && error.status !== 409) throw error;
+        result.skipped.push({ id: target.id, reason: error.message });
+      }
+    }
+    return result;
+  }
+
+  async removeManagedWorktree(workspaceId: string, id: string, expectedHead: string, confirmDirty: boolean, requireMerged = false) {
     const workspace = this.room.workspace(workspaceId);
     let target: OwnedWorktree | undefined;
     let maintaining = false;
@@ -181,6 +215,12 @@ export class DeliveryService {
       const current = this.store.getRoom(target.roomId);
       if (current?.taskState.ownedProcessIds?.some(processTreeIsAlive) || current && current.status !== "idle") {
         conflict("Room processes still need verification");
+      }
+      if (requireMerged) {
+        const defaultHead = await registeredDefaultHead(workspace);
+        if (!defaultHead || !await isGitAncestor(workspace.repoRoot, target.head, defaultHead)) {
+          conflict("The task tip is not reachable from the default branch");
+        }
       }
       const result = await cleanOwnedWorktree(workspace.repoRoot, this.dataDir, target, expectedHead, confirmDirty);
       if (current && current.taskState.worktreePath === target.path) this.room.change(current, current.status, { worktreePath: undefined });
@@ -297,6 +337,87 @@ export class DeliveryService {
       throw error;
     } finally {
       this.maintenance.delete(roomId);
+    }
+  }
+
+  checkpoints(roomId: string): TaskCheckpoint[] {
+    const room = this.room.getRoom(roomId);
+    if (!room.taskState.worktreePath || !room.taskState.taskBranch) return [];
+    return this.store.listRoomEventsByKind(roomId, "checkpoint.created").flatMap((event) => {
+      const checkpoint = this.boundCheckpoint(room, event);
+      return checkpoint ? [{
+        id: event.id, eventId: event.id, roleId: event.actorId, createdAt: event.createdAt,
+        snapshot: checkpoint.snapshot, taskBranch: checkpoint.taskBranch, summary: event.contentText ?? "",
+      }] : [];
+    });
+  }
+
+  private boundCheckpoint(room: RoomRecord, event: RoomEvent | undefined): RecordedCheckpoint | undefined {
+    if (event?.roomId !== room.id || event.kind !== "checkpoint.created") return;
+    const checkpoint = event.payload as RecordedCheckpoint;
+    if (checkpoint.worktreePath === room.taskState.worktreePath && checkpoint.taskBranch === room.taskState.taskBranch) return checkpoint;
+  }
+
+  async restoreCheckpoint(roomId: string, id: number): Promise<RoomRecord> {
+    const room = this.room.getRoom(roomId);
+    this.room.available(room);
+    if (this.room.job(roomId)) conflict("Stop active room turns before restoring a checkpoint");
+    const checkpoint = this.boundCheckpoint(room, this.store.getEvent(room.workspaceId, id));
+    if (!checkpoint || !room.taskState.baseCommitSha) throw new HttpError(404, "Checkpoint is not bound to the current task worktree");
+    this.maintenance.add(roomId);
+    try {
+      await this.turns.retirePool((key) => key.roomId === roomId);
+      const current = this.room.getRoom(roomId);
+      if (current.taskState.ownedProcessIds?.some(processTreeIsAlive)) conflict("Room processes still need verification");
+      const cwd = await this.fileRoot(roomId, "task");
+      const expected = await snapshot(cwd);
+      if (!await isGitAncestor(cwd, checkpoint.snapshot.head, expected.head)) conflict("The task branch no longer descends from the checkpoint");
+      const target = { ...checkpoint.snapshot, head: expected.head };
+      const currentDiff = await diff(cwd, room.taskState.baseCommitSha, target);
+      await restore(cwd, target, expected, checkpoint.taskBranch);
+      const updated = sameSnapshot(expected, target) ? current : this.room.change(current, "paused", {
+        finalCommitSha: undefined, lastAuditedTreeSha: undefined, lastTestCommand: undefined, lastTestExitCode: undefined,
+        turnSnapshot: undefined, stoppedSnapshot: undefined, lastShadowTreeSha: undefined, pauseReason: "Checkpoint restored",
+      }, { kind: "code_snapshot", actorType: "human", actorId: "operator", contentText: "Checkpoint restored", payload: { checkpointId: id } });
+      this.room.emit(roomId, "diff.updated", currentDiff);
+      return updated;
+    } catch (error) {
+      if (error instanceof GitConflictError || error instanceof ProcessExitUnconfirmedError) conflict(error.message);
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new HttpError(404, "The checkpoint worktree is missing");
+      throw error;
+    } finally {
+      this.maintenance.delete(roomId);
+    }
+  }
+
+  private async recordCheckpoint(job: Job, roleId: string, text: string, before: GitSnapshot, after: GitSnapshot): Promise<void> {
+    const room = this.room.current(job);
+    if (before.head !== after.head) throw new GitConflictError("Task HEAD changed during the writer turn");
+    if (sameSnapshot(before, after)) return;
+    const summary = text.trim().split(/\r?\n/u, 1)[0]!.slice(0, 160) || "Writer checkpoint";
+    await this.persistCheckpoint(room, roleId, summary, before, after, job.epoch, () => this.room.current(job));
+  }
+
+  async captureStoppedCheckpoint(room: RoomRecord, roleId: string, after: GitSnapshot, epoch: number): Promise<void> {
+    const before = room.taskState.turnSnapshot;
+    if (!before || !room.taskState.worktreePath || !room.taskState.taskBranch || before.head !== after.head || sameSnapshot(before, after)) return;
+    const newest = this.store.listRoomEventsByKind(room.id, "checkpoint.created")[0];
+    const prior = newest?.mandateEpoch === epoch && this.boundCheckpoint(room, newest);
+    if (prior && sameSnapshot(prior.before, before) && sameSnapshot(prior.snapshot, after)) return;
+    await this.persistCheckpoint(room, roleId, "Stopped writer checkpoint", before, after, epoch, () => this.room.getRoom(room.id));
+  }
+
+  private async persistCheckpoint(room: RoomRecord, roleId: string, summary: string, before: GitSnapshot, after: GitSnapshot,
+    mandateEpoch: number, current: () => RoomRecord): Promise<void> {
+    const refId = randomUUID();
+    const worktreePath = room.taskState.worktreePath!;
+    const payload: RecordedCheckpoint = { worktreePath, taskBranch: room.taskState.taskBranch!, snapshot: after, before };
+    await updateCheckpointRefs(worktreePath, refId, after);
+    try {
+      this.room.append(current(), { kind: "checkpoint.created", actorType: "agent", actorId: roleId, contentText: summary, mandateEpoch, payload });
+    } catch (error) {
+      await updateCheckpointRefs(this.room.workspace(room.workspaceId).repoRoot, refId, after, true).catch(() => undefined);
+      throw error;
     }
   }
 
@@ -446,6 +567,8 @@ export class DeliveryService {
         lastAuditedTreeSha: undefined, lastTestCommand: undefined, lastTestExitCode: undefined,
       }, system("code_snapshot", "Before writing turn", before));
       const written = await this.turns.runRole(job, author, cwd, "edit", guidance, { handoffTargetId: auditor.id });
+      const checkpoint = await snapshot(cwd);
+      await this.recordCheckpoint(job, author.id, written.text, before, checkpoint);
       room = this.room.current(job);
       const test = room.taskState.test;
       let evidence: Awaited<ReturnType<typeof runCommand>> | undefined;
@@ -456,7 +579,7 @@ export class DeliveryService {
           lastTestCommand: JSON.stringify([test.command, ...test.args]), lastTestExitCode: evidence.code ?? undefined,
         }, system("test_result", "Task verification finished", { command: test, ...evidence }));
       }
-      const reviewed = await snapshot(cwd);
+      const reviewed = test ? await snapshot(cwd) : checkpoint;
       this.room.current(job);
       if (reviewed.head !== before.head) throw new GitConflictError("Task HEAD changed during the writer turn");
       const exactDiff = await diff(cwd, base, reviewed);

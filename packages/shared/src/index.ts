@@ -73,6 +73,51 @@ export interface ManagedWorktree {
   roomTitle?: string;
   roomStatus?: RoomStatus;
   canClean: boolean;
+  category?: "active" | "dirty" | "unmerged" | "merged" | "idle";
+  canPrune?: boolean;
+}
+
+export interface WorktreePruneResult {
+  removed: string[];
+  skipped: Array<{ id: string; reason: string }>;
+}
+
+export interface TaskCheckpoint {
+  id: number;
+  eventId: number;
+  roleId: string;
+  summary: string;
+  createdAt: number;
+  snapshot: GitSnapshot;
+  taskBranch: string;
+}
+
+export interface TerminalState {
+  id: string;
+  command: string;
+  cwd: string;
+  source: "task" | "repo";
+  status: "running" | "exited" | "stopped" | "failed";
+  chunks: Array<{ stream: "stdout" | "stderr"; text: string }>;
+  truncated: boolean;
+  chunkOffset?: number;
+  exitCode: number | null;
+  startedAt: number;
+  endedAt?: number;
+  error?: string;
+}
+
+export interface RoomQueueItem {
+  id: string;
+  text: string;
+  roleIds: string[];
+  createdAt: number;
+}
+
+export interface RoomActivityUpdate {
+  status: RoomStatus;
+  updatedAt: number;
+  lastActivityId?: number;
 }
 
 export interface DeliveryPreview {
@@ -366,6 +411,8 @@ export interface TaskState {
 }
 
 export type RoomEventKind =
+  | "agent_silent"
+  | "checkpoint.created"
   | "memory.updated"
   | "memory.undone"
   | "human_message"
@@ -389,6 +436,8 @@ export type RoomEventKind =
   | "model_switched"
   | "worktree_missing"
   | "restart_detected";
+
+export const roomActivityKinds = ["agent_message", "commit_created", "paused", "stopped", "quota_exhausted", "agent_silent"] as const satisfies readonly RoomEventKind[];
 
 export interface AcpConfigOptionView {
   id: string;
@@ -450,6 +499,9 @@ export function appendTurnChunk(turn: LiveTurn, chunk: AgentChunk, seq: number):
 export interface WsEnvelope<T = unknown> {
   type:
     | "room.state_changed"
+    | "room.queue_changed"
+    | "workspace.room_activity"
+    | "terminal.updated"
     | "event.appended"
     | "agent.chunk"
     | "diff.updated"

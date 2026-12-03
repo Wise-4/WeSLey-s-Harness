@@ -63,9 +63,17 @@ async function checkGitDrivers(root: string): Promise<void> {
   if (drivers.trim()) throw new GitConflictError("Delivery or cleanup requires Git without custom filter or merge commands");
 }
 
-async function ancestor(root: string, base: string, tip: string): Promise<boolean> {
+export async function isGitAncestor(root: string, base: string, tip: string): Promise<boolean> {
   return git(root, ["merge-base", "--is-ancestor", base, tip], { isolated: true }).then(() => true, (error: unknown) => {
     if (code(error) === 1) return false;
+    throw error;
+  });
+}
+
+export async function registeredDefaultHead(workspace: DeliveryRepository): Promise<string | undefined> {
+  if (workspace.defaultBranch === "HEAD") return;
+  return readCommit(workspace.repoRoot, "refs/heads/" + workspace.defaultBranch).catch((error: unknown) => {
+    if (code(error) === 128) return undefined;
     throw error;
   });
 }
@@ -93,8 +101,8 @@ async function deliveryPlan(workspace: DeliveryRepository, task: VerifiedDeliver
   });
   const [tree, ...paths] = fields(merged.output);
   if (!tree || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(tree)) throw new GitConflictError("Git returned an invalid merge tree");
-  const mode = merged.conflicted ? "conflict" : await ancestor(root, taskHead, defaultHead) ? "already_merged" :
-    await ancestor(root, defaultHead, taskHead) ? "fast_forward" : "merge_commit";
+  const mode = merged.conflicted ? "conflict" : await isGitAncestor(root, taskHead, defaultHead) ? "already_merged" :
+    await isGitAncestor(root, defaultHead, taskHead) ? "fast_forward" : "merge_commit";
   return { preview: { defaultBranch, defaultHead, taskBranch, taskHead, mode, conflicts: [...new Set(paths)] }, tree, defaultRef, taskRef };
 }
 

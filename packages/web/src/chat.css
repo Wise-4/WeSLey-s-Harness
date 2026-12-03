@@ -720,3 +720,18 @@
   outline: 2px solid var(--accent);
   outline-offset: 5px;
 }
+
+/* Older pages keep their scroll anchor when prepended. */
+.mh-timeline-scroll { overflow-anchor: none; }
+.mh-history-start { align-self: center; text-align: center; }
+.mh-history-start p { color: var(--danger); font-size: 12px; }
+.mh-queued-messages {
+  display: grid; gap: 4px; padding: 6px 8px; margin-bottom: 5px;
+  border: 1px solid var(--line); border-radius: 6px; color: var(--muted); font-size: 12px;
+}
+.mh-queued-messages > div { display: flex; align-items: center; justify-content: space-between; }
+.mh-queued-messages .button { padding: 2px 6px; min-height: 24px; font-size: 11px; }
+.mh-queued-messages ol { list-style: none; padding: 0; margin: 0; overflow: auto; max-height: 110px; }
+.mh-queued-messages li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 6px; }
+.mh-queued-messages li > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mh-queued-messages .icon-button { width: 24px; height: 24px; }

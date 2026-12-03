@@ -112,7 +112,7 @@ M1 将任务的作者、审核者、验证命令以及回退所需的 `turnSnaps
 4. **`room_role_sessions`**：`(room_id, role_id, acp_session_id, cwd, profile_version, override_json, last_seen_event_id, session_status, updated_at, PRIMARY KEY(room_id, role_id))`，其中 `cwd` 用于识别可恢复的 ACP 会话。
 5. **`events`**（Append-only 真相源）：
    `(id INTEGER PK AUTOINCREMENT, room_id FK, workspace_id FK, seq, kind, actor_type, actor_id, mandate_epoch, content_text, payload_json, created_at)`
-   - `kind` 枚举：`human_message` | `agent_message` | `attachment_notice` | `plan_proposed` | `plan_adopted` | `tool_denied` | `direct_start` | `experiment_result` | `handoff_queued` | `code_snapshot` | `test_result` | `audit_verdict` | `commit_created` | `approval_requested` | `approval_resolved` | `paused` | `stopped` | `quota_exhausted` | `model_switched` | `restart_detected` | `worktree_missing` | `memory.updated` | `memory.undone`
+   - `kind` 枚举：`human_message` | `agent_message` | `attachment_notice` | `plan_proposed` | `plan_adopted` | `tool_denied` | `direct_start` | `experiment_result` | `handoff_queued` | `code_snapshot` | `test_result` | `audit_verdict` | `commit_created` | `approval_requested` | `approval_resolved` | `paused` | `stopped` | `quota_exhausted` | `model_switched` | `restart_detected` | `worktree_missing` | `memory.updated` | `memory.undone` | `agent_silent` | `checkpoint.created`
 6. **`plans`**：`(id PK, room_id FK, version, source_event_id, summary_md, constraints_json, status, created_at)`
    - `status`: `draft` | `active` | `superseded`
 7. **`memory_items`** + **`memory_fts`**（跨聊天与文档检索）：
@@ -139,7 +139,7 @@ M1 将任务的作者、审核者、验证命令以及回退所需的 `turnSnaps
 3. **两种开工授权**：
    - 路径 A：人类点气泡 `[采纳为方案]` 或明确批复方案 → 生成 `Plan vN` 并置为 `active`，解锁 `coding`。
    - 路径 B：人类直接下达明确修复指令（如 `@CC 修掉导出空表报错，补个测试`）→ 写入 `direct_start` 事件，直接创建任务分支与 worktree 解锁 `coding`。
-4. **精准暂停**：处于 `coding` 时，若人类发出明确质疑当前做法的 `@其他角色` 消息（或点击暂停），服务端立刻 `mandateEpoch + 1` → 软取消 `CC` 当前 Turn（保留已写代码）→ 调度被点名角色审阅 → 审阅结束后默认停在 `paused` 等人类说“继续”（除非人类该条指令显式携带“没问题就让 CC 继续”）。
+4. **精准暂停**：处于 `coding` 时，明确停止写手或显式提交 `interrupt` 才递增 `mandateEpoch` 并取消写手。显式 `interrupt` 可在停止后安排只读复核，默认等待操作者说“继续”。普通 `@其他角色` 走 V7 并行旁聊。
 5. **交付闭环**：`DD` 审计时控制面强制把真实 `git diff --stat`、文件清单、测试命令与退出码注入 `DD`；`DD` 标明“存在既定要求漏项”时自动交回 `CC` 补齐再复审（连续 2 轮同一问题无进展则熔断停在 `awaiting_approval`）；`DD` 通过后校验当前树哈希与 `lastAuditedTreeSha` 一致，再由 `CC` 在任务分支打本地 `git commit`，默认不执行 `git push`。
 6. **关网页与重启**：WebSocket 断开不改变 `RoomStatus`（后台照常运行）；进程重启启动时将所有处于 `discussing / coding / auditing / stopping` 的房间批量置为 `interrupted_on_restart`，写入 `restart_detected` 现场核对摘要，等待人类发“继续”。
 7. **牵头与熔断**：以 `@aa 拉着 @bb…`、`@aa 牵头…` 或 `@aa 可以，你指挥 @bb 去做吧` 发起接力。直接指挥句只咨询其明确点名的目标，后文的其他点名不会自动加入咨询。`@aa @bb 各自独立分析` 仍并行。写入须由人类在同一条消息明确安排不同的作者和审计者，例如 `安排 @cc 改、@dd 查`。指挥官可兼任只读审计，例如 `@aa 你负责审计，指挥@bb 去落地实现`。指挥官须通过交棒派出下一位咨询角色或已授权的作者。咨询结束后回到指挥官，交付通过后由指挥官汇总。ACP 工具调用只登记当轮实例的下一棒，调度器在该回合结束后重新核对 epoch 再执行。房间事件记录已解析的交棒与写入授权；若开工前暂停，继续时从指挥官和新 epoch 起步。审计以 `AUDIT_MISSING: 问题标识 | 详情` 标明可返工缺项。相同问题连续两轮工作树无变化，或收到第五轮未通过审计时进入待确认。不能识别的结论也等待确认。
@@ -264,7 +264,7 @@ V4 MCP 的作用域过滤支持 `all`（默认）、`room`、`workspace`、`glob
 - `GET /api/roles/presets`：返回本机角色预设 `[{id, label, acpCommand, acpArgs}]`。可用 ID 为 `agy`、`codex-acp`、`claude-agent-acp`，npm 适配器使用已安装的 Node 入口。
 - `GET /api/roles/presets/:presetId/options?model=<模型 ID>`：返回 `{configOptions}`，通过所选预设的临时 ACP 会话读取模型、思考深度和速度选项。传模型 ID 时先切换该屏选中的模型，再返回其可用选项。探测只连接预设，不发送模型消息或接触项目目录。成功结果按预设和模型短期缓存，`refresh=1` 强制重拉。
 - `GET/POST /api/workspaces/:wsId/rooms`：列出/新建任务房间
-- `GET /api/rooms/:roomId`：获取房间完整状态（`TaskState`、活跃方案、事件流、角色会话状态、当前任务 Diff 摘要）
+- `GET /api/rooms/:roomId`：获取房间状态（`TaskState`、活跃方案、最近 60 条事件和分页标记、角色会话状态、当前任务 Diff 摘要）
 - `GET /api/rooms/:roomId/diffs?source=task|working_tree|branch&ref=<本地分支>`：只读对比源。`task` 返回当前房间任务 Worktree 相对 `baseCommitSha` 的 Diff，支持行内批注；`working_tree` 返回主仓库工作目录（暂存与未暂存）相对 `HEAD` 的 Diff；`branch` 返回主仓库默认分支（或 `HEAD`）与所选本地分支的三点 Diff。响应为 `DiffSourceResult`：`{source, base, target, stat, files, patch, reviewable}`。`ref` 仅用于 `branch`，先经 `check-ref-format --branch` 与 `--end-of-options` 校验，只接受本地分支名，拒绝选项注入与任意 rev 表达式。非 `task` 源 `reviewable: false`。
 - `POST /api/rooms/:roomId/task/reset`：无活跃任务时清空任务上下文并回到 `idle`。保留房间设置、聊天历史和记忆，递增 `mandateEpoch` 并广播空 `diff.updated`。若现存任务工作树包含未交付改动，返回 `409`。目录已从磁盘删除时允许解绑。
 - `GET /api/rooms/:roomId/delivery/preflight`：对已审计的 `finalCommitSha` 和工作区默认分支执行 `git merge-tree` 预检，返回 `DeliveryPreview`（两端提交、合并方式、冲突路径）。
@@ -347,3 +347,13 @@ V2 的 `agent.chunk` 可附 `toolUpdate`，包含 ACP 工具调用 `id`、`updat
 - 每轮 prompt 注入最多 2 KiB 的个人偏好，以及当前工作区最多 2 KiB 的 `Pinned` 节或事实标题目录。系统提示要求事实基于已验证证据，偏好源于用户明确的长期要求或纠正。记忆作为参考数据，当前用户指令和回合权限优先。Agent 写入的偏好文件最多 2 KiB，人工可编辑最多 64 KiB 的 Markdown，注入超出预算时带截断提示。
 - `GET /api/memory/profile?target=preference|facts&workspaceId=...` 返回 `{target,workspaceId?,markdown,revision,docId?}`。只有 `facts` 需要工作区。相同地址用 `PUT` 提交 `{markdown,expectedRevision}`，旧版本返回 `409`。
 - 有效的 Agent 写入通过 `event.appended` 推送 `memory.updated`，事件包含目标、工作区、节名、键、操作、理由、条目标识和回滚快照。`POST /api/memory/undo` 接收 `{roomId,eventId}`，成功后返回 `{undone:true}` 并推送含原事件 ID 的 `memory.undone`。整份档案仍处于写入后的版本时原样恢复，否则只回滚对应条目并保留其他编辑。当前条目已变更、已有同键后续有效写入或该事件已撤销时返回 `409`。
+
+## 7. V7 并行群聊与工作台工具
+
+- 写入任务独占任务工作树。活跃任务期间，点名空闲角色默认走 `side_discuss`，沿用当前写手纪元，在独立只读场景运行。明确停止写手或显式 `interrupt` 才撤销写任务。房间详情和 `room.state_changed` 公开 `activeRoleIds`，各回合独立推送 `agent.chunk`。ACP 冷启动请求超时为 45 秒。提示期间连续 180 秒无正文、思考或工具活动时记录一次 `agent_silent`，回合继续运行。
+- `POST /api/rooms/:roomId/messages` 在排队时返回 `202 {queued:true,item}`，其中 `item` 为 `{id,text,roleIds,createdAt}`。队列按顺序派发，每房间最多 16 项。`DELETE /api/rooms/:roomId/queue/:id` 取消单条，`DELETE /api/rooms/:roomId/queue` 清空队列，均返回 `{queue}`。房间快照和 `room.queue_changed` 带队列状态。全局停止或重置清空未派发项。队列保存在守护进程内存中。
+- 房间详情返回最近 60 条事件和 `hasMoreEvents`。`GET /api/rooms/:roomId/events?beforeId=<id>&limit=50` 返回 `{events,hasMoreEvents}`，严格早于游标并按事件 ID 正序排列。页长为 1–100。房间列表包含 `lastActivityId`，`/ws?workspaceId=<id>` 单独推送 `workspace.room_activity`，浏览器保存每间房的已读水位。
+- `POST /api/rooms/:roomId/terminal/run` 接受单行 `{command}`，在房间已验证的任务工作树或主仓库启动操作者命令并返回 202。`GET /api/rooms/:roomId/terminal/state` 和 `POST /api/rooms/:roomId/terminal/stop` 返回最近输出和执行状态，未启动过时返回 `null`。`terminal.updated` 推送最近 200 KiB 的 stdout、stderr 与退出状态。终端使用普通 stdio 与进程树监管，适合在当前目录运行单条命令。
+- `GET /api/rooms/:roomId/checkpoints` 列出当前任务分支的快照。`POST /api/rooms/:roomId/checkpoints/:id/restore` 按记录恢复工作目录与暂存区，广播 `diff.updated`。发生实际回滚时作废当前交付结论。Git 分支 HEAD 保持原位置。活跃写入和变更冲突返回 409。
+- `POST /api/workspaces/:workspaceId/worktrees/prune` 返回 `{removed,skipped}`。只回收已合入或闲置干净的受管工作树，保留活动、脏态和未合入提交的工作树及本地分支。
+- `pnpm p2:accept` 默认用四个独立子进程并发跑批。用 `--serial` 串行，或用 `--concurrency=N` 设置并发。各脚本使用独立临时目录，输出耗时、通过数和失败日志。

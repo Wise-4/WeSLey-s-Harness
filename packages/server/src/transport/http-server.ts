@@ -2,12 +2,14 @@ import { createServer, STATUS_CODES, type IncomingMessage, type ServerResponse }
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
-import type { MemoryContext, MemoryScopeFilter, MemorySectionSelector, WsEnvelope } from "@myharness/shared";
+import { roomActivityKinds, type MemoryContext, type MemoryScopeFilter, type MemorySectionSelector,
+  type RoomActivityUpdate, type WsEnvelope } from "@myharness/shared";
 import {
   approvalInput, deliveryHeadsInput, HttpError, memoryInput, memoryProfileSaveInput, memoryProfileTarget, memoryUndoInput, messageInput, overrideInput, planInput, revertInput, roleInput, roomInput,
   retryTurnInput, roomUpdateInput, workspaceInput, workspaceOpenInput, workspaceSettingsInput, worktreeRemovalInput,
 } from "../runtime/inputs.js";
 import type { RoomRuntime } from "../runtime/room-runtime.js";
+import type { RoomEvent } from "../storage/store.js";
 import { readMemoryProfile } from "../runtime/memory-context.js";
 import { messageBodyLimit } from "../storage/attachments.js";
 import { importKnowledgePath, knowledgeImportLimits, resyncKnowledgeDoc, saveKnowledgeNote } from "../storage/knowledge-import.js";
@@ -18,6 +20,7 @@ import { readRoomDirectory, readRoomFile, roomFileError, roomFileLimits, roomFil
 const bindAddress = "127.0.0.1";
 const loopbackHosts = [bindAddress, "localhost", "[::1]"];
 const maxBodySize = 1024 * 1024;
+const activityEvents = new Set<string>(roomActivityKinds);
 
 type McpHandler = (token: string, request: IncomingMessage, response: ServerResponse) => Promise<void>;
 
@@ -258,6 +261,9 @@ async function handleApi(
       }
       if (action === "worktrees") {
         if (get && parts.length === 4) return respond(response, 200, await runtime.managedWorktrees(id));
+        if (post && key === "prune" && parts.length === 5) {
+          return respond(response, 200, await runtime.delivery.pruneWorktrees(id));
+        }
         if (request.method === "DELETE" && key && parts.length === 5) {
           const { expectedHead, confirmDirty } = worktreeRemovalInput(await readJsonBody(request));
           return respond(response, 200, await runtime.removeManagedWorktree(id, key, expectedHead, confirmDirty));
@@ -350,6 +356,28 @@ async function handleApi(
         response.off("close", cancel);
       }
     }
+    if (get && action === "events" && parts.length === 4) {
+      const before = url.searchParams.get("beforeId");
+      const limit = memoryNumber(url.searchParams.get("limit") ?? "50", "limit", 1, 100);
+      return respond(response, 200, runtime.roomEvents(id, before === null ? undefined : memoryNumber(before, "beforeId", 1), limit));
+    }
+    if (request.method === "DELETE" && action === "queue" && (parts.length === 4 || key && parts.length === 5)) {
+      return respond(response, 200, runtime.cancelQueued(id, key));
+    }
+    if (action === "terminal" && parts.length === 5) {
+      if (get && key === "state") return respond(response, 200, runtime.terminal.state(id) ?? null);
+      if (post && key === "stop") return respond(response, 200, await runtime.terminal.stop(id) ?? null);
+      if (post && key === "run") {
+        const value = await readJsonBody(request, 32 * 1024) as { command?: unknown } | null;
+        return respond(response, 202, await runtime.terminal.run(id, memoryString(value?.command, "command", 8 * 1024)));
+      }
+    }
+    if (action === "checkpoints") {
+      if (get && parts.length === 4) return respond(response, 200, runtime.delivery.checkpoints(id));
+      if (post && key && subAction === "restore" && parts.length === 6) {
+        return respond(response, 200, await runtime.delivery.restoreCheckpoint(id, memoryNumber(key, "checkpointId", 1)));
+      }
+    }
     if (get && parts.length === 3) return respond(response, 200, await runtime.readRoom(id));
     if (get && action === "attachments" && key && parts.length === 5) {
       const { mimeType, bytes } = await runtime.readAttachment(id, key);
@@ -400,6 +428,7 @@ async function handleApi(
 export async function startHttpServer(runtime: RoomRuntime, onMcp: McpHandler, { port = 0 }: { port?: number } = {}) {
   const sockets = new WebSocketServer({ noServer: true, maxPayload: maxBodySize });
   const subscriptions = new Map<WebSocket, string>();
+  const workspaceSubscriptions = new Map<WebSocket, string>();
   const server = createServer((request, response) => {
     void (async () => {
       const url = validateRequest(request, listenPort);
@@ -423,14 +452,22 @@ export async function startHttpServer(runtime: RoomRuntime, onMcp: McpHandler, {
       const url = validateRequest(request, listenPort);
       if (url.pathname !== "/ws") throw new HttpError(404, "Route not found");
       const roomId = url.searchParams.get("roomId");
-      if (!roomId) throw new HttpError(400, "roomId is required");
-      const { status, taskState } = runtime.getRoom(roomId);
+      const workspaceId = url.searchParams.get("workspaceId");
+      if (!!roomId === !!workspaceId) throw new HttpError(400, "Specify exactly one roomId or workspaceId");
+      const room = roomId ? runtime.getRoom(roomId) : undefined;
+      if (workspaceId && !runtime.store.getWorkspace(workspaceId)) throw new HttpError(404, "Workspace not found");
       sockets.handleUpgrade(request, socket, head, (client) => {
-        subscriptions.set(client, roomId);
         client.on("error", () => client.terminate());
-        client.once("close", () => subscriptions.delete(client));
-        const initial: WsEnvelope = { type: "room.state_changed", roomId, seq: 0, ts: Date.now(), payload: { status, taskState } };
-        client.send(JSON.stringify(initial));
+        if (room) {
+          subscriptions.set(client, room.id);
+          client.once("close", () => subscriptions.delete(client));
+          const { status, taskState } = room;
+          const initial: WsEnvelope = { type: "room.state_changed", roomId: room.id, seq: 0, ts: Date.now(), payload: { status, taskState } };
+          client.send(JSON.stringify(initial));
+        } else if (workspaceId) {
+          workspaceSubscriptions.set(client, workspaceId);
+          client.once("close", () => workspaceSubscriptions.delete(client));
+        }
       });
     } catch (error) {
       const failure = errorResponse(error);
@@ -450,6 +487,21 @@ export async function startHttpServer(runtime: RoomRuntime, onMcp: McpHandler, {
     for (const [client, roomId] of subscriptions) {
       if (roomId === envelope.roomId && client.readyState === WebSocket.OPEN) {
         client.send(encoded ??= JSON.stringify(envelope));
+      }
+    }
+    if (!workspaceSubscriptions.size) return;
+    const event = envelope.type === "event.appended" ? envelope.payload as RoomEvent : undefined;
+    if (envelope.type !== "room.state_changed" && (!event || !activityEvents.has(event.kind))) return;
+    const room = runtime.store.getRoom(envelope.roomId);
+    if (!room) return;
+    const activity: WsEnvelope<RoomActivityUpdate> = {
+      ...envelope, type: "workspace.room_activity",
+      payload: { status: room.status, updatedAt: Math.max(room.updatedAt, event?.createdAt ?? 0), lastActivityId: event?.id },
+    };
+    let activityFrame: string | undefined;
+    for (const [client, workspaceId] of workspaceSubscriptions) {
+      if (workspaceId === room.workspaceId && client.readyState === WebSocket.OPEN) {
+        client.send(activityFrame ??= JSON.stringify(activity));
       }
     }
   });

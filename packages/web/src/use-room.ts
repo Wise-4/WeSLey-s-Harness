@@ -1,29 +1,40 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { appendTurnChunk, type AgentChunk, type ContinueTarget, type DiffSourceResult, type LiveTurn, type RoomStatus, type TaskState, type WsEnvelope } from "@myharness/shared";
-import { api, errorText, roomPath } from "./api.js";
-import type { Approval, GitDiff, RoomDetail, RoomEvent } from "./types.js";
+import { appendTurnChunk, roomActivityKinds, type AgentChunk, type ContinueTarget, type DiffSourceResult, type LiveTurn, type RoomQueueItem, type RoomStatus, type TaskState, type TerminalState, type WsEnvelope } from "@myharness/shared";
+import { api, errorText, roomEventsPath, roomPath } from "./api.js";
+import type { Approval, GitDiff, RoomDetail, RoomEvent, RoomHistoryPage } from "./types.js";
 
 type Connection = "connecting" | "online" | "reconnecting";
 export type RoomObservation = { room: RoomDetail } | { envelope: WsEnvelope };
+export type TerminalUpdate = { roomId: string; seq: number; state: TerminalState };
+
+function retainHistory(previous: RoomDetail | undefined, snapshot: RoomDetail): RoomDetail {
+  const first = snapshot.events[0]?.id;
+  if (!previous || first === undefined || !previous.events.some((event) => event.id >= first)) return snapshot;
+  const earlier = previous.events.filter((event) => event.id < first);
+  return earlier.length ? { ...snapshot, events: [...earlier, ...snapshot.events], hasMoreEvents: previous.hasMoreEvents } : snapshot;
+}
 
 function roomUpdate(view: RoomDetail, envelope: WsEnvelope): RoomDetail {
   if (envelope.seq <= view.streamSeq) return view;
   const next = { ...view, streamSeq: envelope.seq };
   switch (envelope.type) {
     case "room.state_changed": {
-      const { status, taskState, continueTarget, hasActiveJob } = envelope.payload as {
-        status: RoomStatus; taskState: TaskState; continueTarget?: ContinueTarget; hasActiveJob?: boolean;
+      const { status, taskState, continueTarget, hasActiveJob, activeRoleIds } = envelope.payload as {
+        status: RoomStatus; taskState: TaskState; continueTarget?: ContinueTarget; hasActiveJob?: boolean; activeRoleIds?: string[];
       };
-      const clear = taskState.mandateEpoch !== view.taskState.mandateEpoch ||
-        status === "idle" || status === "paused" || status === "needs_check" || status === "interrupted_on_restart";
+      const clear = taskState.mandateEpoch !== view.taskState.mandateEpoch;
       const routing = hasActiveJob === undefined ? {} : { continueTarget, hasActiveJob };
-      return { ...next, status, taskState, ...routing, liveTurns: clear ? [] : view.liveTurns };
+      const liveTurns = clear ? [] : activeRoleIds ? view.liveTurns.filter(({ roleId }) => activeRoleIds.includes(roleId))
+        : view.liveTurns;
+      return { ...next, status, taskState, ...routing, ...(activeRoleIds && { activeRoleIds }), liveTurns };
     }
     case "event.appended": {
       const event = envelope.payload as RoomEvent;
       const turnId = event.kind === "agent_message" ? (event.payload as { turnId?: string } | undefined)?.turnId : undefined;
       if (view.events.some(({ id }) => id === event.id)) return next;
-      return { ...next, events: [...view.events, event], liveTurns: view.liveTurns.filter((turn) => turn.turnId !== turnId) };
+      return { ...next, events: [...view.events, event], lastActivityId: roomActivityKinds.some((kind) => kind === event.kind)
+        ? Math.max(view.lastActivityId ?? 0, event.id) : view.lastActivityId,
+        liveTurns: view.liveTurns.filter((turn) => turn.turnId !== turnId) };
     }
     case "agent.chunk": {
       const chunk = envelope.payload as AgentChunk;
@@ -37,6 +48,8 @@ function roomUpdate(view: RoomDetail, envelope: WsEnvelope): RoomDetail {
         ? view.liveTurns.map((item) => item.turnId === turn.turnId ? turn : item)
         : [...view.liveTurns, turn] };
     }
+    case "room.queue_changed":
+      return { ...next, queue: (envelope.payload as { queue: RoomQueueItem[] }).queue };
     case "diff.updated":
       return { ...next, diff: envelope.payload as GitDiff };
     case "turn.retries_changed": {
@@ -51,6 +64,7 @@ function roomUpdate(view: RoomDetail, envelope: WsEnvelope): RoomDetail {
       const { id } = envelope.payload as { id: string };
       return { ...next, pendingApprovals: view.pendingApprovals.filter((item) => item.id !== id) };
     }
+    default: return next;
   }
 }
 
@@ -58,9 +72,14 @@ export function useRoom(id: string | undefined, watchDiff: boolean, observe?: (o
   const [view, setView] = useState<RoomDetail>();
   const [connection, setConnection] = useState<Connection>("connecting");
   const [error, setError] = useState("");
+  const [terminalUpdate, setTerminalUpdate] = useState<TerminalUpdate>();
+  const terminalSequence = useRef(0);
   const refreshRef = useRef<() => void>(() => {});
   const refreshDiffRef = useRef<((signal: AbortSignal) => Promise<void>) | undefined>(undefined);
   const refresh = useCallback(() => refreshRef.current(), []);
+  const historyRef = useRef<((until?: number, signal?: AbortSignal) => Promise<boolean>) | undefined>(undefined);
+  const loadHistory = useCallback((until?: number, signal?: AbortSignal) =>
+    historyRef.current?.(until, signal) ?? Promise.resolve(false), []);
   const room = view?.id === id ? view : undefined;
   const observer = useRef(observe);
 
@@ -75,6 +94,7 @@ export function useRoom(id: string | undefined, watchDiff: boolean, observe?: (o
     let current: RoomDetail | undefined;
     let frames: WsEnvelope[] = [];
     let request: AbortController | undefined;
+    let historyRequest: AbortController | undefined;
     let socket: WebSocket | undefined;
     let retry: number | undefined;
     let scheduled: number | undefined;
@@ -98,7 +118,7 @@ export function useRoom(id: string | undefined, watchDiff: boolean, observe?: (o
       request = controller;
       void api<RoomDetail>(roomPath(id!), { signal: controller.signal }).then((snapshot) => {
         if (disposed || request !== controller) return;
-        current = frames.reduce(roomUpdate, snapshot);
+        current = frames.reduce(roomUpdate, retainHistory(current, snapshot));
         frames = [];
         observer.current?.({ room: current });
         setError("");
@@ -114,6 +134,35 @@ export function useRoom(id: string | undefined, watchDiff: boolean, observe?: (o
       }).finally(() => {
         if (request === controller) request = undefined;
       });
+    }
+
+    async function loadEarlier(until?: number, callerSignal?: AbortSignal): Promise<boolean> {
+      const first = current?.events[0]?.id;
+      if (disposed || historyRequest || first === undefined || !current?.hasMoreEvents ||
+        (until !== undefined && until >= first)) return false;
+      const controller = new AbortController();
+      historyRequest = controller;
+      const signal = callerSignal ? AbortSignal.any([controller.signal, callerSignal]) : controller.signal;
+      let beforeId = first;
+      let remaining: boolean = true;
+      const pages: RoomEvent[][] = [];
+      try {
+        do {
+          const page = await api<RoomHistoryPage>(roomEventsPath(id!, beforeId), { signal });
+          if (disposed || signal.aborted) return false;
+          if (page.events.length) {
+            pages.push(page.events);
+            beforeId = page.events[0]!.id;
+          }
+          remaining = page.hasMoreEvents && page.events.length > 0;
+        } while (until !== undefined && remaining && beforeId > until);
+        if (!current || current.events[0]?.id !== first) return false;
+        current = { ...current, events: [...pages.reverse().flat(), ...current.events], hasMoreEvents: remaining };
+        publish();
+        return true;
+      } finally {
+        if (historyRequest === controller) historyRequest = undefined;
+      }
     }
 
     async function refreshDiff(signal: AbortSignal): Promise<void> {
@@ -161,6 +210,10 @@ export function useRoom(id: string | undefined, watchDiff: boolean, observe?: (o
         }
         if (envelope.roomId !== id || !envelope.seq) return;
         if (envelope.type === "diff.updated") diffRevision++;
+        if (envelope.type === "terminal.updated") {
+          setTerminalUpdate({ roomId: id!, seq: ++terminalSequence.current, state: envelope.payload as TerminalState });
+          return;
+        }
         if (envelope.type === "event.appended" || envelope.type === "room.state_changed") observer.current?.({ envelope });
         if (!current || request) frames.push(envelope);
         else {
@@ -183,11 +236,14 @@ export function useRoom(id: string | undefined, watchDiff: boolean, observe?: (o
 
     refreshRef.current = replaceSnapshot;
     refreshDiffRef.current = refreshDiff;
+    historyRef.current = loadEarlier;
     connect();
     return () => {
       disposed = true;
       refreshRef.current = () => {};
       refreshDiffRef.current = undefined;
+      historyRef.current = undefined;
+      historyRequest?.abort();
       request?.abort();
       window.clearTimeout(retry);
       window.clearTimeout(scheduled);
@@ -232,5 +288,5 @@ export function useRoom(id: string | undefined, watchDiff: boolean, observe?: (o
     };
   }, [id, room?.status, room?.taskState.worktreePath, watchDiff]);
 
-  return { room, connection, error, refresh };
+  return { room, connection, error, refresh, loadHistory, terminalUpdate: terminalUpdate?.roomId === id ? terminalUpdate : undefined };
 }

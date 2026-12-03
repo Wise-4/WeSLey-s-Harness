@@ -703,3 +703,6 @@
 @media (max-width: 390px) {
   .harness-dialog-grid { grid-template-columns: 1fr; }
 }
+
+.harness-room-unread { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--accent); }
+.harness-room-copy .harness-room-activity { color: var(--muted); }

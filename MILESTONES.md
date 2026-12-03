@@ -151,3 +151,13 @@ macOS 验收使用 `pnpm typecheck`、`pnpm --filter @myharness/web build` 和 `
 - [x] `RoomRuntime` 从 2217 行减至 1103 行，交付和工作树逻辑由 `DeliveryService` 管理，ACP 与工具审批由 `TurnRunner` 管理。前台使用 WebSocket 与轻量 Diff 轮询，后台暂停轮询，低频界面按需加载。
 
 macOS arm64、Node.js v24.10.0 上，`pnpm typecheck`、`pnpm --filter @myharness/web build`、`pnpm p2:accept` 均退出 0。Vite 主入口为 304.69 kB（gzip 96.48 kB），无 chunk 体积警告。两条 V5 套件使用真实本地 ACP stdio 进程、临时 Git 仓库、HTTP/WebSocket 与 SQLite。Chromium 生产构建冒烟覆盖多源 Diff 手动刷新、按需加载、模拟页面可见性切换和审计提交。Windows 实机与外部模型请求未在本轮验证。
+
+---
+
+## V7 并行群聊与工作台工具（2026-12-03）
+
+- [x] 写手运行期间并行只读旁聊，支持消息排队、单条取消、清空、历史分页与旧来源定位。工作区推送驱动侧栏活动和未读状态，ACP 静默提示保留回合。
+- [x] 终端绑定已验证目录并保留最近 200 KiB 输出。Checkpoint 恢复文件与暂存区，安全批量清理保留脏工作树、未合入提交和分支。
+- [x] 30 个集成脚本默认四并发执行，独立临时目录与子进程监管，支持串行模式和完整失败日志。
+
+macOS arm64 上 `pnpm typecheck`、Web 构建、两条 V7 集成脚本和 `pnpm p2:accept` 通过。旧版串行基线 28 个脚本用时 301.53 秒，V7 四并发 30/30 通过，用时 110.38 秒。Chromium 验证并行对话、滚动锚定、未读、终端、回滚和批量清理。Windows 实机待验证。

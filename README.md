@@ -35,6 +35,8 @@ pnpm dev
 
 新房间默认使用 `full_auto`。守护进程拦截只读回合写入、超出工作区、修改 Git 元数据和远端外发的请求。房间也可配置为询问未知工具或直接拒绝，并可管理工作区信任。关闭网页时守护进程继续工作，重启后会等待操作者继续。桌面通知需要授权，并在当前房间保持打开且页面处于后台时生效。
 
+编码期间可以点名其他角色并行问答，忙碌角色的消息会排队。用 `Cmd+J` 或 `Ctrl+J` 打开终端，在当前任务工作树执行单条命令。任务 Diff 提供历史节点回滚，Worktree 管理提供闲置工作树批量清理。
+
 ## 验证与文档
 
 ```text
@@ -43,7 +45,7 @@ pnpm --filter @myharness/web build
 pnpm p2:accept
 ```
 
-`p2:accept` 包含 P0–P2、V3、V4 和 Wave 2 的多源 Diff 与 Leader 集成回归。常规验收使用本地 ACP 测试进程、临时 Git 仓库和 SQLite。`m1:accept`、`m3:accept` 和 `probe:acp` 另有真实适配器调用，需要本机登录与可用模型。
+`p2:accept` 默认以并发 4 执行全部回归，包含 V7 群聊与工作台工具。传入 `--serial` 可串行排查，也可用 `--concurrency=N` 调整并发。常规验收使用本地 ACP 测试进程、临时 Git 仓库和 SQLite。`m1:accept`、`m3:accept` 和 `probe:acp` 另有真实适配器调用，需要本机登录与可用模型。
 
 - [架构和数据流](docs/ARCHITECTURE.md)
 - [接口契约](CONTRACTS.md)与[里程碑和实测边界](MILESTONES.md)

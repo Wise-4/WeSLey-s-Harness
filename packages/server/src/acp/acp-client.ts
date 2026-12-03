@@ -39,7 +39,7 @@ export { AcpConfigurationError } from "./options.js";
 export type { AcpConfigOptionView, AcpSessionSettings } from "./options.js";
 
 const methodsSession = methods.agent.session;
-const setupTimeout = 25_000;
+const setupTimeout = 45_000;
 const cancelTimeout = 900;
 
 export interface AcpCapabilitiesNormalized {
@@ -88,6 +88,7 @@ export interface AcpPromptOptions {
   text: string;
   images?: Array<{ mimeType: ImageMimeType; data: string }>;
   onEvent: (event: AcpStreamEvent) => void;
+  onSilence?: (ms: number) => void;
   onPermissionRequest: (request: AcpPermissionRequest) => Promise<"allow" | "deny">;
 }
 
@@ -112,6 +113,7 @@ export class AcpProviderError extends Error {
 
 interface Turn {
   options: AcpPromptOptions;
+  activity: () => void;
   permissions: AbortController;
   settled: Promise<void>;
   chunks: string[];
@@ -414,8 +416,26 @@ export class AcpClient implements AcpAdapter {
       throw new AcpProviderError("provider_error", "ACP provider did not advertise image prompts");
     }
     const { promise: settled, resolve } = deferred<void>();
-    const turn: Turn = { options, permissions: new AbortController(), settled, chunks: [], toolCalls: new Map() };
+    const controller = new AbortController();
+    const configuredSilence = Number(process.env.MYHARNESS_ACP_QUIET_NOTICE_MS ?? 180_000);
+    const silenceMs = Number.isSafeInteger(configuredSilence) && configuredSilence > 0 &&
+      configuredSilence <= 2_147_483_647 ? configuredSilence : 180_000;
+    const onSilence = options.onSilence;
+    let watchdog: NodeJS.Timeout | undefined;
+    let fired = false;
+    const clearWatchdog = () => { if (watchdog) clearTimeout(watchdog); };
+    const activity = () => {
+      clearWatchdog();
+      if (!onSilence || fired || controller.signal.aborted) return;
+      watchdog = setTimeout(() => {
+        if (controller.signal.aborted) return;
+        fired = true;
+        onSilence(silenceMs);
+      }, silenceMs).unref();
+    };
+    const turn: Turn = { options, activity, permissions: controller, settled, chunks: [], toolCalls: new Map() };
     state.turn = turn;
+    activity();
     const prefix = state.firstTurnRole ? `<role_profile>\n${state.firstTurnRole}\n</role_profile>\n\n` : "";
     try {
       const result = await agent.request<PromptResponse, PromptRequest>(methodsSession.prompt, {
@@ -427,6 +447,7 @@ export class AcpClient implements AcpAdapter {
     } catch (error) {
       throw providerFailure(error);
     } finally {
+      clearWatchdog();
       turn.permissions.abort();
       state.turn = undefined;
       resolve();
@@ -505,6 +526,7 @@ export class AcpClient implements AcpAdapter {
       const channel = update.sessionUpdate === "agent_message_chunk" ? "text" : "thought";
       const delta = update.content.type === "text" ? update.content.text : "";
       if (channel === "text" && delta) turn.chunks.push(delta);
+      if (delta) turn.activity();
       turn.options.onEvent({ channel, delta });
     } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
       const { toolCallId, status, rawInput, title, kind, locations } = update;
@@ -531,6 +553,7 @@ export class AcpClient implements AcpAdapter {
           fileChanges: changes?.length ? changes : previous?.fileChanges,
         });
       }
+      turn.activity();
       turn.options.onEvent({ channel: "tool", delta: toolUpdate.title ?? "", toolUpdate });
     }
   }

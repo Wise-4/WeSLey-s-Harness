@@ -476,6 +476,21 @@ export async function diff(cwd: string, baseSha: string, expected?: GitSnapshot)
   return compareDiff(cwd, [base, tree]);
 }
 
+export async function updateCheckpointRefs(cwd: string, id: string, snapshot: GitSnapshot, remove = false): Promise<void> {
+  const base = "refs/myharness/checkpoints/" + id;
+  const operation = remove ? "delete" : "create";
+  await temporaryDirectory(async (hooksPath) => {
+    const command = gitProcess(cwd, ["update-ref", "--stdin"], { hooksPath, isolated: true });
+    const pending = run("git", command.args, command.options);
+    pending.child.stdin?.on("error", () => undefined);
+    pending.child.stdin?.end(
+      operation + " " + base + "/worktree " + snapshot.worktreeTree + "\n" +
+      operation + " " + base + "/index " + snapshot.indexTree + "\n",
+    );
+    await pending;
+  });
+}
+
 async function taskRef(cwd: string): Promise<string> {
   const [ref, paths] = await Promise.all([
     git(cwd, ["symbolic-ref", "HEAD"]),

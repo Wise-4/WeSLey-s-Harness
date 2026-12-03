@@ -18,6 +18,7 @@ export interface MessageRouteContext {
     "taskBranch" | "worktreePath" | "finalCommitSha" | "leaderRoleId" | "leaderAutoApprove">;
   continueTarget?: ContinueTarget;
   hasActiveJob?: boolean;
+  activeRoleIds?: readonly string[];
 }
 
 type InvalidRoute = { kind: "invalid"; status: 400 | 409; message: string; reason?: "review_requires_start" | "review_stale" };
@@ -34,10 +35,17 @@ export type MessageRoutePreview = InvalidRoute | CoordinationRoute
   | { kind: "note" }
   | { kind: "leader"; leaderRoleId: string; planApproval: PlanApproval }
   | { kind: "discuss"; roleIds: string[] }
+  | { kind: "side_discuss"; roleIds: string[] }
+  | { kind: "queue"; roleIds: string[] }
+  | { kind: "stop_writer"; writerRoleId: string }
   | { kind: "start"; writerRoleId: string; auditRoleId: string }
   | { kind: "interrupt"; reviewerRoleId: string; autoContinue: boolean }
   | { kind: "continue"; target: ContinueTarget }
   | { kind: "delegate_plan"; sourceEventId: number; constraints: string[] };
+
+const stopWriter = /^(?:请\s*|please\s+)?(?:停止|暂停|停下|stop)\s*(?:当前\s*)?(?:写手|writer)[。!！.]?$/iu;
+const addressedStop = new RegExp("^(?:(?:停止|暂停|停下|stop)\\s*@" + roleHandlePattern + "|@" +
+  roleHandlePattern + "[\\s,，:：]*(?:停止|暂停|停下|stop))[。!！.]?$", "iu");
 
 const running = new Set<RoomStatus>(["discussing", "coding", "auditing", "stopping"]);
 const resumable = new Set<RoomStatus>(["paused", "interrupted_on_restart", "awaiting_approval"]);
@@ -190,21 +198,24 @@ export function resolveMessageRoutePreview(input: MessageRouteInput, room: Messa
   const active = room.hasActiveJob ?? running.has(status);
   const writer = roles.find(({ id }) => id === state.writerRoleId);
   const raw = maskRoleMentionCode(input.text).trim();
+  if (active && state.activeWriterRoleId && !input.intent && !input.reviewTaskHead &&
+    (stopWriter.test(raw) || addressedStop.test(raw) && handles.length === 1 &&
+      matchingRole(handles[0]!, roles)?.id === state.activeWriterRoleId)) {
+    return { kind: "stop_writer", writerRoleId: state.activeWriterRoleId };
+  }
   const approval = input.planApproval ?? (grantsPlanApproval(raw) ? "delegated" : "confirm");
   const draft = status === "awaiting_approval" && state.pendingPlan?.epoch === state.mandateEpoch ? state.pendingPlan : undefined;
 
+  const request = raw.replace(leadingGrant, "").replace(leadingMentions, "").trim().replace(leadingGrant, "");
+  const startsTask = /^(?:(?:请|帮我|麻烦|please|can you)\s*)*(?:修|改|补|实现|fix\b|patch\b|implement\b)/i.test(request);
   let intent = input.intent;
   if (!intent) {
     if (/^(?:继续|continue|resume)[。！!.]?$/i.test(raw)) intent = "continue";
-    else if (active && state.activeWriterRoleId && handle && normalizeRoleHandle(handle) !== writer?.handle &&
-      /复杂|做法|方向|方案|暂停|质疑|核对|review|too complex/i.test(raw)) intent = "interrupt";
-    else if (!active && handle) {
-      const request = raw.replace(leadingGrant, "").replace(leadingMentions, "").trim().replace(leadingGrant, "");
-      intent = /^(?:(?:请|帮我|麻烦|please|can you)\s*)*(?:修|改|补|实现|fix\b|patch\b|implement\b)/i.test(request) ? "start" : "discuss";
-    }
+    else if (active && handle) intent = "discuss";
+    else if (handle) intent = startsTask ? "start" : "discuss";
   }
   if (input.reviewTaskHead) {
-    if (intent !== "start") {
+    if (intent !== "start" && !(active && !input.intent && startsTask)) {
       return invalid("沿用审计提交需要直接开工。若只需只读讨论，请取消沿用当前任务提交。", 400, "review_requires_start");
     }
     if (input.reviewTaskHead !== state.finalCommitSha || !state.worktreePath) {
@@ -238,7 +249,22 @@ export function resolveMessageRoutePreview(input: MessageRouteInput, room: Messa
     if (reviewer.id === state.activeWriterRoleId) return invalid("Pick a different role for the interruption");
     return { kind: "interrupt", reviewerRoleId: reviewer.id, autoContinue: /没问题就让.*继续|if.*(?:fine|ok).*continue/i.test(raw) };
   }
-  if (active) return invalid("Wait for the current turn or stop it first", 409);
+  if (active) {
+    const names = intent === "coordinate" ? [input.coordinatorHandle, ...(input.targetHandles ?? [])].filter((name): name is string => !!name)
+      : input.roleHandle ? [input.roleHandle] : handles;
+    const selected: string[] = [];
+    for (const name of names) {
+      const role = matchingRole(name, roles);
+      if (!role) return invalid("No matching role @" + name);
+      selected.push(role.id);
+    }
+    if (intent === "discuss" && !input.reviewTaskHead) {
+      if (!selected.length) return invalid("Mention at least one role for discussion");
+      const busy = room.activeRoleIds ?? (state.activeWriterRoleId ? [state.activeWriterRoleId] : []);
+      return { kind: selected.some((id) => busy.includes(id)) ? "queue" : "side_discuss", roleIds: selected };
+    }
+    return { kind: "queue", roleIds: selected };
+  }
   if (intent === "continue") {
     const held = writer && roles.some(({ id }) => id === state.auditRoleId) ? heldWriterTarget(room) : undefined;
     const discuss = room.continueTarget?.action === "discuss" ? room.continueTarget : undefined;

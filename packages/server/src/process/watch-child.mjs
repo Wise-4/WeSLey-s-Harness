@@ -47,8 +47,9 @@ function report(result) {
 process.on("disconnect", stop);
 if (process.platform !== "win32") process.on("SIGTERM", stop);
 process.once("message", (message) => {
-  if (message !== "start" || !process.connected || stopping) return;
-  target = spawn(command, args, { stdio: "inherit", windowsHide: true, shell: false });
+  if (message?.type !== "start" || !process.connected || stopping) return;
+  target = spawn(command, args, { stdio: "inherit", windowsHide: true, shell: false,
+    windowsVerbatimArguments: message.windowsVerbatimArguments });
   target.once("error", ({ code, message }) => report({ type: "error", code, message }));
   target.once("exit", (code, signal) => report({ type: "exit", code, signal }));
 });

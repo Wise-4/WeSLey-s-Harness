@@ -63,4 +63,10 @@ flowchart LR
 - 房间内同一场景的 Leader 并发调查共享一份只读副本。文件预览只解析一次根目录，路径校验保留链接、忽略规则和 Git 元数据边界。
 - Web 优先使用 `diff.updated`。写入期间前台以轻量任务 Diff 补充刷新，后台暂停 Diff 和房间列表轮询。记忆页、文件浏览器、个人资料与 Leader 设置按需加载。
 
+## V7 · 并行群聊与工作台工具
+
+- 房间主任务持有单写者授权。旁聊使用独立的 ACP 回合和只读场景。房间有界队列在回合结束后派发，消息历史按事件 ID 游标读取。
+- 工作区 WebSocket 推送房间状态和回复活动。浏览器持有已读水位。ACP 断流提示写入房间事件。
+- 终端、Checkpoint 恢复与批量清理复用房间维护门禁。终端由 `ProcessSupervisor` 监管，Checkpoint 保存两棵 Git tree，恢复时保留分支 HEAD。
+
 安装、启动和验收入口见 [README.md](../README.md)。协议与持久化字段以 [CONTRACTS.md](../CONTRACTS.md) 为准。
