@@ -22,7 +22,7 @@ export interface RoleProfile {
   model?: string;                 // 默认模型
   effort?: EffortLevel;           // 默认思考深度
   speedTier?: SpeedTier;          // 默认速度档位
-  rolePrompt: string;             // 角色定位与行事习惯（append 注入）
+  rolePrompt: string;             // 角色定位与行事习惯（append 注入）；可为空字符串
   profileVersion: number;         // rolePrompt 变更时 +1，触发新开 ACP 会话
   defaultAccess: RoleAccess;      // 兼容旧配置，作为自动分派的偏好；实际权限由当前回合决定
 }
@@ -272,7 +272,7 @@ AGY 热加载时可能保留旧 MCP 工具并生成冲突别名。myHarness 为�
 - `POST /api/rooms/:roomId/turns/:turnId/retry`：接收 `{trustGrantKey?}`，重试已清理子进程的失败回合，成功返回 `202 {turnId}`。信任键必须来自该回合的合规拒绝记录。重试以原角色、原提示和现行 epoch 继续，重试前不运行后续步骤。Stop 或守护进程重启作废待重试回合。房间快照包含 `retryableTurnIds`。
 - `POST /api/workspaces/:wsId/memory/import`：手动导入外部旧对话片段
 
-M1 在回环地址提供 JSON API。工作区注册接收 `{name, repoRoot}`，角色创建和更新接收 `RoleProfile`（`id` 与 `profileVersion` 由服务决定，更新路径为 `/api/roles/:roleId`）。新房间接收 `{title}`。消息接收 `{text, intent?, roleHandle?, auditHandle?, test?, experiment?, coordinatorHandle?, targetHandles?}`，其中 `intent` 可为 `discuss`、`start`、`interrupt`、`continue`、`coordinate`。省略时从正文与当前房间状态识别常见称呼和指令。计划采纳接收 `{sourceEventId, summary?, constraints?, roleHandle?, auditHandle?, test?, experiment?}`。命令形状为 `{command, args, timeoutMs?}`，直接传递 argv。覆盖路径接收 `{model?, effort?, speedTier?}`，暂停或等待批准后由人工发送「继续」。回退接收 `{expected: {head, worktreeTree, indexTree}}`。批准接口接收 `{decision: "allow" | "deny", scope?}`。记忆导入接收 `{title, text}`，`GET /api/workspaces/:wsId/memory?query=…` 可检索，`GET /api/workspaces/:wsId/events/:eventId` 返回命中记录的原话。
+M1 在回环地址提供 JSON API。工作区注册接收 `{name, repoRoot}`，角色创建和更新接收 `RoleProfile`（`id` 与 `profileVersion` 由服务决定，更新路径为 `/api/roles/:roleId`）。`rolePrompt` 必须为不含 `\0` 的字符串，允许为空；为空时只注入房间协作说明，不保留前导空行。新房间接收 `{title}`。消息接收 `{text, intent?, roleHandle?, auditHandle?, test?, experiment?, coordinatorHandle?, targetHandles?}`，其中 `intent` 可为 `discuss`、`start`、`interrupt`、`continue`、`coordinate`。省略时从正文与当前房间状态识别常见称呼和指令。计划采纳接收 `{sourceEventId, summary?, constraints?, roleHandle?, auditHandle?, test?, experiment?}`。命令形状为 `{command, args, timeoutMs?}`，直接传递 argv。覆盖路径接收 `{model?, effort?, speedTier?}`，暂停或等待批准后由人工发送「继续」。回退接收 `{expected: {head, worktreeTree, indexTree}}`。批准接口接收 `{decision: "allow" | "deny", scope?}`。记忆导入接收 `{title, text}`，`GET /api/workspaces/:wsId/memory?query=…` 可检索，`GET /api/workspaces/:wsId/events/:eventId` 返回命中记录的原话。
 
 M2 的房间详情包含 `streamSeq` 和 `liveTurns`。前者是此次快照所包含的房间 WebSocket 游标，后者提供执行中的角色发言、思考和最近工具进度的有界缓冲。浏览器连接或重连时拉取快照，只追加游标之后的推送。已完成的正文由持久化事件提供，事件可附最近的 `activity: {thought, tool}` 供时间线展开。Vite 仅在确认请求来自本机前端同源后，才将 Origin 改写为 daemon 的回环源。
 

@@ -95,3 +95,15 @@ macOS 验收使用 `pnpm typecheck`、`pnpm --filter @myharness/web build` 和 `
 - UX V1 提供独立停回合、角色与房间管理、中文点名及命令权限回归。UX V2 将主题、结构化 Agent 消息、输入框和 Diff 检视台接入 Web。
 - UX V3 文件浏览和 Markdown 能力进入 P1。收口补入跨目录批量注册和保守的自然牵头规则，迁移 `ux-v3-coordination.ts` 至共享解析器的 P2 集成验收。
 - 收口回归覆盖 `agy-fast` 三项只读 MCP、精确的 pnpm 工作区包构建、环境副本清理、批注清空及沿用已审阅提交的校验提示。运行 `pnpm typecheck`、`pnpm --filter @myharness/web build` 和 `pnpm p2:accept`。
+
+---
+
+## UX V4：界面减负与交互顺滑
+
+- [x] 输入框收敛为自动增高 textarea 与单行工具栏，移除透明文字镜像层、工具命令表单和常驻角色药丸。路由预览改为输入框顶边单行胶囊，`@` 联想按光标列定位，空输入 `ArrowUp` 回填上一条人类草稿。
+- [x] 左下角个人入口支持本机昵称与头像（预设、短字符或压缩到 128×128 的本地图片），仅保存于浏览器 `localStorage`。人类消息右对齐、Agent 消息左对齐，窄屏不溢出。
+- [x] 团队角色行的模型标签可直接打开当前房间临时切模；未选房间时进入全局角色配置。
+- [x] 左侧栏支持整栏收起，以及工作区、房间、团队角色三个区块分别折叠；折叠状态保存在浏览器。
+- [x] 角色 Prompt 允许为空，`rolePrompt` 仅校验字符串且不含 `\0`；系统提示词拼接在空 Prompt 时不再产生前导空行。
+
+macOS 验收使用 `pnpm typecheck`、`pnpm --filter @myharness/web build` 和 `pnpm p2:accept`。`ux-v4-prism.ts` 覆盖空 Prompt 角色创建、提示词拼接、精简输入框、左右气泡、个人资料持久化与侧栏折叠。真实浏览器中的中文输入法、光标联想与图片压缩仍待人工走查。

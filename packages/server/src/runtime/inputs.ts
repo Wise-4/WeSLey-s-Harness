@@ -43,6 +43,13 @@ function optional(value: unknown, field: string): string | undefined {
   return value === undefined ? undefined : required(value, field);
 }
 
+function promptText(value: unknown): string {
+  if (typeof value !== "string" || value.includes("\0")) {
+    throw new HttpError(400, "rolePrompt must be a string without null characters");
+  }
+  return value;
+}
+
 function checkedHandle(value: unknown, field: string): string {
   const handle = normalizeRoleHandle(required(value, field));
   if (!isRoleHandle(handle)) throw new HttpError(400, "Invalid " + field);
@@ -141,7 +148,7 @@ export function roleInput(value: unknown): RoleInput {
     model: optional(data.model, "model"),
     effort: optional(data.effort, "effort"),
     speedTier: speed(data.speedTier),
-    rolePrompt: required(data.rolePrompt, "rolePrompt"),
+    rolePrompt: promptText(data.rolePrompt),
     defaultAccess: access,
   };
 }

@@ -233,9 +233,10 @@ function roleFields(strategy: AcpCapabilitiesNormalized["systemPromptStrategy"],
   systemPrompt?: SystemPrompt;
   _meta?: { antigravity: { systemPrompt: { append: string } } };
 } {
-  if (!rolePrompt) return {};
-  if (strategy === "standard_session") return { systemPrompt: { mode: "append", content: [textBlock(rolePrompt)] } };
-  if (strategy === "antigravity_meta") return { _meta: { antigravity: { systemPrompt: { append: rolePrompt } } } };
+  const prompt = rolePrompt.trim();
+  if (!prompt) return {};
+  if (strategy === "standard_session") return { systemPrompt: { mode: "append", content: [textBlock(prompt)] } };
+  if (strategy === "antigravity_meta") return { _meta: { antigravity: { systemPrompt: { append: prompt } } } };
   return {};
 }
 

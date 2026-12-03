@@ -16,7 +16,7 @@ flowchart LR
 
 - `packages/shared` 提供房间、任务、附件、权限和交付类型。`message-route.ts` 与 `mentions.ts` 由 Web 预览和控制面共同引用。
 - `packages/server` 负责 Host/Origin 校验、房间状态机、Git 与 SQLite。运行中的唯一写者和当前 `mandate_epoch` 是行动权依据。
-- `packages/web` 通过 `/api` 和 `/ws` 工作。事件流保存消息和操作证据，实时推送临时流片段与状态。浏览器刷新时先取快照，再接游标之后的推送。
+- `packages/web` 通过 `/api` 和 `/ws` 工作。事件流保存消息和操作证据，实时推送临时流片段与状态。浏览器刷新时先取快照，再接游标之后的推送。个人昵称、头像和侧栏折叠状态只存于浏览器 `localStorage`，不进入 SQLite 或房间事件。
 
 ## 从消息到交付
 

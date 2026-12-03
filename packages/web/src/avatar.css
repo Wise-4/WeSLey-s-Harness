@@ -26,6 +26,15 @@
 .mh-role-avatar[data-size="sm"] { width: 26px; height: 26px; border-radius: 7px; font-size: 11px; }
 .mh-role-avatar[data-size="lg"] { width: 42px; height: 42px; border-radius: 11px; font-size: 17px; }
 
+.mh-role-avatar-image {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  border-radius: inherit;
+  object-fit: cover;
+}
+
 .mh-role-avatar-active {
   position: absolute;
   right: -2px;

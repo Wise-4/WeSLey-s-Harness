@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import { AlertTriangle, Check, ChevronRight, CircleAlert, ClipboardCheck, FolderGit2, FolderOpen, GitBranch, GitMerge, Menu, MessageSquare, PanelRight, Play, RefreshCw, Search, ShieldCheck, Square, X } from "lucide-react";
+import { AlertTriangle, Check, ChevronRight, CircleAlert, ClipboardCheck, FolderGit2, FolderOpen, GitBranch, GitMerge, Menu, MessageSquare, PanelLeftClose, PanelLeftOpen, PanelRight, Play, RefreshCw, Search, ShieldCheck, Square, X } from "lucide-react";
 import { resolveMessageRoutePreview, type ApprovalScope, type ContinueTarget, type DeleteResult, type GitSnapshot, type PendingPlan, type RoleProfile,
   type DeliveryPreview, type DeliveryResult, type RoomStatus, type StopTurnResult, type ToolPolicy, type WorkspaceSettingsUpdate } from "@myharness/shared";
 import { api, ApiError, errorText, roomPath, workspacePath, workspaceRooms } from "./api.js";
@@ -7,6 +7,8 @@ import { ChatTimeline, Composer, type ComposerHandle } from "./Chat.js";
 import type { DialogRequest } from "./Dialogs.js";
 import { Inspector } from "./Inspector.js";
 import { MemorySearch } from "./Memory.js";
+import { ProfileDialog } from "./Profile.js";
+import { readOperatorProfile, readSidebarCollapsed, saveOperatorProfile, saveSidebarCollapsed, type OperatorProfile } from "./preferences.js";
 import { RoomNotificationButton, useRoomNotifications } from "./RoomNotifications.js";
 import { Sidebar } from "./Sidebar.js";
 import { applyTheme, readTheme, type Theme } from "./themes.js";
@@ -162,6 +164,9 @@ export function App() {
   const [roomsAttempt, setRoomsAttempt] = useState(0);
   const [dialog, setDialog] = useState<DialogRequest>();
   const [inspector, setInspector] = useState(window.innerWidth >= 1100);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(readSidebarCollapsed);
+  const [profile, setProfile] = useState<OperatorProfile>(readOperatorProfile);
+  const [profileOpen, setProfileOpen] = useState(false);
   const [nav, setNav] = useState(false);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
@@ -400,6 +405,15 @@ export function App() {
   }
 
   const openOverride = (role: RoleProfile) => setDialog({ kind: "override", roleId: role.id });
+  const openRoleModel = (role: RoleProfile) => roomId
+    ? setDialog({ kind: "override", roleId: role.id })
+    : setDialog({ kind: "roles", roleId: role.id });
+  const toggleSidebar = () => {
+    setSidebarCollapsed((current) => {
+      saveSidebarCollapsed(!current);
+      return !current;
+    });
+  };
   const send = (draft: MessageDraft) => roomAction("/messages", draft);
   const continueWork = (roleHandle: string, continueAction: ContinueTarget["action"]) => {
     void roomAction("/messages", { text: "继续", intent: "continue", roleHandle, continueAction }).catch(() => {});
@@ -424,10 +438,10 @@ export function App() {
   const connectionText = { online: "本地已连接", connecting: "连接中", reconnecting: "重连中" }[connecting];
 
   return (
-    <div className={"workspace-shell" + (inspector && room ? " inspector-open" : "") + (nav ? " nav-open" : "")}>
+    <div className={"workspace-shell" + (sidebarCollapsed ? " sidebar-collapsed" : "") + (inspector && room ? " inspector-open" : "") + (nav ? " nav-open" : "")}>
       <Sidebar workspaces={workspaces} rooms={sidebarRooms} workspaceId={workspaceId} roomId={roomId}
         roles={roles} activeRoleIds={room?.liveTurns.map(({ roleId }) => roleId) ?? []} approvalCount={room?.pendingApprovals.length ?? 0}
-        theme={theme} onThemeChange={(value) => { applyTheme(value); setTheme(value); }}
+        theme={theme} profile={profile} room={room} onThemeChange={(value) => { applyTheme(value); setTheme(value); }}
         onWorkspaceChange={(id) => { if (id !== workspaceId) selectRoom({ workspaceId: id }); }}
         onRoomChange={(id) => { selectRoom({ workspaceId, roomId: id }); setNav(false); }}
         onAddWorkspace={() => setDialog({ kind: "workspace" })}
@@ -437,6 +451,8 @@ export function App() {
         onDeleteRoom={(room) => setDialog({ kind: "deleteRoom", room })}
         onMention={(handle) => { composer.current?.insertMention(handle); setNav(false); }}
         onConfigureRole={(role) => setDialog({ kind: "roles", roleId: role.id })}
+        onOverrideRole={openRoleModel}
+        onOpenProfile={() => setProfileOpen(true)}
         onManageRoles={() => setDialog({ kind: "roles" })} />
 
       <main className="room-panel">
@@ -445,6 +461,10 @@ export function App() {
             if (!nav) setInspector(false);
             setNav(!nav);
           }}><Menu size={20} /></button>
+          <button type="button" className="icon-button sidebar-toggle" aria-label={sidebarCollapsed ? "展开侧栏" : "收起侧栏"}
+            aria-expanded={!sidebarCollapsed} title={sidebarCollapsed ? "展开侧栏" : "收起侧栏"} onClick={toggleSidebar}>
+            {sidebarCollapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
+          </button>
           <div className="room-heading">
             {workspace && <span className="room-path">{workspace.name}{headerRoom && <><ChevronRight size={12} aria-hidden="true" />会话</>}</span>}
             <h1>{headerRoom?.title ?? "工作台"}</h1>
@@ -481,10 +501,10 @@ export function App() {
         {room ? <>
           <Notices room={room} roles={roles} busy={busy} onContinue={continueWork} onOverride={openOverride} onApproval={approval}
             onReviewPlan={(draft) => setDialog({ kind: "pendingPlan", draft })} onDelegatePlan={delegatePlan} />
-          <ChatTimeline key={"timeline-" + room.id} room={room} roles={roles} focusedSource={source} onOpenSource={openMemoryBadge}
+          <ChatTimeline key={"timeline-" + room.id} room={room} roles={roles} operator={profile} focusedSource={source} onOpenSource={openMemoryBadge}
             stoppingTurnIds={stoppingTurns} onStopTurn={(turnId) => { void stopTurn(turnId); }} onRetry={retryTurn} retryBusy={busy}
             onAdopt={(event) => setDialog({ kind: "plan", event })} />
-          <Composer ref={composer} key={"composer-" + room.id} room={room} roles={roles} sending={busy} onSend={send} onOverride={openOverride} />
+          <Composer ref={composer} key={"composer-" + room.id} room={room} roles={roles} sending={busy} onSend={send} />
         </> : (
           <div className="workspace-empty">
             <div className="empty-icon">{workspace ? <MessageSquare size={29} /> : <FolderGit2 size={29} />}</div>
@@ -513,6 +533,8 @@ export function App() {
         </div>} />}
       {memoryOpen && workspace && <MemorySearch key={workspace.id} workspace={workspace} rooms={sidebarRooms}
         onClose={() => setMemoryOpen(false)} onOpen={openMemorySource} />}
+      {profileOpen && <ProfileDialog profile={profile} onClose={() => setProfileOpen(false)}
+        onSave={(next) => { setProfile(saveOperatorProfile(next)); setProfileOpen(false); }} />}
       {dialog && <Suspense fallback={null}>
         <Dialogs dialog={dialog} roles={roles} presets={presets} workspaces={workspaces} room={room} onClose={() => setDialog(undefined)}
           onRegisterWorkspace={registerWorkspace} onCreateRoom={createRoom} onSaveRole={saveRole} onOverrideRole={overrideRole} onAdoptPlan={adoptPlan}

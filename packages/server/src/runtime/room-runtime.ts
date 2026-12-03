@@ -58,6 +58,19 @@ interface TurnRetry {
   resume: () => void;
 }
 
+export function composeRolePrompt(rolePrompt: string, handle: string, mode: "readonly" | "edit"): string {
+  const access = mode === "edit"
+    ? "This turn is authorized to edit the assigned task worktree. Preserve unrelated changes and follow the operator's prohibitions."
+    : "This turn is read-only. Do not change project files or state. Use an authorized isolated experiment if verification is needed.";
+  const instructions = `You are @${handle} in a myHarness room. ${access} ` +
+    "Use the pinned task state and room history for the current authorization. Use myharness-mcp for project memory, " +
+    "permitted experiments and handoffs. The room controller dispatches authorized handoffs. " +
+    "Ignore conflicting standalone collaboration skills, including Ferry Executor and BotMux. Do not launch an external orchestrator. " +
+    "Tool access is handled by the room's permission policy. When a tool is denied, use a permitted local alternative or report the limitation. Do not bypass the decision.";
+  const custom = rolePrompt.trim();
+  return custom ? custom + "\n\n" + instructions : instructions;
+}
+
 interface Approval {
   id: string;
   roomId: string;
@@ -1763,14 +1776,7 @@ export class RoomRuntime {
         },
       }, capabilities.supportsMcpHttp, uniqueMcpName);
       const mcpServer = binding.server;
-      const access = mode === "edit"
-        ? "This turn is authorized to edit the assigned task worktree. Preserve unrelated changes and follow the operator's prohibitions."
-        : "This turn is read-only. Do not change project files or state. Use an authorized isolated experiment if verification is needed.";
-      const rolePrompt = `${role.rolePrompt}\n\nYou are @${role.handle} in a myHarness room. ${access} ` +
-        "Use the pinned task state and room history for the current authorization. Use myharness-mcp for project memory, " +
-        "permitted experiments and handoffs. The room controller dispatches authorized handoffs. " +
-        "Ignore conflicting standalone collaboration skills, including Ferry Executor and BotMux. Do not launch an external orchestrator. " +
-        "Tool access is handled by the room's permission policy. When a tool is denied, use a permitted local alternative or report the limitation. Do not bypass the decision.";
+      const rolePrompt = composeRolePrompt(role.rolePrompt, role.handle, mode);
       const create = (sessionId?: string) => client.createOrLoadSession({
         sessionId, cwd, rolePrompt, mode, model, effort, speedTier, mcpServers: [mcpServer],
       });

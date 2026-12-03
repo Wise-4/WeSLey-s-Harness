@@ -46,6 +46,37 @@
 .harness-nav-heading h2 { margin: 0; font: inherit; }
 .harness-nav-heading .harness-nav-icon { width: 25px; height: 25px; }
 
+.harness-section-toggle {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  margin-inline-start: -3px;
+  padding: 2px 3px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: inherit;
+  text-align: left;
+}
+
+.harness-section-toggle:hover { background: var(--hover); color: var(--text); }
+.harness-section-arrow { flex: none; transition: transform .15s; }
+.harness-section-toggle[aria-expanded="false"] .harness-section-arrow { transform: rotate(-90deg); }
+
+.harness-section-count {
+  flex: none;
+  min-width: 16px;
+  padding: 1px 4px;
+  border-radius: 999px;
+  background: var(--raised);
+  color: var(--muted);
+  font: 10px/1.4 var(--mono);
+  text-align: center;
+}
+
 .harness-workspace-picker {
   display: flex;
   align-items: center;
@@ -91,6 +122,8 @@
   padding: 1px 11px 10px;
 }
 
+.harness-rooms[data-collapsed] { flex: 0 0 auto; min-height: 0; padding-bottom: 7px; }
+
 .harness-room-list,
 .harness-team-list { display: flex; flex-direction: column; gap: 3px; min-height: 0; margin: 0; padding: 0; overflow: auto; list-style: none; }
 
@@ -98,6 +131,7 @@
 .harness-team-list > li {
   display: flex;
   align-items: center;
+  gap: 2px;
   min-width: 0;
   flex: none;
   border: 1px solid transparent;
@@ -169,15 +203,50 @@
 .harness-team-person:hover:not(:disabled) strong { color: var(--role-color); }
 .harness-team-active { background: var(--good-soft, var(--raised)); color: var(--running); }
 
+.harness-team-model {
+  flex: none;
+  max-width: 74px;
+  overflow: hidden;
+  padding: 2px 4px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  font: 10px var(--mono);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.harness-team-model:hover { border-color: var(--line); background: var(--raised); color: var(--text); }
+
 .harness-sidebar-empty { margin: 6px 3px 8px; color: var(--muted); font-size: 12px; line-height: 1.6; }
 
 .harness-sidebar-footer {
   display: grid;
-  grid-template-columns: 1fr 1.05fr;
-  gap: 3px;
+  gap: 4px;
   border-top: 1px solid var(--line);
   padding: 9px 10px;
 }
+
+.harness-footer-actions { display: grid; grid-template-columns: 1fr 1.05fr; gap: 3px; }
+
+.harness-profile-button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 7px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  text-align: left;
+}
+
+.harness-profile-button:hover { border-color: var(--outline); background: var(--hover); }
+.harness-profile-button > span { display: grid; gap: 2px; min-width: 0; }
+.harness-profile-button strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 580; }
+.harness-profile-button small { color: var(--muted); font-size: 10px; }
 
 .harness-role-button { min-height: 32px; }
 .harness-role-button:hover, .harness-role-button[aria-expanded="true"] { background: var(--hover); }

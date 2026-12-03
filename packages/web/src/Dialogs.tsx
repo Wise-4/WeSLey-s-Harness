@@ -54,7 +54,6 @@ interface FormActions {
 }
 
 const speedLabel: Record<SpeedTier, string> = { standard: "标准", fast: "快速" };
-const defaultRolePrompt = "理解当前任务与约束，按房间中的安排协作，用代码、实验或测试证据说明结论。";
 const presetHandles: Record<RolePreset["id"], string> = { agy: "agy", "codex-acp": "codex", "claude-agent-acp": "claude" };
 
 function field(data: FormData, name: string): string {
@@ -464,7 +463,7 @@ function RoleEditor({ role, roles, presets, actions, onSave, onRequestDelete }: 
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [nameOverride, setName] = useState(role?.displayName);
   const [avatar, setAvatar] = useState(role?.avatar);
-  const [prompt, setPrompt] = useState(role?.rolePrompt ?? defaultRolePrompt);
+  const [prompt, setPrompt] = useState(role?.rolePrompt ?? "");
   const [isolateHostPlugins, setIsolateHostPlugins] = useState(!!role?.isolateHostPlugins);
   const [manual, setManual] = useState(false);
   const [choicesResult, setChoicesResult] = useState<RoleChoicesResult>();
@@ -547,7 +546,7 @@ function RoleEditor({ role, roles, presets, actions, onSave, onRequestDelete }: 
       ...(avatar !== role?.avatar && { avatar: avatar ?? null }),
       acpCommand: command.trim(),
       acpArgs: role && args === savedArgs ? role.acpArgs : argv(args),
-      rolePrompt: prompt.trim() ? prompt : defaultRolePrompt,
+      rolePrompt: prompt,
       ...(isAgy || role?.isolateHostPlugins ? { isolateHostPlugins: isAgy && isolateHostPlugins } : {}),
       model: values.model?.trim() || undefined,
       effort: values.effort?.trim() || undefined,
@@ -610,7 +609,8 @@ function RoleEditor({ role, roles, presets, actions, onSave, onRequestDelete }: 
       {values.resetNotice && <p role="status" className="harness-dialog-hint">{values.resetNotice}</p>}
       <label className="harness-field">
         角色 Prompt
-        <textarea name="rolePrompt" rows={4} value={prompt} onChange={(event) => setPrompt(event.currentTarget.value)} />
+        <textarea name="rolePrompt" rows={4} value={prompt} onChange={(event) => setPrompt(event.currentTarget.value)}
+          placeholder="可选。讨论/审计类角色建议留空或仅写 1-2 句风格偏好；编码角色可写执行红线" />
       </label>
       {!preset && <details className="harness-command-panel" open={advancedOpen} onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}>
         <summary>高级设置</summary>

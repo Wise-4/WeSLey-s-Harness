@@ -1,7 +1,7 @@
 import {
   AtSign, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, CircleAlert, ClipboardCheck, Code2, Copy,
-  FileCode2, FlaskConical, GitCommitHorizontal, ListChecks, MessageSquare, Network, RotateCcw, ShieldCheck, ShieldX, SlidersHorizontal,
-  Sparkles, Square, Terminal, Wrench, X,
+  FileCode2, FlaskConical, GitCommitHorizontal, ListChecks, MessageSquare, Network, RotateCcw, ShieldCheck, ShieldX,
+  Sparkles, Square, Terminal, X,
 } from "lucide-react";
 import {
   isValidElement, memo, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState,
@@ -19,7 +19,8 @@ import { errorText } from "./api.js";
 import { MarkdownLink } from "./MarkdownLink.js";
 import { MemorySourceBadges, memorySources } from "./Memory.js";
 import { AddImagesButton, DraftMedia, StoredMessageMedia, fileSourceLabel, useComposerMedia, useFileSuggestions } from "./MessageMedia.js";
-import { currentPendingPlan, roleOptions, type ConfigOption, type LiveTurn, type MemoryHit, type MessageDraft, type RoomDetail, type RoomEvent } from "./types.js";
+import { defaultOperatorProfile, type OperatorProfile } from "./preferences.js";
+import { currentPendingPlan, type ConfigOption, type LiveTurn, type MemoryHit, type MessageDraft, type RoomDetail, type RoomEvent } from "./types.js";
 import "./chat.css";
 
 const timeFormat = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
@@ -139,16 +140,17 @@ function ConfigBadges({ options }: { options?: ConfigOption[] }) {
     {(speed === true || speed === "fast") && <span className="mh-model-tag" title="本轮速度">快速</span>}</>;
 }
 
-function MessageHeading({ role, at, human, options, live, children }: {
+function MessageHeading({ role, at, human, humanName, options, live, children }: {
   role?: RoleProfile;
   at: number;
   human?: boolean;
+  humanName?: string;
   options?: ConfigOption[];
   live?: boolean;
   children?: ReactNode;
 }) {
   return <div className="mh-message-heading">
-    <strong>{human ? "你" : role?.displayName ?? "角色"}</strong>
+    <strong>{human ? humanName || "你" : role?.displayName ?? "角色"}</strong>
     {role && <span className="mh-handle">@{role.handle}</span>}
     <ConfigBadges options={options} />
     {live && <span className="mh-live-tag"><i aria-hidden="true" /> 正在回复</span>}
@@ -271,10 +273,11 @@ function FailedReply({ failure, turnId, onRetry, busy }: { failure: EmptyFailure
   </div>;
 }
 
-function ChatMessage({ event, role, rolesByHandle, adopted, focused, onAdopt, onOpenSource, retryableTurnIds, onRetry, retryBusy }: {
+function ChatMessage({ event, role, rolesByHandle, operator, adopted, focused, onAdopt, onOpenSource, retryableTurnIds, onRetry, retryBusy }: {
   event: RoomEvent;
   role?: RoleProfile;
   rolesByHandle: ReadonlyMap<string, RoleProfile>;
+  operator: OperatorProfile;
   adopted: boolean;
   focused: boolean;
   onAdopt?: (event: RoomEvent) => void;
@@ -294,12 +297,14 @@ function ChatMessage({ event, role, rolesByHandle, adopted, focused, onAdopt, on
   const hasMedia = human && (!!payload?.attachments?.length || !!payload?.fileReferences?.length);
   if (!body && !hasMedia && !payload?.emptyFailure && !payload?.activity?.thought && !payload?.activity?.tool?.length && !payload?.activity?.toolActivity?.length && !sources.length && !focused && !incomplete) return null;
   const author = human ? undefined : role ?? { handle: event.actorId, displayName: "角色" };
+  const operatorRole = { handle: "operator", displayName: operator.name, avatar: operator.avatar };
   const turnId = payload?.turnId;
   return <article id={`event-${event.id}`} tabIndex={-1} data-memory-target={focused || undefined} data-kind={event.kind}
-    data-role-tone={author ? roleTone(author) : undefined} className={`mh-message mh-message--${human ? "human" : "agent"}`}>
-    <RoleAvatar role={author} />
+    data-role-tone={author ? roleTone(author) : undefined} data-operator={human || undefined}
+    className={`mh-message mh-message--${human ? "human" : "agent"}`}>
+    <RoleAvatar role={human ? operatorRole : author} />
     <div className="mh-message-content">
-      <MessageHeading role={role} human={human} at={event.createdAt} options={payload?.configOptions}>
+      <MessageHeading role={role} human={human} humanName={operator.name} at={event.createdAt} options={payload?.configOptions}>
         {!human && typeof payload?.durationMs === "number" && <TurnDuration ms={payload.durationMs} />}
       </MessageHeading>
       {body && (human ? <div className="mh-human-text"><MentionText text={body} roles={rolesByHandle} /></div> : <MessageMarkdown text={body} roles={rolesByHandle} />)}
@@ -360,10 +365,11 @@ function EvidenceCard({ event, focused, Icon, title, result, tone, children }: {
   </article>;
 }
 
-function TimelineEvent({ event, roles, rolesByHandle, adopted, currentBranch, focused, onAdopt, onOpenSource, retryableTurnIds, onRetry, retryBusy }: {
+function TimelineEvent({ event, roles, rolesByHandle, operator, adopted, currentBranch, focused, onAdopt, onOpenSource, retryableTurnIds, onRetry, retryBusy }: {
   event: RoomEvent;
   roles: Map<string, RoleProfile>;
   rolesByHandle: ReadonlyMap<string, RoleProfile>;
+  operator: OperatorProfile;
   adopted: boolean;
   currentBranch?: string;
   focused: boolean;
@@ -377,8 +383,8 @@ function TimelineEvent({ event, roles, rolesByHandle, adopted, currentBranch, fo
   switch (event.kind) {
     case "human_message":
     case "agent_message":
-      return <ChatMessage event={event} role={role} rolesByHandle={rolesByHandle} adopted={adopted} focused={focused} onAdopt={onAdopt} onOpenSource={onOpenSource}
-        retryableTurnIds={retryableTurnIds} onRetry={onRetry} retryBusy={retryBusy} />;
+      return <ChatMessage event={event} role={role} rolesByHandle={rolesByHandle} operator={operator} adopted={adopted} focused={focused}
+        onAdopt={onAdopt} onOpenSource={onOpenSource} retryableTurnIds={retryableTurnIds} onRetry={onRetry} retryBusy={retryBusy} />;
     case "experiment_result":
     case "test_result":
       return <CommandEvidence event={event} focused={focused} />;
@@ -439,9 +445,10 @@ function TimelineEvent({ event, roles, rolesByHandle, adopted, currentBranch, fo
   }
 }
 
-export function ChatTimeline({ room, roles, focusedSource, onOpenSource, onAdopt, onStopTurn, stoppingTurnIds, onRetry, retryBusy }: {
+export function ChatTimeline({ room, roles, operator = defaultOperatorProfile, focusedSource, onOpenSource, onAdopt, onStopTurn, stoppingTurnIds, onRetry, retryBusy }: {
   room: RoomDetail;
   roles: RoleProfile[];
+  operator?: OperatorProfile;
   focusedSource?: RoomEvent;
   onOpenSource: (hit: MemoryHit) => void;
   onAdopt: (event: RoomEvent) => void;
@@ -505,7 +512,7 @@ export function ChatTimeline({ room, roles, focusedSource, onOpenSource, onAdopt
           <strong>发一条消息开始协作</strong>
           <p>用 @ 点名角色，讨论方案或直接开工。</p>
         </div>}
-        {events.map((event) => <TimelineEvent key={event.id} event={event} roles={roleById} rolesByHandle={roleByHandle} focused={event.id === target?.id}
+        {events.map((event) => <TimelineEvent key={event.id} event={event} roles={roleById} rolesByHandle={roleByHandle} operator={operator} focused={event.id === target?.id}
           currentBranch={event.kind === "commit_created" && event.contentText === room.taskState.finalCommitSha ? room.taskState.taskBranch : undefined}
           adopted={room.plan?.sourceEventId === event.id} onAdopt={pendingPlan ? undefined : onAdopt} onOpenSource={onOpenSource}
           retryableTurnIds={room.retryableTurnIds} onRetry={onRetry} retryBusy={retryBusy} />)}
@@ -536,31 +543,6 @@ function mentionAt(text: string, caret: number): Mention | undefined {
   return { start: match.index, end: caret + (mentionSuffix.exec(masked.slice(caret))?.[0].length ?? 0), query: match[1]! };
 }
 
-interface CommandFields {
-  command: string;
-  args: string;
-}
-
-const emptyCommand: CommandFields = { command: "", args: "" };
-
-function commandFrom({ command, args }: CommandFields): CommandSpec | undefined {
-  return command.trim() ? { command: command.trim(), args: args.split(/\r?\n/).filter(Boolean) } : undefined;
-}
-
-function CommandInputs({ label, value, onChange }: {
-  label: string;
-  value: CommandFields;
-  onChange: (value: CommandFields) => void;
-}) {
-  return <fieldset className="mh-command-fields">
-    <legend>{label}</legend>
-    <input className="field" aria-label={`${label}可执行文件`} placeholder="可执行文件，如 node"
-      value={value.command} onChange={(event) => onChange({ ...value, command: event.target.value })} />
-    <textarea className="field" rows={2} aria-label={`${label}参数`} placeholder="每行一个参数"
-      value={value.args} onChange={(event) => onChange({ ...value, args: event.target.value })} />
-  </fieldset>;
-}
-
 export interface ComposerHandle {
   insertMention(handle: string): void;
   insertReviewDraft(text: string, taskHead?: string): void;
@@ -571,7 +553,6 @@ interface ComposerProps {
   roles: RoleProfile[];
   sending: boolean;
   onSend: (draft: MessageDraft) => Promise<void>;
-  onOverride: (role: RoleProfile) => void;
   ref?: Ref<ComposerHandle>;
 }
 
@@ -609,14 +590,12 @@ export function Composer(props: ComposerProps) {
   return <RoomComposer key={props.room.id} {...props} />;
 }
 
-function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: ComposerProps) {
+function RoomComposer({ room, roles, sending, onSend, ref }: ComposerProps) {
   const [text, setText] = useState("");
   const [mode, setMode] = useState<ComposerMode>("auto");
   const [reviewTaskHead, setReviewTaskHead] = useState<string>();
   const [delivery, setDelivery] = useState(emptyDelivery);
   const [delegatedPlan, setDelegatedPlan] = useState(false);
-  const [test, setTest] = useState(emptyCommand);
-  const [experiment, setExperiment] = useState(emptyCommand);
   const [caret, setCaret] = useState(0);
   const [index, setIndex] = useState(0);
   const [focused, setFocused] = useState(false);
@@ -625,11 +604,10 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
   const [preview, setPreview] = useState(false);
   const [encoding, setEncoding] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [mentionLeft, setMentionLeft] = useState(0);
   const selection = useRef({ start: 0, end: 0 });
   const textarea = useRef<HTMLTextAreaElement>(null);
-  const overlay = useRef<HTMLDivElement>(null);
-  const modelPicker = useRef<HTMLDetailsElement>(null);
-  const tools = useRef<HTMLDetailsElement>(null);
+  const measure = useRef<CanvasRenderingContext2D | undefined>(undefined);
   const draftRevision = useRef(0);
   const submitting = useRef(false);
   const media = useComposerMedia(() => { draftRevision.current++; });
@@ -646,9 +624,6 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
   const activeOptionId = optionCount ? `${listId}-${highlight}` : undefined;
   const byHandle = new Map(roles.map((role) => [normalizeRoleHandle(role.handle), role]));
   const handles = [...new Set(findRoleMentions(text).map(({ handle }) => handle))];
-  const selectedRole = handles[0] ? byHandle.get(handles[0]) : undefined;
-  const currentModel = selectedRole && (room.sessions.find(({ roleId }) => roleId === selectedRole.id)?.override?.model ??
-    roleOptions(room, selectedRole.id).find(({ key }) => key === "model")?.currentValue ?? selectedRole.model);
   const needsRoles = mode === "coordinate" && (handles.length < 2 || handles.some((handle) => !byHandle.has(handle)));
   const targets = handles.slice(1).filter((handle) => byHandle.has(handle));
   const auditors = handles.filter((handle) => byHandle.has(handle));
@@ -658,7 +633,7 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
   const hasText = !!text.trim();
   const hasContent = hasText || media.images.length > 0;
   const draft: MessageDraft = {
-    text, test: commandFrom(test), experiment: commandFrom(experiment),
+    text,
     ...(reviewTaskHead && { reviewTaskHead }),
     ...(media.references.length > 0 && { fileReferences: media.references }),
     ...(mode === "coordinate" ? { intent: "coordinate", coordinatorHandle: first, targetHandles: handles.slice(1),
@@ -670,8 +645,47 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
   const reviewRequiresStart = route?.kind === "invalid" && route.reason === "review_requires_start";
   const staleReview = route?.kind === "invalid" && route.reason === "review_stale";
   const invalidRoute = needsRoles || invalidDelivery || route?.kind === "invalid";
-  const hint = hasContent && (needsRoles ? "请点名至少两位已配置的角色。"
-    : invalidDelivery ? "请指定两位不同的写入和审计角色。" : route ? routeHint(route, roles) : "");
+  const hint = needsRoles ? "请点名至少两位已配置的角色。"
+    : invalidDelivery ? "请指定两位不同的写入和审计角色。" : route ? routeHint(route, roles) : "";
+  const showHint = !!hint && (hasContent || invalidRoute || !!reviewTaskHead);
+  const lastHumanText = useMemo(() =>
+    room.events.findLast((event) => event.kind === "human_message" && !!event.contentText?.trim())?.contentText ?? "", [room.events]);
+  const ModeIcon = composerModes.find(({ id }) => id === mode)?.Icon ?? Sparkles;
+
+  useLayoutEffect(() => {
+    const input = textarea.current;
+    if (!input || preview) return;
+    input.style.height = "auto";
+    input.style.height = Math.min(input.scrollHeight, 220) + "px";
+    input.style.overflowY = input.scrollHeight > 220 ? "auto" : "hidden";
+  }, [text, preview]);
+
+  function positionMentions() {
+    if (!expanded) return;
+    const input = textarea.current;
+    if (!input) return;
+    const style = getComputedStyle(input);
+    if (!measure.current) measure.current = document.createElement("canvas").getContext("2d") ?? undefined;
+    const context = measure.current;
+    const line = text.slice(0, caret).split("\n").at(-1) ?? "";
+    let width = line.length * 8;
+    if (context) {
+      context.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+      width = context.measureText(line).width;
+    }
+    const paddingLeft = parseFloat(style.paddingLeft) || 12;
+    const popupWidth = Math.min(320, Math.max(0, input.clientWidth - 16));
+    const left = Math.max(8, Math.min(paddingLeft + width - input.scrollLeft - 12, input.clientWidth - popupWidth - 8));
+    setMentionLeft(left);
+  }
+
+  useLayoutEffect(() => {
+    if (expanded) positionMentions();
+  }, [expanded, text, caret]);
+
+  useLayoutEffect(() => {
+    if (activeOptionId) document.getElementById(activeOptionId)?.scrollIntoView({ block: "nearest" });
+  }, [activeOptionId]);
 
   function updateText(value: string, position: number) {
     draftRevision.current++;
@@ -697,19 +711,14 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
     });
   }
 
-  function syncOverlay() {
-    const input = textarea.current;
-    const mirror = overlay.current;
-    if (input && mirror) {
-      mirror.scrollTop = input.scrollTop;
-      mirror.scrollLeft = input.scrollLeft;
-    }
+  function changeMode(next: ComposerMode) {
+    if (mode === next) return;
+    draftRevision.current++;
+    setMode(next);
+    if (next !== "auto" && next !== "start") setReviewTaskHead(undefined);
+    setDelivery(emptyDelivery);
+    setDelegatedPlan(false);
   }
-
-  useLayoutEffect(syncOverlay, [text]);
-  useLayoutEffect(() => {
-    if (activeOptionId) document.getElementById(activeOptionId)?.scrollIntoView({ block: "nearest" });
-  }, [activeOptionId]);
 
   function togglePreview() {
     if (composing) return;
@@ -722,7 +731,6 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
       requestAnimationFrame(() => {
         textarea.current?.focus();
         textarea.current?.setSelectionRange(selection.current.start, selection.current.end);
-        syncOverlay();
       });
     }
   }
@@ -793,10 +801,7 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
         setMode("auto");
         setDelivery(emptyDelivery);
         setDelegatedPlan(false);
-        setTest(emptyCommand);
-        setExperiment(emptyCommand);
         setPreview(false);
-        if (tools.current) tools.current.open = false;
       }
     } catch {
       // The room reports the failed request. Keep the submitted draft available.
@@ -807,6 +812,14 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
 
   function handleKey(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (composing || event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (!expanded && !text && event.key === "ArrowUp" && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      if (lastHumanText) {
+        event.preventDefault();
+        updateText(lastHumanText, lastHumanText.length);
+        placeCaret(lastHumanText.length);
+      }
+      return;
+    }
     if (expanded) {
       if (optionCount > 0 && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
         event.preventDefault();
@@ -865,24 +878,6 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
         setDragging(false);
         if (!sending && !encoding) media.addImages(Array.from(event.dataTransfer.files));
       }}>
-      <div className="mh-route-bar">
-        <div className="mh-composer-modes" role="group" aria-label="消息模式">
-          {composerModes.map(({ id, label, Icon }) => <button type="button" key={id} aria-pressed={mode === id}
-            onClick={() => {
-              if (mode === id) return;
-              draftRevision.current++;
-              setMode(id);
-              if (id !== "auto" && id !== "start") setReviewTaskHead(undefined);
-              setDelivery(emptyDelivery);
-              setDelegatedPlan(false);
-            }}>
-            <Icon size={13} aria-hidden="true" />{label}
-          </button>)}
-        </div>
-        {hint && <p className="mh-mode-hint" data-invalid={invalidRoute} role="status" aria-label="路由预览">
-          {!invalidRoute && <ArrowRight size={12} aria-hidden="true" />}{hint}
-        </p>}
-      </div>
       {reviewTaskHead && <div className="mh-review-base" data-stale={staleReview || undefined}>
         <span>{staleReview ? "原批注提交 " : "基于本任务提交 "}<code title={reviewTaskHead}>{reviewTaskHead.slice(0, 12)}</code>{staleReview ? " 已失效" : " 修订"}</span>
         <div className="mh-review-base-actions">
@@ -896,22 +891,18 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
               onClick={cancelReviewBase}><X size={13} aria-hidden="true" /></button>}
         </div>
       </div>}
-      <div className="mh-composer-preview-bar">
-        <button type="button" aria-pressed={preview} disabled={composing} onClick={togglePreview}>
-          <BookOpen size={14} aria-hidden="true" /> {preview ? "返回编辑" : "Markdown 预览"}
-        </button>
-      </div>
-      {preview && <div className="mh-composer-preview" role="region" aria-label="消息 Markdown 预览" tabIndex={0}>
+      {showHint && <p className="mh-composer-hint" data-invalid={invalidRoute || undefined} role="status" aria-label="路由预览">
+        {!invalidRoute && <ArrowRight size={11} aria-hidden="true" />}
+        <span>{hint}</span>
+      </p>}
+      {preview ? <div className="mh-composer-preview" role="region" aria-label="消息 Markdown 预览" tabIndex={0}>
         {text ? <MessageMarkdown text={text} roles={byHandle} /> : <p className="mh-mode-hint">暂无内容</p>}
-      </div>}
-      <div className="mh-composer-field" hidden={preview} data-composing={composing || undefined}>
-        <div aria-hidden="true" className="mh-composer-highlight" ref={overlay}>
-          <MentionText text={text} roles={byHandle} />{"\u200b"}
-        </div>
-        <textarea ref={textarea} className="mh-composer-input" rows={3} aria-label="发消息" placeholder="输入消息，用 @ 点名角色或查找文件…"
+      </div> : <div className="mh-composer-field" data-composing={composing || undefined}>
+        <textarea ref={textarea} className="mh-composer-input" rows={2} aria-label="发消息" placeholder="输入消息，用 @ 点名角色或查找文件…"
           value={text} aria-autocomplete="list" aria-controls={optionCount ? listId : undefined}
           aria-activedescendant={activeOptionId}
-          onChange={(event) => updateText(event.target.value, event.target.selectionStart)} onScroll={syncOverlay}
+          onChange={(event) => updateText(event.target.value, event.target.selectionStart)}
+          onScroll={positionMentions}
           onCompositionStart={() => setComposing(true)} onCompositionEnd={() => setComposing(false)}
           onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
           onSelect={(event) => {
@@ -922,94 +913,79 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
             }
           }}
           onKeyDown={handleKey} />
-      </div>
-      {expanded && <div className="mh-mentions">
-        {optionCount > 0 && <div role="listbox" id={listId} aria-label="角色与文件">
-          {matches.map((role, position) => <button type="button" role="option" key={role.id} id={`${listId}-${position}`}
-            aria-selected={position === highlight} className="mh-mention-option" data-role-tone={roleTone(role)}
-            onMouseDown={(event) => event.preventDefault()} onClick={() => selectRole(role)}>
-            <RoleAvatar role={role} size="sm" />
-            <span><strong>@{role.handle}</strong><small>{role.displayName}</small></span>
-          </button>)}
-          {fileOptions.files.map((file, offset) => {
-            const position = matches.length + offset;
-            return <button type="button" role="option" key={`${file.source}:${file.path}`} id={`${listId}-${position}`}
-              aria-selected={position === highlight} className="mh-mention-option"
-              onMouseDown={(event) => event.preventDefault()} onClick={() => selectFile(file)}>
-              <span className="mh-file-suggestion-icon"><FileCode2 size={16} aria-hidden="true" /></span>
-              <span><strong className="mh-file-suggestion-path" title={file.path}>{file.path}</strong><small>{fileSourceLabel(file.source)}</small></span>
-            </button>;
-          })}
+        {expanded && <div className="mh-mentions" style={{ left: mentionLeft }}>
+          {optionCount > 0 && <div role="listbox" id={listId} aria-label="角色与文件">
+            {matches.map((role, position) => <button type="button" role="option" key={role.id} id={`${listId}-${position}`}
+              aria-selected={position === highlight} className="mh-mention-option" data-role-tone={roleTone(role)}
+              onMouseDown={(event) => event.preventDefault()} onClick={() => selectRole(role)}>
+              <RoleAvatar role={role} size="sm" />
+              <span><strong>@{role.handle}</strong><small>{role.displayName}</small></span>
+            </button>)}
+            {fileOptions.files.map((file, offset) => {
+              const position = matches.length + offset;
+              return <button type="button" role="option" key={`${file.source}:${file.path}`} id={`${listId}-${position}`}
+                aria-selected={position === highlight} className="mh-mention-option"
+                onMouseDown={(event) => event.preventDefault()} onClick={() => selectFile(file)}>
+                <span className="mh-file-suggestion-icon"><FileCode2 size={16} aria-hidden="true" /></span>
+                <span><strong className="mh-file-suggestion-path" title={file.path}>{file.path}</strong><small>{fileSourceLabel(file.source)}</small></span>
+              </button>;
+            })}
+          </div>}
+          {!query && <p className="mh-file-suggestion-status" role="status">输入文件名或相对路径以搜索</p>}
+          {fileOptions.loading && <p className="mh-file-suggestion-status" role="status">正在搜索文件…</p>}
+          {fileOptions.error && <p className="mh-file-suggestion-status" role="status">文件搜索失败：{fileOptions.error}</p>}
+          {query && !fileOptions.loading && !fileOptions.error && !fileOptions.files.length &&
+            <p className="mh-file-suggestion-status" role="status">没有匹配的文件</p>}
+          {fileOptions.truncated && <p className="mh-file-suggestion-status" role="status">输入更具体的路径以缩小结果</p>}
         </div>}
-        {!query && <p className="mh-file-suggestion-status" role="status">输入文件名或相对路径以搜索</p>}
-        {fileOptions.loading && <p className="mh-file-suggestion-status" role="status">正在搜索文件…</p>}
-        {fileOptions.error && <p className="mh-file-suggestion-status" role="status">文件搜索失败：{fileOptions.error}</p>}
-        {query && !fileOptions.loading && !fileOptions.error && !fileOptions.files.length &&
-          <p className="mh-file-suggestion-status" role="status">没有匹配的文件</p>}
-        {fileOptions.truncated && <p className="mh-file-suggestion-status" role="status">输入更具体的路径以缩小结果</p>}
       </div>}
       <DraftMedia images={media.images} references={media.references} warning={media.warning}
         onRemoveImage={media.removeImage} onRemoveReference={media.removeReference} />
-      <div className="mh-role-strip">
-        <button type="button" className="icon-button mh-mention-button" onClick={() => insertAtCaret("@")} aria-label={roles.length ? "点名角色" : "引用文件"} title="点名角色或查找文件">
-          <AtSign size={16} aria-hidden="true" />
-        </button>
-        {!!roles.length && <div className="mh-room-role-buttons" aria-label="角色快捷点名">
-          {roles.map((role) => <button key={role.id} type="button" className="mh-room-role" data-role-tone={roleTone(role)}
-            onClick={() => insertMention(role.handle)} aria-label={`点名 @${role.handle}`} title={role.displayName}>
-            <RoleAvatar role={role} size="sm" /> <span>@{role.handle}</span>
-          </button>)}
-        </div>}
-      </div>
       <div className="mh-composer-bar">
         <AddImagesButton disabled={sending || encoding} onAdd={media.addImages} />
-        <details className="mh-command-settings" ref={tools}>
-          <summary title="为本条消息配置测试或实验命令"><Wrench size={14} aria-hidden="true" /> 工具</summary>
-          <div className="mh-command-settings-fields">
-            <CommandInputs label="测试命令" value={test} onChange={(value) => { draftRevision.current++; setTest(value); }} />
-            <CommandInputs label="实验命令" value={experiment} onChange={(value) => { draftRevision.current++; setExperiment(value); }} />
-          </div>
-        </details>
-        {!!roles.length && <details className="mh-command-settings mh-model-picker" ref={modelPicker}>
-          <summary aria-label="模型设置"><SlidersHorizontal size={14} aria-hidden="true" /> 本聊天模型
-            {typeof currentModel === "string" && <span className="mh-current-model" title={currentModel}>{currentModel}</span>}
-            <ChevronDown size={12} aria-hidden="true" />
-          </summary>
-          <div className="mh-model-picker-items">
-            {roles.map((role) => <button key={role.id} type="button" className="mh-mention-option" data-role-tone={roleTone(role)}
-              onClick={() => { if (modelPicker.current) modelPicker.current.open = false; onOverride(role); }} aria-label={`临时模型设置 @${role.handle}`}>
-              <RoleAvatar role={role} size="sm" /><span><strong>@{role.handle}</strong><small>{role.displayName}</small></span>
-            </button>)}
+        <button type="button" className="icon-button mh-mention-button" onClick={() => insertAtCaret("@")}
+          aria-label={roles.length ? "点名角色" : "引用文件"} title="点名角色或查找文件">
+          <AtSign size={16} aria-hidden="true" />
+        </button>
+        <label className="mh-mode-pill" title="消息模式">
+          <ModeIcon size={13} aria-hidden="true" />
+          <select aria-label="消息模式" value={mode} onChange={(event) => changeMode(event.currentTarget.value as ComposerMode)}>
+            {composerModes.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+          </select>
+          <ChevronDown size={11} aria-hidden="true" />
+        </label>
+        {mode === "coordinate" && targets.length > 0 && <details className="mh-delivery-settings">
+          <summary className="icon-button" aria-label="授权写入" title="授权写入"><ShieldCheck size={16} aria-hidden="true" /></summary>
+          <div className="mh-delivery-popover">
+            <div className="mh-command-settings-fields">
+              {([["writer", "写入角色"], ["auditor", "审计角色"]] as const).map(([key, label]) => <label key={key}>
+                {label}
+                <select className="field" aria-label={label} value={delivery[key]} onChange={(event) => {
+                  draftRevision.current++;
+                  setDelegatedPlan(false);
+                  setDelivery({ ...delivery, [key]: event.target.value });
+                }}>
+                  <option value="">未指定</option>
+                  {(key === "writer" ? targets : auditors).map((handle) => <option key={handle} value={handle}>@{handle}</option>)}
+                </select>
+              </label>)}
+              <label className="mh-coordinate-autonomy">
+                <input type="checkbox" checked={delegatedPlan} disabled={needsRoles || !grantsWrite || invalidDelivery}
+                  onChange={(event) => { draftRevision.current++; setDelegatedPlan(event.currentTarget.checked); }} />
+                允许自动采纳本轮方案
+              </label>
+            </div>
           </div>
         </details>}
+        <button type="button" className="icon-button mh-preview-toggle" aria-pressed={preview} disabled={composing} onClick={togglePreview}
+          aria-label={preview ? "返回编辑" : "Markdown 预览"} title={preview ? "返回编辑" : "Markdown 预览"}>
+          <BookOpen size={16} aria-hidden="true" />
+        </button>
         <button type="submit" className="button primary mh-send" disabled={sending || encoding || composing || !hasContent || invalidRoute}
           title="Enter 发送，Shift + Enter 换行">
           {encoding ? "读取图片中" : sending ? "发送中" : "发送"} <ArrowUp size={15} aria-hidden="true" />
         </button>
       </div>
-      {mode === "coordinate" && targets.length > 0 && <div className="mh-mode-footer">
-        <details className="mh-coordinate-delivery mh-command-settings">
-          <summary><ShieldCheck size={13} aria-hidden="true" /> 授权写入</summary>
-          <div className="mh-command-settings-fields">
-            {([ ["writer", "写入角色"], ["auditor", "审计角色"] ] as const).map(([key, label]) => <label key={key}>
-              {label}
-              <select className="field" aria-label={label} value={delivery[key]} onChange={(event) => {
-                draftRevision.current++;
-                setDelegatedPlan(false);
-                setDelivery({ ...delivery, [key]: event.target.value });
-              }}>
-                <option value="">未指定</option>
-                {(key === "writer" ? targets : auditors).map((handle) => <option key={handle} value={handle}>@{handle}</option>)}
-              </select>
-            </label>)}
-            <label className="mh-coordinate-autonomy">
-              <input type="checkbox" checked={delegatedPlan} disabled={needsRoles || !grantsWrite || invalidDelivery}
-                onChange={(event) => { draftRevision.current++; setDelegatedPlan(event.currentTarget.checked); }} />
-              允许自动采纳本轮方案
-            </label>
-          </div>
-        </details>
-      </div>}
     </form>
   </div>;
 }

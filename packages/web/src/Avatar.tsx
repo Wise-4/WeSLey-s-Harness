@@ -35,9 +35,10 @@ export function roleTone(role?: { handle: string; avatar?: string }): (typeof to
 export function RoleAvatar({ role, active, size = "md" }: { role?: AvatarRole; active?: boolean; size?: "sm" | "md" | "lg" }) {
   const preset = avatarPresets.find(({ id }) => id === role?.avatar);
   const Icon = preset?.Icon ?? (role ? Bot : UserRound);
-  const glyph = preset ? "" : role?.avatar ? avatarGlyph(role.avatar) : role && avatarGlyph(role.displayName || role.handle, 1).toUpperCase();
+  const image = role?.avatar?.startsWith("data:image/") ? role.avatar : undefined;
+  const glyph = preset || image ? "" : role?.avatar ? avatarGlyph(role.avatar) : role && avatarGlyph(role.displayName || role.handle, 1).toUpperCase();
   return <span className="mh-role-avatar" data-role-tone={roleTone(role)} data-size={size} aria-hidden="true">
-    {glyph || <Icon size={size === "lg" ? 19 : size === "sm" ? 13 : 16} strokeWidth={1.8} />}
+    {image ? <img className="mh-role-avatar-image" src={image} alt="" /> : glyph || <Icon size={size === "lg" ? 19 : size === "sm" ? 13 : 16} strokeWidth={1.8} />}
     {active && <i className="mh-role-avatar-active" />}
   </span>;
 }
