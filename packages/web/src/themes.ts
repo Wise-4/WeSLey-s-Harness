@@ -1,8 +1,8 @@
 export const themes = [
-  { id: "obsidian", label: "深空黑曜", swatch: "#202030" },
-  { id: "warm", label: "暖炭玄岩", swatch: "#3a302d" },
-  { id: "crystal", label: "白昼冷晶", swatch: "#e9eefb" },
-  { id: "alabaster", label: "暖白画册", swatch: "#f1e8d9" },
+  { id: "obsidian", label: "深空石墨", swatch: "#0b0c0e", mode: "dark" },
+  { id: "warm", label: "暖炭玄岩", swatch: "#161413", mode: "dark" },
+  { id: "crystal", label: "白昼冷晶", swatch: "#f4f5f7", mode: "light" },
+  { id: "alabaster", label: "暖白画册", swatch: "#faf8f3", mode: "light" },
 ] as const;
 
 export type Theme = (typeof themes)[number]["id"];
@@ -21,4 +21,8 @@ export function readTheme(): Theme {
 export function applyTheme(theme: Theme): void {
   document.documentElement.dataset.theme = theme;
   try { localStorage.setItem(storageKey, theme); } catch { /* Theme still applies to the current page. */ }
+}
+
+export function isDarkTheme(theme: Theme): boolean {
+  return themes.find(({ id }) => id === theme)?.mode === "dark";
 }

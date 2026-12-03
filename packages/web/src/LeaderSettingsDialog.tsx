@@ -50,20 +50,23 @@ export default function LeaderSettingsDialog({ room, roles, onSave, onClose }: {
       </button>
     </header>
     <form className="harness-dialog-body" onSubmit={(event) => { void save(event); }}>
-      <label className="harness-field">Leader 角色
-        <select ref={roleSelect} className="field" value={leaderRoleId} disabled={pending} onChange={(event) => {
-          selectLeader(event.currentTarget.value);
-          if (!event.currentTarget.value) setAutoApprove(false);
-        }}>
-          <option value="">未设置</option>
-          {roles.map(({ id, handle, displayName }) => <option key={id} value={id}>@{handle} · {displayName}</option>)}
-        </select>
-      </label>
-      <label className="mh-leader-approve">
-        <input type="checkbox" checked={autoApprove && !!leaderRoleId} disabled={!leaderRoleId || pending}
-          onChange={(event) => setAutoApprove(event.currentTarget.checked)} />自动采纳 Leader 的开工方案
-      </label>
-      <p className="harness-dialog-hint">关闭时先审阅方案。消息中的只读和人工确认要求优先。</p>
+      <section className="harness-form-section">
+        <h3>接单方式</h3>
+        <label className="harness-field">Leader 角色
+          <select ref={roleSelect} className="field" value={leaderRoleId} disabled={pending} onChange={(event) => {
+            selectLeader(event.currentTarget.value);
+            if (!event.currentTarget.value) setAutoApprove(false);
+          }}>
+            <option value="">未设置</option>
+            {roles.map(({ id, handle, displayName }) => <option key={id} value={id}>@{handle} · {displayName}</option>)}
+          </select>
+        </label>
+        <label className="mh-leader-approve">
+          <input type="checkbox" checked={autoApprove && !!leaderRoleId} disabled={!leaderRoleId || pending}
+            onChange={(event) => setAutoApprove(event.currentTarget.checked)} />自动采纳 Leader 的开工方案
+        </label>
+        <p className="harness-dialog-hint">关闭时先审阅方案。消息中的只读和人工确认要求优先。</p>
+      </section>
       {error && <p className="harness-dialog-error" role="alert">{error}</p>}
       <div className="harness-dialog-actions">
         <button type="button" className="button secondary" disabled={pending} onClick={onClose}>取消</button>

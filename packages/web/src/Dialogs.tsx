@@ -128,6 +128,10 @@ function Footer({ actions, label, disabled, reset, destructive, onDelete }: {
   );
 }
 
+function Section({ title, children }: { title: string; children: ReactNode }) {
+  return <section className="harness-form-section"><h3>{title}</h3>{children}</section>;
+}
+
 function breadcrumbs(path: string) {
   const root = /^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+\\?|\/)/u.exec(path)?.[0] ?? "";
   const separator = root.includes("\\") ? "\\" : "/";
@@ -552,66 +556,70 @@ function RoleEditor({ role, roles, presets, actions, onSave, onRequestDelete }: 
       effort: values.effort?.trim() || undefined,
       speedTier: values.speedTier,
     }, role?.id))}>
-      <div className="harness-dialog-grid">
-        <label className="harness-field">
-          Agent 预设
-          <select aria-label="Agent 预设" value={selectedId} data-dialog-focus onChange={(event) => selectPreset(event.currentTarget.value)}>
-            {presets.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
-            <option value="">自定义启动</option>
-          </select>
-        </label>
-        <label className="harness-field">
-          显示名称
-          <input name="displayName" value={displayName} onChange={(event) => setName(event.currentTarget.value)} required />
-        </label>
-      </div>
-      <p className="harness-dialog-hint harness-role-handle">聊天中输入 <code>@{handle}</code> 点名</p>
-      <AvatarSelector value={avatar} displayName={displayName} handle={handle} onChange={setAvatar} />
-      <div className="harness-dialog-grid">
-        {editingManually ? (
-          <>
-            <label className="harness-field">模型<input className="harness-mono" value={values.model ?? ""} placeholder="使用默认模型"
-              onChange={(event) => { const model = event.currentTarget.value; setValues((current) => ({ ...current, model })); }} /></label>
-            <label className="harness-field">思考深度（effort）<input className="harness-mono" value={values.effort ?? ""} placeholder="使用默认档位"
-              onChange={(event) => { const effort = event.currentTarget.value; setValues((current) => ({ ...current, effort })); }} /></label>
-          </>
-        ) : (
-          <>
-            <RoleChoice label="模型" choices={models} value={values.model} onChange={requestModel}
-              placeholder={models.length ? "使用默认模型" : loading ? "读取中…" : "使用适配器默认模型"}
-              disabled={!models.length && (!probeError || !values.model)} />
-            <RoleChoice label="思考深度（effort）" choices={efforts} value={values.effort}
-              placeholder={efforts.length ? "使用默认档位" : loading ? "读取中…" : "使用适配器默认档位"}
-              disabled={loading || !!probeError || !efforts.length}
-              onChange={(effort) => setValues((current) => ({ ...current, effort: effort || undefined, resetNotice: "" }))} />
-          </>
-        )}
-      </div>
-      {loading && <p role="status" className="harness-dialog-hint">正在读取 Agent 选项…</p>}
-      {probeError && <div className="harness-probe-error">
-        <p role="alert" className="harness-dialog-error">无法读取 Agent 选项。{probeError}</p>
-        <div className="harness-probe-actions">
-          <button className="button secondary" type="button" onClick={() => requestModel(values.model?.trim() ?? "")}>重试</button>
-          <button className="button secondary" type="button" aria-pressed={manual} onClick={() => setManual(!manual)}>手动输入</button>
+      <Section title="角色身份">
+        <div className="harness-dialog-grid">
+          <label className="harness-field">
+            Agent 预设
+            <select aria-label="Agent 预设" value={selectedId} data-dialog-focus onChange={(event) => selectPreset(event.currentTarget.value)}>
+              {presets.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
+              <option value="">自定义启动</option>
+            </select>
+          </label>
+          <label className="harness-field">
+            显示名称
+            <input name="displayName" value={displayName} onChange={(event) => setName(event.currentTarget.value)} required />
+          </label>
         </div>
-      </div>}
-      {showFast && <label className="harness-fast-switch">
-        <input type="checkbox" role="switch" checked={fast} onChange={(event) => {
-          const speedTier = event.currentTarget.checked ? "fast" : "standard";
-          setValues((current) => ({ ...current, speedTier, resetNotice: "" }));
-        }} />
-        Fast 模式
-      </label>}
-      {isAgy && <label className="harness-fast-switch" title="AGY 启动时不加载宿主的默认插件和自定义项">
-        <input type="checkbox" checked={isolateHostPlugins} onChange={(event) => setIsolateHostPlugins(event.currentTarget.checked)} />
-        隔离 AGY 宿主插件
-      </label>}
-      {values.resetNotice && <p role="status" className="harness-dialog-hint">{values.resetNotice}</p>}
-      <label className="harness-field">
-        角色 Prompt
-        <textarea name="rolePrompt" rows={4} value={prompt} onChange={(event) => setPrompt(event.currentTarget.value)}
-          placeholder="可选。讨论/审计类角色建议留空或仅写 1-2 句风格偏好；编码角色可写执行红线" />
-      </label>
+        <p className="harness-dialog-hint harness-role-handle">聊天中输入 <code>@{handle}</code> 点名</p>
+        <AvatarSelector value={avatar} displayName={displayName} handle={handle} onChange={setAvatar} />
+      </Section>
+      <Section title="模型与行为">
+        <div className="harness-dialog-grid">
+          {editingManually ? (
+            <>
+              <label className="harness-field">模型<input className="harness-mono" value={values.model ?? ""} placeholder="使用默认模型"
+                onChange={(event) => { const model = event.currentTarget.value; setValues((current) => ({ ...current, model })); }} /></label>
+              <label className="harness-field">思考深度（effort）<input className="harness-mono" value={values.effort ?? ""} placeholder="使用默认档位"
+                onChange={(event) => { const effort = event.currentTarget.value; setValues((current) => ({ ...current, effort })); }} /></label>
+            </>
+          ) : (
+            <>
+              <RoleChoice label="模型" choices={models} value={values.model} onChange={requestModel}
+                placeholder={models.length ? "使用默认模型" : loading ? "读取中…" : "使用适配器默认模型"}
+                disabled={!models.length && (!probeError || !values.model)} />
+              <RoleChoice label="思考深度（effort）" choices={efforts} value={values.effort}
+                placeholder={efforts.length ? "使用默认档位" : loading ? "读取中…" : "使用适配器默认档位"}
+                disabled={loading || !!probeError || !efforts.length}
+                onChange={(effort) => setValues((current) => ({ ...current, effort: effort || undefined, resetNotice: "" }))} />
+            </>
+          )}
+        </div>
+        {loading && <p role="status" className="harness-dialog-hint">正在读取 Agent 选项…</p>}
+        {probeError && <div className="harness-probe-error">
+          <p role="alert" className="harness-dialog-error">无法读取 Agent 选项。{probeError}</p>
+          <div className="harness-probe-actions">
+            <button className="button secondary" type="button" onClick={() => requestModel(values.model?.trim() ?? "")}>重试</button>
+            <button className="button secondary" type="button" aria-pressed={manual} onClick={() => setManual(!manual)}>手动输入</button>
+          </div>
+        </div>}
+        {showFast && <label className="harness-fast-switch">
+          <input type="checkbox" role="switch" checked={fast} onChange={(event) => {
+            const speedTier = event.currentTarget.checked ? "fast" : "standard";
+            setValues((current) => ({ ...current, speedTier, resetNotice: "" }));
+          }} />
+          Fast 模式
+        </label>}
+        {isAgy && <label className="harness-fast-switch" title="AGY 启动时不加载宿主的默认插件和自定义项">
+          <input type="checkbox" checked={isolateHostPlugins} onChange={(event) => setIsolateHostPlugins(event.currentTarget.checked)} />
+          隔离 AGY 宿主插件
+        </label>}
+        {values.resetNotice && <p role="status" className="harness-dialog-hint">{values.resetNotice}</p>}
+        <label className="harness-field">
+          角色 Prompt
+          <textarea name="rolePrompt" rows={4} value={prompt} onChange={(event) => setPrompt(event.currentTarget.value)}
+            placeholder="可选。讨论/审计类角色建议留空或仅写 1-2 句风格偏好；编码角色可写执行红线" />
+        </label>
+      </Section>
       {!preset && <details className="harness-command-panel" open={advancedOpen} onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}>
         <summary>高级设置</summary>
         <div>
@@ -754,31 +762,33 @@ function ToolSettings({ room, actions, onSave }: { room: RoomSummary; actions: F
   }
 
   return <form className="harness-dialog-body" onSubmit={actions.submit(() => onSave(room.id, policy))}>
-    <label className="harness-field">工具权限策略
-      <select value={policy} onChange={(event) => {
-        const value = event.currentTarget.value;
-        setPolicy(value === "auto_deny" || value === "ask_unknown" ? value : "full_auto");
-      }}>
-        <option value="full_auto">个人全自主（推荐：仅拦越界写、推送与只读改文件）</option>
-        <option value="ask_unknown">未知工具询问我</option>
-        <option value="auto_deny">未知工具自动拒绝</option>
-      </select>
-    </label>
-    <section className="harness-tool-grants" aria-label="工作区工具信任">
-      <strong>工作区工具信任</strong>
-      {grantError && <p className="harness-dialog-error" role="alert">{grantError} <button className="button secondary" type="button"
-        onClick={() => { setGrantError(""); setAttempt((current) => current + 1); }}>重新读取</button></p>}
-      {!grants && !grantError && <p className="harness-dialog-hint" role="status">正在读取工具信任…</p>}
-      {grants?.length === 0 && <p className="harness-dialog-hint">当前工作区没有持久信任的工具。</p>}
-      {grants && grants.length > 0 && <ul>
-        {grants.map(({ grantKey, label }) => <li key={grantKey}>
-          <span>{label}</span>
-          <button className="button secondary" type="button" disabled={!!revoking || actions.pending} onClick={() => { void revoke(grantKey); }}>
-            {revoking === grantKey ? "撤销中" : "撤销"}
-          </button>
-        </li>)}
-      </ul>}
-    </section>
+    <Section title="审批策略">
+      <label className="harness-field">工具权限策略
+        <select value={policy} onChange={(event) => {
+          const value = event.currentTarget.value;
+          setPolicy(value === "auto_deny" || value === "ask_unknown" ? value : "full_auto");
+        }}>
+          <option value="full_auto">个人全自主（推荐：仅拦越界写、推送与只读改文件）</option>
+          <option value="ask_unknown">未知工具询问我</option>
+          <option value="auto_deny">未知工具自动拒绝</option>
+        </select>
+      </label>
+      <section className="harness-tool-grants" aria-label="工作区工具信任">
+        <strong>工作区工具信任</strong>
+        {grantError && <p className="harness-dialog-error" role="alert">{grantError} <button className="button secondary" type="button"
+          onClick={() => { setGrantError(""); setAttempt((current) => current + 1); }}>重新读取</button></p>}
+        {!grants && !grantError && <p className="harness-dialog-hint" role="status">正在读取工具信任…</p>}
+        {grants?.length === 0 && <p className="harness-dialog-hint">当前工作区没有持久信任的工具。</p>}
+        {grants && grants.length > 0 && <ul>
+          {grants.map(({ grantKey, label }) => <li key={grantKey}>
+            <span>{label}</span>
+            <button className="button secondary" type="button" disabled={!!revoking || actions.pending} onClick={() => { void revoke(grantKey); }}>
+              {revoking === grantKey ? "撤销中" : "撤销"}
+            </button>
+          </li>)}
+        </ul>}
+      </section>
+    </Section>
     <Footer actions={actions} label="保存房间策略" disabled={!!revoking} />
   </form>;
 }

@@ -5,7 +5,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { heldWriterTarget, type DiffSourceKind, type DiffSourceResult, type GitSnapshot, type LocalBranches, type RoleProfile } from "@myharness/shared";
 import { api, errorText, roomPath, workspacePath } from "./api.js";
-import { DiffReviewActions, PatchLines, useDiffComments } from "./DiffReview.js";
+import { DiffReviewActions, PatchView, readDiffView, saveDiffView, useDiffComments, type DiffView } from "./DiffReview.js";
 import { MarkdownLink } from "./MarkdownLink.js";
 import { MemorySourceBadges, memorySources } from "./MemorySourceBadges.js";
 import { parsePatch, type PatchFile } from "./patch.js";
@@ -52,14 +52,13 @@ function FileCounts({ file }: { file: PatchFile }) {
   </span>;
 }
 
-function ReadonlyPatchLines({ file }: { file: PatchFile }) {
-  return <div className="mh-inspector-patch" aria-label={`Git patch ${file.path}`} tabIndex={0} role="region">
-    {file.lines.map((line, index) => <div key={index} className="mh-inspector-patch-line" data-kind={line.kind}>
-      <span className="mh-inspector-line-number" aria-hidden="true">{line.before ?? ""}</span>
-      <span className="mh-inspector-line-number" aria-hidden="true">{line.after ?? ""}</span>
-      <span>{line.text || " "}</span>
-    </div>)}
-  </div>;
+function DiffPath({ path }: { path: string }) {
+  const index = path.lastIndexOf("/");
+  if (index < 0) return <code title={path}><span className="mh-diff-name">{path}</span></code>;
+  return <code title={path}>
+    <span className="mh-diff-dir">{path.slice(0, index + 1)}</span>
+    <span className="mh-diff-name">{path.slice(index + 1)}</span>
+  </code>;
 }
 
 function DiffSourcePicker({ source, onSourceChange, hasTask, branches, branch, onBranchChange, branchesError, onRefresh, loading }: {
@@ -113,10 +112,16 @@ function DiffPanel({ roomId, files, error, loading, empty, meta, scroller, roles
 }) {
   const id = useId();
   const review = useDiffComments(roomId);
+  const [view, setView] = useState<DiffView>(readDiffView);
   const [open, setOpen] = useState<Set<string>>();
   const [focusFile, setFocusFile] = useState<{ path: string }>();
   const sections = useRef(new Map<string, HTMLElement>());
   const isOpen = (path: string) => open?.has(path) ?? files[0]?.path === path;
+
+  function changeView(next: DiffView) {
+    setView(next);
+    saveDiffView(next);
+  }
 
   function showFile(path: string, opened: boolean) {
     setOpen((previous) => {
@@ -143,7 +148,13 @@ function DiffPanel({ roomId, files, error, loading, empty, meta, scroller, roles
 
   const actions = readOnly ? null : <DiffReviewActions files={files} review={review} roles={roles} onCompose={onComposeReview} />;
   const header = <>
-    {sourcePicker}
+    <div className="mh-inspector-diff-toolbar">
+      {sourcePicker}
+      <div className="mh-inspector-view-toggle" role="group" aria-label="Diff 视图">
+        <button type="button" aria-pressed={view === "unified"} title="Unified · 单栏" onClick={() => changeView("unified")}>Unified</button>
+        <button type="button" aria-pressed={view === "split"} title="Split · 双栏" onClick={() => changeView("split")}>Split</button>
+      </div>
+    </div>
     {meta && <p className="mh-inspector-diff-meta">{meta}</p>}
     {actions}
   </>;
@@ -159,7 +170,7 @@ function DiffPanel({ roomId, files, error, loading, empty, meta, scroller, roles
           setFocusFile({ path: file.path });
         }}>
           <FileCode2 size={15} aria-hidden="true" />
-          <code title={file.path}>{file.path}</code>
+          <DiffPath path={file.path} />
           <FileCounts file={file} />
         </button>
       </li>)}
@@ -178,14 +189,14 @@ function DiffPanel({ roomId, files, error, loading, empty, meta, scroller, roles
             aria-controls={patchId} onClick={() => showFile(file.path, !expanded)}>
             <ChevronRight size={15} aria-hidden="true" />
             <span>
-              <code title={file.path}>{file.path}</code>
+              <DiffPath path={file.path} />
               {file.previousPath && <small title={file.previousPath}>原路径 {file.previousPath}</small>}
             </span>
             {file.binary && <small className="mh-inspector-binary">二进制</small>}
             <FileCounts file={file} />
           </button>
           <div id={patchId} hidden={!expanded}>
-            {expanded && (file.lines.length ? (readOnly ? <ReadonlyPatchLines file={file} /> : <PatchLines file={file} review={review} />)
+            {expanded && (file.lines.length ? <PatchView file={file} view={view} review={readOnly ? undefined : review} />
               : <p className="mh-inspector-empty">暂无可显示的补丁。</p>)}
           </div>
         </section>;
@@ -250,13 +261,14 @@ function RuntimePanel({ room, onOpenSource, deliveryActions }: { room: RoomDetai
   </>;
 }
 
-function InspectorTabs({ room, onOpenSource, onClose, roles, onComposeReview, deliveryActions }: {
+function InspectorTabs({ room, onOpenSource, onClose, roles, onComposeReview, deliveryActions, sourceRequest }: {
   deliveryActions?: ReactNode;
   room: RoomDetail;
   onOpenSource(hit: MemoryHit): void;
   onClose(): void;
   roles: RoleProfile[];
   onComposeReview(text: string): void;
+  sourceRequest?: { source: DiffSourceKind; roomId: string; nonce: number };
 }) {
   const id = useId();
   const scroller = useRef<HTMLDivElement>(null);
@@ -282,6 +294,13 @@ function InspectorTabs({ room, onOpenSource, onClose, roles, onComposeReview, de
   useEffect(() => {
     if (!hasTask && source === "task") setSource("working_tree");
   }, [hasTask, source]);
+
+  useEffect(() => {
+    if (!sourceRequest || sourceRequest.roomId !== room.id) return;
+    if (sourceRequest.source === "task" && !hasTask) return;
+    setTab("diff");
+    setSource(sourceRequest.source);
+  }, [sourceRequest, hasTask, room.id]);
 
   useEffect(() => {
     if (source !== "branch" || branches) return;
@@ -390,7 +409,7 @@ function InspectorTabs({ room, onOpenSource, onClose, roles, onComposeReview, de
   </>;
 }
 
-export function Inspector({ room, onClose, onRevert, onOpenSource, busy, roles, onComposeReview, deliveryActions }: {
+export function Inspector({ room, onClose, onRevert, onOpenSource, busy, roles, onComposeReview, deliveryActions, sourceRequest }: {
   deliveryActions?: ReactNode;
   room: RoomDetail;
   onClose(): void;
@@ -399,6 +418,7 @@ export function Inspector({ room, onClose, onRevert, onOpenSource, busy, roles, 
   busy: boolean;
   roles: RoleProfile[];
   onComposeReview(text: string): void;
+  sourceRequest?: { source: DiffSourceKind; roomId: string; nonce: number };
 }) {
   const [requestedWidth, setRequestedWidth] = useState(savedWidth);
   const [viewport, setViewport] = useState(() => window.innerWidth);
@@ -458,7 +478,7 @@ export function Inspector({ room, onClose, onRevert, onOpenSource, busy, roles, 
       onPointerDown={beginResize} onPointerMove={moveResize} onPointerUp={endResize} onPointerCancel={endResize}
       onLostPointerCapture={endResize} onKeyDown={resizeWithKeys} />
     <InspectorTabs key={room.id} room={room} onClose={onClose} onOpenSource={onOpenSource} roles={roles}
-      onComposeReview={onComposeReview} deliveryActions={deliveryActions} />
+      onComposeReview={onComposeReview} deliveryActions={deliveryActions} sourceRequest={sourceRequest} />
     {stopped && <div className="mh-inspector-footer">
       <button type="button" className="button secondary" disabled={busy} onClick={() => onRevert(stopped)}>
         <Undo2 size={16} aria-hidden="true" />退回本轮修改前

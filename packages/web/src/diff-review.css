@@ -19,24 +19,28 @@
   display: grid;
   gap: 6px;
   white-space: normal;
-  font: 12px/1.45 var(--sans, system-ui, sans-serif);
+  font: var(--fs-control)/1.5 inherit;
 }
 .mh-diff-comment {
   box-sizing: border-box;
   position: sticky;
   left: 0;
   margin-block: 4px;
-  padding: 6px 8px;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
   border-left: 2px solid var(--accent);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
   color: var(--text);
-  background: var(--raised);
+  background: color-mix(in srgb, var(--elevated) 78%, transparent);
 }
-.mh-inspector-patch > .mh-diff-comment {
+.mh-inspector-patch > .mh-diff-comment,
+.mh-patch-split-comment .mh-diff-comment {
   width: min(100%, calc(var(--mh-inspector-width, 408px) - 42px), calc(100vw - 42px));
   justify-self: start;
 }
+.mh-patch-split-comment .mh-diff-comment { width: 100%; }
 .mh-diff-comment p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.mh-diff-comment pre { margin: 0; overflow-x: auto; color: var(--muted); font: 11px/1.5 var(--mono); }
+.mh-diff-comment pre { margin: 0; overflow-x: auto; color: var(--muted); font: var(--fs-meta)/1.5 var(--mono); }
 .mh-diff-comment form { display: grid; gap: 6px; }
 .mh-diff-comment textarea { min-width: 0; max-width: 100%; resize: vertical; }
 .mh-diff-comment-head, .mh-diff-comment-actions, .mh-diff-review-heading, .mh-diff-review-controls {
@@ -44,11 +48,18 @@
   align-items: center;
   gap: 6px;
 }
-.mh-diff-comment-head > code { min-width: 0; overflow: hidden; margin-right: auto; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
+.mh-diff-comment-head > code { min-width: 0; overflow: hidden; margin-right: auto; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-meta); }
 .mh-diff-comment-head > .icon-button { flex: none; width: 22px; height: 22px; }
 .mh-diff-comment-actions { justify-content: flex-end; }
-.mh-diff-review { margin-bottom: 10px; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
-.mh-diff-review-heading small, .mh-diff-moved { color: var(--muted); }
-.mh-diff-clear { margin-left: auto; min-height: 24px; padding: 2px 8px; font-size: 11px; }
+.mh-diff-review {
+  margin-bottom: 10px;
+  padding: 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--elevated) 55%, transparent);
+}
+.mh-diff-review-heading strong { font-size: var(--fs-control); }
+.mh-diff-review-heading small, .mh-diff-moved { color: var(--faint); font-size: var(--fs-meta); }
+.mh-diff-clear { margin-left: auto; min-height: 23px; padding: 2px 8px; font-size: var(--fs-meta); }
 .mh-diff-moved > summary { cursor: pointer; }
 .mh-diff-review-controls > select { flex: 1; min-width: 0; }

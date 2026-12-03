@@ -1,5 +1,5 @@
 import {
-  Check, ChevronDown, Ellipsis, FolderGit2, GitBranch, Layers3, MessageSquare, Palette, Pencil, Plus, Settings2,
+  Check, ChevronDown, Ellipsis, FolderGit2, GitBranch, Layers3, Palette, Pencil, Plus, Settings2,
   SlidersHorizontal, Trash2, type LucideIcon,
 } from "lucide-react";
 import { useCallback, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
@@ -219,13 +219,12 @@ export function Sidebar({
                 <li key={roomItem.id} className="harness-room-row" data-selected={roomItem.id === roomId || undefined}>
                   <button className="harness-room-link" type="button" aria-current={roomItem.id === roomId ? "page" : undefined}
                     aria-label={`${roomItem.title}，${status}`} onClick={() => onRoomChange(roomItem.id)} title={`${roomItem.title} · ${status}`}>
-                    <MessageSquare size={15} aria-hidden="true" />
+                    <i className="harness-room-dot" data-tone={roomTone[roomItem.status]} aria-hidden="true" />
                     <span className="harness-room-copy">
                       <strong>{roomItem.title}</strong>
                       {branch && <small title={branch}><GitBranch size={11} aria-hidden="true" /> <span>{branch}</span></small>}
                     </span>
-                    {pending > 0 ? <span className="harness-room-approvals" title={`${pending} 项待审批`}>{pending}</span>
-                      : <i className="harness-room-dot" data-tone={roomTone[roomItem.status]} aria-hidden="true" />}
+                    {pending > 0 && <span className="harness-room-approvals" title={`${pending} 项待审批`}>{pending}</span>}
                   </button>
                   <button className="icon-button harness-room-menu" type="button" aria-label={`房间操作 ${roomItem.title}`} aria-haspopup="menu"
                     aria-expanded={menu?.kind === "room" && menu.roomId === roomItem.id}

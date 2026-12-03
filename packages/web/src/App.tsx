@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import { AlertTriangle, Check, ChevronRight, CircleAlert, ClipboardCheck, FolderGit2, FolderOpen, GitBranch, GitMerge, Menu, MessageSquare, Network, PanelLeftClose, PanelLeftOpen, PanelRight, Play, RefreshCw, Search, ShieldCheck, Square, X } from "lucide-react";
-import { resolveMessageRoutePreview, type ApprovalScope, type ContinueTarget, type DeleteResult, type GitSnapshot, type PendingPlan, type RoleProfile,
+import { AlertTriangle, Check, ChevronRight, CircleAlert, ClipboardCheck, Command, Ellipsis, FolderGit2, FolderOpen, GitBranch, GitMerge, Menu, MessageSquare, Network, PanelLeftClose, PanelLeftOpen, PanelRight, Play, RefreshCw, Search, ShieldCheck, Square, X } from "lucide-react";
+import { resolveMessageRoutePreview, type ApprovalScope, type ContinueTarget, type DeleteResult, type DiffSourceKind, type GitSnapshot, type PendingPlan, type RoleProfile,
   type DeliveryPreview, type DeliveryResult, type RoomStatus, type StopTurnResult, type ToolPolicy, type WorkspaceSettingsUpdate } from "@myharness/shared";
 import { api, ApiError, errorText, roomPath, workspacePath, workspaceRooms } from "./api.js";
 import type { ComposerHandle } from "./Chat.js";
@@ -21,7 +21,41 @@ const LeaderSettingsDialog = lazy(() => import("./LeaderSettingsDialog.js"));
 const ChatTimeline = lazy(() => import("./Chat.js").then(({ ChatTimeline }) => ({ default: ChatTimeline })));
 const Composer = lazy(() => import("./Chat.js").then(({ Composer }) => ({ default: Composer })));
 const Inspector = lazy(() => import("./Inspector.js").then(({ Inspector }) => ({ default: Inspector })));
+const CommandPalette = lazy(() => import("./CommandPalette.js"));
 interface Selection { workspaceId?: string; roomId?: string }
+
+function HeaderMenu({ onLeader, onTools, onPalette }: { onLeader(): void; onTools(): void; onPalette(): void }) {
+  const [open, setOpen] = useState(false);
+  const wrap = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const outside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !wrap.current?.contains(event.target)) setOpen(false);
+    };
+    const escape = (event: KeyboardEvent) => { if (event.key === "Escape") setOpen(false); };
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [open]);
+  return <div className="harness-header-menu-wrap" ref={wrap}>
+    <button type="button" className="icon-button" aria-label="更多房间操作" aria-haspopup="menu" aria-expanded={open}
+      title="更多房间操作" onClick={() => setOpen(!open)}><Ellipsis size={18} aria-hidden="true" /></button>
+    {open && <div className="harness-header-menu" role="menu">
+      <button type="button" role="menuitem" onClick={() => { setOpen(false); onLeader(); }}>
+        <Network size={15} aria-hidden="true" /><span><strong>房间 Leader</strong><small>自动接单与方案放权</small></span>
+      </button>
+      <button type="button" role="menuitem" onClick={() => { setOpen(false); onTools(); }}>
+        <ShieldCheck size={15} aria-hidden="true" /><span><strong>工具权限</strong><small>审批策略与工作区信任</small></span>
+      </button>
+      <button type="button" role="menuitem" onClick={() => { setOpen(false); onPalette(); }}>
+        <Command size={15} aria-hidden="true" /><span><strong>命令面板</strong><small>快速切换与执行操作</small></span>
+      </button>
+    </div>}
+  </div>;
+}
 
 function savedSelection(): Selection {
   const query = new URLSearchParams(window.location.search);
@@ -169,6 +203,8 @@ export function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(readSidebarCollapsed);
   const [profile, setProfile] = useState<OperatorProfile>(readOperatorProfile);
   const [profileOpen, setProfileOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [diffSourceRequest, setDiffSourceRequest] = useState<{ source: DiffSourceKind; roomId: string; nonce: number }>();
   const [nav, setNav] = useState(false);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
@@ -252,6 +288,47 @@ export function App() {
   useEffect(() => {
     setAlert(undefined);
   }, [roomId]);
+
+  useEffect(() => {
+    if (!alert) return;
+    const timer = window.setTimeout(() => setAlert(undefined), alert.action ? 12000 : alert.tone === "error" ? 8000 : 4500);
+    return () => window.clearTimeout(timer);
+  }, [alert]);
+
+  useEffect(() => {
+    function onKey(event: KeyboardEvent) {
+      if (event.defaultPrevented) return;
+      const mod = event.metaKey || event.ctrlKey;
+      const key = event.key.toLowerCase();
+      if (mod && !event.altKey && key === "k") {
+        event.preventDefault();
+        setPaletteOpen((open) => !open);
+        return;
+      }
+      if (mod && !event.altKey && key === "b") {
+        event.preventDefault();
+        setSidebarCollapsed((current) => {
+          saveSidebarCollapsed(!current);
+          return !current;
+        });
+        return;
+      }
+      if (mod && !event.altKey && (key === "i" || event.key === ".")) {
+        if (!roomId) return;
+        event.preventDefault();
+        setInspector((open) => !open);
+        return;
+      }
+      if (event.key === "Escape") {
+        if (paletteOpen) { setPaletteOpen(false); return; }
+        if (nav) { setNav(false); return; }
+        if (document.querySelector("dialog[open]")) return;
+        if (inspector) setInspector(false);
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [roomId, paletteOpen, nav, inspector]);
 
   useEffect(() => () => sourceRequest.current?.abort(), []);
 
@@ -452,6 +529,12 @@ export function App() {
       return !current;
     });
   };
+  const changeTheme = (value: Theme) => { applyTheme(value); setTheme(value); };
+  const openDiffSource = (source: DiffSourceKind) => {
+    if (!roomId) return;
+    setInspector(true);
+    setDiffSourceRequest((current) => ({ source, roomId, nonce: (current?.nonce ?? 0) + 1 }));
+  };
   const send = (draft: MessageDraft) => roomAction("/messages", draft);
   const continueWork = (roleHandle: string, continueAction: ContinueTarget["action"]) => {
     void roomAction("/messages", { text: "继续", intent: "continue", roleHandle, continueAction }).catch(() => {});
@@ -466,7 +549,6 @@ export function App() {
     void roomAction("/approvals/" + encodeURIComponent(id), { decision, scope }).catch(() => {});
   };
   const headerRoom = room ?? (selectedRoom?.id === roomId ? selectedRoom : undefined);
-  const roomLeader = roles.find(({ id }) => id === headerRoom?.taskState.leaderRoleId);
   const pendingPlan = currentPendingPlan(headerRoom);
   const running = headerRoom && (["coding", "discussing", "auditing", "stopping"].includes(headerRoom.status) ||
     headerRoom.status === "awaiting_approval" && !!room?.pendingApprovals.length);
@@ -480,7 +562,7 @@ export function App() {
     <div className={"workspace-shell" + (sidebarCollapsed ? " sidebar-collapsed" : "") + (inspector && room ? " inspector-open" : "") + (nav ? " nav-open" : "")}>
       <Sidebar workspaces={workspaces} rooms={sidebarRooms} workspaceId={workspaceId} roomId={roomId}
         roles={roles} activeRoleIds={room?.liveTurns.map(({ roleId }) => roleId) ?? []} approvalCount={room?.pendingApprovals.length ?? 0}
-        theme={theme} profile={profile} room={room} onThemeChange={(value) => { applyTheme(value); setTheme(value); }}
+        theme={theme} profile={profile} room={room} onThemeChange={changeTheme}
         onWorkspaceChange={(id) => { if (id !== workspaceId) selectRoom({ workspaceId: id }); }}
         onRoomChange={(id) => { selectRoom({ workspaceId, roomId: id }); setNav(false); }}
         onAddWorkspace={() => setDialog({ kind: "workspace" })}
@@ -505,26 +587,24 @@ export function App() {
             {sidebarCollapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
           </button>
           <div className="room-heading">
-            {workspace && <span className="room-path">{workspace.name}{headerRoom && <><ChevronRight size={12} aria-hidden="true" />会话</>}</span>}
+            {workspace && <span className="room-path" title={workspace.repoRoot}>{workspace.name}</span>}
+            {workspace && headerRoom && <ChevronRight size={11} aria-hidden="true" />}
             <h1>{headerRoom?.title ?? "工作台"}</h1>
           </div>
           <div className="header-controls">
             <span className="connection" data-connected={connecting === "online"} role="status"><i />{connectionText}</span>
             {headerRoom && <span className="status-badge" data-status={room?.retryableTurnIds?.length ? "paused" : headerRoom.status}>
               <i className="status-dot" />{room?.retryableTurnIds?.length ? "等待重试" : pendingPlan ? "待采纳" : statusLabels[headerRoom.status]}</span>}
-            {workspace && <button className="button secondary mh-memory-toggle" type="button" onClick={() => setMemoryOpen(true)}
-              aria-label="搜索项目记忆" title="搜索项目记忆"><Search size={16} aria-hidden="true" /><span>项目记忆</span></button>}
+            {workspace && <button className="icon-button mh-memory-toggle" type="button" onClick={() => setMemoryOpen(true)}
+              aria-label="搜索项目记忆" title="搜索项目记忆 (⌘K 可打开命令面板)"><Search size={17} aria-hidden="true" /></button>}
             {(running || pendingPlan) && <button className="button stop-button" type="button" onClick={stop} disabled={busy || headerRoom?.status === "stopping"}>
               <Square size={12} fill="currentColor" />{pendingPlan && !running ? "取消草稿" : "全部停止"}
             </button>}
             <RoomNotificationButton controls={notifications} />
-            {room && <button type="button" className="icon-button" aria-label="房间 Leader 设置" aria-haspopup="dialog"
-              title={roomLeader ? `房间 Leader @${roomLeader.handle}` : "设置房间 Leader"}
-              onClick={() => setLeaderSettingsRoomId(room.id)}><Network size={18} aria-hidden="true" /></button>}
-            {room && <button className="icon-button" type="button" aria-label="工具权限设置" title="工具权限设置"
-              onClick={() => setDialog({ kind: "toolSettings", room })}><ShieldCheck size={18} /></button>}
+            {room && <HeaderMenu onLeader={() => setLeaderSettingsRoomId(room.id)}
+              onTools={() => setDialog({ kind: "toolSettings", room })} onPalette={() => setPaletteOpen(true)} />}
             {room && <button className="icon-button inspection-toggle" type="button" onClick={() => { setNav(false); setInspector(!inspector); }}
-              aria-label={inspector ? "隐藏检视台" : "打开检视台"} aria-expanded={inspector} title="检视台"><PanelRight size={18} /></button>}
+              aria-label={inspector ? "隐藏检视台" : "打开检视台"} aria-expanded={inspector} title="检视台 (⌘I)"><PanelRight size={18} /></button>}
           </div>
         </header>
 
@@ -536,14 +616,17 @@ export function App() {
             else refresh();
           }}><RefreshCw size={14} />重试</button>
         </div>}
-        {alert && <div className={"flash " + (alert.tone === "error" ? "flash-error" : "flash-success")} role={alert.tone === "error" ? "alert" : "status"}>
-          {alert.tone === "error" ? <CircleAlert size={17} /> : <Check size={17} />}<span>{alert.text}</span>
-          {alert.action && <button type="button" className="button secondary" disabled={busy} onClick={() => {
-            const action = alert.action;
-            setAlert(undefined);
-            action?.run();
-          }}>{alert.action.label}</button>}
-          <button type="button" className="icon-button" aria-label="关闭提示" onClick={() => setAlert(undefined)}><X size={16} /></button>
+        {alert && <div className="mh-toast-region" aria-live="polite">
+          <div className="mh-toast" data-tone={alert.tone} role={alert.tone === "error" ? "alert" : "status"}>
+            {alert.tone === "error" ? <CircleAlert size={16} aria-hidden="true" /> : <Check size={16} aria-hidden="true" />}
+            <span>{alert.text}</span>
+            {alert.action && <button type="button" className="button secondary" disabled={busy} onClick={() => {
+              const action = alert.action;
+              setAlert(undefined);
+              action?.run();
+            }}>{alert.action.label}</button>}
+            <button type="button" className="icon-button" aria-label="关闭提示" onClick={() => setAlert(undefined)}><X size={14} /></button>
+          </div>
         </div>}
         {room ? <>
           <Notices room={room} roles={roles} busy={busy} onContinue={continueWork} onOverride={openOverride} onApproval={approval}
@@ -568,7 +651,7 @@ export function App() {
 
       {inspector && room && <Suspense fallback={null}>
         <Inspector room={room} onClose={() => setInspector(false)} onRevert={revert} onOpenSource={openMemoryBadge} busy={busy}
-          roles={roles} onComposeReview={(text) => {
+          roles={roles} sourceRequest={diffSourceRequest} onComposeReview={(text) => {
             composer.current?.insertReviewDraft(text, room.taskState.worktreePath ? room.taskState.finalCommitSha : undefined);
             if (window.matchMedia("(max-width: 900px)").matches) setInspector(false);
           }}
@@ -588,6 +671,20 @@ export function App() {
           </div>} />
       </Suspense>}
       <Suspense fallback={null}>
+        {paletteOpen && <CommandPalette workspaces={workspaces} workspaceId={workspaceId} rooms={sidebarRooms} roomId={roomId}
+          theme={theme} inspector={inspector && !!room} sidebarCollapsed={sidebarCollapsed}
+          onClose={() => setPaletteOpen(false)}
+          onWorkspaceChange={(id) => { if (id !== workspaceId) selectRoom({ workspaceId: id }); }}
+          onRoomChange={(id) => { selectRoom({ workspaceId, roomId: id }); setNav(false); }}
+          onNewRoom={() => setDialog({ kind: "room" })}
+          onToggleInspector={() => { if (roomId) setInspector((open) => !open); }}
+          onToggleSidebar={toggleSidebar}
+          onThemeChange={changeTheme}
+          onFocusComposer={() => composer.current?.focus()}
+          onOpenMemory={() => setMemoryOpen(true)}
+          onManageRoles={() => setDialog({ kind: "roles" })}
+          onOpenProfile={() => setProfileOpen(true)}
+          onDiffSource={openDiffSource} />}
         {memoryOpen && workspace && <MemorySearch key={`${workspace.id}:${roomId ?? ""}`} workspace={workspace} rooms={sidebarRooms} roomId={roomId}
           onClose={() => setMemoryOpen(false)} onOpen={openMemorySource} />}
         {profileOpen && <ProfileDialog profile={profile} onClose={() => setProfileOpen(false)}

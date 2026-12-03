@@ -85,15 +85,18 @@ export function ProfileDialog({ profile, onSave, onClose }: {
       </button>
     </header>
     <form className="harness-dialog-body" onSubmit={submit}>
-      <div className="mh-profile-preview">
-        <RoleAvatar role={role} size="lg" />
-        <span><strong>{role.displayName}</strong><small>{isImage ? "本地图片头像" : isPreset ? "预设头像" : "文字头像"}</small></span>
-      </div>
-      <label className="harness-field">
-        我的显示名称
-        <input data-dialog-focus value={name} maxLength={24} placeholder="例如 小林"
-          onChange={(event) => { setName(event.currentTarget.value); setError(""); }} />
-      </label>
+      <section className="harness-form-section">
+        <h3>显示身份</h3>
+        <div className="mh-profile-preview">
+          <RoleAvatar role={role} size="lg" />
+          <span><strong>{role.displayName}</strong><small>{isImage ? "本地图片头像" : isPreset ? "预设头像" : "文字头像"}</small></span>
+        </div>
+        <label className="harness-field">
+          我的显示名称
+          <input data-dialog-focus value={name} maxLength={24} placeholder="例如 小林"
+            onChange={(event) => { setName(event.currentTarget.value); setError(""); }} />
+        </label>
+      </section>
       <fieldset className="harness-avatar-selector">
         <legend>我的头像</legend>
         <RoleAvatar role={role} size="lg" />

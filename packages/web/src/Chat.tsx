@@ -1,21 +1,25 @@
 import {
-  AtSign, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, CircleAlert, ClipboardCheck, Code2, Copy,
-  FileCode2, FlaskConical, GitCommitHorizontal, ListChecks, MessageSquare, Network, RotateCcw, ShieldCheck, ShieldX,
-  Sparkles, Square, Terminal, X,
+  AtSign, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, CircleAlert, ClipboardCheck, FileCode2, FlaskConical,
+  GitCommitHorizontal, ListChecks, MessageSquare, Network, RotateCcw, ShieldCheck, ShieldX, Sparkles, Square, Terminal, X,
 } from "lucide-react";
 import {
-  isValidElement, memo, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState,
+  memo, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState,
   type FormEvent, type KeyboardEvent, type ReactNode, type Ref, type UIEvent,
 } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
   findRoleMentions, leaderExecutionForbidden, maskRoleMentionCode, normalizeRoleHandle, resolveMessageRoutePreview, roleHandlePattern,
-  type AgentToolActivity, type CommandSpec, type EmptyFailure, type MemoryUndonePayload, type MemoryUpdatedPayload, type MessageMedia, type MessageImageInput,
+  type CommandSpec, type EmptyFailure, type MemoryUndonePayload, type MemoryUpdatedPayload, type MessageMedia, type MessageImageInput,
   type MessageRoutePreview, type RoleProfile, type RoomFileReference,
 } from "@myharness/shared";
+import { ActivityRail, type ActivityData } from "./ActivityRail.js";
 import { RoleAvatar, roleTone } from "./Avatar.js";
+import { CodeBlock } from "./CodeBlock.js";
 import { errorText } from "./api.js";
+
+// 兼容既有调用方：FileBrowser 以 CodeFrame 渲染文件预览。
+export { CodeBlock as CodeFrame };
 import { MarkdownLink } from "./MarkdownLink.js";
 import { MemorySourceBadges, memorySources } from "./MemorySourceBadges.js";
 import { MemoryWriteNotice } from "./MemoryWriteNotice.js";
@@ -32,42 +36,10 @@ const visibleEvents = new Set<RoomEvent["kind"]>([
 ]);
 const markdownPlugins = [remarkGfm];
 
-function plainText(node: ReactNode): string {
-  if (typeof node === "string") return node;
-  if (Array.isArray(node)) return node.map(plainText).join("");
-  return isValidElement<{ children?: ReactNode }>(node) ? plainText(node.props.children) : "";
-}
-
-export function CodeFrame({ children }: { children?: ReactNode }) {
-  const raw = plainText(children);
-  const count = raw.replace(/\r?\n$/, "").split("\n").length;
-  const className = isValidElement<{ className?: string }>(children) ? children.props.className : undefined;
-  const language = /(?:^|\s)language-([\w+#.-]+)/u.exec(className ?? "")?.[1];
-  const [expanded, setExpanded] = useState(false);
-  const [copy, setCopy] = useState<"ready" | "done" | "failed">("ready");
-  const id = useId();
-  const collapsible = count >= 40;
-  return <figure className="mh-code-frame" data-collapsed={collapsible && !expanded || undefined}>
-    <div className="mh-code-toolbar">
-      <span><Code2 size={14} aria-hidden="true" /> {language ?? "代码"}{collapsible && <small>{count} 行</small>}</span>
-      <div>
-        {collapsible && <button type="button" aria-controls={id} aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-          <ChevronDown size={13} aria-hidden="true" /> {expanded ? "收起代码" : "展开代码"}
-        </button>}
-        {raw && <button type="button" onClick={() => {
-          if (!navigator.clipboard) { setCopy("failed"); return; }
-          void navigator.clipboard.writeText(raw).then(() => setCopy("done"), () => setCopy("failed"));
-        }}><Copy size={13} aria-hidden="true" /> {copy === "done" ? "已复制" : copy === "failed" ? "复制失败" : "复制代码"}</button>}
-      </div>
-    </div>
-    <pre id={id} tabIndex={0}>{children}</pre>
-  </figure>;
-}
-
 const markdownComponents: Components = {
   a: MarkdownLink,
   img: ({ alt }) => <span>{alt}</span>,
-  pre: ({ children }) => <CodeFrame>{children}</CodeFrame>,
+  pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
 };
 
 interface MarkdownNode {
@@ -116,22 +88,6 @@ function Timestamp({ at }: { at: number }) {
   return <time dateTime={date.toISOString()} title={date.toLocaleString("zh-CN")}>{timeFormat.format(date)}</time>;
 }
 
-function TurnDuration({ ms }: { ms: number }) {
-  const seconds = Math.floor(Math.max(0, ms) / 1000);
-  const minutes = Math.floor(seconds / 60);
-  const label = minutes ? `${minutes} 分 ${seconds % 60} 秒` : `${seconds} 秒`;
-  return <span className="mh-turn-duration" title="本轮用时" aria-label={`本轮用时 ${label}`}>{label}</span>;
-}
-
-function LiveDuration({ startedAt }: { startedAt: number }) {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
-  return <TurnDuration ms={now - startedAt} />;
-}
-
 function ConfigBadges({ options }: { options?: ConfigOption[] }) {
   const model = options?.find(({ key }) => key === "model")?.currentValue;
   const effort = options?.find(({ key }) => key === "effort")?.currentValue;
@@ -160,63 +116,7 @@ function MessageHeading({ role, at, human, humanName, options, live, children }:
   </div>;
 }
 
-type Activity = Pick<LiveTurn, "thought" | "tool" | "toolActivity">;
-const toolGroupLabels = ["查阅", "修改", "命令与工具", "其他"] as const;
-const toolStatusLabels: Record<NonNullable<AgentToolActivity["status"]>, string> = {
-  pending: "待执行", in_progress: "执行中", completed: "已完成", failed: "失败",
-};
-
-function toolGroup(kind: string | undefined): typeof toolGroupLabels[number] {
-  if (kind === "read" || kind === "search" || kind === "fetch") return "查阅";
-  if (kind === "edit" || kind === "move" || kind === "delete") return "修改";
-  return kind === "execute" ? "命令与工具" : "其他";
-}
-
-function ToolActivity({ tools, legacy, live }: { tools: AgentToolActivity[]; legacy: string[]; live: boolean }) {
-  const otherLines = tools.length ? [] : legacy;
-  const count = tools.length + otherLines.length;
-  if (!count) return null;
-  return <details className="mh-stream-detail mh-tool-activity">
-    <summary><ChevronDown size={13} aria-hidden="true" /><Terminal size={14} aria-hidden="true" /> 工具活动 <small>{count}</small></summary>
-    <div className="mh-tool-groups">
-      {toolGroupLabels.map((name) => {
-        const group = tools.filter(({ kind }) => toolGroup(kind) === name);
-        if (!group.length) return null;
-        return <section key={name} className="mh-tool-group" aria-label={name}>
-          <strong>{name}</strong>
-          <ul>{group.map(({ id, title, status, updatedAt, locations }) => {
-            const unfinished = !live && (status === "pending" || status === "in_progress");
-            return <li key={id}>
-              <div className="mh-tool-line">
-                <span className="mh-tool-title" title={title}>{title || name}</span>
-                {status && <span className="mh-tool-status" data-status={unfinished ? "unreported" : status}
-                  title={unfinished ? `最后报告：${toolStatusLabels[status]}` : undefined}>
-                  {unfinished ? "未报告完成" : toolStatusLabels[status]}
-                </span>}
-                <Timestamp at={updatedAt} />
-              </div>
-              {!!locations?.length && <div className="mh-tool-paths">
-                {locations.slice(0, 3).map((path, index) => <code key={index} title={path}>{path}</code>)}
-                {locations.length > 3 && <small>另有 {locations.length - 3} 个路径</small>}
-              </div>}
-            </li>;
-          })}</ul>
-        </section>;
-      })}
-      {!!otherLines.length && <ul className="mh-tool-legacy">{otherLines.map((line, index) => <li key={index}>{line}</li>)}</ul>}
-    </div>
-  </details>;
-}
-
-function ThoughtAndTools({ activity, live = false }: { activity: Activity; live?: boolean }) {
-  return <>
-    {activity.thought && <details className="mh-stream-detail">
-      <summary><ChevronDown size={13} aria-hidden="true" /><Sparkles size={13} aria-hidden="true" /> 思考</summary>
-      <pre>{activity.thought}</pre>
-    </details>}
-    <ToolActivity tools={activity.toolActivity ?? []} legacy={activity.tool} live={live} />
-  </>;
-}
+type Activity = ActivityData;
 
 function LiveMessage({ turn, role, rolesByHandle, stopping, onStop }: {
   turn: LiveTurn; role?: RoleProfile; rolesByHandle: ReadonlyMap<string, RoleProfile>; stopping: boolean; onStop: () => void;
@@ -226,14 +126,13 @@ function LiveMessage({ turn, role, rolesByHandle, stopping, onStop }: {
     <RoleAvatar role={author} active />
     <div className="mh-message-content">
       <MessageHeading role={role} at={turn.startedAt} options={turn.configOptions} live>
-        <LiveDuration startedAt={turn.startedAt} />
         <button className="mh-turn-stop" type="button" aria-label={role ? `停止 @${role.handle}` : "停止回合"}
           title="仅停止此回合" disabled={stopping} onClick={onStop}>
           <Square size={11} aria-hidden="true" /> {stopping ? "停止中" : "停止"}
         </button>
       </MessageHeading>
       {turn.text && <MessageMarkdown text={turn.text} roles={rolesByHandle} />}
-      <ThoughtAndTools activity={turn} live />
+      <ActivityRail activity={turn} live startedAt={turn.startedAt} />
     </div>
   </article>;
 }
@@ -305,14 +204,12 @@ function ChatMessage({ event, role, rolesByHandle, operator, adopted, focused, o
     className={`mh-message mh-message--${human ? "human" : "agent"}`}>
     <RoleAvatar role={human ? operatorRole : author} />
     <div className="mh-message-content">
-      <MessageHeading role={role} human={human} humanName={operator.name} at={event.createdAt} options={payload?.configOptions}>
-        {!human && typeof payload?.durationMs === "number" && <TurnDuration ms={payload.durationMs} />}
-      </MessageHeading>
+      <MessageHeading role={role} human={human} humanName={operator.name} at={event.createdAt} options={payload?.configOptions} />
       {body && (human ? <div className="mh-human-text"><MentionText text={body} roles={rolesByHandle} /></div> : <MessageMarkdown text={body} roles={rolesByHandle} />)}
       {hasMedia && <StoredMessageMedia roomId={event.roomId} attachments={payload?.attachments ?? []} references={payload?.fileReferences ?? []} />}
       {payload?.emptyFailure && <FailedReply failure={payload.emptyFailure} turnId={turnId} busy={retryBusy}
         onRetry={turnId && retryableTurnIds?.includes(turnId) ? onRetry : undefined} />}
-      {payload?.activity && <ThoughtAndTools activity={payload.activity} />}
+      {payload?.activity && <ActivityRail activity={payload.activity} durationMs={payload.durationMs} />}
       <MemorySourceBadges hits={sources} onOpen={onOpenSource} />
       {!human && !payload?.emptyFailure && (incomplete || adopted || (onAdopt && body && reason === "end_turn")) && <div className="mh-message-actions">
         {incomplete ? <span className="mh-message-note mh-incomplete" title={reason}><CircleAlert size={13} aria-hidden="true" /> {stopLabels[reason] ?? "回复未完成"}</span>
@@ -533,9 +430,14 @@ export function ChatTimeline({ room, roles, operator = defaultOperatorProfile, f
     <div className="mh-timeline-scroll" ref={scroller} onScroll={trackScroll} tabIndex={0}>
       <div className="mh-timeline-content">
         {events.length === 0 && room.liveTurns.length === 0 && <div className="mh-chat-empty">
-          <span><MessageSquare size={23} aria-hidden="true" /></span>
+          <span><MessageSquare size={22} aria-hidden="true" /></span>
           <strong>发一条消息开始协作</strong>
           <p>用 @ 点名角色，讨论方案或直接开工。</p>
+          <div className="mh-chat-empty-hints">
+            <span><kbd>@</kbd> 点名角色</span>
+            <span><kbd>Enter</kbd> 发送</span>
+            <span><kbd>Shift</kbd> + <kbd>Enter</kbd> 换行</span>
+          </div>
         </div>}
         {events.map((event) => <TimelineEvent key={event.id} event={event} roles={roleById} rolesByHandle={roleByHandle} operator={operator} focused={event.id === target?.id}
           currentBranch={event.kind === "commit_created" && event.contentText === room.taskState.finalCommitSha ? room.taskState.taskBranch : undefined}
@@ -546,7 +448,7 @@ export function ChatTimeline({ room, roles, operator = defaultOperatorProfile, f
       </div>
     </div>
     {showLatest && <button type="button" className="button secondary mh-latest-button" onClick={jumpToLatest}>
-      <ArrowDown size={14} aria-hidden="true" /> 回到最新
+      <ArrowDown size={14} aria-hidden="true" /> 滚动到底部
     </button>}
   </section>;
 }
@@ -571,6 +473,7 @@ function mentionAt(text: string, caret: number): Mention | undefined {
 export interface ComposerHandle {
   insertMention(handle: string): void;
   insertReviewDraft(text: string, taskHead?: string): void;
+  focus(): void;
 }
 
 interface ComposerProps {
@@ -802,7 +705,7 @@ function RoomComposer({ room, roles, sending, onSend, ref }: ComposerProps) {
     placeCaret(value.length);
   }
 
-  useImperativeHandle(ref, () => ({ insertMention, insertReviewDraft }));
+  useImperativeHandle(ref, () => ({ insertMention, insertReviewDraft, focus: () => textarea.current?.focus() }));
 
   function cancelReviewBase() {
     draftRevision.current++;
