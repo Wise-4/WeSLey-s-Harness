@@ -9,7 +9,7 @@ const [, , role, outsideFile, testSymlink] = process.argv;
 assert(role === "reviewer" || role === "writer" || role === "auditor");
 assert(outsideFile);
 
-const sessionId = randomUUID();
+let sessionId: string;
 let cwd: string;
 const connection = agent()
   .onRequest(methods.agent.initialize, ({ params }) => ({
@@ -19,6 +19,7 @@ const connection = agent()
   }))
   .onRequest(methods.agent.session.new, ({ params }) => {
     assert(params.mcpServers.some(({ name }) => name === "myharness-mcp"));
+    sessionId = randomUUID();
     cwd = params.cwd;
     return {
       sessionId,

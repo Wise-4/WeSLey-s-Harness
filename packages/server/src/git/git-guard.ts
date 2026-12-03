@@ -163,6 +163,27 @@ export async function removeRoomWorktrees(repoRoot: string, dataDir: string, roo
   }
 }
 
+export async function roomTaskFileRoot(
+  repoRoot: string, dataDir: string, roomId: string, worktreePath: string, taskBranch: string,
+): Promise<string> {
+  const parent = join(await realpath(dataDir), "worktrees");
+  const root = resolve(worktreePath);
+  const name = basename(root);
+  const suffix = name.slice(roomId.length + 1);
+  if (dirname(root) !== parent || !name.startsWith(roomId + "-") || !/^\d+$/u.test(suffix) ||
+    taskBranch !== "feat/myharness-" + name || !(await lstat(root)).isDirectory() || await realpath(root) !== root) {
+    throw new GitConflictError("Cannot verify the room task directory");
+  }
+  const entry = (await registeredWorktrees(repoRoot)).find(({ path }) => path === root);
+  if (!entry || entry.blocked || entry.ref !== "refs/heads/" + taskBranch ||
+    !(await lstat(join(root, ".git"))).isFile() ||
+    await gitDirectory(root, "--show-toplevel") !== root ||
+    await gitDirectory(root, "--git-common-dir") !== await gitDirectory(repoRoot, "--git-common-dir")) {
+    throw new GitConflictError("Cannot verify the room task worktree registration");
+  }
+  return root;
+}
+
 export async function createExperimentWorktree(
   repoRoot: string,
   rev = "HEAD",

@@ -7,6 +7,7 @@ import { heldWriterTarget, type GitSnapshot } from "@myharness/shared";
 import { MarkdownLink } from "./MarkdownLink.js";
 import { MemorySourceBadges, memorySources } from "./Memory.js";
 import { parsePatch, type PatchFile } from "./patch.js";
+import { FileBrowser } from "./FileBrowser.js";
 import { currentPendingPlan, statusLabels, type MemoryHit, type RoomDetail } from "./types.js";
 import "./inspector.css";
 
@@ -17,6 +18,7 @@ const tabs = [
   { id: "diff", label: "改动 Diff" },
   { id: "plan", label: "方案 Plan" },
   { id: "runtime", label: "运行状态" },
+  { id: "files", label: "文件 Files" },
 ] as const;
 type Tab = typeof tabs[number]["id"];
 
@@ -230,6 +232,7 @@ function InspectorTabs({ room, onOpenSource, onClose }: {
         {value === "diff" && <DiffPanel files={files} error={error} worktree={!!room.taskState.worktreePath} scroller={scroller} />}
         {value === "plan" && index === current && <PlanPanel room={room} />}
         {value === "runtime" && index === current && <RuntimePanel room={room} onOpenSource={onOpenSource} />}
+        {value === "files" && index === current && <FileBrowser room={room} />}
       </div>)}
     </div>
   </>;

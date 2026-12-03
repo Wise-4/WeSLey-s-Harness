@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { fileURLToPath } from "node:url";
 import type { CommandSpec } from "@myharness/shared";
@@ -15,7 +15,7 @@ export interface TurnTools {
   experiment(description: string, command?: CommandSpec): Promise<unknown>;
 }
 
-const names = { name: "myharness-mcp", version: "0.1.0" };
+export const myHarnessMcpName = "myharness-mcp";
 export const builtInMcpTools = {
   handoff: "propose_handoff",
   search: "search_project_memory",
@@ -29,27 +29,28 @@ function content(value: unknown) {
 }
 
 export class McpBridge {
-  private readonly bindings = new Map<string, TurnTools>();
+  private readonly bindings = new Map<string, { name: string; tools: TurnTools }>();
   private url?: string;
 
   setBaseUrl(url: string): void {
     this.url = url;
   }
 
-  bind(tools: TurnTools, http: boolean): { server: AcpMcpServer; release: () => void } {
+  bind(tools: TurnTools, http: boolean, uniqueName = false): { server: AcpMcpServer; release: () => void } {
     if (!this.url) throw new Error("MCP endpoint has not started");
     const token = randomUUID();
     const url = new URL("/mcp/" + token, this.url).href;
-    this.bindings.set(token, tools);
+    const name = uniqueName ? `${myHarnessMcpName}-${randomBytes(8).toString("hex")}` : myHarnessMcpName;
+    this.bindings.set(token, { name, tools });
     const server: AcpMcpServer = http
-      ? { type: "http", name: names.name, url, headers: [] }
-      : { name: names.name, command: process.execPath, args: [stdioEntry, url] };
+      ? { type: "http", name, url, headers: [] }
+      : { name, command: process.execPath, args: [stdioEntry, url, name] };
     return { server, release: () => { this.bindings.delete(token); } };
   }
 
   async handle(token: string, request: IncomingMessage, response: ServerResponse): Promise<void> {
-    const tools = this.bindings.get(token);
-    if (!tools) {
+    const binding = this.bindings.get(token);
+    if (!binding) {
       response.writeHead(404).end();
       return;
     }
@@ -58,7 +59,8 @@ export class McpBridge {
       return;
     }
     const body = await readJsonBody(request);
-    const server = new McpServer(names);
+    const { name, tools } = binding;
+    const server = new McpServer({ name, version: "0.1.0" });
     server.registerTool(builtInMcpTools.handoff, {
       description: "Queue a permitted handoff and return immediately. The room controller dispatches the next role.",
       inputSchema: {

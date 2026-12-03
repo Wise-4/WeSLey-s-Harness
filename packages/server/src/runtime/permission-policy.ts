@@ -3,7 +3,7 @@ import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { AcpPermissionRequest } from "../acp/acp-client.js";
-import { builtInMcpTools } from "../transport/mcp-bridge.js";
+import { builtInMcpTools, myHarnessMcpName } from "../transport/mcp-bridge.js";
 
 type ToolCall = AcpPermissionRequest["toolCall"];
 
@@ -416,6 +416,8 @@ export async function automaticPermission(
   const prefix = "mcp_" + mcpServer + "_";
   if (call.mcp ? call.mcp.server === mcpServer && mcpTools.has(call.mcp.tool)
     : call.name?.startsWith(prefix) && mcpTools.has(call.name.slice(prefix.length))) return "allow";
+  if (call.mcp ? call.mcp.server === myHarnessMcpName || call.mcp.server.startsWith(myHarnessMcpName + "-")
+    : call.name?.startsWith(`mcp_${myHarnessMcpName}_`) || call.name?.startsWith(`mcp_${myHarnessMcpName}-`)) return "deny";
 
   if (call.mcp || call.name?.startsWith("mcp_")) {
     if (raw.command !== undefined || raw.argv !== undefined || raw.CommandLine !== undefined ||

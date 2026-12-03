@@ -79,6 +79,7 @@ export interface TaskState {
   pauseReason?: string;
   writerRoleId?: string;
   auditRoleId?: string;
+  taskSourceEventId?: number;     // 任务续写时复用原始图片与路径引用
   discussionResume?: { sourceEventId: number; roleIds: string[] };
   test?: CommandSpec;
   experiment?: CommandSpec;
@@ -103,7 +104,7 @@ M1 将任务的作者、审核者、验证命令以及回退所需的 `turnSnaps
 4. **`room_role_sessions`**：`(room_id, role_id, acp_session_id, cwd, profile_version, override_json, last_seen_event_id, session_status, updated_at, PRIMARY KEY(room_id, role_id))`，其中 `cwd` 用于识别可恢复的 ACP 会话。
 5. **`events`**（Append-only 真相源）：
    `(id INTEGER PK AUTOINCREMENT, room_id FK, workspace_id FK, seq, kind, actor_type, actor_id, mandate_epoch, content_text, payload_json, created_at)`
-   - `kind` 枚举：`human_message` | `agent_message` | `plan_proposed` | `plan_adopted` | `tool_denied` | `direct_start` | `experiment_result` | `handoff_queued` | `code_snapshot` | `test_result` | `audit_verdict` | `commit_created` | `approval_requested` | `approval_resolved` | `paused` | `stopped` | `quota_exhausted` | `model_switched` | `restart_detected`
+   - `kind` 枚举：`human_message` | `agent_message` | `attachment_notice` | `plan_proposed` | `plan_adopted` | `tool_denied` | `direct_start` | `experiment_result` | `handoff_queued` | `code_snapshot` | `test_result` | `audit_verdict` | `commit_created` | `approval_requested` | `approval_resolved` | `paused` | `stopped` | `quota_exhausted` | `model_switched` | `restart_detected`
 6. **`plans`**：`(id PK, room_id FK, version, source_event_id, summary_md, constraints_json, status, created_at)`
    - `status`: `draft` | `active` | `superseded`
 7. **`memory_items`** + **`memory_fts`**（项目级跨聊天检索）：
@@ -145,6 +146,7 @@ export interface AcpCapabilitiesNormalized {
   supportsModes: boolean;
   supportedConfigKeys: string[]; // 如 ["model", "effort", "speed"]
   supportsMcpHttp: boolean;
+  supportsImages: boolean;          // initialize.agentCapabilities.promptCapabilities.image
 }
 
 export interface AcpConfigOptionView {
@@ -181,6 +183,7 @@ export interface AcpAdapter {
   prompt(opts: {
     sessionId: string;
     text: string;
+    images?: Array<{ mimeType: ImageMimeType; data: string }>; // ACP image content blocks
     onEvent: (ev: AcpStreamEvent) => void;
     onPermissionRequest: (req: AcpPermissionRequest) => Promise<"allow" | "deny">;
   }): Promise<{ stopReason: string; finalText: string }>;
@@ -211,7 +214,11 @@ Codex 的关联 MCP 审批可能只发送调用 ID、类型和状态。客户端
 
 同一房间的 HEAD 和工作区快照一致时，讨论复用其只读副本。角色在该副本上且 profileVersion 一致时使用 session/load。写入和审计交付继续按各自工作目录与快照启动。角色追加指令声明 myHarness 房间内的角色身份、授权和 MCP 协作范围。
 
+P1 ACP 池按房间、角色、真实 cwd、角色版本及有效模型/effort/速度复用进程，读写模式作为额外隔离维度。池默认最多 6 个进程，优先淘汰最久未使用的空闲项，全部忙时等待可用槽位。空闲 10 分钟后回收。可通过 `MYHARNESS_ACP_POOL_MAX` 和 `MYHARNESS_ACP_POOL_IDLE_MS` 配置，两者均为正整数，空闲毫秒数上限为 2147483647。成功回合仅在适配器声明 `session/load` 且工作目录可复用时保留进程。停止、改配置与工作目录切换使对应进程失效，异常退出和 daemon 关闭同样进行进程树核查。热会话通过 `session/load` 绑定新 MCP 令牌及当轮 epoch 和权限，轮外请求拒绝。进程未确认退出时维持 `needs_check` 和现有写保护。角色正在运行时，修改影响 ACP 的角色配置会返回 409。清除有效显式设置并恢复适配器默认值时，使用新会话并重新注入房间历史窗口，避免旧会话沿用该设置。
+
 ### 内置 MCP 工具（`myharness-mcp`，通过 ACP `mcpServers` 注入）
+
+AGY 热加载时可能保留旧 MCP 工具并生成冲突别名。myHarness 为每个 AGY 回合绑定唯一服务名和令牌，提示词指定当前服务。权限只接受当前服务的精确名称和内置工具名，旧名称与冲突别名直接拒绝。
 - `propose_handoff({ target_handle, task_summary, check_requirements? })` → **非阻塞返回 `{ queued: true, handoffId }`**，调用方随即结束本轮 Turn，由顶层状态机拉起目标角色。入队事件记录来源、目标与 epoch，一轮最多接受一棒。
 - `search_project_memory({ query, limit? })` → 走 `memory_fts`（限定当前 `workspaceId`），返回 `{ id, roomId, sourceEventId, sourceKind, title, snippet, createdAt }[]`。
 - `get_memory_source({ event_id })` → 返回对应原始消息上下文。
@@ -230,9 +237,12 @@ Codex 的关联 MCP 审批可能只发送调用 ID、类型和状态。客户端
 - `GET /api/roles/presets/:presetId/options?model=<模型 ID>`：返回 `{configOptions}`，通过所选预设的临时 ACP 会话读取模型、思考深度和速度选项。传模型 ID 时先切换该屏选中的模型，再返回其可用选项。探测只连接预设，不发送模型消息或接触项目目录。成功结果按预设和模型短期缓存，`refresh=1` 强制重拉。
 - `GET/POST /api/workspaces/:wsId/rooms`：列出/新建任务房间
 - `GET /api/rooms/:roomId`：获取房间完整状态（`TaskState`、活跃方案、事件流、角色会话状态、当前 Diff 摘要）
+- `GET /api/rooms/:roomId/files?source=repo|task&path=<相对目录>&root=<预期根目录>` 与 `/files/content`：只读目录与源码预览，返回共享 `RoomFileDirectory` 或 `RoomFileContent`。根只能是已注册仓库或受管任务 worktree。拒绝越界、Git 元数据、嵌套仓库、符号链接、硬链接和忽略路径。源码只读 UTF-8 文本，限制 256 KiB。
+- `GET /api/rooms/:roomId/files?source=repo|task&query=<子串>`：返回 `RoomFileSearch`，用同样的可见性边界查找仓库相对文件路径，结果有界。文件引用的 `{source, path}` 在发送时重新校验。
 - `PATCH /api/rooms/:roomId`：用 `{title?, toolPolicy?}` 修改标题或工具策略。
 - `DELETE /api/rooms/:roomId`：删除房间及关联事件、记忆与会话。运行中、清理状态无法确认或存在未提交工作区变更时拒绝，已提交分支仍可访问。
 - `POST /api/rooms/:roomId/messages`：发送人类消息（支持 `@handle`、直接开工、暂停质疑或回复“继续”）
+- `GET /api/rooms/:roomId/attachments/:attachmentId`：返回该房间已登记的附件原图。使用同源门禁、服务端确定的 MIME 和不可猜测的 ID。
 - `POST /api/rooms/:roomId/plans/adopt`：采纳某条消息为 `Plan vN`。请求可传非空 Markdown `summary` 和补充硬约束。省略 `summary` 时使用原话。采纳后的摘要写入方案、置顶任务状态和项目记忆，`sourceEventId` 仍指向原话。
 - `POST /api/rooms/:roomId/stop`：触发 0ms 撤权 + 三段式停止
 - `POST /api/rooms/:roomId/turns/:turnId/stop`：请求停止单个运行回合。成功返回 `{turnId, stopReason: "cancelled"}`，目标不存在或已结束时返回 404。
@@ -247,6 +257,8 @@ Codex 的关联 MCP 审批可能只发送调用 ID、类型和状态。客户端
 M1 在回环地址提供 JSON API。工作区注册接收 `{name, repoRoot}`，角色创建和更新接收 `RoleProfile`（`id` 与 `profileVersion` 由服务决定，更新路径为 `/api/roles/:roleId`）。新房间接收 `{title}`。消息接收 `{text, intent?, roleHandle?, auditHandle?, test?, experiment?, coordinatorHandle?, targetHandles?}`，其中 `intent` 可为 `discuss`、`start`、`interrupt`、`continue`、`coordinate`。省略时从正文与当前房间状态识别常见称呼和指令。计划采纳接收 `{sourceEventId, summary?, constraints?, roleHandle?, auditHandle?, test?, experiment?}`。命令形状为 `{command, args, timeoutMs?}`，直接传递 argv。覆盖路径接收 `{model?, effort?, speedTier?}`，暂停或等待批准后由人工发送「继续」。回退接收 `{expected: {head, worktreeTree, indexTree}}`。批准接口接收 `{decision: "allow" | "deny", scope?}`。记忆导入接收 `{title, text}`，`GET /api/workspaces/:wsId/memory?query=…` 可检索，`GET /api/workspaces/:wsId/events/:eventId` 返回命中记录的原话。
 
 M2 的房间详情包含 `streamSeq` 和 `liveTurns`。前者是此次快照所包含的房间 WebSocket 游标，后者提供执行中的角色发言、思考和最近工具进度的有界缓冲。浏览器连接或重连时拉取快照，只追加游标之后的推送。已完成的正文由持久化事件提供，事件可附最近的 `activity: {thought, tool}` 供时间线展开。Vite 仅在确认请求来自本机前端同源后，才将 Origin 改写为 daemon 的回环源。
+
+P1 消息可带 `attachments?: [{name, mimeType, data}]` 和 `fileReferences?: [{source, path}]`。`data` 是标准 base64。每条至多 3 张图片，每张最多 5 MiB，仅 PNG、JPEG、WebP、GIF，校验文件签名。原图写入 daemon 数据目录的 `attachments/<roomId>/<id>.<ext>`，人类事件只记录 `{id,name,mimeType,size}`。空正文和至少一张图片可发送为房间记录。每条至多 12 个文件引用，作为路径上下文注入实际回合。任务续写可从 `taskSourceEventId` 找回启动消息的附件与引用。适配器声明图片能力时原图随 ACP `session/prompt` 发送。缺少能力时，发送文字 prompt 前写入 `attachment_notice` 供界面展示，并向模型注明本次图片不可用。
 
 M2 新创建的本地提交事件在 `payload.branch` 记录提交发生的任务分支，`contentText` 仍为完整 commit SHA。
 

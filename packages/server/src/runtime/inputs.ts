@@ -1,5 +1,6 @@
-import { isRoleHandle, normalizeRoleHandle, type AdoptPlanInput, type ApprovalDecisionInput, type CommandSpec,
-  type GitSnapshot, type MessageRouteInput, type RoleProfile, type RoomRenameInput, type RoomRoleOverride, type RoomUpdateInput, type SpeedTier } from "@myharness/shared";
+import { imageMimeTypes, isRoleHandle, messageMediaLimits, normalizeRoleHandle, type AdoptPlanInput, type ApprovalDecisionInput, type CommandSpec,
+  type GitSnapshot, type ImageMimeType, type MessageImageInput, type MessageRouteInput, type RoleProfile, type RoomFileReference,
+  type RoomRenameInput, type RoomRoleOverride, type RoomUpdateInput, type SpeedTier } from "@myharness/shared";
 
 export class HttpError extends Error {
   constructor(readonly status: number, message: string) {
@@ -18,7 +19,10 @@ interface TaskInput {
   experiment?: CommandSpec;
 }
 
-export interface MessageInput extends TaskInput, MessageRouteInput {}
+export interface MessageInput extends TaskInput, MessageRouteInput {
+  attachments?: MessageImageInput[];
+  fileReferences?: RoomFileReference[];
+}
 
 export type PlanInput = AdoptPlanInput;
 
@@ -145,7 +149,21 @@ export function messageInput(value: unknown): MessageInput {
   if (continueAction !== undefined && continueAction !== "code" && continueAction !== "discuss") {
     throw new HttpError(400, "Invalid continueAction");
   }
-  const message: MessageInput = { ...task(data), text: required(data.text, "text"), intent, planApproval, continueAction };
+  const attachments = mediaInputs(data.attachments, messageMediaLimits.images, "attachments", (item): MessageImageInput => {
+    const name = required(item.name, "attachment name");
+    if (Buffer.byteLength(name) > 255 || /[\\/\p{Cc}]/u.test(name)) throw new HttpError(400, "Invalid attachment name");
+    const mimeType = item.mimeType as ImageMimeType;
+    if (!imageMimeTypes.includes(mimeType)) throw new HttpError(415, "Attachments must be PNG, JPEG, WebP, or GIF");
+    return { name, mimeType, data: required(item.data, "attachment data") };
+  });
+  const fileReferences = mediaInputs(data.fileReferences, messageMediaLimits.fileReferences, "file references", (item): RoomFileReference => {
+    const { source } = item;
+    if (source !== "repo" && source !== "task") throw new HttpError(400, "Invalid file reference source");
+    return { source, path: required(item.path, "file reference path") };
+  });
+  const text = typeof data.text === "string" && !data.text.trim() && attachments?.length ? "" : required(data.text, "text");
+  if (Buffer.byteLength(text) > 1024 * 1024) throw new HttpError(413, "Message text exceeds 1 MiB");
+  const message: MessageInput = { ...task(data), text, intent, planApproval, continueAction, attachments, fileReferences };
   if (continueAction && (intent !== "continue" || !message.roleHandle)) throw new HttpError(400, "Choose a role for the requested continue action");
   if (intent !== "coordinate") return message;
   const coordinatorHandle = checkedHandle(data.coordinatorHandle, "coordinatorHandle");
@@ -154,6 +172,13 @@ export function messageInput(value: unknown): MessageInput {
     throw new HttpError(400, "Choose distinct coordination targets other than the coordinator");
   }
   return { ...message, coordinatorHandle, targetHandles };
+}
+
+function mediaInputs<T>(value: unknown, limit: number, field: string, read: (item: Record<string, unknown>) => T): T[] | undefined {
+  if (value === undefined) return;
+  if (!Array.isArray(value)) throw new HttpError(400, `Invalid ${field}`);
+  if (value.length > limit) throw new HttpError(413, `Too many ${field}`);
+  return value.length ? value.map((item) => read(object(item))) : undefined;
 }
 
 export function planInput(value: unknown): PlanInput {

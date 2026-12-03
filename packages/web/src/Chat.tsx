@@ -1,6 +1,6 @@
 import {
   AtSign, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, CircleAlert, ClipboardCheck, Code2, Copy,
-  FlaskConical, GitCommitHorizontal, ListChecks, MessageSquare, Network, RotateCcw, ShieldCheck, ShieldX, SlidersHorizontal,
+  FileCode2, FlaskConical, GitCommitHorizontal, ListChecks, MessageSquare, Network, RotateCcw, ShieldCheck, ShieldX, SlidersHorizontal,
   Sparkles, Square, Terminal, Wrench,
 } from "lucide-react";
 import {
@@ -11,11 +11,14 @@ import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
   findRoleMentions, maskRoleMentionCode, normalizeRoleHandle, resolveMessageRoutePreview, roleHandlePattern,
-  type AgentToolActivity, type CommandSpec, type EmptyFailure, type MessageRoutePreview, type RoleProfile,
+  type AgentToolActivity, type CommandSpec, type EmptyFailure, type MessageMedia, type MessageImageInput,
+  type MessageRoutePreview, type RoleProfile, type RoomFileReference,
 } from "@myharness/shared";
 import { RoleAvatar, roleTone } from "./Avatar.js";
+import { errorText } from "./api.js";
 import { MarkdownLink } from "./MarkdownLink.js";
 import { MemorySourceBadges, memorySources } from "./Memory.js";
+import { AddImagesButton, DraftMedia, StoredMessageMedia, fileSourceLabel, useComposerMedia, useFileSuggestions } from "./MessageMedia.js";
 import { currentPendingPlan, roleOptions, type ConfigOption, type LiveTurn, type MemoryHit, type MessageDraft, type RoomDetail, type RoomEvent } from "./types.js";
 import "./chat.css";
 
@@ -23,7 +26,7 @@ const timeFormat = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "
 const visibleEvents = new Set<RoomEvent["kind"]>([
   "human_message", "agent_message", "experiment_result", "test_result",
   "audit_verdict", "commit_created", "plan_adopted", "restart_detected", "handoff_queued", "quota_exhausted", "paused",
-  "plan_proposed", "tool_denied",
+  "plan_proposed", "tool_denied", "attachment_notice",
 ]);
 const markdownPlugins = [remarkGfm];
 
@@ -33,7 +36,7 @@ function plainText(node: ReactNode): string {
   return isValidElement<{ children?: ReactNode }>(node) ? plainText(node.props.children) : "";
 }
 
-function CodeFrame({ children }: { children?: ReactNode }) {
+export function CodeFrame({ children }: { children?: ReactNode }) {
   const raw = plainText(children);
   const count = raw.replace(/\r?\n$/, "").split("\n").length;
   const className = isValidElement<{ className?: string }>(children) ? children.props.className : undefined;
@@ -55,7 +58,7 @@ function CodeFrame({ children }: { children?: ReactNode }) {
         }}><Copy size={13} aria-hidden="true" /> {copy === "done" ? "已复制" : copy === "failed" ? "复制失败" : "复制代码"}</button>}
       </div>
     </div>
-    <pre id={id}>{children}</pre>
+    <pre id={id} tabIndex={0}>{children}</pre>
   </figure>;
 }
 
@@ -99,7 +102,7 @@ function remarkRoleMentions(roles: ReadonlyMap<string, RoleProfile>) {
   return highlight;
 }
 
-const MessageMarkdown = memo(function MessageMarkdown({ text, roles }: { text: string; roles?: ReadonlyMap<string, RoleProfile> }) {
+export const MessageMarkdown = memo(function MessageMarkdown({ text, roles }: { text: string; roles?: ReadonlyMap<string, RoleProfile> }) {
   return <div className="mh-message-markdown">
     <Markdown skipHtml remarkPlugins={roles ? [remarkGfm, [remarkRoleMentions, roles]] : markdownPlugins}
       components={markdownComponents}>{text}</Markdown>
@@ -264,12 +267,15 @@ function ChatMessage({ event, role, rolesByHandle, adopted, focused, onAdopt, on
   retryBusy: boolean;
 }) {
   const human = event.kind === "human_message";
-  const payload = event.payload as { configOptions?: ConfigOption[]; stopReason?: string; activity?: Activity; emptyFailure?: EmptyFailure; turnId?: string } | undefined;
+  const payload = event.payload as (MessageMedia & {
+    configOptions?: ConfigOption[]; stopReason?: string; activity?: Activity; emptyFailure?: EmptyFailure; turnId?: string;
+  }) | undefined;
   const body = event.contentText;
   const sources = memorySources(event);
   const reason = payload?.stopReason;
   const incomplete = !!reason && reason !== "end_turn";
-  if (!body && !payload?.emptyFailure && !payload?.activity?.thought && !payload?.activity?.tool?.length && !payload?.activity?.toolActivity?.length && !sources.length && !focused && !incomplete) return null;
+  const hasMedia = human && (!!payload?.attachments?.length || !!payload?.fileReferences?.length);
+  if (!body && !hasMedia && !payload?.emptyFailure && !payload?.activity?.thought && !payload?.activity?.tool?.length && !payload?.activity?.toolActivity?.length && !sources.length && !focused && !incomplete) return null;
   const author = human ? undefined : role ?? { handle: event.actorId, displayName: "角色" };
   const turnId = payload?.turnId;
   return <article id={`event-${event.id}`} tabIndex={-1} data-memory-target={focused || undefined} data-kind={event.kind}
@@ -278,6 +284,7 @@ function ChatMessage({ event, role, rolesByHandle, adopted, focused, onAdopt, on
     <div className="mh-message-content">
       <MessageHeading role={role} human={human} at={event.createdAt} options={payload?.configOptions} />
       {body && (human ? <div className="mh-human-text"><MentionText text={body} roles={rolesByHandle} /></div> : <MessageMarkdown text={body} roles={rolesByHandle} />)}
+      {hasMedia && <StoredMessageMedia roomId={event.roomId} attachments={payload?.attachments ?? []} references={payload?.fileReferences ?? []} />}
       {payload?.emptyFailure && <FailedReply failure={payload.emptyFailure} turnId={turnId} busy={retryBusy}
         onRetry={turnId && retryableTurnIds?.includes(turnId) ? onRetry : undefined} />}
       {payload?.activity && <ThoughtAndTools activity={payload.activity} />}
@@ -385,6 +392,10 @@ function TimelineEvent({ event, roles, rolesByHandle, adopted, currentBranch, fo
     case "tool_denied":
       return <EvidenceCard event={event} focused={focused} Icon={ShieldX} title="工具请求已拒绝" tone="warn"
         result={role ? `@${role.handle}` : undefined}>
+        {event.contentText && <p>{event.contentText}</p>}
+      </EvidenceCard>;
+    case "attachment_notice":
+      return <EvidenceCard event={event} focused={focused} Icon={CircleAlert} title="图片未发送给角色" tone="warn">
         {event.contentText && <p>{event.contentText}</p>}
       </EvidenceCard>;
     case "restart_detected":
@@ -495,13 +506,15 @@ interface Mention {
   query: string;
 }
 
-const mentionPrefix = new RegExp(String.raw`(?<![A-Za-z0-9._%+@-])@(` + roleHandlePattern + ")?$", "u");
+const mentionPrefix = /(?<![A-Za-z0-9._%+@-])@([^\s@`"'，。；、：！？,;:!?]*)$/u;
+const mentionSuffix = /^[^\s@`"'，。；、：！？,;:!?]*/u;
+const roleQuery = new RegExp(`^(?:${roleHandlePattern})?$`, "u");
 
 function mentionAt(text: string, caret: number): Mention | undefined {
-  const match = mentionPrefix.exec(maskRoleMentionCode(text).slice(0, caret));
+  const masked = maskRoleMentionCode(text);
+  const match = mentionPrefix.exec(masked.slice(0, caret));
   if (!match) return;
-  const token = findRoleMentions(text).find((item) => item.start === match.index && item.end >= caret);
-  return { start: match.index, end: token?.end ?? caret, query: normalizeRoleHandle(match[1] ?? "") };
+  return { start: match.index, end: caret + (mentionSuffix.exec(masked.slice(caret))?.[0].length ?? 0), query: match[1]! };
 }
 
 interface CommandFields {
@@ -588,18 +601,28 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
   const [focused, setFocused] = useState(false);
   const [dismissed, setDismissed] = useState(false);
   const [composing, setComposing] = useState(false);
+  const [preview, setPreview] = useState(false);
+  const [encoding, setEncoding] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const selection = useRef({ start: 0, end: 0 });
   const textarea = useRef<HTMLTextAreaElement>(null);
   const overlay = useRef<HTMLDivElement>(null);
   const modelPicker = useRef<HTMLDetailsElement>(null);
   const tools = useRef<HTMLDetailsElement>(null);
   const draftRevision = useRef(0);
   const submitting = useRef(false);
+  const media = useComposerMedia(() => { draftRevision.current++; });
   const listId = useId();
-  const currentMention = !dismissed && !composing && focused ? mentionAt(text, caret) : undefined;
-  const matches = currentMention ? roles.filter(({ handle, displayName }) =>
-    normalizeRoleHandle(handle).includes(currentMention.query) || normalizeRoleHandle(displayName).includes(currentMention.query)) : [];
-  const highlight = Math.min(index, Math.max(0, matches.length - 1));
-  const expanded = matches.length > 0;
+  const currentMention = !dismissed && !composing && focused && !preview ? mentionAt(text, caret) : undefined;
+  const query = currentMention?.query ?? "";
+  const normalizedQuery = normalizeRoleHandle(query);
+  const matches = currentMention && roleQuery.test(query) ? roles.filter(({ handle, displayName }) =>
+    normalizeRoleHandle(handle).includes(normalizedQuery) || normalizeRoleHandle(displayName).includes(normalizedQuery)) : [];
+  const fileOptions = useFileSuggestions(room.id, query, room.taskState.worktreePath);
+  const optionCount = matches.length + fileOptions.files.length;
+  const highlight = Math.min(index, Math.max(0, optionCount - 1));
+  const expanded = !!currentMention;
+  const activeOptionId = optionCount ? `${listId}-${highlight}` : undefined;
   const byHandle = new Map(roles.map((role) => [normalizeRoleHandle(role.handle), role]));
   const handles = [...new Set(findRoleMentions(text).map(({ handle }) => handle))];
   const selectedRole = handles[0] ? byHandle.get(handles[0]) : undefined;
@@ -611,16 +634,19 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
   const grantsWrite = mode === "coordinate" && !!(delivery.writer || delivery.auditor);
   const invalidDelivery = grantsWrite && (delivery.writer === delivery.auditor || !targets.includes(delivery.writer) || !auditors.includes(delivery.auditor));
   const [first, second] = handles;
+  const hasText = !!text.trim();
+  const hasContent = hasText || media.images.length > 0;
   const draft: MessageDraft = {
-    text: text.trim(), test: commandFrom(test), experiment: commandFrom(experiment),
+    text, test: commandFrom(test), experiment: commandFrom(experiment),
+    ...(media.references.length > 0 && { fileReferences: media.references }),
     ...(mode === "coordinate" ? { intent: "coordinate", coordinatorHandle: first, targetHandles: handles.slice(1),
       ...(grantsWrite && { roleHandle: delivery.writer, auditHandle: delivery.auditor, ...(delegatedPlan && { planApproval: "delegated" }) }) }
       : mode === "start" ? { intent: "start", roleHandle: first, auditHandle: second }
       : mode === "discuss" ? { intent: "discuss" } : {}),
   };
-  const route = draft.text && !composing ? resolveMessageRoutePreview(draft, room, roles) : undefined;
+  const route = hasContent && !composing ? resolveMessageRoutePreview({ ...draft, attachments: media.images }, room, roles) : undefined;
   const invalidRoute = needsRoles || invalidDelivery || route?.kind === "invalid";
-  const hint = draft.text && (needsRoles ? "请点名至少两位已配置的角色。"
+  const hint = hasContent && (needsRoles ? "请点名至少两位已配置的角色。"
     : invalidDelivery ? "请指定两位不同的写入和审计角色。" : route ? routeHint(route, roles) : "");
 
   function updateText(value: string, position: number) {
@@ -639,6 +665,7 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
   }
 
   function placeCaret(position: number) {
+    setPreview(false);
     requestAnimationFrame(() => {
       textarea.current?.focus();
       textarea.current?.setSelectionRange(position, position);
@@ -655,6 +682,25 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
   }
 
   useLayoutEffect(syncOverlay, [text]);
+  useLayoutEffect(() => {
+    if (activeOptionId) document.getElementById(activeOptionId)?.scrollIntoView({ block: "nearest" });
+  }, [activeOptionId]);
+
+  function togglePreview() {
+    if (composing) return;
+    if (!preview) {
+      selection.current = { start: textarea.current?.selectionStart ?? caret, end: textarea.current?.selectionEnd ?? caret };
+      setFocused(false);
+      setPreview(true);
+    } else {
+      setPreview(false);
+      requestAnimationFrame(() => {
+        textarea.current?.focus();
+        textarea.current?.setSelectionRange(selection.current.start, selection.current.end);
+        syncOverlay();
+      });
+    }
+  }
 
   function insertAtCaret(value: string, replace?: Mention) {
     const start = replace?.start ?? textarea.current?.selectionStart ?? text.length;
@@ -668,7 +714,15 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
 
   function selectRole(role: RoleProfile) {
     if (!currentMention) return;
-    insertAtCaret(`@${role.handle} `, currentMention);
+    const token = findRoleMentions(text).find(({ start, end }) => start === currentMention.start && end >= caret);
+    insertAtCaret(`@${role.handle} `, { ...currentMention, end: token?.end ?? caret });
+  }
+
+  function selectFile(file: RoomFileReference) {
+    if (!currentMention || !media.addReference(file)) return;
+    const { start, end } = currentMention;
+    updateText(text.slice(0, start) + text.slice(end), start);
+    placeCaret(start);
   }
 
   function insertMention(handle: string) {
@@ -681,18 +735,27 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
   useImperativeHandle(ref, () => ({ insertMention }));
 
   async function submit() {
-    if (!draft.text || invalidRoute || sending || submitting.current) return;
+    if (!hasContent || invalidRoute || sending || composing || submitting.current) return;
     const revision = draftRevision.current;
     submitting.current = true;
+    let attachments: MessageImageInput[] = [];
     try {
-      await onSend(draft);
+      if (media.images.length) {
+        setEncoding(true);
+        try { attachments = await media.encodeImages(); }
+        catch (cause) { media.setWarning(errorText(cause)); return; }
+        finally { setEncoding(false); }
+      }
+      await onSend(attachments.length ? { ...draft, attachments } : draft);
       if (draftRevision.current === revision) {
         updateText("", 0);
+        media.reset();
         setMode("auto");
         setDelivery(emptyDelivery);
         setDelegatedPlan(false);
         setTest(emptyCommand);
         setExperiment(emptyCommand);
+        setPreview(false);
         if (tools.current) tools.current.open = false;
       }
     } catch {
@@ -703,16 +766,21 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
   }
 
   function handleKey(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (composing || event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (expanded) {
-      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      if (optionCount > 0 && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
         event.preventDefault();
-        setIndex((highlight + (event.key === "ArrowDown" ? 1 : matches.length - 1)) % matches.length);
+        setIndex((highlight + (event.key === "ArrowDown" ? 1 : optionCount - 1)) % optionCount);
         return;
       }
-      if (!event.shiftKey && (event.key === "Enter" || event.key === "Tab")) {
+      if (optionCount > 0 && !event.shiftKey && (event.key === "Enter" || event.key === "Tab")) {
         event.preventDefault();
-        selectRole(matches[highlight]!);
+        if (highlight < matches.length) selectRole(matches[highlight]!);
+        else selectFile(fileOptions.files[highlight - matches.length]!);
+        return;
+      }
+      if (fileOptions.loading && !event.shiftKey && event.key === "Enter") {
+        event.preventDefault();
         return;
       }
       if (event.key === "Escape") {
@@ -733,7 +801,30 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
   }
 
   return <div className="mh-composer-wrap">
-    <form className="mh-composer" onSubmit={handleSubmit}>
+    <form className="mh-composer" onSubmit={handleSubmit} data-image-drag={dragging || undefined}
+      onPaste={(event) => {
+        const { clipboardData } = event;
+        const files = Array.from(clipboardData.files).filter(({ type }) => type.startsWith("image/"));
+        if (!files.length) for (const item of clipboardData.items) {
+          if (item.kind !== "file" || !item.type.startsWith("image/")) continue;
+          const file = item.getAsFile();
+          if (file) files.push(file);
+        }
+        if (!files.length || sending || encoding) return;
+        if (!clipboardData.getData("text/plain")) event.preventDefault();
+        media.addImages(files);
+      }} onDragOver={(event) => {
+        if (!event.dataTransfer.types.includes("Files")) return;
+        event.preventDefault();
+        if (!sending && !encoding) setDragging(true);
+      }} onDragLeave={(event) => {
+        if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDragging(false);
+      }} onDrop={(event) => {
+        if (!event.dataTransfer.types.includes("Files")) return;
+        event.preventDefault();
+        setDragging(false);
+        if (!sending && !encoding) media.addImages(Array.from(event.dataTransfer.files));
+      }}>
       <div className="mh-route-bar">
         <div className="mh-composer-modes" role="group" aria-label="消息模式">
           {composerModes.map(({ id, label, Icon }) => <button type="button" key={id} aria-pressed={mode === id}
@@ -745,13 +836,21 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
           {!invalidRoute && <ArrowRight size={12} aria-hidden="true" />}{hint}
         </p>}
       </div>
-      <div className="mh-composer-field" data-composing={composing || undefined}>
+      <div className="mh-composer-preview-bar">
+        <button type="button" aria-pressed={preview} disabled={composing} onClick={togglePreview}>
+          <BookOpen size={14} aria-hidden="true" /> {preview ? "返回编辑" : "Markdown 预览"}
+        </button>
+      </div>
+      {preview && <div className="mh-composer-preview" role="region" aria-label="消息 Markdown 预览" tabIndex={0}>
+        {text ? <MessageMarkdown text={text} roles={byHandle} /> : <p className="mh-mode-hint">暂无内容</p>}
+      </div>}
+      <div className="mh-composer-field" hidden={preview} data-composing={composing || undefined}>
         <div aria-hidden="true" className="mh-composer-highlight" ref={overlay}>
           <MentionText text={text} roles={byHandle} />{"\u200b"}
         </div>
-        <textarea ref={textarea} className="mh-composer-input" rows={3} aria-label="发消息" placeholder="输入消息，用 @ 点名角色…"
-          value={text} aria-autocomplete="list" aria-controls={expanded ? listId : undefined}
-          aria-activedescendant={expanded ? `${listId}-${highlight}` : undefined}
+        <textarea ref={textarea} className="mh-composer-input" rows={3} aria-label="发消息" placeholder="输入消息，用 @ 点名角色或查找文件…"
+          value={text} aria-autocomplete="list" aria-controls={optionCount ? listId : undefined}
+          aria-activedescendant={activeOptionId}
           onChange={(event) => updateText(event.target.value, event.target.selectionStart)} onScroll={syncOverlay}
           onCompositionStart={() => setComposing(true)} onCompositionEnd={() => setComposing(false)}
           onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
@@ -764,26 +863,46 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
           }}
           onKeyDown={handleKey} />
       </div>
-      {expanded && <div className="mh-mentions" role="listbox" id={listId} aria-label="可点名的角色">
-        {matches.map((role, position) => <button type="button" role="option" key={role.id} id={`${listId}-${position}`}
-          aria-selected={position === highlight} className="mh-mention-option" data-role-tone={roleTone(role)}
-          onMouseDown={(event) => event.preventDefault()} onClick={() => selectRole(role)}>
-          <RoleAvatar role={role} size="sm" />
-          <span><strong>@{role.handle}</strong><small>{role.displayName}</small></span>
-        </button>)}
+      {expanded && <div className="mh-mentions">
+        {optionCount > 0 && <div role="listbox" id={listId} aria-label="角色与文件">
+          {matches.map((role, position) => <button type="button" role="option" key={role.id} id={`${listId}-${position}`}
+            aria-selected={position === highlight} className="mh-mention-option" data-role-tone={roleTone(role)}
+            onMouseDown={(event) => event.preventDefault()} onClick={() => selectRole(role)}>
+            <RoleAvatar role={role} size="sm" />
+            <span><strong>@{role.handle}</strong><small>{role.displayName}</small></span>
+          </button>)}
+          {fileOptions.files.map((file, offset) => {
+            const position = matches.length + offset;
+            return <button type="button" role="option" key={`${file.source}:${file.path}`} id={`${listId}-${position}`}
+              aria-selected={position === highlight} className="mh-mention-option"
+              onMouseDown={(event) => event.preventDefault()} onClick={() => selectFile(file)}>
+              <span className="mh-file-suggestion-icon"><FileCode2 size={16} aria-hidden="true" /></span>
+              <span><strong className="mh-file-suggestion-path" title={file.path}>{file.path}</strong><small>{fileSourceLabel(file.source)}</small></span>
+            </button>;
+          })}
+        </div>}
+        {!query && <p className="mh-file-suggestion-status" role="status">输入文件名或相对路径以搜索</p>}
+        {fileOptions.loading && <p className="mh-file-suggestion-status" role="status">正在搜索文件…</p>}
+        {fileOptions.error && <p className="mh-file-suggestion-status" role="status">文件搜索失败：{fileOptions.error}</p>}
+        {query && !fileOptions.loading && !fileOptions.error && !fileOptions.files.length &&
+          <p className="mh-file-suggestion-status" role="status">没有匹配的文件</p>}
+        {fileOptions.truncated && <p className="mh-file-suggestion-status" role="status">输入更具体的路径以缩小结果</p>}
       </div>}
-      {!!roles.length && <div className="mh-role-strip">
-        <button type="button" className="icon-button mh-mention-button" onClick={() => insertAtCaret("@")} aria-label="点名角色" title="点名角色">
+      <DraftMedia images={media.images} references={media.references} warning={media.warning}
+        onRemoveImage={media.removeImage} onRemoveReference={media.removeReference} />
+      <div className="mh-role-strip">
+        <button type="button" className="icon-button mh-mention-button" onClick={() => insertAtCaret("@")} aria-label={roles.length ? "点名角色" : "引用文件"} title="点名角色或查找文件">
           <AtSign size={16} aria-hidden="true" />
         </button>
-        <div className="mh-room-role-buttons" aria-label="角色快捷点名">
+        {!!roles.length && <div className="mh-room-role-buttons" aria-label="角色快捷点名">
           {roles.map((role) => <button key={role.id} type="button" className="mh-room-role" data-role-tone={roleTone(role)}
             onClick={() => insertMention(role.handle)} aria-label={`点名 @${role.handle}`} title={role.displayName}>
             <RoleAvatar role={role} size="sm" /> <span>@{role.handle}</span>
           </button>)}
-        </div>
-      </div>}
+        </div>}
+      </div>
       <div className="mh-composer-bar">
+        <AddImagesButton disabled={sending || encoding} onAdd={media.addImages} />
         <details className="mh-command-settings" ref={tools}>
           <summary title="为本条消息配置测试或实验命令"><Wrench size={14} aria-hidden="true" /> 工具</summary>
           <div className="mh-command-settings-fields">
@@ -803,9 +922,9 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
             </button>)}
           </div>
         </details>}
-        <button type="submit" className="button primary mh-send" disabled={sending || !draft.text || invalidRoute}
+        <button type="submit" className="button primary mh-send" disabled={sending || encoding || composing || !hasContent || invalidRoute}
           title="Enter 发送，Shift + Enter 换行">
-          {sending ? "发送中" : "发送"} <ArrowUp size={15} aria-hidden="true" />
+          {encoding ? "读取图片中" : sending ? "发送中" : "发送"} <ArrowUp size={15} aria-hidden="true" />
         </button>
       </div>
       {mode === "coordinate" && targets.length > 0 && <div className="mh-mode-footer">

@@ -1,8 +1,9 @@
-import type { ContinueTarget, CoordinationFields, MessageIntent, PlanApproval, RoleProfile, RoomStatus, TaskState } from "./index.js";
+import type { ContinueTarget, CoordinationFields, MessageImageInput, MessageIntent, PlanApproval, RoleProfile, RoomStatus, TaskState } from "./index.js";
 import { findRoleMentions, maskRoleMentionCode, normalizeRoleHandle, roleHandlePattern } from "./mentions.js";
 
 export interface MessageRouteInput extends CoordinationFields {
   text: string;
+  attachments?: ReadonlyArray<Pick<MessageImageInput, "name">>;
   intent?: MessageIntent;
   roleHandle?: string;
   auditHandle?: string;
@@ -138,7 +139,7 @@ function coordination(input: MessageRouteInput, clean: string, actors: RoleProfi
 export function resolveMessageRoutePreview(input: MessageRouteInput, room: MessageRouteContext,
   roles: readonly RoleProfile[]): MessageRoutePreview {
   const { status, taskState: state } = room;
-  if (!input.text.trim()) return invalid("text must be a nonempty string");
+  if (!input.text.trim() && (input.intent || !input.attachments?.length)) return invalid("text must be a nonempty string");
   if (input.continueAction && (input.intent !== "continue" || !input.roleHandle)) {
     return invalid("Choose a role for the requested continue action");
   }

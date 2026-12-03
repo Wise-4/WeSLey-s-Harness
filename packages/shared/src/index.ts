@@ -49,12 +49,68 @@ export interface CommandSpec {
   timeoutMs?: number;
 }
 
+export type RoomFileSource = "repo" | "task";
+
+export interface RoomFileDirectory {
+  source: RoomFileSource;
+  root: string;
+  path: string;
+  parent?: string;
+  entries: Array<{ name: string; path: string; kind: "directory" | "file"; size?: number; previewable?: boolean }>;
+  truncated: boolean;
+}
+
+export interface RoomFileContent {
+  source: RoomFileSource;
+  root: string;
+  path: string;
+  size: number;
+  text: string;
+  format: "markdown" | "code";
+  language?: string;
+}
+
+export interface RoomFileReference {
+  source: RoomFileSource;
+  path: string;
+}
+
+export interface RoomFileSearch {
+  source: RoomFileSource;
+  root: string;
+  paths: string[];
+  truncated: boolean;
+}
+
+export const imageMimeTypes = ["image/png", "image/jpeg", "image/webp", "image/gif"] as const;
+export type ImageMimeType = typeof imageMimeTypes[number];
+export const messageMediaLimits = { imageBytes: 5 * 1024 * 1024, images: 3, fileReferences: 12 } as const;
+
+export interface MessageImageInput {
+  name: string;
+  mimeType: ImageMimeType;
+  data: string;
+}
+
+export interface MessageImage {
+  id: string;
+  name: string;
+  mimeType: ImageMimeType;
+  size: number;
+}
+
+export interface MessageMedia {
+  attachments?: MessageImage[];
+  fileReferences?: RoomFileReference[];
+}
+
 export type MessageIntent = "discuss" | "start" | "interrupt" | "continue" | "coordinate";
 export type PlanApproval = "confirm" | "delegated";
 
 export interface PendingPlan {
   epoch: number;
   sourceEventId: number;
+  requestEventId?: number;
   summary: string;
   request: string;
   coordinatorRoleId: string;
@@ -149,6 +205,7 @@ export interface TaskState {
   pauseReason?: string;
   writerRoleId?: string;
   auditRoleId?: string;
+  taskSourceEventId?: number;
   discussionResume?: { sourceEventId: number; roleIds: string[] };
   test?: CommandSpec;
   experiment?: CommandSpec;
@@ -160,6 +217,7 @@ export interface TaskState {
 export type RoomEventKind =
   | "human_message"
   | "agent_message"
+  | "attachment_notice"
   | "plan_proposed"
   | "plan_adopted"
   | "tool_denied"

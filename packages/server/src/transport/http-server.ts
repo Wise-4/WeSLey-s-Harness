@@ -8,8 +8,10 @@ import {
   retryTurnInput, roomUpdateInput, workspaceInput,
 } from "../runtime/inputs.js";
 import type { RoomRuntime } from "../runtime/room-runtime.js";
+import { messageBodyLimit } from "../storage/attachments.js";
 import { rolePresetOptions, rolePresets } from "./role-presets.js";
 import { workspaceDirectories } from "./workspace-directories.js";
+import { readRoomDirectory, readRoomFile, roomFileError, roomFileLimits, roomFileSource, searchRoomFiles } from "./room-files.js";
 
 const bindAddress = "127.0.0.1";
 const loopbackHosts = [bindAddress, "localhost", "[::1]"];
@@ -34,9 +36,9 @@ function validateRequest(request: IncomingMessage, port: number): URL {
   return url;
 }
 
-export function readJsonBody(request: IncomingMessage): Promise<unknown> {
-  const tooLarge = new HttpError(413, "JSON request body exceeds 1 MiB");
-  if (Number(request.headers["content-length"]) > maxBodySize) {
+export function readJsonBody(request: IncomingMessage, limit = maxBodySize): Promise<unknown> {
+  const tooLarge = new HttpError(413, "JSON request body exceeds the size limit");
+  if (Number(request.headers["content-length"]) > limit) {
     request.resume();
     return Promise.reject(tooLarge);
   }
@@ -45,7 +47,7 @@ export function readJsonBody(request: IncomingMessage): Promise<unknown> {
     let size = 0;
     function onData(chunk: Buffer) {
       size += chunk.length;
-      if (size > maxBodySize) {
+      if (size > limit) {
         chunks.length = 0;
         request.off("data", onData);
         request.resume();
@@ -57,7 +59,7 @@ export function readJsonBody(request: IncomingMessage): Promise<unknown> {
     request.on("data", onData);
     request.once("error", reject);
     request.once("end", () => {
-      if (size > maxBodySize) return;
+      if (size > limit) return;
       try {
         resolve(JSON.parse(Buffer.concat(chunks, size).toString("utf8")));
       } catch {
@@ -161,11 +163,48 @@ async function handleApi(
     if (request.method === "PUT" && id && parts.length === 3) {
       return respond(response, 200, await runtime.putRole(roleInput(await readJsonBody(request)), id));
     }
-    if (request.method === "DELETE" && id && parts.length === 3) return respond(response, 200, runtime.deleteRole(id));
+    if (request.method === "DELETE" && id && parts.length === 3) return respond(response, 200, await runtime.deleteRole(id));
   }
 
   if (resource === "rooms" && id) {
+    if (get && action === "files" && (parts.length === 4 || parts.length === 5 && key === "content")) {
+      const source = roomFileSource(url.searchParams.get("source"));
+      const expected = url.searchParams.get("root");
+      if (expected !== null && (Buffer.byteLength(expected) > roomFileLimits.pathBytes || /\p{Cc}/u.test(expected))) {
+        throw new HttpError(400, "Invalid expected file root");
+      }
+      const path = url.searchParams.get("path") ?? "";
+      const query = url.searchParams.get("query");
+      if (query !== null && (key === "content" || path)) throw new HttpError(400, "File search does not accept a path");
+      const controller = new AbortController();
+      const cancel = () => { if (!response.writableEnded) controller.abort(); };
+      response.once("close", cancel);
+      try {
+        const root = await runtime.fileRoot(id, source);
+        if (expected !== null && expected !== root) throw new HttpError(409, "Room file root changed; refresh the file browser");
+        const result = query !== null ? await searchRoomFiles(root, source, query, controller.signal)
+          : key === "content" ? await readRoomFile(root, source, path, controller.signal)
+          : await readRoomDirectory(root, source, path, controller.signal);
+        if (await runtime.fileRoot(id, source) !== root ||
+            (source === "task" && runtime.getRoom(id).taskState.worktreePath !== root)) {
+          throw new HttpError(409, "Room file root changed during reading");
+        }
+        return respond(response, 200, result);
+      } catch (error) {
+        roomFileError(error);
+      } finally {
+        response.off("close", cancel);
+      }
+    }
     if (get && parts.length === 3) return respond(response, 200, await runtime.readRoom(id));
+    if (get && action === "attachments" && key && parts.length === 5) {
+      const { mimeType, bytes } = await runtime.readAttachment(id, key);
+      response.writeHead(200, {
+        "Content-Type": mimeType, "Content-Length": bytes.length, "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff", "Cross-Origin-Resource-Policy": "same-origin",
+      }).end(bytes);
+      return;
+    }
     if (request.method === "PATCH" && parts.length === 3) {
       return respond(response, 200, runtime.updateRoom(id, roomUpdateInput(await readJsonBody(request))));
     }
@@ -179,7 +218,7 @@ async function handleApi(
     }
     if (post && parts.length === 4) {
       if (action === "messages") {
-        return respond(response, 202, await runtime.sendMessage(id, messageInput(await readJsonBody(request))));
+        return respond(response, 202, await runtime.sendMessage(id, messageInput(await readJsonBody(request, messageBodyLimit))));
       }
       if (action === "stop") return respond(response, 200, await runtime.stop(id));
       if (action === "revert-turn") {

@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
-import type { RoleProfile, RoomEventKind, RoomRoleOverride, RoomStatus, TaskState, WorkspaceToolGrant } from "@myharness/shared";
+import type { MessageImage, RoleProfile, RoomEventKind, RoomRoleOverride, RoomStatus, TaskState, WorkspaceToolGrant } from "@myharness/shared";
 import { tokenizeForMemory } from "./memory-tokenizer.js";
 import { schema } from "./schema.js";
 
@@ -315,6 +315,12 @@ export class Store {
   getEvent(workspaceId: string, eventId: number): RoomEvent | undefined {
     const row = this.get<EventRow>(`SELECT ${eventColumns} FROM events WHERE workspace_id = ? AND id = ?`, workspaceId, eventId);
     return row && decodeEvent(row);
+  }
+
+  getMessageImage(roomId: string, id: string): MessageImage | undefined {
+    const row = this.get<{ value: string }>(`SELECT image.value FROM events, json_each(events.payload_json, '$.attachments') AS image
+      WHERE events.room_id = ? AND events.kind = 'human_message' AND json_extract(image.value, '$.id') = ? LIMIT 1`, roomId, id);
+    return row && JSON.parse(row.value) as MessageImage;
   }
 
   hasRoomCommandGrant(roomId: string, prefix: string): boolean {

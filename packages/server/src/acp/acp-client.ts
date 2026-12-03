@@ -23,7 +23,7 @@ import {
   type SystemPrompt,
   type ToolCallContent,
 } from "@agentclientprotocol/sdk/unstable";
-import type { AgentToolActivity } from "@myharness/shared";
+import type { AgentToolActivity, ImageMimeType } from "@myharness/shared";
 import { ProcessSupervisor } from "../process/process-supervisor.js";
 import {
   AcpConfigurationError,
@@ -48,6 +48,7 @@ export interface AcpCapabilitiesNormalized {
   supportsModes: boolean;
   supportedConfigKeys: string[];
   supportsMcpHttp: boolean;
+  supportsImages: boolean;
 }
 
 export interface AcpStreamEvent {
@@ -85,6 +86,7 @@ export interface AcpSessionOptions extends AcpSessionSettings {
 export interface AcpPromptOptions {
   sessionId: string;
   text: string;
+  images?: Array<{ mimeType: ImageMimeType; data: string }>;
   onEvent: (event: AcpStreamEvent) => void;
   onPermissionRequest: (request: AcpPermissionRequest) => Promise<"allow" | "deny">;
 }
@@ -217,6 +219,7 @@ function capabilitiesFrom(response: InitializeResponse): AcpCapabilitiesNormaliz
     supportsModes: false,
     supportedConfigKeys: [],
     supportsMcpHttp: caps?.mcpCapabilities?.http === true,
+    supportsImages: caps?.promptCapabilities?.image === true,
   };
 }
 
@@ -255,6 +258,10 @@ export class AcpClient implements AcpAdapter {
 
   get pid(): number | undefined {
     return this.supervisor?.child.pid;
+  }
+
+  get processExited(): Promise<unknown> | undefined {
+    return this.supervisor?.exited;
   }
 
   start(): Promise<AcpCapabilitiesNormalized> {
@@ -384,13 +391,17 @@ export class AcpClient implements AcpAdapter {
     const agent = this.agent();
     const state = this.sessionState(sessionId);
     if (state.turn || state.configuring) throw new Error("ACP session is busy");
+    if (options.images?.length && !this.capabilities?.supportsImages) {
+      throw new AcpProviderError("provider_error", "ACP provider did not advertise image prompts");
+    }
     const { promise: settled, resolve } = deferred<void>();
     const turn: Turn = { options, permissions: new AbortController(), settled, chunks: [], toolCalls: new Map() };
     state.turn = turn;
     const prefix = state.firstTurnRole ? `<role_profile>\n${state.firstTurnRole}\n</role_profile>\n\n` : "";
     try {
       const result = await agent.request<PromptResponse, PromptRequest>(methodsSession.prompt, {
-        sessionId, prompt: [textBlock(prefix + options.text)],
+        sessionId, prompt: [textBlock(prefix + options.text), ...(options.images ?? [])
+          .map(({ mimeType, data }) => ({ type: "image" as const, mimeType, data }))],
       });
       if (result.stopReason !== "cancelled") state.firstTurnRole = undefined;
       return { stopReason: result.stopReason, finalText: turn.chunks.join("") };

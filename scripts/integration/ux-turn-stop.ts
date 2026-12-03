@@ -71,17 +71,18 @@ async function fixture(handle: string, control: string): Promise<void> {
   const connection = agent()
     .onRequest(methods.agent.initialize, ({ params }) => ({
       protocolVersion: params.protocolVersion,
-      agentCapabilities: { loadSession: handle === "reuse", mcpCapabilities: { http: true }, sessionCapabilities: { systemPrompt: {} } },
+      agentCapabilities: { loadSession: handle === "reuse" || handle === "peer", mcpCapabilities: { http: true }, sessionCapabilities: { systemPrompt: {} } },
     }))
     .onRequest(methods.agent.session.new, async ({ params }) => {
       attach(params);
+      sessionId = randomUUID();
       if (handle === "reuse") await record({ method: "new", cwd, sessionId, rolePrompt });
       return { sessionId, configOptions: configOptions(), modes: modes() };
     })
     .onRequest(methods.agent.session.load, async ({ params }) => {
-      assert.equal(handle, "reuse");
+      assert(handle === "reuse" || handle === "peer");
       attach(params);
-      await record({ method: "load", cwd, sessionId: params.sessionId, rolePrompt });
+      if (handle === "reuse") await record({ method: "load", cwd, sessionId: params.sessionId, rolePrompt });
       if (await access(join(control, "forget-session")).then(() => true, () => false)) {
         throw RequestError.resourceNotFound(params.sessionId);
       }
@@ -242,6 +243,8 @@ async function verify(): Promise<void> {
     await request(roomPath(parallel.id) + "/approvals/" + partial.pendingApprovals[0]!.id, { decision: "allow" });
     const completed = await waitRoom(parallel.id, "independent sibling completion", ({ status }) => status === "idle");
     assert.deepEqual(messagesFor(completed, sibling.turnId).map(({ contentText }) => contentText), ["peer partial and completed"]);
+    assert.equal(process.kill(peerPid, 0), true);
+    await request(roomPath(parallel.id) + "/stop", {});
     exited(peerPid);
 
     const writing = await newRoom("Writer scope");
@@ -312,16 +315,17 @@ async function verify(): Promise<void> {
       method: string; cwd: string; sessionId: string; rolePrompt: string; text?: string;
     });
     const sessions = records.filter(({ method }) => method !== "prompt");
-    assert.deepEqual(sessions.map(({ method }) => method), ["new", "load", "load", "new", "new", "new"]);
+    assert.deepEqual(sessions.map(({ method }) => method), ["new", "load", "load", "load", "new", "new", "new"]);
     assert.equal(sessions[0]!.sessionId, sessions[1]!.sessionId);
     assert.equal(sessions[0]!.sessionId, sessions[2]!.sessionId);
-    assert.notEqual(sessions[0]!.sessionId, sessions[3]!.sessionId);
-    assert.equal(new Set(sessions.slice(0, 4).map(({ cwd }) => cwd)).size, 1);
-    assert.notEqual(sessions[4]!.cwd, sessions[3]!.cwd);
-    await assert.rejects(access(sessions[3]!.cwd), { code: "ENOENT" });
-    assert.equal(sessions[4]!.cwd, sessions[5]!.cwd);
-    assert.notEqual(sessions[4]!.sessionId, sessions[5]!.sessionId);
-    assert.match(sessions[5]!.rolePrompt, /^Updated fixture prompt\n\n/);
+    assert.equal(sessions[0]!.sessionId, sessions[3]!.sessionId);
+    assert.notEqual(sessions[0]!.sessionId, sessions[4]!.sessionId);
+    assert.equal(new Set(sessions.slice(0, 5).map(({ cwd }) => cwd)).size, 1);
+    assert.notEqual(sessions[5]!.cwd, sessions[4]!.cwd);
+    await assert.rejects(access(sessions[4]!.cwd), { code: "ENOENT" });
+    assert.equal(sessions[5]!.cwd, sessions[6]!.cwd);
+    assert.notEqual(sessions[5]!.sessionId, sessions[6]!.sessionId);
+    assert.match(sessions[6]!.rolePrompt, /^Updated fixture prompt\n\n/);
     const increment = records.find(({ text }) => text?.endsWith("SAME_PROFILE"));
     assert.doesNotMatch(increment?.text ?? "", /FIRST_CONTEXT/);
     const cold = records.find(({ text }) => text?.endsWith("RECOVER_CONTEXT"));

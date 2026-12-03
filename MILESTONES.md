@@ -66,3 +66,13 @@ macOS arm64 上 `pnpm typecheck && pnpm probe:all` 退出 0。`agy` 与 Codex �
 - [x] 挂起编码任务与只读讨论分别恢复。输入框显示与控制面共用规则的路由预览。
 
 macOS 验收使用 `pnpm typecheck`、`pnpm --filter @myharness/web build` 和 `pnpm p0:accept`。真实 AGY ACP 完成首次工具确认、同工作区免确认复用和宿主插件隔离。Chromium 验证路由切换、明确角色的继续操作、工具信任与空回复重试。Windows 实机回归见 M4。
+
+---
+
+## P1：文件上下文、多模态输入与 ACP 进程池
+
+- [x] 收编 V3 文件检视台与 Markdown 编辑预览。仓库和任务工作树分别浏览，拒绝越界文件。
+- [x] 支持粘贴、拖放和选择图片，原件落盘并通过 ACP 图片块发送。输入框 `@` 联想同时支持角色和受控的文件路径引用。
+- [x] ACP 热续轮、全局容量与 LRU 淘汰、空闲回收、Stop 和配置变更时核查进程树退出。
+
+macOS 验收使用 `pnpm typecheck`、`pnpm --filter @myharness/web build` 和 `pnpm p1:accept`。本机 AGY 在同一 PID 的两轮中分别识别两张不同的图片，Stop 后确认退出。Chromium 验证粘贴、拖放、缩略图、中文文件路径联想与文字降级提示。Windows 实机回归见 M4。

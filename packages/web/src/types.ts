@@ -1,5 +1,5 @@
-import type { AcpConfigOptionView, AdoptPlanInput, CommandSpec, ContinueTarget, CoordinationFields, MessageIntent, PlanApproval, RoleProfile,
-  RoomEventKind, RoomRoleOverride, RoomStatus, TaskState } from "@myharness/shared";
+import type { AcpConfigOptionView, AdoptPlanInput, CommandSpec, ContinueTarget, CoordinationFields, MessageImageInput, MessageIntent, PlanApproval,
+  RoleProfile, RoomEventKind, RoomFileReference, RoomRoleOverride, RoomStatus, TaskState } from "@myharness/shared";
 import type { LiveTurn } from "@myharness/shared";
 
 export type { LiveTurn };
@@ -120,6 +120,8 @@ export interface RoomDetail extends RoomSummary {
 
 export interface MessageDraft extends CoordinationFields {
   text: string;
+  attachments?: MessageImageInput[];
+  fileReferences?: RoomFileReference[];
   intent?: MessageIntent;
   planApproval?: PlanApproval;
   roleHandle?: string;

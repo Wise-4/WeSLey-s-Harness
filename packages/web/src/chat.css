@@ -399,6 +399,19 @@
 .mh-composer:focus-within { border-color: color-mix(in srgb, var(--accent) 48%, var(--line)); }
 
 .mh-composer-field { position: relative; }
+.mh-composer-field[hidden] { display: none; }
+.mh-composer-preview-bar { display: flex; align-items: center; padding: 7px 12px 0; }
+.mh-composer-preview-bar button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+}
+.mh-composer-preview-bar button[aria-pressed="true"] { color: var(--accent); }
+.mh-composer-preview { max-height: 20rem; min-height: 6rem; padding: 12px; overflow: auto; }
 
 .mh-composer-input,
 .mh-composer-highlight {
