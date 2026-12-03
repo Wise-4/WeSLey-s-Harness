@@ -88,7 +88,8 @@ function specFor(language: string): LanguageSpec | undefined {
 const numberSource = String.raw`\b(?:0[xX][\da-fA-F_]+|\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?)\b`;
 const identifierSource = String.raw`[A-Za-z_$][\w$]*`;
 const doubleString = String.raw`"(?:\\[\s\S]|[^"\\\n])*"`;
-const singleString = String.raw`'(?:\\[\s\S]|[^'\\\n])*'`;
+const rustChar = String.raw`(?<![\p{L}\p{N}_])'(?:\\(?:u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|[nrt0\\'"])|[^'\\\r\n])'`;
+const singleString = String.raw`(?<![\p{L}\p{N}_])'(?:\\[\s\S]|[^'\\\n])*'`;
 const templateString = String.raw`\x60(?:\\[\s\S]|[^\x60\\])*\x60`;
 const commentSources: Record<string, string> = {
   "//": String.raw`\/\/[^\n]*`,
@@ -104,7 +105,7 @@ function patternFor(language: string, spec: LanguageSpec): RegExp | undefined {
   const cached = patternCache.get(language);
   if (cached) return cached;
   const comments = spec.comments.map((marker) => commentSources[marker]).filter(Boolean);
-  const parts = [...comments, doubleString, singleString, templateString, numberSource, ...(spec.extras ?? []), identifierSource];
+  const parts = [...comments, doubleString, language === "rust" ? rustChar : singleString, templateString, numberSource, ...(spec.extras ?? []), identifierSource];
   const pattern = new RegExp(parts.join("|"), "gu");
   patternCache.set(language, pattern);
   return pattern;

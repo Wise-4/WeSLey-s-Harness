@@ -151,3 +151,14 @@ macOS 验收使用 `pnpm typecheck`、`pnpm --filter @myharness/web build` 和 `
 - [x] `RoomRuntime` 从 2217 行减至 1103 行，交付和工作树逻辑由 `DeliveryService` 管理，ACP 与工具审批由 `TurnRunner` 管理。前台使用 WebSocket 与轻量 Diff 轮询，后台暂停轮询，低频界面按需加载。
 
 macOS arm64、Node.js v24.10.0 上，`pnpm typecheck`、`pnpm --filter @myharness/web build`、`pnpm p2:accept` 均退出 0。Vite 主入口为 304.69 kB（gzip 96.48 kB），无 chunk 体积警告。两条 V5 套件使用真实本地 ACP stdio 进程、临时 Git 仓库、HTTP/WebSocket 与 SQLite。Chromium 生产构建冒烟覆盖多源 Diff 手动刷新、按需加载、模拟页面可见性切换和审计提交。Windows 实机与外部模型请求未在本轮验证。
+
+---
+
+## 个人工作台与消息时间线（2026-12-03）
+
+- [x] 默认 `full_auto` 开放本机路径、命令和宿主 MCP，保留显式远端发布与 Git 元数据红线。严格策略及受控只读回合保留权限边界。
+- [x] 支持角色正文点名、非阻塞交棒和并发只读调查。写接力复用房间任务工作树，最多连续自动执行 8 轮。用户新消息和 Stop 撤销剩余队列。
+- [x] 消息交错记录思考、正文和工具，累计统计保留全部工具数量，明细保留最近 500 条。聊天支持时间线、精简和完整三种模式。
+- [x] ACP 退出诊断携带最近 2 KiB 标准错误。内置适配器预设优先使用主仓库稳定入口。
+
+macOS arm64、Node.js v24.10.0 实测 `pnpm typecheck`、`pnpm --filter @myharness/web build`、`pnpm p2:accept` 均退出 0。主入口 311.07 kB（gzip 98.54 kB），无 chunk 体积警告。新增本地 ACP 测试覆盖交错的 39 次工具调用与 505 次累计计数、工作树外实际读写、顺序和并发接力、Stop、插话接管和子进程 stderr。Chromium 覆盖三档展示、刷新持久化、Rust 字符高亮和纯文本耗时。Windows 实机与真实订阅模型未在本轮验证。

@@ -15,7 +15,7 @@ export interface MessageRouteInput extends CoordinationFields {
 export interface MessageRouteContext {
   status: RoomStatus;
   taskState: Pick<TaskState, "mandateEpoch" | "pendingPlan" | "writerRoleId" | "auditRoleId" | "activeWriterRoleId" |
-    "taskBranch" | "worktreePath" | "finalCommitSha" | "leaderRoleId" | "leaderAutoApprove">;
+    "taskBranch" | "worktreePath" | "finalCommitSha" | "leaderRoleId" | "leaderAutoApprove" | "toolPolicy">;
   continueTarget?: ContinueTarget;
   hasActiveJob?: boolean;
 }
@@ -32,6 +32,7 @@ type CoordinationRoute = {
 
 export type MessageRoutePreview = InvalidRoute | CoordinationRoute
   | { kind: "note" }
+  | { kind: "takeover" }
   | { kind: "leader"; leaderRoleId: string; planApproval: PlanApproval }
   | { kind: "discuss"; roleIds: string[] }
   | { kind: "start"; writerRoleId: string; auditRoleId: string }
@@ -96,6 +97,41 @@ function leaderDirectives(raw: string): string[] {
 
 export function leaderExecutionForbidden(text: string): boolean {
   return leaderDirectives(maskRoleMentionCode(text).trim()).some((clause) => leaderReadOnly.some((rule) => rule.test(clause)));
+}
+
+export function allowsHandoffEdits(text: string): boolean {
+  return !leaderExecutionForbidden(text) && !leaderDirectives(maskRoleMentionCode(text).trim())
+    .some((clause) => leaderConfirmation.some((rule) => rule.test(clause)));
+}
+
+const handoffAction = /^(?:(?:请|麻烦|拜托|能否|可否|能不能|帮忙|帮我|你|接下来|然后|也|再|先|继续|接手)\s*)*(?:修|改|补|实现|落地|写|编辑|检查|核对|看|调查|分析|审|验证|确认|回答|解释|讨论|处理|接力|接棒|请|接手|please\b|can you\b|could you\b|review\b|check\b|investigate\b|fix\b|implement\b)/iu;
+
+export function requestsHandoffEdit(text: string): boolean {
+  const request = maskRoleMentionCode(text).trim().replace(leadingMentions, "");
+  return /^(?:(?:请|麻烦|帮我|帮忙|去|继续|接手|负责|please\b|can you\b|could you\b)\s*)*(?:修|改|补|实现|落地|写|编辑|fix\b|implement\b|patch\b|edit\b|update\b|write\b)/iu.test(request);
+}
+
+export function findHandoffTargets(text: string): Array<{ handle: string; request: string }> {
+  const clean = withoutQuotedLines(maskRoleMentionCode(text))
+    .replace(/^(?: {4}|\t).*$/gmu, "").replace(/“[^”]*”|「[^」]*」|『[^』]*』|"[^"\r\n]*"/gu, "");
+  const targets = new Map<string, string>();
+  for (const clause of clean.split(/[。！!；;\r\n]|\.(?=\s|$)/u)) {
+    const mentions = findRoleMentions(clause);
+    for (let i = 0; i < mentions.length; i++) {
+      const { handle, start, end } = mentions[i]!;
+      if (clause[start - 1] === "\\") continue;
+      const before = clause.slice(0, start);
+      const after = clause.slice(end).replace(/^[\s，,、:：]+/u, "").replace(leadingMentions, "");
+      const next = mentions[i + 1]?.start;
+      const action = clause.slice(end, next).replace(/^[\s，,、:：]+/u, "");
+      const addressed = /^[\s*+#.()（）-]*$/u.test(before) || !!leadingMentions.exec(clause)?.[0].includes(clause.slice(start, end));
+      if (/(?:请|麻烦|交给|转交给|递给|请教|有请|请问|问一下|安排|让|handoff to|over to|asking)\s*$/iu.test(before) ||
+        handoffAction.test(after) || addressed && /(?:[？?]|[吗呢么])\s*$/u.test(after)) {
+        if (!targets.has(handle)) targets.set(handle, (action || after).trim());
+      }
+    }
+  }
+  return [...targets].map(([handle, request]) => ({ handle, request }));
 }
 
 function grantsPlanApproval(text: string): boolean {
@@ -196,7 +232,7 @@ export function resolveMessageRoutePreview(input: MessageRouteInput, room: Messa
   let intent = input.intent;
   if (!intent) {
     if (/^(?:继续|continue|resume)[。！!.]?$/i.test(raw)) intent = "continue";
-    else if (active && state.activeWriterRoleId && handle && normalizeRoleHandle(handle) !== writer?.handle &&
+    else if (active && state.activeWriterRoleId && handle && roles.find(({ handle: name }) => name === normalizeRoleHandle(handle))?.id !== state.activeWriterRoleId &&
       /复杂|做法|方向|方案|暂停|质疑|核对|review|too complex/i.test(raw)) intent = "interrupt";
     else if (!active && handle) {
       const request = raw.replace(leadingGrant, "").replace(leadingMentions, "").trim().replace(leadingGrant, "");
@@ -230,6 +266,10 @@ export function resolveMessageRoutePreview(input: MessageRouteInput, room: Messa
       return { kind: "leader", leaderRoleId: leader.id, planApproval };
     }
   }
+  if (active && !draft && intent !== "continue" && intent !== "interrupt") {
+    const next = resolveMessageRoutePreview(input, { ...room, status: "paused", hasActiveJob: false }, roles);
+    return next.kind === "invalid" ? next : { kind: "takeover" };
+  }
   if (!intent) return { kind: "note" };
   if (intent === "interrupt") {
     if (!active || !state.activeWriterRoleId || !handle) return invalid("No active writer and reviewer to interrupt", 409);
@@ -254,12 +294,16 @@ export function resolveMessageRoutePreview(input: MessageRouteInput, room: Messa
     return invalid("This role has no paused action to continue", 409);
   }
   if (status === "interrupted_on_restart") return invalid("Send Continue to resume an interrupted task", 409);
+  if (intent === "start" && !allowsHandoffEdits(input.text)) {
+    if (input.intent === "start") return invalid("本条消息要求只读或先确认，无法直接开工");
+    intent = "discuss";
+  }
   if (intent === "start") {
     const result = resolveMessageTaskRoles(roles, handle, input.auditHandle,
       { auditRoleId: state.finalCommitSha ? undefined : state.auditRoleId }, handles);
     if ("kind" in result) return result;
     const [author, auditor] = result;
-    if (writer && state.worktreePath && !state.finalCommitSha && writer.id !== author.id) {
+    if ((state.toolPolicy ?? "full_auto") !== "full_auto" && writer && state.worktreePath && !state.finalCommitSha && writer.id !== author.id) {
       return invalid(`当前任务工作树由 @${writer.handle} 持有，请继续该角色、采纳新方案或先清空任务状态`, 409);
     }
     return { kind: "start", writerRoleId: author.id, auditRoleId: auditor.id };
@@ -282,7 +326,7 @@ export function resolveMessageRoutePreview(input: MessageRouteInput, room: Messa
   }
   if (!actors.length) return invalid("Mention at least one role for discussion");
   const route = coordination(input, raw.replace(leadingGrant, ""), actors, approval);
-  if (route?.kind === "coordinate" && route.writerRoleId && writer && !state.finalCommitSha) {
+  if ((state.toolPolicy ?? "full_auto") !== "full_auto" && route?.kind === "coordinate" && route.writerRoleId && writer && !state.finalCommitSha) {
     return invalid("Finish the current writing task or adopt a new plan before delegating another delivery", 409);
   }
   return route ?? { kind: "discuss", roleIds: actors.map(({ id }) => id) };

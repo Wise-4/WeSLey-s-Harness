@@ -768,7 +768,7 @@ function ToolSettings({ room, actions, onSave }: { room: RoomSummary; actions: F
           const value = event.currentTarget.value;
           setPolicy(value === "auto_deny" || value === "ask_unknown" ? value : "full_auto");
         }}>
-          <option value="full_auto">个人全自主（推荐：仅拦越界写、推送与只读改文件）</option>
+          <option value="full_auto">个人全自主（拦截远端发布和 Git 元数据覆盖）</option>
           <option value="ask_unknown">未知工具询问我</option>
           <option value="auto_deny">未知工具自动拒绝</option>
         </select>

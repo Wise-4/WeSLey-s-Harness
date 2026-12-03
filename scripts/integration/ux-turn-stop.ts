@@ -215,7 +215,7 @@ async function verify(): Promise<void> {
     assert.equal(first.text, "slow partial");
     assert.equal(sibling.text, "peer partial");
     assert.deepEqual(first.toolActivity?.map(({ updatedAt, ...tool }) => tool), [
-      { id: "read-source", title: "Read source", kind: "read", status: "completed", locations: ["source.txt"] },
+      { id: "read-source", title: "Read source", kind: "read", category: "read", status: "completed", locations: ["source.txt"] },
     ]);
     assert(first.toolActivity?.[0]?.updatedAt);
     for (const item of active.pendingApprovals) assert.equal(item.turnId, item.roleId === slow.id ? first.turnId : sibling.turnId);

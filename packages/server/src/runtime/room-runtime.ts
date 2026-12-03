@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { findRoleMentions, heldWriterTarget, leaderExecutionForbidden, normalizeRoleHandle, resolveMessageRoutePreview, resolveMessageTaskRoles,
+import { allowsHandoffEdits, findRoleMentions, requestsHandoffEdit, heldWriterTarget, leaderExecutionForbidden, normalizeRoleHandle, resolveMessageRoutePreview, resolveMessageTaskRoles,
   type ApprovalScope, type CommandSpec, type ContinueTarget, type DeleteResult, type DiffSourceKind, type GitSnapshot, type MessageMedia,
   type MessageRoutePreview, type PendingPlan, type PlanApproval, type RoleProfile, type RoomStatus, type RoomUpdateInput,
   type RoomFileReference, type RoomFileSource, type StopTurnResult, type TaskState, type WorkspaceSettingsUpdate, type WsEnvelope } from "@myharness/shared";
@@ -67,6 +67,7 @@ export class RoomRuntime {
       closing: () => this.closing,
       resetState: (room, state) => this.saveState(room, "idle", state, undefined, () => store.supersedePlan(room.id)),
       queueControllerHandoff: this.queueControllerHandoff.bind(this),
+      runHandoffs: this.runHandoffs.bind(this),
     });
   }
 
@@ -421,12 +422,13 @@ export class RoomRuntime {
     if (this.jobs.has(room.id)) conflict("A room turn is already running");
     const job: Job = {
       roomId: room.id, sourceEventId, epoch: room.taskState.mandateEpoch, controller: new AbortController(), roleIds: new Set(roleIds),
-      agents: new Map(), effects: new Set(), liveTurns: new Map(), retries: new Map(), unverified: false, finished: Promise.resolve(),
+      handoffs: [], handoffRounds: 0, agents: new Map(), effects: new Set(), liveTurns: new Map(), retries: new Map(), unverified: false, finished: Promise.resolve(),
     };
     this.jobs.set(room.id, job);
     job.finished = Promise.resolve().then(async () => {
       try {
         await work(job);
+        if (job.handoffs.length && this.active(job) && !pendingPlan(this.current(job))) await this.runHandoffs(job);
       } finally {
         await Promise.allSettled(job.effects);
         if (job.unverified) throw new ProcessExitUnconfirmedError("Could not verify a room process exited");
@@ -487,13 +489,13 @@ export class RoomRuntime {
         conflict("Room changed while preparing attachment or file references. Send the message again.");
       }
       const media = { ...(saved.length && { attachments: saved }), ...(fileReferences?.length && { fileReferences }) };
-      return this.dispatchMessage(roomId, input, media, () => { recorded = true; });
+      return await this.dispatchMessage(roomId, input, media, () => { recorded = true; });
     } finally {
       if (!recorded) await this.attachments.discard(roomId, saved);
     }
   }
 
-  private dispatchMessage(roomId: string, input: MessageInput, media: MessageMedia, onRecord?: () => void): RoomEvent {
+  private async dispatchMessage(roomId: string, input: MessageInput, media: MessageMedia, onRecord?: () => void): Promise<RoomEvent> {
     const room = this.getRoom(roomId);
     this.available(room);
     const job = this.jobs.get(room.id);
@@ -512,6 +514,17 @@ export class RoomRuntime {
     };
     const hasMedia = !!(media.attachments?.length || media.fileReferences?.length);
     switch (route.kind) {
+      case "takeover": {
+        const reason = "Operator replaced the active turn";
+        this.revoke(room, reason);
+        try {
+          await this.seal(room.id, job, reason);
+        } catch (error) {
+          this.backgroundFailure(room.id, error);
+          throw error;
+        }
+        return this.dispatchMessage(roomId, input, media, onRecord);
+      }
       case "note":
         return record();
       case "delegate_plan": {
@@ -566,7 +579,8 @@ export class RoomRuntime {
         }
         const event = record({ intent: "continue", continueAction: "discuss" });
         const after = previous.intent === "interrupt" && heldWriterTarget(room) ? "paused" : "idle";
-        this.launchDiscussion(room, participants, previous.text, previous.experiment, after, false, resume.source.id, hasMedia ? event.id : undefined);
+        this.launchDiscussion(room, participants, previous.text, previous.experiment, after, false, resume.source.id, hasMedia ? event.id : undefined,
+          previous.intent === "interrupt" || (resume.source.payload as { readOnly?: boolean } | undefined)?.readOnly === true);
         return event;
       }
       case "start": {
@@ -610,8 +624,8 @@ export class RoomRuntime {
         return event;
       }
       case "discuss": {
-        const event = record({ intent: "discuss" });
-        this.launchDiscussion(room, route.roleIds.map((id) => this.role(id)), input.text, input.experiment, "idle", false, event.id);
+        const event = record({ intent: "discuss", readOnly: input.intent === "discuss" });
+        this.launchDiscussion(room, route.roleIds.map((id) => this.role(id)), input.text, input.experiment, "idle", false, event.id, event.id, input.intent === "discuss");
         return event;
       }
     }
@@ -840,7 +854,7 @@ export class RoomRuntime {
     sourceEventId: number): Promise<void> {
     this.revoke(room, "Writer interrupted by operator");
     const paused = await this.seal(room.id, job, "Writer interrupted by operator");
-    this.launchDiscussion(paused, [reviewer], input.text, input.experiment ?? paused.taskState.experiment, "paused", autoContinue, sourceEventId);
+    this.launchDiscussion(paused, [reviewer], input.text, input.experiment ?? paused.taskState.experiment, "paused", autoContinue, sourceEventId, sourceEventId, true);
   }
 
   async recover(): Promise<void> {
@@ -913,6 +927,7 @@ export class RoomRuntime {
         : "";
       return await this.turns.runRole(job, role, copy.path, "readonly", text + note, {
         ...options, handoffTargetId: target?.id, experiment, conclusion, readonlyScene: scene, reuseReadonly: true,
+        protectedReadonly: options.protectedReadonly ?? true,
       });
     } finally {
       if (!job.unverified) await copy.release();
@@ -927,6 +942,8 @@ export class RoomRuntime {
       mandateEpoch: room.taskState.mandateEpoch + 1, pauseReason: undefined, discussionResume: { sourceEventId, roleIds: [lead.id] },
     });
     this.begin(started, async (job) => {
+      job.handoffRequest = input.text;
+      job.handoffReadOnly = !allowsHandoffEdits(input.text);
       const executionAllowed = () => {
         const state = this.current(job).taskState;
         return !readOnly && (!state.worktreePath || !!state.finalCommitSha) && state.leaderRoleId === lead.id;
@@ -945,9 +962,9 @@ export class RoomRuntime {
         prepareReadonlyBatch: async (wave) => {
           const scene = await this.delivery.scene(this.current(job));
           return ({ role, summary }) => this.discussTurn(job, role,
-            "Leader readonly delegation wave " + wave + ". Investigate and return concise evidence. Do not edit or delegate.\n\n" +
+            "Leader readonly delegation wave " + wave + ". Investigate and return concise evidence. Do not edit.\n\n" +
             "Original operator request:\n" + input.text + "\n\nLeader assignment:\n" + summary, input.experiment, undefined, false,
-            { readonlyScene: scene, skipEmptyRetry: true, explicitExperimentOnly: true });
+            { readonlyScene: scene, skipEmptyRetry: true, explicitExperimentOnly: true, protectedReadonly: true, readonlyHandoffs: true });
         },
         classifyFailure: (error) => {
           if (error instanceof ProcessExitUnconfirmedError) throw error;
@@ -1004,7 +1021,9 @@ export class RoomRuntime {
       discussionResume: { sourceEventId, roleIds: readonlyRoleIds },
     });
     this.begin(started, async (job) => {
+      job.handoffRequest = input.text;
       const { lead, reviewers, delivery } = order;
+      job.handoffReadOnly = (!!delivery && approval === "confirm") || !allowsHandoffEdits(input.text);
       let briefing = input.text;
       const route = async (target: RoleProfile) => {
         const planInstruction = delivery?.author.id === target.id
@@ -1057,7 +1076,7 @@ export class RoomRuntime {
         await this.finishCoordinatedDelivery(job, lead, delivery.author, delivery.auditor, briefing, summary);
         return;
       }
-      await this.discussTurn(job, lead, briefing + "\nGive the user the final conclusion and evidence. Do not delegate another turn.", input.experiment);
+      await this.discussTurn(job, lead, briefing + "\nGive the user the final conclusion and evidence.", input.experiment);
       this.change(this.current(job), after, { discussionResume: undefined });
     }, roleIds, mediaEventId);
   }
@@ -1072,8 +1091,65 @@ export class RoomRuntime {
     const roster = leaderSummary ? formatTeamRoster(this.store.listRoles().filter(({ id }) => id !== lead.id),
       (role) => this.store.getRoomRoleSession(current.id, role.id)?.override?.model ?? role.model) : "";
     await this.discussTurn(job, lead, roster + briefing + "\n\nThe independent audit passed. Local commit: " + committed +
-      "\nGive the user the final conclusion and evidence. Do not delegate another turn.", current.taskState.experiment);
+      "\nGive the user the final conclusion and evidence.", current.taskState.experiment);
     this.change(this.current(job), "idle", {});
+  }
+
+  private async runHandoffs(job: Job, readonly = false): Promise<boolean> {
+    if (!job.handoffs.length) return true;
+    const opening = this.current(job);
+    const request = job.handoffRequest ?? opening.taskState.activePlanSummary;
+    const canEdit = !readonly && !job.handoffReadOnly && allowsHandoffEdits(request) &&
+      (opening.taskState.toolPolicy ?? "full_auto") === "full_auto";
+    this.change(opening, opening.status === "coding" || opening.status === "auditing" ? opening.status : "discussing", {});
+    while (job.handoffs.length) {
+      const group = job.handoffs.shift()!;
+      while (group.tasks.length) {
+        const current = this.current(job);
+        if (job.unverified) throw new ProcessExitUnconfirmedError("Could not verify a handoff process exited");
+        if (job.handoffRounds >= 8) {
+          const reason = "自动接力已达 8 轮，等待你的下一条消息";
+          job.handoffs.length = 0;
+          this.change(current, "paused", { activeWriterRoleId: undefined, pauseReason: reason }, system("paused", reason));
+          return false;
+        }
+        const wave = ++job.handoffRounds;
+        const tasks = group.tasks.splice(0, group.batch ? group.tasks.length : 1);
+        const settled = await Promise.allSettled(tasks.map(async ({ role: target, summary }) => {
+          const role = this.role(target.id);
+          if (group.origin === "mention") {
+            this.append(this.current(job), { kind: "handoff_queued", actorType: "agent", actorId: group.from.id, contentText: summary,
+              payload: { targetRoleId: role.id, origin: "mention", wave } });
+          }
+          const edit = canEdit && !group.readonly && !leaderExecutionForbidden(summary) &&
+            (requestsHandoffEdit(summary) || group.fromEdit &&
+              /^(?:(?:please|请|麻烦)\s*)*(?:接手|接力|继续|take over\b|continue\b)/iu.test(summary.trim()));
+          const prompt = "Original operator request:\n" + request + "\n\nHandoff from @" + group.from.handle + ":\n" + summary;
+          if (!edit) {
+            const protectedReadonly = Boolean(readonly || job.handoffReadOnly || group.readonly);
+            await this.discussTurn(job, role, prompt, current.taskState.experiment, undefined, true, {
+              protectedReadonly, readonlyHandoffs: protectedReadonly,
+            });
+            return;
+          }
+          const worktree = await this.delivery.ensureTaskWorktree(job);
+          const path = worktree.taskState.worktreePath!;
+          const before = await this.delivery.taskSnapshot(path);
+          this.change(this.current(job), "coding", {
+            activeWriterRoleId: role.id, turnSnapshot: before, lastShadowTreeSha: before?.worktreeTree, stoppedSnapshot: undefined,
+            finalCommitSha: undefined, lastAuditedTreeSha: undefined, lastTestCommand: undefined, lastTestExitCode: undefined,
+          }, system("code_snapshot", "Before writing turn", before));
+          await this.turns.runRole(job, role, path, "edit", prompt, { conclusion: true });
+          const completed = this.current(job);
+          this.emit(job.roomId, "diff.updated", await this.delivery.taskDiff(completed));
+        }));
+        for (const result of settled) {
+          if (result.status === "rejected" && !(result.reason instanceof TurnCancelledError)) throw result.reason;
+        }
+      }
+    }
+    this.change(this.current(job), opening.status, { activeWriterRoleId: opening.taskState.activeWriterRoleId });
+    return true;
   }
 
   private launchDiscussion(
@@ -1085,15 +1161,21 @@ export class RoomRuntime {
     autoContinue: boolean,
     sourceEventId: number,
     mediaEventId = sourceEventId,
+    readOnly = false,
   ): void {
     const started = this.change(room, "discussing", {
-      pauseReason: undefined, discussionResume: { sourceEventId, roleIds: roles.map(({ id }) => id) },
+      mandateEpoch: room.taskState.mandateEpoch + 1, pauseReason: undefined, discussionResume: { sourceEventId, roleIds: roles.map(({ id }) => id) },
     });
     this.begin(started, async (job) => {
-      const discussed = await Promise.allSettled(roles.map((role) => this.discussTurn(job, role, question, experiment)));
+      job.handoffRequest = question;
+      job.handoffReadOnly = readOnly || !allowsHandoffEdits(question);
+      const discussed = await Promise.allSettled(roles.map((role) => this.discussTurn(job, role, question, experiment, undefined, true, {
+        protectedReadonly: job.handoffReadOnly,
+      })));
       for (const result of discussed) {
         if (result.status === "rejected" && !(result.reason instanceof TurnCancelledError)) throw result.reason;
       }
+      if (!await this.runHandoffs(job)) return;
       const room = this.current(job);
       if (autoContinue && discussed.every((result) => result.status === "fulfilled") && room.taskState.writerRoleId && room.taskState.auditRoleId) {
         const author = this.role(room.taskState.writerRoleId);

@@ -3,7 +3,7 @@ import { AlertTriangle, Check, ChevronRight, CircleAlert, ClipboardCheck, Comman
 import { resolveMessageRoutePreview, type ApprovalScope, type ContinueTarget, type DeleteResult, type DiffSourceKind, type GitSnapshot, type PendingPlan, type RoleProfile,
   type DeliveryPreview, type DeliveryResult, type RoomStatus, type StopTurnResult, type ToolPolicy, type WorkspaceSettingsUpdate } from "@myharness/shared";
 import { api, ApiError, errorText, roomPath, workspacePath, workspaceRooms } from "./api.js";
-import type { ComposerHandle } from "./Chat.js";
+import type { ChatDisplay, ComposerHandle } from "./Chat.js";
 import type { DialogRequest } from "./Dialogs.js";
 import { readOperatorProfile, readSidebarCollapsed, saveOperatorProfile, saveSidebarCollapsed, type OperatorProfile } from "./preferences.js";
 import { RoomNotificationButton, useRoomNotifications } from "./RoomNotifications.js";
@@ -12,6 +12,16 @@ import { applyTheme, readTheme, type Theme } from "./themes.js";
 import { currentPendingPlan, statusLabels, type MemoryHit, type MessageDraft, type OverrideInput, type PlanInput, type RoleInput, type RolePreset,
   type RoomDetail, type RoomEvent, type RoomSummary, type Workspace } from "./types.js";
 import { useRoom } from "./use-room.js";
+
+const chatDisplayKey = "myharness.chat-display";
+function readChatDisplay(): ChatDisplay {
+  try {
+    const value = localStorage.getItem(chatDisplayKey);
+    return value === "compact" || value === "full" ? value : "timeline";
+  } catch {
+    return "timeline";
+  }
+}
 
 const selectionKey = "myharness.selection";
 const Dialogs = lazy(() => import("./Dialogs.js").then(({ Dialogs }) => ({ default: Dialogs })));
@@ -186,6 +196,7 @@ function Notices({ room, roles, busy, onContinue, onOverride, onApproval, onRevi
 }
 
 export function App() {
+  const [chatDisplay, setChatDisplay] = useState(readChatDisplay);
   const [selection, setSelection] = useState(savedSelection);
   const [theme, setTheme] = useState<Theme>(readTheme);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
@@ -600,6 +611,15 @@ export function App() {
             {(running || pendingPlan) && <button className="button stop-button" type="button" onClick={stop} disabled={busy || headerRoom?.status === "stopping"}>
               <Square size={12} fill="currentColor" />{pendingPlan && !running ? "取消草稿" : "全部停止"}
             </button>}
+            {room && <select className="mh-chat-display" aria-label="消息展示模式" value={chatDisplay} onChange={(event) => {
+              const value = event.currentTarget.value as ChatDisplay;
+              setChatDisplay(value);
+              try { localStorage.setItem(chatDisplayKey, value); } catch { /* 仅保留当前页面的选择。 */ }
+            }}>
+              <option value="timeline">时间线</option>
+              <option value="compact">精简</option>
+              <option value="full">完整</option>
+            </select>}
             <RoomNotificationButton controls={notifications} />
             {room && <HeaderMenu onLeader={() => setLeaderSettingsRoomId(room.id)}
               onTools={() => setDialog({ kind: "toolSettings", room })} onPalette={() => setPaletteOpen(true)} />}
@@ -632,7 +652,7 @@ export function App() {
           <Notices room={room} roles={roles} busy={busy} onContinue={continueWork} onOverride={openOverride} onApproval={approval}
             onReviewPlan={(draft) => setDialog({ kind: "pendingPlan", draft })} onDelegatePlan={delegatePlan} />
           <Suspense fallback={<div className="workspace-empty" role="status"><p>正在加载房间消息…</p></div>}>
-            <ChatTimeline key={"timeline-" + room.id} room={room} roles={roles} operator={profile} focusedSource={source} onOpenSource={openMemoryBadge}
+            <ChatTimeline key={"timeline-" + room.id} room={room} roles={roles} display={chatDisplay} operator={profile} focusedSource={source} onOpenSource={openMemoryBadge}
               stoppingTurnIds={stoppingTurns} onStopTurn={(turnId) => { void stopTurn(turnId); }} onRetry={retryTurn} retryBusy={busy}
               onAdopt={(event) => setDialog({ kind: "plan", event })} />
             <Composer ref={composer} key={"composer-" + room.id} room={room} roles={roles} sending={busy} onSend={send} />

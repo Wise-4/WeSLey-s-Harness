@@ -81,8 +81,8 @@ async function fixture(handle: string, root: string) {
       const controller = new AbortController();
       cancel = controller;
       const toolList = (await mcp("tools/list")).result?.tools?.map(({ name }) => name) ?? [];
-      const isLeader = toolList.includes(readonlyTool);
-      assert.equal(toolList.includes(executionTool), isLeader);
+      const isLeader = toolList.includes(executionTool);
+      assert(toolList.includes(readonlyTool));
       const log = (phase: string) => appendFile(join(control, "turns.jsonl"), JSON.stringify({
         handle, phase, cwd, ts: Date.now(),
       } satisfies Log) + "\n");
@@ -198,9 +198,8 @@ async function fixture(handle: string, root: string) {
           await log("readonly-start");
           assert.equal(await readFile(join(cwd, "sample.txt"), "utf8"), original);
           await permission({ kind: "edit" }, "deny");
-          for (const tool of [readonlyTool, executionTool]) {
-            await permission({ name: "mcp_myharness-mcp_" + tool, kind: "other" }, "deny");
-          }
+          await permission({ name: "mcp_myharness-mcp_" + readonlyTool, kind: "other" }, "allow");
+          await permission({ name: "mcp_myharness-mcp_" + executionTool, kind: "other" }, "deny");
           await permission({ name: "mcp__myharness-mcp__" + executionTool, kind: "other" }, "deny");
           await permission({ name: executionTool, kind: "other",
             _meta: { claudeCode: { mcpServer: { name: "myharness-mcp" } } } }, "deny");
@@ -379,7 +378,7 @@ async function verify() {
 
     for (const scenario of ["direct", "unauthorized", "readonly"] as const) {
       const target = await scene(scenario, scenario === "readonly");
-      await target.send(scenario === "unauthorized" ? "@arch 独立看一下" : scenario === "readonly" ? "本次只读，不要修改代码" : "@lead 简述建议");
+      await target.send(scenario === "unauthorized" ? "@arch 只读检查" : scenario === "readonly" ? "本次只读，不要修改代码" : "@lead 简述建议");
       const done = await target.wait("direct reply", (room) => room.status === "idle" && !room.hasActiveJob && room.events.some(({ kind }) => kind === "agent_message"));
       assert(!done.events.some(({ kind }) => kind === "handoff_queued" || kind === "plan_proposed" || kind === "commit_created"));
     }

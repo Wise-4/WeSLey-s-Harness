@@ -22,7 +22,8 @@ export interface TurnTools {
   readMemorySection(selector: MemorySectionSelector): MemorySectionResult | undefined;
   upsertMemoryEntry(input: MemoryEntryInput): { changed: boolean };
   experiment(description: string, command?: CommandSpec): Promise<unknown>;
-  leader?: LeaderDelegationTools;
+  readonlyBatch?: LeaderDelegationTools["readonlyBatch"];
+  execution?: LeaderDelegationTools["execution"];
 }
 
 export const myHarnessMcpName = "myharness-mcp";
@@ -118,19 +119,21 @@ export class McpBridge {
         check_requirements: z.array(z.string()).optional(),
       },
     }, ({ target_handle, task_summary, check_requirements }) => content(tools.handoff(target_handle, task_summary, check_requirements)));
-    const { leader } = tools;
-    if (leader) {
+    const { readonlyBatch, execution } = tools;
+    if (readonlyBatch) {
       server.registerTool(builtInMcpTools.delegateReadonlyBatch, {
         description: "Queue one to four distinct teammates for parallel read-only investigation. End this turn so the room can run the tasks and return their results.",
         inputSchema: readonlyDelegationInput,
-      }, ({ tasks }) => content(leader.readonlyBatch(tasks.map(({ target_handle, task_summary }) => ({
+      }, ({ tasks }) => content(readonlyBatch(tasks.map(({ target_handle, task_summary }) => ({
         targetHandle: normalizeHandle(target_handle), taskSummary: task_summary,
       })))));
+    }
+    if (execution) {
       server.registerTool(builtInMcpTools.delegateExecution, {
         description: "Queue a plan for a writer and a separate auditor. End this turn so the room can apply its plan approval policy before execution.",
         inputSchema: executionDelegationInput,
       }, ({ writer_handle, auditor_handle, plan_summary, check_requirements }) =>
-        content(leader.execution(normalizeHandle(writer_handle), normalizeHandle(auditor_handle), plan_summary, check_requirements)));
+        content(execution(normalizeHandle(writer_handle), normalizeHandle(auditor_handle), plan_summary, check_requirements)));
     }
     server.registerTool(builtInMcpTools.search, {
       description: "Compatibility alias for search_memory restricted to this workspace.",

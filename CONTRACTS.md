@@ -72,7 +72,7 @@ export interface TaskState {
   activePlanSummary: string;      // 当前生效方案与人类补充硬约束
   pendingPlan?: PendingPlan;      // 当前 epoch 的牵头方案草稿
   planApproval?: "confirm" | "delegated";
-  toolPolicy?: "full_auto" | "ask_unknown" | "auto_deny"; // 缺省 full_auto，个人全自主仅守越界写/推送/只读改文件底线
+  toolPolicy?: "full_auto" | "ask_unknown" | "auto_deny"; // 缺省 full_auto，个人模式保留显式外发与 Git 元数据红线
   taskBranch?: string;            // 如 "feat/fix-empty-export"
   worktreePath?: string;          // 独立任务工作目录路径（基于 HEAD 创建）
   baseCommitSha?: string;         // 拉出任务分支时的 HEAD commit
@@ -216,13 +216,11 @@ export interface AcpAdapter {
 
 Codex 的关联 MCP 审批可能只发送调用 ID、类型和状态。客户端用同一回合、同一调用 ID 的早先工具事件补齐描述，操作员授权只选择一次性允许选项。
 
-权限按当前回合与实际工作目录判断。已绑定的内置 MCP、可确认范围的读取、持锁编辑、已校验的只读 Git / rg 和本地验证直接放行。只读回合的命令执行须通过 Git / rg 检查，操作者已授权的实验通过独立沙箱 MCP 执行。越界、`.git`、只读变更和远端外发请求硬拒并记 `tool_denied`。`ask_unknown` 和 `auto_deny` 还校验命令白名单，并自动放行参数受控的测试，以及与 `HEAD` 的 `package.json` 一致的项目脚本。ACP 权限请求可携带同回合的变更文件和类型。
+工具审批使用当前回合的权限策略与 ACP 提供的命令、位置、文件变更证据。个人模式允许本机工具，显式外发、Git 元数据覆盖与受控只读回合的变更记入 `tool_denied`。严格策略另检查工作区范围和已知操作。操作者批准的隔离实验走内置 MCP。
 
-`pnpm --filter` 在工作树根精确选择一个无歧义的包，接受已知脚本简写或 `run <knownScript>`。目录从当前 `pnpm-workspace.yaml` 的相对路径和单层 `目录/*` 解析，目标包、本地依赖和已安装依赖的链接都须留在工作树内。受信任的脚本及其前后置 hook 与目标包的 `HEAD` 清单核对。
+ACP 子进程退出或连接关闭时，错误可带最近 2 KiB 标准错误。内置 npm 角色预设优先使用 Git 主仓库中的 `node_modules/@agentclientprotocol/…` 直接入口。
 
-角色启用 `isolateHostPlugins` 时，`agy acp` 启动参数使用 `--include-default-customizations=false`，并将 `--gemini-dir` 指向 daemon 数据目录下该角色的独立配置目录。实测 `agy` 1.5.21 仅关闭默认自定义项时仍会加载宿主的 `agy-fast` 插件。该适配器的扁平只读 ACP 工具名 `mcp_agy-fast_fast_batch_search`、`mcp_agy-fast_fast_quick_outline` 与 `mcp_agy-fast_fast_read_slices`（`kind: "other" | "search" | "read"` 且匹配工作目录作用域）会映射至 `mcp:agy-fast_fast`，编辑或命令执行类工具（如 `apply_edits` / `run_checks`）仍按未信任处理且在只读模式下硬拒。改变开关会更新 `profileVersion`，使旧会话失效。工具被拒或已报告的工具全部失败后，如果 ACP 以 `end_turn` 返回空白正文，`agent_message.payload.emptyFailure` 记录 `{reason: "tool_denied" | "tools_failed", deniedTools: [{label, grantKey?}]}`，该回合按失败结束，不继续自动派单或形成结论。
-
-AGY 只读信任校验显式 `cwd`，并核查 `queries[].path`、`paths`、`outlines`、`slices[].path` 和 `lineRanges` 中的路径。批量搜索支持文本、正则、glob 和模糊搜索；Git 查询模式、未声明的参数形状与伪装成读操作的变更工具直接拒绝。
+角色启用 `isolateHostPlugins` 时，`agy acp` 启动参数使用 `--include-default-customizations=false`，并将 `--gemini-dir` 指向 daemon 数据目录下该角色的独立配置目录。实测 `agy` 1.5.21 仅关闭默认自定义项时仍会加载宿主的 `agy-fast` 插件。该适配器的扁平只读 ACP 工具名 `mcp_agy-fast_fast_batch_search`、`mcp_agy-fast_fast_quick_outline` 与 `mcp_agy-fast_fast_read_slices`在严格模式下会映射至 `mcp:agy-fast_fast`，编辑或命令执行类工具（如 `apply_edits` / `run_checks`）仍按未信任处理且在只读模式下硬拒。改变开关会更新 `profileVersion`，使旧会话失效。工具被拒或已报告的工具全部失败后，如果 ACP 以 `end_turn` 返回空白正文，`agent_message.payload.emptyFailure` 记录 `{reason: "tool_denied" | "tools_failed", deniedTools: [{label, grantKey?}]}`，该回合按失败结束，不继续自动派单或形成结论。
 
 只有通过 session/load 复用已保存的 ACP 会话时，房间上下文才从角色上次已读事件继续。新建会话从零游标构造同一长度上限的房间历史窗口，包含该角色自己之前的回复。
 
@@ -232,12 +230,12 @@ P1 ACP 池按房间、角色、真实 cwd、角色版本及有效模型/effort/�
 
 ### 内置 MCP 工具（`myharness-mcp`，通过 ACP `mcpServers` 注入）
 
-AGY 热加载时可能保留旧 MCP 工具并生成冲突别名。myHarness 为每个 AGY 回合绑定唯一服务名和令牌，提示词指定当前服务。权限只接受当前服务的精确名称和内置工具名，支持单下划线、Claude 的双下划线和结构化 MCP 标识。旧名称与冲突别名直接拒绝。委派工具仅允许已授权的 Leader 回合使用，各房间权限策略均执行此门禁。
+AGY 热加载时可能保留旧 MCP 工具并生成冲突别名。myHarness 为每个 AGY 回合绑定唯一服务名和令牌，提示词指定当前服务。权限只接受当前服务的精确名称和内置工具名，支持单下划线、Claude 的双下划线和结构化 MCP 标识。旧名称与冲突别名直接拒绝。`delegate_execution` 仅对启用该工作流的 Leader 回合开放。
 - `propose_handoff({ target_handle, task_summary, check_requirements? })` → **非阻塞返回 `{ queued: true, handoffId }`**，调用方随即结束本轮 Turn，由顶层状态机拉起目标角色。入队事件记录来源、目标与 epoch，一轮最多接受一棒。
-- `delegate_readonly_batch({ tasks: [{target_handle, task_summary}] })` → `{queued: true, count}`。每批 1–4 个不同的非 Leader 角色，Leader 回合结束后并发只读调查。所有回合结算后向 Leader 返回带状态的结论。
+- `delegate_readonly_batch({ tasks: [{target_handle, task_summary}] })` → `{queued: true, count}`。每批 1–4 个不同于当前发起者的角色，发起回合结束后并发只读调查。Leader 工作流另外回收带状态的调查报告。
 - `delegate_execution({ writer_handle, auditor_handle, plan_summary, check_requirements? })` → `{queued: true}`。两角色必须存在且彼此不同。回合结束后记录 `plan_proposed`，按确认或放权门禁进入同一单写者和审计提交链路。审计通过后交回 Leader 汇总。
 
-V5 编排工具只在有权进行编排的 Leader 回合公布和放行，每回合只接受一次。子回合与最终汇总不能派发。花名册使用 `<team_roster>` 提供其他角色的 handle、名称、模型和最多 120 字角色说明。每次请求最多六波，排队及回收均核对当前 epoch，达到上限仍需下一波时进入 `awaiting_approval`。同一房间同一 `(repoRoot, head, tree)` 复用只读副本。每份子回合报告保留换行与 Markdown，最多 4000 字。批次入队用 `handoff_queued` 记录目标、摘要和波次。单回合 Stop 只结束目标只读子任务，全局 Stop 作废所有待执行工作。
+任意角色可通过正文点名或 `propose_handoff` 顺序交棒，也可调用 `delegate_readonly_batch` 并发安排 1–4 位不同角色。正文排除代码、引用和自己，按首次点名顺序调度。每个普通回合最多登记一种工具委派，工具委派优先于正文点名；每次用户请求最多追加八个自动接力轮次，一批只读并发计一轮。上限暂停，用户发送新请求或 Stop 会撤销当前 epoch，并在核查退出后处理新请求。普通 `full_auto` 写接力顺序复用房间任务工作树，必要时从 HEAD 创建；用户要求只读、明确待确认和受管审计仍约束改动。显式 `delegate_execution` 继续使用 Leader 方案与独立审计流程。Leader 专用调查流程沿用六波上限和 4000 字报告。
 - `search_project_memory({ query, limit? })` → 转发到 `search_memory` 的工作区作用域，返回原有字段 `{ id, roomId, sourceEventId, sourceKind, title, snippet, createdAt }[]`。
 - `get_memory_source({ event_id })` → 返回对应原始消息上下文。
 - `list_knowledge_index({ scope?, limit? })` → 返回 `KnowledgeDocIndex[]`，只含 `docId`、`scope`、`title`、`sectionCount`、`summary`、`tags` 和 `updatedAt`。
@@ -314,21 +312,21 @@ M2 新创建的本地提交事件在 `payload.branch` 记录提交发生的任�
 
 没有写入任务的房间在暂停、重启中断或切模后发送「继续」时，用原先的讨论指令和角色继续只读讨论。
 
-角色创建和更新可省略 `defaultAccess`，新角色缺省为 `discuss`，更新保留旧值。明确开工、采纳方案和只读复核可点名任意角色，自动分派仍参考旧角色偏好。讨论与审计回合按只读启动，编码回合在既有开工授权与单写者门禁下取得写权限。作者与审核者仍须分别指定或由系统选取不同角色。
+角色创建和更新可省略 `defaultAccess`，新角色缺省为 `discuss`，更新保留旧值。明确开工、采纳方案和只读复核可点名任意角色，自动分派仍参考旧角色偏好。讨论使用隔离副本，审计保持只读。编码和写接力在当前房间工作树串行取得写权。带独立审计的交付流程分别指定作者和审核者。
 
-V1 消息可显式传入 `intent: "coordinate"`、`coordinatorHandle` 和有序的 `targetHandles`。需在本次接力中写入时，须用 `roleHandle` 指定目标名单中的作者，并用 `auditHandle` 指定另一位角色。审计者可以是指挥官或名单中的其他目标。识别支持「可以，@aa 你指挥 @bb」「@aa 交给 @bb 做」「@aa 好的，让 @bb 负责」和「@aa 你负责代码审计，指挥@bb 去落地实现」。角色 handle 允许汉字、英文字母、数字、下划线和连字符，首字符为汉字、字母或数字。点名跳过邮箱和代码区域。
+V1 消息可显式传入 `intent: "coordinate"`、`coordinatorHandle` 和有序的 `targetHandles`。需启动带独立审计的牵头交付时，用 `roleHandle` 指定目标名单中的作者，并用 `auditHandle` 指定另一位角色。审计者可以是指挥官或名单中的其他目标。识别支持「可以，@aa 你指挥 @bb」「@aa 交给 @bb 做」「@aa 好的，让 @bb 负责」和「@aa 你负责代码审计，指挥@bb 去落地实现」。角色 handle 允许汉字、英文字母、数字、下划线和连字符，首字符为汉字、字母或数字。点名跳过邮箱和代码区域。
 
 角色更新省略 `avatar` 或 `isolateHostPlugins` 时保留原值。传 `avatar: null` 清除头像。工具审批默认 `once`，也可选择可用的工作区信任。
 
-V2 的 `agent.chunk` 可附 `toolUpdate`，包含 ACP 工具调用 `id`、`updatedAt`，以及适配器给出的 `title`、`kind`、`status` 和 `locations` 路径。以 ID 合并更新，状态可为 `pending`、`in_progress`、`completed` 或 `failed`。活跃回合的 `toolActivity` 和终态消息的 `activity.toolActivity` 保存最近 30 项工具记录。旧的 `activity.tool` 纯文本记录继续可读。工具展示字段不含 ACP 原始命令输入或输出。
+V2 的 `agent.chunk` 可附 `toolUpdate` 和可选 `previousToolCategory`，包含 ACP 工具调用 `id`、`updatedAt` 与标题、种类、状态、位置及可选分类。同一 ID 的更新合并到原工具位置。活跃回合与 `agent_message.payload.activity` 保留最近 500 项工具明细；`toolCount` 与分类计数按唯一工具 ID 累计。可选 `blocks` 按发生顺序保存 `{type:"thought"|"text",text}` 或 `{type:"tool",toolId}`，相邻同通道文本合并，兼容旧的正文、思考及工具字段。工具展示字段不含 ACP 原始输入或输出。
 
 牵头交付在开启写权限前用指挥官交棒的摘要生成 `plan_proposed`。默认在 `TaskState.pendingPlan` 记录草稿、原始请求、作者、审计者和 epoch，等待采纳。普通「继续」无法打开写权限。消息可显式给出 `planApproval: "delegated"` 或由操作员在同一条指令中说「可放权」，让本次已授权的牵头交付自动采纳方案。对正在等待的方案，可回复「可放权」，也可同时补充「但不许……」等限制，补充内容写入方案约束。显式直接开工沿用已有入口。放权仍要求作者与审计者分别明确，原始人类要求保留在方案和角色上下文中。停止或替换任务作废待确认方案。执行中 `TaskState.planApproval` 表示方案确认方式。
 
-新房间默认使用 `full_auto`，按当前回合自动放行未触碰只读、目录范围、Git 元数据或远端外发边界的工具。`ask_unknown` 先查工作区信任，再询问操作者。`auto_deny` 直接拒绝无信任的未知请求。工作区信任不会覆盖硬拒规则，也不会随方案放权自动授予。
+新房间默认使用 `full_auto`，允许任意本机路径、命令和宿主 MCP。显式远端推送/发布与覆盖 Git 元数据的请求硬拒。此策略按 ACP 提供的工具证据判断，属于本机工具审批策略。操作者明确要求只读时，以及隔离调查、计划或审计回合，回合本身禁止文件变更与可写命令。`ask_unknown` 对范围内的已知读写自动放行，其余请求先查工作区信任再询问；`auto_deny` 拒绝无信任的未知请求。工作区信任不会覆盖硬拒。
 
 房间快照提供当前可继续的 `continueTarget: {roleIds, action: "code" | "discuss"}`。单独的挂起编码任务由现有作者和任务分支标识。只读讨论启动时用可选 `task_state_json.discussionResume: {sourceEventId, roleIds}` 记录原始人类请求和当次角色。讨论成功完成后清除该指针，保留已挂起编码任务。明确的 `{intent: "continue", roleHandle}` 指定要恢复的角色。同一角色同时有编码和只读讨论待恢复时，可用 `continueAction: "code" | "discuss"` 指定恢复范围。前端发送前和控制面接收时使用共享 `resolveMessageRoutePreview`，同样的消息、房间状态与角色表产生同一意图、执行者和校验结果。
 
-设有 `TaskState.leaderRoleId` 的房间可由共享路由返回 `{kind: "leader", leaderRoleId, planApproval}`。显式点名其他角色、用户选择的消息模式、继续、放权与暂停质疑沿用原有路由。首条消息的「可放权」或房间 `leaderAutoApprove` 可自动采纳方案。明确的只读要求阻止执行，明确要求先确认时优先使用人工确认。Leader 默认先形成待确认草稿。没有派发时以正文结束。已有未完成写任务时可调查，原写手的任务仍保留。
+设有 `TaskState.leaderRoleId` 的房间可由共享路由返回 `{kind: "leader", leaderRoleId, planApproval}`。显式点名其他角色、用户选择的消息模式、继续、放权与暂停质疑沿用原有路由。首条消息的「可放权」或房间 `leaderAutoApprove` 可自动采纳方案。明确的只读要求阻止执行，明确要求先确认时优先使用人工确认。Leader 通过 `delegate_execution` 启动交付时默认先形成待确认草稿。普通正文或工具交棒沿用当前任务授权。
 
 ### WebSocket 推送事件（`/ws?roomId=...`）
 统一包络：`{ type: string, roomId: string, seq: number, ts: number, payload: unknown }`

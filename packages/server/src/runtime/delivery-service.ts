@@ -58,6 +58,7 @@ export function taskLocation({ worktreePath, branch, baseCommitSha }: Awaited<Re
 interface DeliveryContext extends RoomStateOperations {
   closing(): boolean;
   resetState(room: RoomRecord, state: TaskState): RoomRecord;
+  runHandoffs(job: Job, readonly?: boolean): Promise<boolean>;
   queueControllerHandoff(job: Job, from: RoleProfile, target: RoleProfile, summary: string, round?: number): void;
 }
 
@@ -419,8 +420,7 @@ export class DeliveryService {
     return room;
   }
 
-  async runWriter(job: Job, author: RoleProfile, auditor: RoleProfile, task: string,
-    afterDelivery: "idle" | "discussing" = "idle", reviewTaskHead?: string): Promise<void> {
+  async ensureTaskWorktree(job: Job): Promise<RoomRecord> {
     let room = this.room.current(job);
     const workspace = this.room.workspace(room.workspaceId);
     if (!room.taskState.worktreePath) {
@@ -432,6 +432,13 @@ export class DeliveryService {
       job.created = await createTaskWorktree(workspace.repoRoot, join(parent, name), "feat/myharness-" + name);
       room = await this.initializeTaskWorktree(job, workspace, job.created);
     }
+    return room;
+  }
+
+  async runWriter(job: Job, author: RoleProfile, auditor: RoleProfile, task: string,
+    afterDelivery: "idle" | "discussing" = "idle", reviewTaskHead?: string): Promise<void> {
+    let room = await this.ensureTaskWorktree(job);
+    const workspace = this.room.workspace(room.workspaceId);
     const cwd = room.taskState.worktreePath!;
     const base = room.taskState.baseCommitSha!;
     let guidance = task;
@@ -446,6 +453,7 @@ export class DeliveryService {
         lastAuditedTreeSha: undefined, lastTestCommand: undefined, lastTestExitCode: undefined,
       }, system("code_snapshot", "Before writing turn", before));
       const written = await this.turns.runRole(job, author, cwd, "edit", guidance, { handoffTargetId: auditor.id });
+      if (!await this.room.runHandoffs(job)) return;
       room = this.room.current(job);
       const test = room.taskState.test;
       let evidence: Awaited<ReturnType<typeof runCommand>> | undefined;
@@ -485,6 +493,8 @@ export class DeliveryService {
       }
       room = this.room.current(job);
       // Some clients concatenate a progress sentence and the final verdict without a newline.
+      if (!await this.room.runHandoffs(job, true)) return;
+      room = this.room.current(job);
       const missing = result.text.match(/(?:^|[\r\n。！？.!?])\s*AUDIT_MISSING\s*[:：]\s*(\S[\s\S]*)$/i)?.[1]?.trim();
       const testFailed = !!evidence && (evidence.code !== 0 || evidence.timedOut);
       const issue = missing ?? (testFailed ? "verification | Fix the failed verification command and exit result." : undefined);

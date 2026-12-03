@@ -69,7 +69,8 @@ function leaderPrompt(request: string, team: readonly RoleProfile[], wave: numbe
     (executionAllowed ? "If changes are needed, use delegate_execution to propose one writer, an independent auditor, a plan, and any checks. " +
       "You may take one execution role while keeping the writer and auditor distinct. "
       : "Execution is unavailable for this request. Provide read-only analysis and do not call delegate_execution. ") +
-    "Only one delegation can be accepted in this turn. Finish after queueing. If no more work is needed, reply directly.\n\n" +
+    "To hand off directly within the operator's request, use propose_handoff or address the teammate with an actionable @handle mention. " +
+    "Only one delegation tool call can be accepted in this turn. Finish after queueing. If no more work is needed, reply directly.\n\n" +
     "Original operator request:\n" + request + evidence;
 }
 

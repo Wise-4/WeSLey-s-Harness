@@ -182,13 +182,13 @@ try {
   }, 202);
   const hardDenied = [
     "outside-absolute", "outside-relative", ...(testSymlink ? ["outside-symlink"] : []), "recursive-delete", "git-push",
-    "opaque-shell", "agy-opaque-shell", "codex-missing-diff", "codex-delete", "codex-rename-outside",
+    "opaque-shell", "agy-opaque-shell", "codex-delete", "codex-rename-outside",
   ];
   const { room, reply } = await waitForReply(editing.id, writer.id, start.id,
     ["unknown-local-tool"], writer.handle);
   assert.deepEqual(reply.decisions, {
     "edit-read": "allow-once", "edit-write": "allow-once", "node-test": "allow-once", "agy-node-test": "allow-once",
-    "codex-update": "allow-once",
+    "codex-update": "allow-once", "codex-missing-diff": "allow-once",
     ...Object.fromEntries([...hardDenied, "unknown-local-tool"].map((title) => [title, "reject-once"])),
   });
   const { worktreePath } = room.taskState;

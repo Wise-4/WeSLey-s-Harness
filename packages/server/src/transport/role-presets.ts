@@ -1,7 +1,9 @@
+import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { AcpClient, AcpConfigurationError, AcpProviderError } from "../acp/acp-client.js";
 import { HttpError } from "../runtime/inputs.js";
 
@@ -17,8 +19,25 @@ const cachedOptions = new Map<string, { value: PresetOptions; expiresAt: number 
 const pendingOptions = new Map<string, { refresh: boolean; promise: Promise<PresetOptions> }>();
 let activeProbes = 0;
 
+const projectRoot = fileURLToPath(new URL("../../../../", import.meta.url));
+
+function mainRepositoryRoot(): string {
+  try {
+    const marker = /^gitdir: (.+)$/u.exec(readFileSync(join(projectRoot, ".git"), "utf8").trim());
+    if (!marker) return projectRoot;
+    const gitDir = resolve(projectRoot, marker[1]!);
+    const common = readFileSync(join(gitDir, "commondir"), "utf8").trim();
+    return dirname(resolve(gitDir, common));
+  } catch {
+    return projectRoot;
+  }
+}
+
 function npmPreset(id: "codex-acp" | "claude-agent-acp", label: string) {
-  const manifestPath = require.resolve(`@agentclientprotocol/${id}/package.json`);
+  const moduleName = "@agentclientprotocol/" + id;
+  const locations = [join(mainRepositoryRoot(), "node_modules"), ...(require.resolve.paths(moduleName) ?? [])];
+  const stable = locations.map((directory) => join(directory, moduleName, "package.json")).find(existsSync);
+  const manifestPath = stable ?? require.resolve(moduleName + "/package.json");
   const { bin } = require(manifestPath) as { bin: Record<string, string> };
   const entry = bin[id];
   if (!entry) throw new Error(`ACP package ${id} does not declare a Node entry`);

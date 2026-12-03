@@ -1,3 +1,4 @@
+import type { AgentToolActivity, TurnActivity } from "@myharness/shared";
 import {
   AtSign, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, CircleAlert, ClipboardCheck, FileCode2, FlaskConical,
   GitCommitHorizontal, ListChecks, MessageSquare, Network, RotateCcw, ShieldCheck, ShieldX, Sparkles, Square, Terminal, X,
@@ -13,7 +14,7 @@ import {
   type CommandSpec, type EmptyFailure, type MemoryUndonePayload, type MemoryUpdatedPayload, type MessageMedia, type MessageImageInput,
   type MessageRoutePreview, type RoleProfile, type RoomFileReference,
 } from "@myharness/shared";
-import { ActivityRail, type ActivityData } from "./ActivityRail.js";
+import { ActivityRail, ThoughtStep, ToolSteps } from "./ActivityRail.js";
 import { RoleAvatar, roleTone } from "./Avatar.js";
 import { CodeBlock } from "./CodeBlock.js";
 import { errorText } from "./api.js";
@@ -116,10 +117,46 @@ function MessageHeading({ role, at, human, humanName, options, live, children }:
   </div>;
 }
 
-type Activity = ActivityData;
+export type ChatDisplay = "timeline" | "compact" | "full";
 
-function LiveMessage({ turn, role, rolesByHandle, stopping, onStop }: {
-  turn: LiveTurn; role?: RoleProfile; rolesByHandle: ReadonlyMap<string, RoleProfile>; stopping: boolean; onStop: () => void;
+function AgentBody({ text, activity, display, roles, live, startedAt, durationMs }: {
+  text?: string; activity?: TurnActivity; display: ChatDisplay; roles: ReadonlyMap<string, RoleProfile>;
+  live?: boolean; startedAt?: number; durationMs?: number;
+}) {
+  const blocks = activity?.blocks;
+  const expanded = display === "full";
+  const rail = <ActivityRail activity={activity} live={live} startedAt={startedAt} durationMs={durationMs}
+    summaryOnly={display === "compact" || !!blocks?.length} expanded={expanded} />;
+  if (display === "compact") {
+    const final = blocks?.findLast((block) => block.type === "text")?.text ?? text;
+    return <>{rail}{final && (!live || !activity?.thought && !activity?.toolCount) && <MessageMarkdown text={final} roles={roles} />}</>;
+  }
+  if (!blocks?.length) return <>{text && <MessageMarkdown text={text} roles={roles} />}{rail}</>;
+  const hasActivity = blocks.some(({ type }) => type !== "text");
+  const toolsById = new Map(activity?.toolActivity?.map((tool) => [tool.id, tool]));
+  const steps: ReactNode[] = [];
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i]!;
+    if (block.type === "tool") {
+      const start = i;
+      const tools: AgentToolActivity[] = [];
+      for (let next = blocks[i]; next?.type === "tool"; next = blocks[++i]) {
+        const tool = toolsById.get(next.toolId);
+        if (tool) tools.push(tool);
+      }
+      i--;
+      if (tools.length) steps.push(<ToolSteps key={start} tools={tools} expanded={expanded} live={live} />);
+    } else if (block.type === "thought") {
+      steps.push(<ThoughtStep key={i} text={block.text} expanded={expanded} />);
+    } else if (block.text) {
+      steps.push(<MessageMarkdown key={i} text={block.text} roles={roles} />);
+    }
+  }
+  return <>{hasActivity || live ? <>{rail}{steps}</> : <>{steps}{rail}</>}</>;
+}
+
+function LiveMessage({ turn, role, rolesByHandle, display, stopping, onStop }: {
+  turn: LiveTurn; role?: RoleProfile; display: ChatDisplay; rolesByHandle: ReadonlyMap<string, RoleProfile>; stopping: boolean; onStop: () => void;
 }) {
   const author = role ?? { handle: turn.roleId, displayName: "角色" };
   return <article className="mh-message mh-message--agent" data-role-tone={roleTone(author)} data-turn-id={turn.turnId}>
@@ -131,8 +168,7 @@ function LiveMessage({ turn, role, rolesByHandle, stopping, onStop }: {
           <Square size={11} aria-hidden="true" /> {stopping ? "停止中" : "停止"}
         </button>
       </MessageHeading>
-      {turn.text && <MessageMarkdown text={turn.text} roles={rolesByHandle} />}
-      <ActivityRail activity={turn} live startedAt={turn.startedAt} />
+      <AgentBody text={turn.text} activity={turn} display={display} roles={rolesByHandle} live startedAt={turn.startedAt} />
     </div>
   </article>;
 }
@@ -173,10 +209,11 @@ function FailedReply({ failure, turnId, onRetry, busy }: { failure: EmptyFailure
   </div>;
 }
 
-function ChatMessage({ event, role, rolesByHandle, operator, adopted, focused, onAdopt, onOpenSource, retryableTurnIds, onRetry, retryBusy }: {
+function ChatMessage({ event, role, rolesByHandle, display, operator, adopted, focused, onAdopt, onOpenSource, retryableTurnIds, onRetry, retryBusy }: {
   event: RoomEvent;
   role?: RoleProfile;
   rolesByHandle: ReadonlyMap<string, RoleProfile>;
+  display: ChatDisplay;
   operator: OperatorProfile;
   adopted: boolean;
   focused: boolean;
@@ -188,7 +225,7 @@ function ChatMessage({ event, role, rolesByHandle, operator, adopted, focused, o
 }) {
   const human = event.kind === "human_message";
   const payload = event.payload as (MessageMedia & {
-    configOptions?: ConfigOption[]; stopReason?: string; activity?: Activity; emptyFailure?: EmptyFailure; turnId?: string; durationMs?: number;
+    configOptions?: ConfigOption[]; stopReason?: string; activity?: TurnActivity; emptyFailure?: EmptyFailure; turnId?: string; durationMs?: number;
   }) | undefined;
   const body = event.contentText;
   const sources = memorySources(event);
@@ -205,11 +242,11 @@ function ChatMessage({ event, role, rolesByHandle, operator, adopted, focused, o
     <RoleAvatar role={human ? operatorRole : author} />
     <div className="mh-message-content">
       <MessageHeading role={role} human={human} humanName={operator.name} at={event.createdAt} options={payload?.configOptions} />
-      {body && (human ? <div className="mh-human-text"><MentionText text={body} roles={rolesByHandle} /></div> : <MessageMarkdown text={body} roles={rolesByHandle} />)}
+      {human ? (body && <div className="mh-human-text"><MentionText text={body} roles={rolesByHandle} /></div>)
+        : <AgentBody text={body} activity={payload?.activity} display={display} roles={rolesByHandle} durationMs={payload?.durationMs} />}
       {hasMedia && <StoredMessageMedia roomId={event.roomId} attachments={payload?.attachments ?? []} references={payload?.fileReferences ?? []} />}
       {payload?.emptyFailure && <FailedReply failure={payload.emptyFailure} turnId={turnId} busy={retryBusy}
         onRetry={turnId && retryableTurnIds?.includes(turnId) ? onRetry : undefined} />}
-      {payload?.activity && <ActivityRail activity={payload.activity} durationMs={payload.durationMs} />}
       <MemorySourceBadges hits={sources} onOpen={onOpenSource} />
       {!human && !payload?.emptyFailure && (incomplete || adopted || (onAdopt && body && reason === "end_turn")) && <div className="mh-message-actions">
         {incomplete ? <span className="mh-message-note mh-incomplete" title={reason}><CircleAlert size={13} aria-hidden="true" /> {stopLabels[reason] ?? "回复未完成"}</span>
@@ -263,10 +300,11 @@ function EvidenceCard({ event, focused, Icon, title, result, tone, children }: {
   </article>;
 }
 
-function TimelineEvent({ event, roles, rolesByHandle, operator, adopted, currentBranch, focused, onAdopt, onOpenSource, retryableTurnIds, onRetry, retryBusy, undoneMemory }: {
+function TimelineEvent({ event, roles, rolesByHandle, display, operator, adopted, currentBranch, focused, onAdopt, onOpenSource, retryableTurnIds, onRetry, retryBusy, undoneMemory }: {
   event: RoomEvent;
   roles: Map<string, RoleProfile>;
   rolesByHandle: ReadonlyMap<string, RoleProfile>;
+  display: ChatDisplay;
   operator: OperatorProfile;
   adopted: boolean;
   currentBranch?: string;
@@ -285,7 +323,7 @@ function TimelineEvent({ event, roles, rolesByHandle, operator, adopted, current
         undone={undoneMemory} focused={focused} />;
     case "human_message":
     case "agent_message":
-      return <ChatMessage event={event} role={role} rolesByHandle={rolesByHandle} operator={operator} adopted={adopted} focused={focused}
+      return <ChatMessage event={event} role={role} rolesByHandle={rolesByHandle} display={display} operator={operator} adopted={adopted} focused={focused}
         onAdopt={onAdopt} onOpenSource={onOpenSource} retryableTurnIds={retryableTurnIds} onRetry={onRetry} retryBusy={retryBusy} />;
     case "experiment_result":
     case "test_result":
@@ -362,9 +400,10 @@ function TimelineEvent({ event, roles, rolesByHandle, operator, adopted, current
   }
 }
 
-export function ChatTimeline({ room, roles, operator = defaultOperatorProfile, focusedSource, onOpenSource, onAdopt, onStopTurn, stoppingTurnIds, onRetry, retryBusy }: {
+export function ChatTimeline({ room, roles, display = "timeline", operator = defaultOperatorProfile, focusedSource, onOpenSource, onAdopt, onStopTurn, stoppingTurnIds, onRetry, retryBusy }: {
   room: RoomDetail;
   roles: RoleProfile[];
+  display?: ChatDisplay;
   operator?: OperatorProfile;
   focusedSource?: RoomEvent;
   onOpenSource: (hit: MemoryHit) => void;
@@ -439,11 +478,11 @@ export function ChatTimeline({ room, roles, operator = defaultOperatorProfile, f
             <span><kbd>Shift</kbd> + <kbd>Enter</kbd> 换行</span>
           </div>
         </div>}
-        {events.map((event) => <TimelineEvent key={event.id} event={event} roles={roleById} rolesByHandle={roleByHandle} operator={operator} focused={event.id === target?.id}
+        {events.map((event) => <TimelineEvent key={event.id} event={event} roles={roleById} rolesByHandle={roleByHandle} display={display} operator={operator} focused={event.id === target?.id}
           currentBranch={event.kind === "commit_created" && event.contentText === room.taskState.finalCommitSha ? room.taskState.taskBranch : undefined}
           adopted={room.plan?.sourceEventId === event.id} onAdopt={pendingPlan ? undefined : onAdopt} onOpenSource={onOpenSource}
           retryableTurnIds={room.retryableTurnIds} onRetry={onRetry} retryBusy={retryBusy} undoneMemory={undoneMemory.has(event.id)} />)}
-        {room.liveTurns.map((turn) => <LiveMessage key={turn.turnId} turn={turn} role={roleById.get(turn.roleId)} rolesByHandle={roleByHandle}
+        {room.liveTurns.map((turn) => <LiveMessage key={turn.turnId} turn={turn} role={roleById.get(turn.roleId)} rolesByHandle={roleByHandle} display={display}
           stopping={stoppingTurnIds?.has(turn.turnId) ?? false} onStop={() => onStopTurn(turn.turnId)} />)}
       </div>
     </div>
@@ -498,9 +537,10 @@ function routeHint(route: MessageRoutePreview, roles: readonly RoleProfile[], te
   const names = (ids: string[]) => ids.map(name).join("、");
   switch (route.kind) {
     case "note": return "仅记录消息";
+    case "takeover": return "停止当前回合，处理这条消息";
     case "leader": return `Leader 接单 · ${name(route.leaderRoleId)} · ${leaderExecutionForbidden(text) ? "只读调查"
       : route.planApproval === "delegated" ? "开工方案自动采纳" : "开工方案待确认"}`;
-    case "discuss": return `只读讨论 · ${names(route.roleIds)}`;
+    case "discuss": return `讨论 · ${names(route.roleIds)}`;
     case "start": return `直接开工 · ${name(route.writerRoleId)} 写入 · ${name(route.auditRoleId)} 审计`;
     case "coordinate": {
       const lead = `牵头交付 · ${name(route.coordinatorRoleId)} 牵头`;

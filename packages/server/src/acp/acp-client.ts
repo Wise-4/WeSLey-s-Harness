@@ -23,7 +23,7 @@ import {
   type SystemPrompt,
   type ToolCallContent,
 } from "@agentclientprotocol/sdk/unstable";
-import type { AgentToolActivity, ImageMimeType } from "@myharness/shared";
+import { toolCategory, type AgentToolActivity, type ImageMimeType, type ToolCategory } from "@myharness/shared";
 import { ProcessSupervisor } from "../process/process-supervisor.js";
 import {
   AcpConfigurationError,
@@ -55,6 +55,7 @@ export interface AcpStreamEvent {
   channel: "text" | "thought" | "tool";
   delta: string;
   toolUpdate?: AgentToolActivity;
+  previousToolCategory?: ToolCategory;
 }
 
 export interface AcpPermissionRequest {
@@ -116,6 +117,8 @@ interface Turn {
   settled: Promise<void>;
   chunks: string[];
   toolCalls: Map<string, AcpPermissionRequest["toolCall"]>;
+  toolCategories: Map<string, ToolCategory>;
+  lastChannel?: AcpStreamEvent["channel"];
   cancellation?: Promise<void>;
 }
 
@@ -266,6 +269,7 @@ export class AcpClient implements AcpAdapter {
   private capabilities?: AcpCapabilitiesNormalized;
   private closing?: Promise<{ verifiedExited: boolean }>;
   private retired = false;
+  private stderr = Buffer.alloc(0);
 
   constructor(private readonly launch: {
     command: string;
@@ -299,7 +303,10 @@ export class AcpClient implements AcpAdapter {
       });
       this.supervisor = supervisor;
       const { child } = supervisor;
-      child.stderr.resume();
+      child.stderr.on("data", (bytes: Buffer) => {
+        const tail = bytes.subarray(-2048);
+        this.stderr = Buffer.concat([this.stderr.subarray(Math.max(0, this.stderr.length + tail.length - 2048)), tail]);
+      });
       const stream = ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>);
       const connection = client()
         .onRequest(methods.client.session.requestPermission, ({ params, signal }) => this.permission(params, signal))
@@ -318,8 +325,9 @@ export class AcpClient implements AcpAdapter {
       if (response.protocolVersion !== PROTOCOL_VERSION) throw new Error(`Unsupported ACP version ${response.protocolVersion}`);
       return this.capabilities = capabilitiesFrom(response);
     } catch (error) {
+      const failure = await this.failure(error);
       await this.forceKillTree();
-      throw providerFailure(error);
+      throw failure;
     }
   }
 
@@ -348,7 +356,7 @@ export class AcpClient implements AcpAdapter {
         sessionId = created.sessionId;
       }
     } catch (error) {
-      throw providerFailure(error);
+      throw await this.failure(error);
     }
     this.sessions.set(sessionId, {
       options: response.configOptions ?? [],
@@ -382,11 +390,11 @@ export class AcpClient implements AcpAdapter {
             sessionId,
             configId: raw.id,
             ...(typeof value === "boolean" ? { type: "boolean" as const, value } : { value }),
-          }, requestOptions()).catch((error: unknown) => {
+          }, requestOptions()).catch(async (error: unknown) => {
             if (error instanceof RequestError && error.code === RequestError.invalidParams().code) {
               throw new AcpConfigurationError(key, desired, configViews(state.options, state.modes));
             }
-            throw providerFailure(error);
+            throw await this.failure(error);
           });
           state.options = result.configOptions;
           const views = configViews(state.options, state.modes);
@@ -394,7 +402,7 @@ export class AcpClient implements AcpAdapter {
         } else {
           if (!state.modes || typeof value !== "string") throw new AcpConfigurationError(key, desired, views);
           await agent.request(methodsSession.setMode, { sessionId, modeId: value }, requestOptions())
-            .catch((error: unknown) => { throw providerFailure(error); });
+            .catch(async (error: unknown) => { throw await this.failure(error); });
           state.modes.currentModeId = value;
         }
       }
@@ -414,7 +422,7 @@ export class AcpClient implements AcpAdapter {
       throw new AcpProviderError("provider_error", "ACP provider did not advertise image prompts");
     }
     const { promise: settled, resolve } = deferred<void>();
-    const turn: Turn = { options, permissions: new AbortController(), settled, chunks: [], toolCalls: new Map() };
+    const turn: Turn = { options, permissions: new AbortController(), settled, chunks: [], toolCalls: new Map(), toolCategories: new Map() };
     state.turn = turn;
     const prefix = state.firstTurnRole ? `<role_profile>\n${state.firstTurnRole}\n</role_profile>\n\n` : "";
     try {
@@ -425,7 +433,7 @@ export class AcpClient implements AcpAdapter {
       if (result.stopReason !== "cancelled") state.firstTurnRole = undefined;
       return { stopReason: result.stopReason, finalText: turn.chunks.join("") };
     } catch (error) {
-      throw providerFailure(error);
+      throw await this.failure(error);
     } finally {
       turn.permissions.abort();
       state.turn = undefined;
@@ -470,9 +478,22 @@ export class AcpClient implements AcpAdapter {
     }
   }
 
+  private async failure(error: unknown): Promise<AcpProviderError> {
+    const failure = providerFailure(error);
+    if (!this.connection?.signal.aborted && this.supervisor?.child.exitCode == null) return failure;
+    // The SDK can observe stdout EOF before Node drains stderr or emits close.
+    if (this.supervisor) await waitWithin(this.supervisor.closed, 100, "").catch(() => {});
+    return this.withStderr(failure);
+  }
+
+  private withStderr(failure: AcpProviderError): AcpProviderError {
+    const detail = this.stderr.toString("utf8").replace(/\x1b\[[0-?]*[ -/]*[@-~]/gu, "").trim();
+    return detail ? new AcpProviderError(failure.kind, failure.message + "\nACP stderr:\n" + detail, failure.code) : failure;
+  }
+
   private agent() {
     if (!this.connection || this.retired || this.connection.signal.aborted) {
-      throw new AcpProviderError("provider_error", "ACP connection is unavailable");
+      throw this.withStderr(new AcpProviderError("provider_error", "ACP connection is unavailable"));
     }
     return this.connection.agent;
   }
@@ -504,19 +525,31 @@ export class AcpClient implements AcpAdapter {
     if (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") {
       const channel = update.sessionUpdate === "agent_message_chunk" ? "text" : "thought";
       const delta = update.content.type === "text" ? update.content.text : "";
-      if (channel === "text" && delta) turn.chunks.push(delta);
+      if (delta) {
+        if (channel === "text") {
+          if (turn.chunks.length && turn.lastChannel !== "text") turn.chunks.push("\n\n");
+          turn.chunks.push(delta);
+        }
+        turn.lastChannel = channel;
+      }
       turn.options.onEvent({ channel, delta });
     } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
       const { toolCallId, status, rawInput, title, kind, locations } = update;
-      const toolUpdate: AgentToolActivity = { id: toolCallId, updatedAt: Date.now(),
+      const previous = turn.toolCalls.get(toolCallId);
+      const changes = fileChanges(update.content);
+      const previousToolCategory = turn.toolCategories.get(toolCallId);
+      const inferred = toolCategory({ kind: kind ?? previous?.kind, title: title ?? previous?.title,
+        name: update.name ?? previous?.name, fileChanges: changes?.length ? changes : previous?.fileChanges });
+      const category = inferred === "other" ? previousToolCategory ?? inferred : inferred;
+      turn.toolCategories.set(toolCallId, category);
+      if (!previousToolCategory) turn.lastChannel = "tool";
+      const toolUpdate: AgentToolActivity = { id: toolCallId, updatedAt: Date.now(), category,
         ...(title && { title: title.slice(0, 1000) }), ...(kind && { kind }), ...(status && { status }),
         ...(locations && { locations: locations.slice(0, 8).map(({ path }) => path.slice(0, 1000)) }),
       };
       if (status === "completed" || status === "failed") {
         turn.toolCalls.delete(toolCallId);
       } else {
-        const previous = turn.toolCalls.get(toolCallId);
-        const changes = fileChanges(update.content);
         turn.toolCalls.set(toolCallId, {
           toolCallId,
           name: update.name ?? previous?.name,
@@ -531,7 +564,7 @@ export class AcpClient implements AcpAdapter {
           fileChanges: changes?.length ? changes : previous?.fileChanges,
         });
       }
-      turn.options.onEvent({ channel: "tool", delta: toolUpdate.title ?? "", toolUpdate });
+      turn.options.onEvent({ channel: "tool", delta: toolUpdate.title ?? "", toolUpdate, previousToolCategory });
     }
   }
 

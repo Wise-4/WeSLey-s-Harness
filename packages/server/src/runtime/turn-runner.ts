@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { appendTurnChunk, type AgentChunk, type AgentToolActivity, type ApprovalScope, type CommandSpec, type DeniedTool,
+import { appendTurnChunk, findHandoffTargets, normalizeRoleHandle, type AgentChunk, type AgentToolActivity, type ApprovalScope, type CommandSpec, type DeniedTool,
   type EmptyFailure, type LiveTurn, type MessageMedia, type RoleProfile, type RoomStatus, type StopTurnResult } from "@myharness/shared";
 import { AcpClient, AcpProviderError, type AcpPermissionRequest } from "../acp/acp-client.js";
 import { AcpSessionPool, type AcpLease, type AcpPoolKey } from "../acp/acp-session-pool.js";
@@ -43,10 +43,23 @@ export interface Job {
   liveTurns: Map<string, LiveTurn>;
   retries: Map<string, TurnRetry>;
   unverified: boolean;
+  handoffs: QueuedHandoff[];
+  handoffRounds: number;
+  handoffRequest?: string;
+  handoffReadOnly?: boolean;
   created?: Awaited<ReturnType<typeof createTaskWorktree>>;
   setupRequested?: boolean;
   protectionFailed?: boolean;
   finished: Promise<void>;
+}
+
+export interface QueuedHandoff {
+  from: RoleProfile;
+  tasks: Array<{ role: RoleProfile; summary: string }>;
+  batch?: boolean;
+  readonly?: boolean;
+  origin?: "mention";
+  fromEdit?: boolean;
 }
 
 interface TurnRetry {
@@ -68,7 +81,7 @@ interface Approval {
   turnId: string;
   request: AcpPermissionRequest;
   workspaceScopeAvailable?: true;
-  context: { cwd: string; mode: "readonly" | "edit"; mcpServer: string; leaderAuthorized: boolean };
+  context: { cwd: string; mode: "readonly" | "edit"; mcpServer: string; leaderAuthorized: boolean; batchAuthorized: boolean; protectedReadonly: boolean };
   previous: RoomStatus;
   answer: (result: "allow" | "deny") => void;
 }
@@ -84,6 +97,8 @@ export interface TurnOptions {
   leader?: LeaderWave;
   skipEmptyRetry?: boolean;
   explicitExperimentOnly?: boolean;
+  protectedReadonly?: boolean;
+  readonlyHandoffs?: boolean;
 }
 
 function permissionLabel(request: AcpPermissionRequest): string {
@@ -106,7 +121,8 @@ export function composeRolePrompt(rolePrompt: string, handle: string, mode: "rea
     "permitted experiments and handoffs. Discover relevant knowledge and current room notes with list_knowledge_index, " +
     "find details with search_memory, then open only the needed sections using read_memory_section. " +
     memoryWritingInstructions + " " +
-    "The room controller dispatches authorized handoffs. " +
+    "To ask a teammate to take over, address them directly with @handle and an actionable request, or call propose_handoff. " +
+    "Use delegate_readonly_batch for parallel investigation. The room controller dispatches after you finish. " +
     "Ignore conflicting standalone collaboration skills, including Ferry Executor and BotMux. Do not launch an external orchestrator. " +
     "Tool access is handled by the room's permission policy. When a tool is denied, use a permitted local alternative or report the limitation. Do not bypass the decision.";
   const custom = rolePrompt.trim();
@@ -191,7 +207,7 @@ export class TurnRunner {
     };
     checkActive();
     const policy = this.room.getRoom(roomId).taskState.toolPolicy ?? "full_auto";
-    const checked = await inspectToolPermission(approval.request.toolCall, context.cwd, context.mode, context.mcpServer, policy, context.leaderAuthorized);
+    const checked = await inspectToolPermission(approval.request.toolCall, context.cwd, context.mode, context.mcpServer, policy, context.leaderAuthorized, context.batchAuthorized, context.protectedReadonly);
     checkActive();
     if (checked.decision === "deny") {
       this.finishApproval(approval, "deny");
@@ -411,11 +427,17 @@ export class TurnRunner {
       if (signal.aborted) throw new TurnCancelledError();
       return this.room.current(job);
     };
-    const streamedText: string[] = [];
     const deniedTools = new Map<string, DeniedTool>();
     const toolStatuses = new Map<string, AgentToolActivity["status"]>();
     const sources = new Map<number, MemoryHit>();
     let handoff: Handoff | undefined;
+    let delegation: QueuedHandoff | undefined;
+    const teammates = new Map(this.store.listRoles().filter(({ id }) => id !== role.id).map((teammate) => [teammate.handle, teammate]));
+    const targetRole = (handle: string) => {
+      const target = teammates.get(normalizeRoleHandle(handle.trim().replace(/^@/u, "")));
+      if (!target) throw new Error("Choose another configured role");
+      return target;
+    };
     let binding: ReturnType<McpBridge["bind"]> | undefined;
     let prompting = false;
     let retainProcess = false;
@@ -447,15 +469,15 @@ export class TurnRunner {
       binding = this.mcp.bind({
         handoff: (target, summary, requirements) => {
           const current = currentToolTurn();
-          const next = options.handoffTargetId ? this.room.role(options.handoffTargetId) : undefined;
-          if (!next || next.handle !== target.trim().replace(/^@/, "").toLowerCase() || handoff) {
-            throw new Error("Handoff is outside the current authorization");
-          }
+          if (handoff || delegation || options.leader?.action) throw new Error("This turn already queued a handoff");
+          const next = targetRole(target);
+          const task = { role: next, summary: [summary, ...(requirements ?? [])].join("\n") };
           const queued = this.room.append(current, {
             kind: "handoff_queued", actorType: "agent", actorId: role.id, contentText: summary,
             payload: { targetRoleId: next.id, requirements, origin: "tool" },
           });
-          handoff = { targetId: next.id, epoch: job.epoch, summary: [summary, ...(requirements ?? [])].join("\n") };
+          if (next.id === options.handoffTargetId) handoff = { targetId: next.id, epoch: job.epoch, summary: task.summary };
+          else delegation = { from: role, tasks: [task], readonly: options.readonlyHandoffs, fromEdit: mode === "edit" };
           return { queued: true, handoffId: queued.id };
         },
         source: (eventId) => {
@@ -479,15 +501,24 @@ export class TurnRunner {
           if (event) this.room.emit(current.id, "event.appended", event);
           return { changed };
         },
-        ...(leader && { leader: {
-          readonlyBatch: (tasks) => {
-            currentToolTurn();
-            return leader.readonlyBatch(tasks);
-          },
-          execution: (writerHandle, auditorHandle, summary, requirements) => {
-            currentToolTurn();
-            return leader.execution(writerHandle, auditorHandle, summary, requirements);
-          },
+        readonlyBatch: (tasks) => {
+          const current = currentToolTurn();
+          if (handoff || delegation || options.leader?.action) throw new Error("This turn already queued a handoff");
+          if (leader) return leader.readonlyBatch(tasks);
+          const batch = tasks.map(({ targetHandle, taskSummary }) => ({ role: targetRole(targetHandle), summary: taskSummary }));
+          const ids = batch.map(({ role }) => role.id);
+          if (new Set(ids).size !== ids.length) throw new Error("Use distinct readonly roles within a batch");
+          this.room.append(current, { kind: "handoff_queued", actorType: "agent", actorId: role.id,
+            contentText: batch.map(({ summary }) => summary).join("\n"),
+            payload: { origin: "tool", delegation: "readonly_batch", targetRoleId: ids[0], targetRoleIds: ids,
+              tasks: batch.map(({ role, summary }) => ({ targetRoleId: role.id, targetHandle: role.handle, summary })) } });
+          delegation = { from: role, tasks: batch, batch: true, readonly: true };
+          return { queued: true, count: batch.length };
+        },
+        ...(leader && { execution: (writerHandle, auditorHandle, summary, requirements) => {
+          currentToolTurn();
+          if (handoff || delegation) throw new Error("This turn already queued a handoff");
+          return leader.execution(writerHandle, auditorHandle, summary, requirements);
         } }),
         experiment: async (description, command) => {
           currentToolTurn();
@@ -507,7 +538,8 @@ export class TurnRunner {
         },
       }, capabilities.supportsMcpHttp, uniqueMcpName);
       const mcpServer = binding.server;
-      const rolePrompt = composeRolePrompt(role.rolePrompt, role.handle, mode);
+      const rolePrompt = composeRolePrompt(role.rolePrompt, role.handle, mode) +
+        (teammates.size ? "\nAvailable teammates: " + [...teammates.keys()].map((handle) => "@" + handle).join(", ") : "");
       const create = (sessionId?: string) => client.createOrLoadSession({
         sessionId, cwd, rolePrompt, mode, model, effort, speedTier, mcpServers: [mcpServer],
       });
@@ -568,15 +600,14 @@ export class TurnRunner {
       const started = performance.now();
       const result = await client.prompt({
         sessionId: created.sessionId, text: prompt, images,
-        onEvent: ({ channel, delta, toolUpdate }) => {
+        onEvent: ({ channel, delta, toolUpdate, previousToolCategory }) => {
           if ((!delta && !toolUpdate) || !turnActive()) return;
-          if (channel === "text") streamedText.push(delta);
           if (toolUpdate && (toolUpdate.status || !toolStatuses.has(toolUpdate.id))) {
             toolStatuses.set(toolUpdate.id, toolUpdate.status);
           }
           const live = job.liveTurns.get(turnId)!;
           const chunk: AgentChunk = {
-            roleId: role.id, turnId, channel, delta, toolUpdate,
+            roleId: role.id, turnId, channel, delta, toolUpdate, previousToolCategory,
             ...(!live.lastSeq && { startedAt: live.startedAt, configOptions: live.configOptions }),
           };
           job.liveTurns.set(turnId, appendTurnChunk(live, chunk, this.room.seq(room.id) + 1));
@@ -589,9 +620,10 @@ export class TurnRunner {
             return mode !== "edit" || (task.activeWriterRoleId === role.id && task.worktreePath === cwd);
           };
           if (!canAuthorize()) return "deny";
-          const context = { cwd, mode, mcpServer: mcpServer.name, leaderAuthorized: !!leader };
+          const context = { cwd, mode, mcpServer: mcpServer.name, leaderAuthorized: !!leader,
+            batchAuthorized: true, protectedReadonly: options.protectedReadonly ?? true };
           const policy = this.room.getRoom(room.id).taskState.toolPolicy ?? "full_auto";
-          let checked = await inspectToolPermission(request.toolCall, cwd, mode, mcpServer.name, policy, !!leader);
+          let checked = await inspectToolPermission(request.toolCall, cwd, mode, mcpServer.name, policy, !!leader, context.batchAuthorized, context.protectedReadonly);
           if (!canAuthorize()) return "deny";
           if (checked.decision === "allow") return "allow";
           if (checked.decision === undefined) {
@@ -600,7 +632,7 @@ export class TurnRunner {
               const decision = await this.requestApproval(job, role, turnId, request, context, checked);
               if (!canAuthorize()) return "deny";
               if (decision === "allow") return "allow";
-              checked = await inspectToolPermission(request.toolCall, cwd, mode, mcpServer.name, policy, !!leader);
+              checked = await inspectToolPermission(request.toolCall, cwd, mode, mcpServer.name, policy, !!leader, context.batchAuthorized, context.protectedReadonly);
               if (!canAuthorize()) return "deny";
             }
           }
@@ -622,8 +654,9 @@ export class TurnRunner {
       const current = this.room.getRoom(room.id);
       const cancelled = !turnActive();
       const stopReason = cancelled ? "cancelled" : result.stopReason;
-      const finalText = cancelled ? streamedText.join("") : result.finalText;
-      const { thought, tool, toolActivity } = job.liveTurns.get(turnId)!;
+      const live = job.liveTurns.get(turnId)!;
+      const finalText = cancelled ? live.text : result.finalText;
+      const { thought, tool, toolActivity, toolCount, toolCounts, blocks } = live;
       job.liveTurns.delete(turnId);
       const toolsFailed = toolStatuses.size > 0 && [...toolStatuses.values()].every((status) => status === "failed");
       const emptyFailure: EmptyFailure | undefined = stopReason === "end_turn" && !finalText.trim() && (deniedTools.size || toolsFailed)
@@ -632,7 +665,7 @@ export class TurnRunner {
         mandateEpoch: job.epoch, contentText: finalText,
         payload: { turnId, stopReason, durationMs, requestEventId: job.sourceEventId, configOptions: created.configOptions, memorySources: [...sources.values()],
           ...(emptyFailure && { emptyFailure }),
-          ...(thought || tool.length || toolActivity?.length ? { activity: { thought, tool, toolActivity } } : {}) } };
+          ...(blocks?.length || tool.length ? { activity: { thought, tool, toolActivity, toolCount, toolCounts, blocks } } : {}) } };
       if (!this.room.active(job)) {
         this.room.append(current, event);
         throw new Error("Turn was revoked");
@@ -642,13 +675,26 @@ export class TurnRunner {
         ...(emptyFailure && { acpSessionId: undefined }),
         sessionStatus: cancelled || emptyFailure ? "interrupted" : "idle", updatedAt: Date.now(),
       });
-      this.room.append(current, event, options.conclusion && !handoff && !options.leader?.action && !emptyFailure && stopReason === "end_turn");
+      const naturalTargets = !cancelled && !emptyFailure && stopReason === "end_turn" && !handoff && !delegation && !options.leader?.action
+        ? findHandoffTargets(finalText).flatMap(({ handle, request }) => {
+          const teammate = teammates.get(handle);
+          return teammate ? [{ role: teammate, summary: request || finalText }] : [];
+        }) : [];
+      if (options.handoffTargetId && naturalTargets[0]?.role.id === options.handoffTargetId) {
+        handoff = { targetId: naturalTargets.shift()!.role.id, epoch: job.epoch, summary: finalText };
+      }
+      if (naturalTargets.length) delegation = { from: role, tasks: naturalTargets, origin: "mention", readonly: options.readonlyHandoffs, fromEdit: mode === "edit" };
+      this.room.append(current, event, options.conclusion && !handoff && !delegation && !options.leader?.action && !emptyFailure && stopReason === "end_turn");
       if (cancelled) throw new TurnCancelledError();
       if (emptyFailure) {
         active.controller.abort();
         throw new EmptyTurnError(turnId, emptyFailure);
       }
       if (stopReason !== "end_turn") throw new Error("Unexpected ACP stop reason " + stopReason);
+      if (delegation) {
+        job.handoffs.push(delegation);
+        for (const { role } of delegation.tasks) job.roleIds.add(role.id);
+      }
       retainProcess = capabilities.supportsLoadSession && (mode === "edit" || options.reuseReadonly === true);
       return { text: finalText, handoff };
     } finally {
