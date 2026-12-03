@@ -1,0 +1,13 @@
+.mh-profile-preview {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--canvas) 60%, transparent);
+}
+
+.mh-profile-preview > span { display: grid; gap: 3px; min-width: 0; }
+.mh-profile-preview strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-body); font-weight: 620; }
+.mh-profile-preview small { color: var(--muted); font-size: var(--fs-meta); }
+.mh-profile-note { margin: 0; color: var(--faint); font-size: var(--fs-meta); line-height: 1.55; }

@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.myharness/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.log
+.DS_Store
+Thumbs.db
+.env
+.env.local

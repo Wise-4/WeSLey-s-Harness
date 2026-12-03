@@ -1,0 +1,522 @@
+import { createServer, STATUS_CODES, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import type { Duplex } from "node:stream";
+import { WebSocket, WebSocketServer } from "ws";
+import { roomActivityKinds, type MemoryContext, type MemoryScopeFilter, type MemorySectionSelector,
+  type RoomActivityUpdate, type WsEnvelope } from "@myharness/shared";
+import {
+  approvalInput, deliveryHeadsInput, HttpError, memoryInput, memoryProfileSaveInput, memoryProfileTarget, memoryUndoInput, messageInput, overrideInput, planInput, revertInput, roleInput, roomInput,
+  retryTurnInput, roomUpdateInput, workspaceInput, workspaceOpenInput, workspaceSettingsInput, worktreeRemovalInput,
+} from "../runtime/inputs.js";
+import type { RoomRuntime } from "../runtime/room-runtime.js";
+import type { RoomEvent } from "../storage/store.js";
+import { readMemoryProfile } from "../runtime/memory-context.js";
+import { messageBodyLimit } from "../storage/attachments.js";
+import { importKnowledgePath, knowledgeImportLimits, resyncKnowledgeDoc, saveKnowledgeNote } from "../storage/knowledge-import.js";
+import { rolePresetOptions, rolePresets } from "./role-presets.js";
+import { workspaceDirectories } from "./workspace-directories.js";
+import { readRoomDirectory, readRoomFile, roomFileError, roomFileLimits, roomFileSource, searchRoomFiles } from "./room-files.js";
+
+const bindAddress = "127.0.0.1";
+const loopbackHosts = [bindAddress, "localhost", "[::1]"];
+const maxBodySize = 1024 * 1024;
+const activityEvents = new Set<string>(roomActivityKinds);
+
+type McpHandler = (token: string, request: IncomingMessage, response: ServerResponse) => Promise<void>;
+
+function validateRequest(request: IncomingMessage, port: number): URL {
+  const host = request.headers.host?.toLowerCase();
+  if (!host || !loopbackHosts.some((loopback) =>
+    host === `${loopback}:${port}` || (port === 80 && host === loopback))) {
+    throw new HttpError(403, "Host must name this loopback server");
+  }
+  const origin = new URL(`http://${host}`).origin;
+  if (request.headers.origin !== undefined && request.headers.origin !== origin) {
+    throw new HttpError(403, "Cross-origin requests are forbidden");
+  }
+  const path = request.url;
+  if (!path?.startsWith("/") || path.startsWith("//")) throw new HttpError(400, "Invalid request target");
+  const url = new URL(path, origin);
+  if (url.origin !== origin) throw new HttpError(400, "Invalid request target");
+  return url;
+}
+
+export function readJsonBody(request: IncomingMessage, limit = maxBodySize): Promise<unknown> {
+  const tooLarge = new HttpError(413, "JSON request body exceeds the size limit");
+  if (Number(request.headers["content-length"]) > limit) {
+    request.resume();
+    return Promise.reject(tooLarge);
+  }
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    function onData(chunk: Buffer) {
+      size += chunk.length;
+      if (size > limit) {
+        chunks.length = 0;
+        request.off("data", onData);
+        request.resume();
+        reject(tooLarge);
+        return;
+      }
+      chunks.push(chunk);
+    }
+    request.on("data", onData);
+    request.once("error", reject);
+    request.once("end", () => {
+      if (size > limit) return;
+      try {
+        resolve(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size))));
+      } catch {
+        reject(new HttpError(400, "Invalid JSON request body"));
+      }
+    });
+  });
+}
+
+function respond(response: ServerResponse, status: number, value: unknown): void {
+  const body = JSON.stringify(value ?? null);
+  response.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    ...(status === 413 && { Connection: "close" }),
+  });
+  response.end(body);
+}
+
+function errorResponse(error: unknown): { status: number; error: string } {
+  if (error instanceof HttpError) return { status: error.status, error: error.message };
+  console.error(error);
+  return { status: 500, error: "Internal server error" };
+}
+
+function rejectUpgrade(socket: Duplex, status: number, error: string): void {
+  const body = JSON.stringify({ error });
+  socket.end(
+    `HTTP/1.1 ${status} ${STATUS_CODES[status]}\r\nConnection: close\r\n` +
+    `Content-Type: application/json; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
+  );
+}
+
+function pathSegments(url: URL): string[] {
+  try {
+    return url.pathname.split("/").slice(1).map(decodeURIComponent);
+  } catch {
+    throw new HttpError(400, "Malformed path encoding");
+  }
+}
+
+function memoryString(value: unknown, field: string, maxBytes: number): string {
+  if (typeof value !== "string" || !value.trim() || Buffer.byteLength(value) > maxBytes || /[\p{Cc}\ud800-\udfff]/u.test(value)) {
+    throw new HttpError(400, `Invalid ${field}`);
+  }
+  return value;
+}
+
+function memoryScope(value: unknown, filter = true): MemoryScopeFilter {
+  if (value === "room" || value === "workspace" || value === "global" || filter && value === "all") return value;
+  throw new HttpError(400, "Invalid knowledge scope");
+}
+
+function memoryContext(runtime: RoomRuntime, workspace: unknown, room: unknown, scope: MemoryScopeFilter): MemoryContext {
+  const workspaceId = workspace === undefined ? undefined : memoryString(workspace, "workspaceId", 128);
+  const roomId = room === undefined ? undefined : memoryString(room, "roomId", 128);
+  if ((scope === "workspace" || scope === "room" || roomId) && !workspaceId) throw new HttpError(400, "workspaceId is required");
+  if (scope === "room" && !roomId) throw new HttpError(400, "roomId is required");
+  if (workspaceId && !runtime.store.getWorkspace(workspaceId)) throw new HttpError(404, "Memory context not found");
+  if (roomId && runtime.store.getRoom(roomId)?.workspaceId !== workspaceId) throw new HttpError(404, "Memory context not found");
+  return { workspaceId, roomId };
+}
+
+function memoryNumber(value: string, field: string, minimum: number, maximum = Number.MAX_SAFE_INTEGER): number {
+  const number = Number(value);
+  if (!/^\d+$/u.test(value) || !Number.isSafeInteger(number) || number < minimum || number > maximum) {
+    throw new HttpError(400, `Invalid ${field}`);
+  }
+  return number;
+}
+
+function memoryTags(input: unknown): string[] {
+  if (input === undefined) return [];
+  if (!Array.isArray(input) || input.length > 16) throw new HttpError(400, "Invalid tags");
+  return [...new Set(input.map((tag) => memoryString(tag, "tag", 80).trim()))];
+}
+
+async function handleKnowledgeMemory(runtime: RoomRuntime, request: IncomingMessage, response: ServerResponse, url: URL, parts: string[]) {
+  const [, , action, id, extra] = parts;
+  const query = url.searchParams;
+  const method = request.method;
+  const store = runtime.store;
+  const context = (scope: MemoryScopeFilter = "all") => memoryContext(runtime,
+    query.get("workspaceId") ?? undefined, query.get("roomId") ?? undefined, scope);
+  const sync = ({ workspaceId }: MemoryContext, scope: MemoryScopeFilter) => {
+    if (scope === "all" || scope === "global") readMemoryProfile(runtime.memoryProfiles, "preference");
+    if (workspaceId && (scope === "all" || scope === "workspace")) readMemoryProfile(runtime.memoryProfiles, "facts", workspaceId);
+  };
+  if (action === "profile" && parts.length === 3 && (method === "GET" || method === "PUT")) {
+    const target = memoryProfileTarget(query.get("target"));
+    if (target === "preference" && query.has("workspaceId")) throw new HttpError(400, "Personal preference is global");
+    const workspaceId = target === "facts" ? context("workspace").workspaceId : undefined;
+    if (method === "GET") return respond(response, 200, runtime.memoryProfiles.read(target, workspaceId));
+    const { markdown, expectedRevision } = memoryProfileSaveInput(await readJsonBody(request));
+    return respond(response, 200, runtime.memoryProfiles.save(target, workspaceId, markdown, expectedRevision));
+  }
+  if (action === "undo" && parts.length === 3 && method === "POST") {
+    const { roomId, eventId } = memoryUndoInput(await readJsonBody(request, 4096));
+    return respond(response, 200, runtime.undoMemoryWrite(roomId, eventId));
+  }
+  if (method === "GET" && parts.length === 2) {
+    const scope = memoryScope(query.get("scope") ?? "all");
+    const visible = context(scope);
+    const limit = memoryNumber(query.get("limit") ?? "20", "limit", 1, 100);
+    const offset = memoryNumber(query.get("offset") ?? "0", "offset", 0);
+    const search = query.get("query")?.trim();
+    sync(visible, scope);
+    return respond(response, 200, search
+      ? { hits: store.searchScopedMemory(visible, memoryString(search, "query", 4096), scope, limit, offset) }
+      : { docs: store.listKnowledge(visible, scope, limit, offset) });
+  }
+  if (method === "GET" && action === "section" && parts.length === 3) {
+    const itemId = query.get("itemId");
+    const docId = query.get("docId");
+    const sectionPath = query.get("sectionPath");
+    if ((itemId === null) === (docId === null) || sectionPath !== null && docId === null) {
+      throw new HttpError(400, "Specify itemId or docId with an optional sectionPath");
+    }
+    const selector: MemorySectionSelector = itemId !== null ? { itemId: memoryNumber(itemId, "itemId", 1) } : {
+      docId: memoryString(docId, "docId", 128),
+      sectionPath: sectionPath === null ? undefined : memoryString(sectionPath, "sectionPath", 4096),
+    };
+    const visible = context();
+    sync(visible, "all");
+    const section = store.readMemorySection(visible, selector);
+    if (!section) throw new HttpError(404, "Memory section not found");
+    return respond(response, 200, section);
+  }
+  if (method === "DELETE" && id && parts.length === 4 && (action === "docs" || action === "items")) {
+    const visible = context();
+    const deleted = action === "docs" ? store.deleteKnowledgeDoc(visible, memoryString(id, "docId", 128))
+      : store.deleteMemoryItem(visible, memoryNumber(id, "itemId", 1));
+    if (!deleted) throw new HttpError(404, "Memory entry not found");
+    return respond(response, 200, { deleted: true });
+  }
+  if (method !== "POST") throw new HttpError(404, "Route not found");
+
+  const controller = new AbortController();
+  const excludeManaged = (path: string) => runtime.memoryProfiles.isManagedPath(path);
+  const cancel = () => { if (!response.writableEnded) controller.abort(); };
+  response.on("close", cancel);
+  try {
+    if (action === "docs" && id && extra === "resync" && parts.length === 5) {
+      return respond(response, 200, await resyncKnowledgeDoc(store, context(), memoryString(id, "docId", 128), controller.signal, excludeManaged));
+    }
+    if (parts.length === 3 && (action === "notes" || action === "import-path")) {
+      const value = await readJsonBody(request, action === "notes" ? knowledgeImportLimits.bytes * 6 + 16 * 1024 : 64 * 1024);
+      if (!value || typeof value !== "object" || Array.isArray(value)) throw new HttpError(400, "Expected a JSON object");
+      const body = value as Record<string, unknown>;
+      const scope = memoryScope(body.scope, false);
+      if (scope === "all") throw new HttpError(400, "Invalid import scope");
+      const visible = memoryContext(runtime, body.workspaceId, body.roomId, scope);
+      const target = {
+        scope, workspaceId: scope === "global" ? undefined : visible.workspaceId, roomId: scope === "room" ? visible.roomId : undefined,
+        tags: memoryTags(body.tags),
+      };
+      controller.signal.throwIfAborted();
+      if (action === "notes") {
+        if (typeof body.text !== "string") throw new HttpError(400, "Knowledge text is required");
+        return respond(response, 201, saveKnowledgeNote(store, target, memoryString(body.title, "title", 512).trim(), body.text));
+      }
+      if (scope === "room") throw new HttpError(400, "Invalid import scope");
+      return respond(response, 200, await importKnowledgePath(store, { ...target, scope }, memoryString(body.path, "path", 4096), controller.signal, excludeManaged));
+    }
+    throw new HttpError(404, "Route not found");
+  } finally {
+    response.off("close", cancel);
+  }
+}
+
+async function handleApi(
+  runtime: RoomRuntime, request: IncomingMessage, response: ServerResponse, url: URL, parts: string[],
+): Promise<void> {
+  const [, resource, id, action, key, subAction] = parts;
+  const get = request.method === "GET";
+  const post = request.method === "POST";
+
+  if (resource === "memory") return handleKnowledgeMemory(runtime, request, response, url, parts);
+
+  if (resource === "workspaces") {
+    if (parts.length === 2) {
+      if (get) return respond(response, 200, runtime.store.listWorkspaces());
+      if (post) return respond(response, 201, await runtime.registerWorkspace(workspaceInput(await readJsonBody(request))));
+    }
+    if (get && id === "directories" && parts.length === 3) {
+      return respond(response, 200, await workspaceDirectories(url.searchParams.get("path")));
+    }
+    if (id) {
+      if (request.method === "PATCH" && parts.length === 3) {
+        return respond(response, 200, runtime.updateWorkspace(id, workspaceSettingsInput(await readJsonBody(request))));
+      }
+      if (post && action === "open" && parts.length === 4) {
+        return respond(response, 200, await runtime.openWorkspace(id, workspaceOpenInput(await readJsonBody(request)).worktreeId));
+      }
+      if (action === "worktrees") {
+        if (get && parts.length === 4) return respond(response, 200, await runtime.managedWorktrees(id));
+        if (post && key === "prune" && parts.length === 5) {
+          return respond(response, 200, await runtime.delivery.pruneWorktrees(id));
+        }
+        if (request.method === "DELETE" && key && parts.length === 5) {
+          const { expectedHead, confirmDirty } = worktreeRemovalInput(await readJsonBody(request));
+          return respond(response, 200, await runtime.removeManagedWorktree(id, key, expectedHead, confirmDirty));
+        }
+      }
+      if (get && action === "branches" && parts.length === 4) return respond(response, 200, await runtime.listBranches(id));
+      if (action === "tool-grants" && parts.length === 4 && (get || request.method === "DELETE")) {
+        if (!runtime.store.getWorkspace(id)) throw new HttpError(404, "Workspace not found");
+        if (get) return respond(response, 200, runtime.store.listWorkspaceToolGrants(id));
+        const grantKey = url.searchParams.get("grantKey");
+        if (!grantKey || Buffer.byteLength(grantKey) > 8192 || /\p{Cc}/u.test(grantKey)) throw new HttpError(400, "Invalid grant key");
+        return respond(response, 200, { grantKey, deleted: runtime.store.deleteWorkspaceToolGrant(id, grantKey) });
+      }
+      if (action === "rooms" && parts.length === 4) {
+        if (get) {
+          if (!runtime.store.getWorkspace(id)) throw new HttpError(404, "Workspace not found");
+          return respond(response, 200, runtime.store.listRooms(id));
+        }
+        if (post) return respond(response, 201, await runtime.createRoom(id, roomInput(await readJsonBody(request)).title));
+      }
+      if (action === "memory") {
+        if (get && parts.length === 4) {
+          const query = url.searchParams.get("query");
+          if (!query?.trim()) throw new HttpError(400, "query is required");
+          return respond(response, 200, await runtime.searchMemory(id, query));
+        }
+        if (post && key === "import" && parts.length === 5) {
+          return respond(response, 201, await runtime.importMemory(id, memoryInput(await readJsonBody(request))));
+        }
+      }
+      if (get && action === "events" && key && parts.length === 5) {
+        const eventId = Number(key);
+        if (!/^\d+$/.test(key) || !Number.isSafeInteger(eventId) || eventId <= 0) {
+          throw new HttpError(400, "Invalid event ID");
+        }
+        return respond(response, 200, await runtime.getMemorySource(id, eventId));
+      }
+    }
+  }
+
+  if (resource === "roles") {
+    if (parts.length === 2) {
+      if (get) return respond(response, 200, runtime.store.listRoles());
+      if (post) return respond(response, 201, await runtime.putRole(roleInput(await readJsonBody(request))));
+    }
+    if (get && id === "presets" && parts.length === 3) return respond(response, 200, rolePresets());
+    if (get && id === "presets" && action && key === "options" && parts.length === 5) {
+      return respond(response, 200, await rolePresetOptions(action, url.searchParams.get("model"), url.searchParams.get("refresh") === "1"));
+    }
+    if (request.method === "PUT" && id && parts.length === 3) {
+      return respond(response, 200, await runtime.putRole(roleInput(await readJsonBody(request)), id));
+    }
+    if (request.method === "DELETE" && id && parts.length === 3) return respond(response, 200, await runtime.deleteRole(id));
+  }
+
+  if (resource === "rooms" && id) {
+    if (action === "delivery" && parts.length === 5) {
+      if (get && key === "preflight") return respond(response, 200, await runtime.deliveryPreflight(id));
+      if (post && key === "merge") return respond(response, 200, await runtime.deliver(id, deliveryHeadsInput(await readJsonBody(request))));
+    }
+    if (get && action === "diffs" && parts.length === 4) {
+      const source = url.searchParams.get("source");
+      if (source !== "task" && source !== "working_tree" && source !== "branch") throw new HttpError(400, "Invalid diff source");
+      const ref = url.searchParams.get("ref");
+      if (source !== "branch" && ref !== null) throw new HttpError(400, "ref is only supported for branch diffs");
+      return respond(response, 200, await runtime.inspectDiff(id, source, ref ?? undefined));
+    }
+    if (get && action === "files" && (parts.length === 4 || parts.length === 5 && key === "content")) {
+      const source = roomFileSource(url.searchParams.get("source"));
+      const expected = url.searchParams.get("root");
+      if (expected !== null && (Buffer.byteLength(expected) > roomFileLimits.pathBytes || /\p{Cc}/u.test(expected))) {
+        throw new HttpError(400, "Invalid expected file root");
+      }
+      const path = url.searchParams.get("path") ?? "";
+      const query = url.searchParams.get("query");
+      if (query !== null && (key === "content" || path)) throw new HttpError(400, "File search does not accept a path");
+      const controller = new AbortController();
+      const cancel = () => { if (!response.writableEnded) controller.abort(); };
+      response.once("close", cancel);
+      try {
+        const root = await runtime.fileRoot(id, source);
+        if (expected !== null && expected !== root) throw new HttpError(409, "Room file root changed; refresh the file browser");
+        const result = query !== null ? await searchRoomFiles(root, source, query, controller.signal)
+          : key === "content" ? await readRoomFile(root, source, path, controller.signal)
+          : await readRoomDirectory(root, source, path, controller.signal);
+        return respond(response, 200, result);
+      } catch (error) {
+        roomFileError(error);
+      } finally {
+        response.off("close", cancel);
+      }
+    }
+    if (get && action === "events" && parts.length === 4) {
+      const before = url.searchParams.get("beforeId");
+      const limit = memoryNumber(url.searchParams.get("limit") ?? "50", "limit", 1, 100);
+      return respond(response, 200, runtime.roomEvents(id, before === null ? undefined : memoryNumber(before, "beforeId", 1), limit));
+    }
+    if (request.method === "DELETE" && action === "queue" && (parts.length === 4 || key && parts.length === 5)) {
+      return respond(response, 200, runtime.cancelQueued(id, key));
+    }
+    if (action === "terminal" && parts.length === 5) {
+      if (get && key === "state") return respond(response, 200, runtime.terminal.state(id) ?? null);
+      if (post && key === "stop") return respond(response, 200, await runtime.terminal.stop(id) ?? null);
+      if (post && key === "run") {
+        const value = await readJsonBody(request, 32 * 1024) as { command?: unknown } | null;
+        return respond(response, 202, await runtime.terminal.run(id, memoryString(value?.command, "command", 8 * 1024)));
+      }
+    }
+    if (action === "checkpoints") {
+      if (get && parts.length === 4) return respond(response, 200, runtime.delivery.checkpoints(id));
+      if (post && key && subAction === "restore" && parts.length === 6) {
+        return respond(response, 200, await runtime.delivery.restoreCheckpoint(id, memoryNumber(key, "checkpointId", 1)));
+      }
+    }
+    if (get && parts.length === 3) return respond(response, 200, await runtime.readRoom(id));
+    if (get && action === "attachments" && key && parts.length === 5) {
+      const { mimeType, bytes } = await runtime.readAttachment(id, key);
+      response.writeHead(200, {
+        "Content-Type": mimeType, "Content-Length": bytes.length, "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff", "Cross-Origin-Resource-Policy": "same-origin",
+      }).end(bytes);
+      return;
+    }
+    if (request.method === "PATCH" && parts.length === 3) {
+      return respond(response, 200, runtime.updateRoom(id, roomUpdateInput(await readJsonBody(request))));
+    }
+    if (request.method === "DELETE" && parts.length === 3) return respond(response, 200, await runtime.deleteRoom(id));
+    if (post && action === "turns" && key && subAction === "stop" && parts.length === 6) {
+      return respond(response, 200, await runtime.stopTurn(id, key));
+    }
+    if (post && action === "turns" && key && subAction === "retry" && parts.length === 6) {
+      const { trustGrantKey } = retryTurnInput(await readJsonBody(request));
+      return respond(response, 202, runtime.retryTurn(id, key, trustGrantKey));
+    }
+    if (post && parts.length === 4) {
+      if (action === "messages") {
+        return respond(response, 202, await runtime.sendMessage(id, messageInput(await readJsonBody(request, messageBodyLimit))));
+      }
+      if (action === "stop") return respond(response, 200, await runtime.stop(id));
+      if (action === "revert-turn") {
+        return respond(response, 200, await runtime.revertTurn(id, revertInput(await readJsonBody(request)).expected));
+      }
+    }
+    if (post && action === "task" && key === "reset" && parts.length === 5) {
+      return respond(response, 200, await runtime.resetTask(id));
+    }
+    if (post && action === "plans" && key === "adopt" && parts.length === 5) {
+      return respond(response, 202, await runtime.adoptPlan(id, planInput(await readJsonBody(request))));
+    }
+    if (post && action === "approvals" && key && parts.length === 5) {
+      const { decision, scope } = approvalInput(await readJsonBody(request));
+      return respond(response, 200, await runtime.resolveApproval(id, key, decision, scope));
+    }
+    if (post && action === "roles" && key && subAction === "override" && parts.length === 6) {
+      return respond(response, 200, await runtime.overrideRole(id, key, overrideInput(await readJsonBody(request))));
+    }
+  }
+
+  throw new HttpError(404, "Route not found");
+}
+
+export async function startHttpServer(runtime: RoomRuntime, onMcp: McpHandler, { port = 0 }: { port?: number } = {}) {
+  const sockets = new WebSocketServer({ noServer: true, maxPayload: maxBodySize });
+  const subscriptions = new Map<WebSocket, string>();
+  const workspaceSubscriptions = new Map<WebSocket, string>();
+  const server = createServer((request, response) => {
+    void (async () => {
+      const url = validateRequest(request, listenPort);
+      const parts = pathSegments(url);
+      if (parts[0] === "api") return handleApi(runtime, request, response, url, parts);
+      if (parts[0] === "mcp" && parts[1] && parts.length === 2) return onMcp(parts[1], request, response);
+      throw new HttpError(404, "Route not found");
+    })().catch((error: unknown) => {
+      if (response.writableEnded || response.destroyed) return;
+      if (response.headersSent) {
+        response.destroy();
+        return;
+      }
+      const failure = errorResponse(error);
+      respond(response, failure.status, { error: failure.error });
+    });
+  });
+
+  server.on("upgrade", (request, socket, head) => {
+    try {
+      const url = validateRequest(request, listenPort);
+      if (url.pathname !== "/ws") throw new HttpError(404, "Route not found");
+      const roomId = url.searchParams.get("roomId");
+      const workspaceId = url.searchParams.get("workspaceId");
+      if (!!roomId === !!workspaceId) throw new HttpError(400, "Specify exactly one roomId or workspaceId");
+      const room = roomId ? runtime.getRoom(roomId) : undefined;
+      if (workspaceId && !runtime.store.getWorkspace(workspaceId)) throw new HttpError(404, "Workspace not found");
+      sockets.handleUpgrade(request, socket, head, (client) => {
+        client.on("error", () => client.terminate());
+        if (room) {
+          subscriptions.set(client, room.id);
+          client.once("close", () => subscriptions.delete(client));
+          const { status, taskState } = room;
+          const initial: WsEnvelope = { type: "room.state_changed", roomId: room.id, seq: 0, ts: Date.now(), payload: { status, taskState } };
+          client.send(JSON.stringify(initial));
+        } else if (workspaceId) {
+          workspaceSubscriptions.set(client, workspaceId);
+          client.once("close", () => workspaceSubscriptions.delete(client));
+        }
+      });
+    } catch (error) {
+      const failure = errorResponse(error);
+      rejectUpgrade(socket, failure.status, failure.error);
+    }
+  });
+
+  const listenPort = await new Promise<number>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, bindAddress, () => {
+      server.off("error", reject);
+      resolve((server.address() as AddressInfo).port);
+    });
+  });
+  const unsubscribe = runtime.subscribe((envelope) => {
+    let encoded: string | undefined;
+    for (const [client, roomId] of subscriptions) {
+      if (roomId === envelope.roomId && client.readyState === WebSocket.OPEN) {
+        client.send(encoded ??= JSON.stringify(envelope));
+      }
+    }
+    if (!workspaceSubscriptions.size) return;
+    const event = envelope.type === "event.appended" ? envelope.payload as RoomEvent : undefined;
+    if (envelope.type !== "room.state_changed" && (!event || !activityEvents.has(event.kind))) return;
+    const room = runtime.store.getRoom(envelope.roomId);
+    if (!room) return;
+    const activity: WsEnvelope<RoomActivityUpdate> = {
+      ...envelope, type: "workspace.room_activity",
+      payload: { status: room.status, updatedAt: Math.max(room.updatedAt, event?.createdAt ?? 0), lastActivityId: event?.id },
+    };
+    let activityFrame: string | undefined;
+    for (const [client, workspaceId] of workspaceSubscriptions) {
+      if (workspaceId === room.workspaceId && client.readyState === WebSocket.OPEN) {
+        client.send(activityFrame ??= JSON.stringify(activity));
+      }
+    }
+  });
+
+  let closing: Promise<void> | undefined;
+  return {
+    url: `http://${bindAddress}:${listenPort}`,
+    close(): Promise<void> {
+      return closing ??= new Promise((resolve, reject) => {
+        unsubscribe();
+        for (const client of sockets.clients) client.terminate();
+        sockets.close();
+        server.close((error) => error ? reject(error) : resolve());
+        server.closeAllConnections();
+      });
+    },
+  };
+}

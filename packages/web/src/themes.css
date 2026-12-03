@@ -1,0 +1,164 @@
+/*
+ * 表面层级：canvas（画布）< surface（面板）< elevated（浮起元素）。
+ * 边框统一使用半透明 hairline，避免「框套框」的硬线感。
+ */
+:root,
+:root[data-theme="obsidian"] {
+  color-scheme: dark;
+  --canvas: #0b0c0e;
+  --sidebar-bg: #09090b;
+  --surface: #111214;
+  --elevated: #17191d;
+  --hover: #1e2025;
+  --hairline: rgb(255 255 255 / 7.5%);
+  --outline: rgb(255 255 255 / 16%);
+  --text: #e9eaee;
+  --muted: #a0a4ad;
+  --faint: #7b7f88;
+  --accent: #9db2ff;
+  --accent-hover: #b7c6ff;
+  --accent-text: #0e1226;
+  --accent-soft: rgb(157 178 255 / 12%);
+  --running: #6fd3a6;
+  --danger: #ef8f92;
+  --warning: #e2b57c;
+  --good: #82d3a6;
+  --diff-add: #7fd6a8;
+  --diff-add-bg: rgb(74 178 125 / 12%);
+  --diff-remove: #f09a9d;
+  --diff-remove-bg: rgb(220 96 100 / 12%);
+  --diff-hunk: rgb(157 178 255 / 10%);
+  --shadow: 0 18px 44px rgb(0 0 0 / 52%);
+  --role-iris: #a9b8ff;
+  --role-violet: #c6a8f0;
+  --role-blue: #8ec2f5;
+  --role-teal: #7fd6c0;
+  --role-rose: #efa3bb;
+  --role-amber: #ecc087;
+  --bg: var(--canvas);
+  --sidebar: var(--sidebar-bg);
+  --panel: var(--surface);
+  --raised: var(--elevated);
+  --line: var(--hairline);
+  --line-strong: var(--outline);
+}
+
+:root[data-theme="warm"] {
+  color-scheme: dark;
+  --canvas: #100f0e;
+  --sidebar-bg: #0c0b0a;
+  --surface: #161413;
+  --elevated: #1d1a18;
+  --hover: #24211e;
+  --hairline: rgb(255 245 235 / 8%);
+  --outline: rgb(255 245 235 / 17%);
+  --text: #efe9e2;
+  --muted: #b3a9a0;
+  --faint: #8f857b;
+  --accent: #bcabff;
+  --accent-hover: #cdbfff;
+  --accent-text: #16102a;
+  --accent-soft: rgb(188 171 255 / 13%);
+  --running: #7fd4ac;
+  --danger: #f09592;
+  --warning: #e2b273;
+  --good: #96d3a7;
+  --diff-add: #8fd7ab;
+  --diff-add-bg: rgb(104 176 122 / 12%);
+  --diff-remove: #f09c98;
+  --diff-remove-bg: rgb(214 104 92 / 12%);
+  --diff-hunk: rgb(188 171 255 / 10%);
+  --shadow: 0 18px 44px rgb(0 0 0 / 54%);
+  --role-iris: #c0b0ff;
+  --role-violet: #d3abee;
+  --role-blue: #9bc4ef;
+  --role-teal: #8bd8c1;
+  --role-rose: #f0a8b8;
+  --role-amber: #ecc28b;
+  --bg: var(--canvas);
+  --sidebar: var(--sidebar-bg);
+  --panel: var(--surface);
+  --raised: var(--elevated);
+  --line: var(--hairline);
+  --line-strong: var(--outline);
+}
+
+:root[data-theme="crystal"] {
+  color-scheme: light;
+  --canvas: #f4f5f7;
+  --sidebar-bg: #eef0f3;
+  --surface: #ffffff;
+  --elevated: #f6f7f9;
+  --hover: #eceff3;
+  --hairline: rgb(20 27 43 / 8%);
+  --outline: rgb(20 27 43 / 18%);
+  --text: #1c1f26;
+  --muted: #5d6470;
+  --faint: #79808c;
+  --accent: #4c5bd4;
+  --accent-hover: #3b4ac4;
+  --accent-text: #ffffff;
+  --accent-soft: #ecedfb;
+  --running: #1f8a63;
+  --danger: #c04a54;
+  --warning: #94601f;
+  --good: #227a52;
+  --diff-add: #1d7a4e;
+  --diff-add-bg: rgb(34 140 90 / 10%);
+  --diff-remove: #b8434d;
+  --diff-remove-bg: rgb(200 70 80 / 9%);
+  --diff-hunk: rgb(76 91 212 / 8%);
+  --shadow: 0 18px 40px rgb(24 30 48 / 15%);
+  --role-iris: #5240c0;
+  --role-violet: #7a45a0;
+  --role-blue: #2f6ba3;
+  --role-teal: #247463;
+  --role-rose: #a63e5e;
+  --role-amber: #8a5a24;
+  --bg: var(--canvas);
+  --sidebar: var(--sidebar-bg);
+  --panel: var(--surface);
+  --raised: var(--elevated);
+  --line: var(--hairline);
+  --line-strong: var(--outline);
+}
+
+:root[data-theme="alabaster"] {
+  color-scheme: light;
+  --canvas: #faf8f3;
+  --sidebar-bg: #f2eee6;
+  --surface: #fffdf9;
+  --elevated: #f7f3ec;
+  --hover: #efe9df;
+  --hairline: rgb(62 50 36 / 9%);
+  --outline: rgb(62 50 36 / 19%);
+  --text: #26221d;
+  --muted: #6b6258;
+  --faint: #867b6f;
+  --accent: #5c4fae;
+  --accent-hover: #4b3f9c;
+  --accent-text: #ffffff;
+  --accent-soft: #efeafa;
+  --running: #27795d;
+  --danger: #b0474f;
+  --warning: #8d5c26;
+  --good: #2f7450;
+  --diff-add: #2c724c;
+  --diff-add-bg: rgb(48 130 82 / 9%);
+  --diff-remove: #ab4a52;
+  --diff-remove-bg: rgb(178 72 78 / 8%);
+  --diff-hunk: rgb(92 79 174 / 7%);
+  --shadow: 0 18px 40px rgb(79 58 48 / 16%);
+  --role-iris: #6247a8;
+  --role-violet: #82488d;
+  --role-blue: #39628f;
+  --role-teal: #2f7160;
+  --role-rose: #a34560;
+  --role-amber: #835726;
+  --bg: var(--canvas);
+  --sidebar: var(--sidebar-bg);
+  --panel: var(--surface);
+  --raised: var(--elevated);
+  --line: var(--hairline);
+  --line-strong: var(--outline);
+}

@@ -1,0 +1,153 @@
+import type { AcpCapabilitiesNormalized, AcpClient, AcpSessionSettings } from "./acp-client.js";
+
+export interface AcpPoolKey extends AcpSessionSettings {
+  roomId: string;
+  roleId: string;
+  cwd: string;
+  profileVersion: number;
+  mode: "readonly" | "edit";
+}
+
+type Exit = Awaited<ReturnType<AcpClient["forceKillTree"]>>;
+
+interface Entry {
+  key: AcpPoolKey;
+  id: string;
+  client: AcpClient;
+  ready: Promise<AcpCapabilitiesNormalized>;
+  busy: boolean;
+  idleSince?: number;
+  timer?: ReturnType<typeof setTimeout>;
+  usable: boolean;
+  retirement?: Promise<Exit>;
+}
+
+export interface AcpLease {
+  client: AcpClient;
+  ready: Promise<AcpCapabilitiesNormalized>;
+  hot: boolean;
+  release(reuse: boolean): Promise<Exit | undefined>;
+  retire(): Promise<Exit>;
+}
+
+const poolId = ({ roomId, roleId, cwd, profileVersion, mode, model, effort, speedTier }: AcpPoolKey) =>
+  JSON.stringify([roomId, roleId, cwd, profileVersion, mode, model, effort, speedTier]);
+
+function poolLimit(name: string, fallback: number, maximum = Number.MAX_SAFE_INTEGER): number {
+  const configured = process.env[name];
+  if (configured === undefined) return fallback;
+  const value = Number(configured);
+  if (!/^[0-9]+$/u.test(configured) || !Number.isSafeInteger(value) || value < 1 || value > maximum) {
+    throw new Error(`${name} must be an integer between 1 and ${maximum}`);
+  }
+  return value;
+}
+
+export class AcpSessionPool {
+  private readonly entries = new Set<Entry>();
+  private readonly waiters = new Set<() => void>();
+  private closing = false;
+
+  constructor(
+    private readonly onRetired: (key: AcpPoolKey, pid: number | undefined, outcome: Exit) => void,
+    private readonly limits = {
+      maximum: poolLimit("MYHARNESS_ACP_POOL_MAX", 6),
+      idleMs: poolLimit("MYHARNESS_ACP_POOL_IDLE_MS", 10 * 60_000, 2_147_483_647),
+    },
+  ) {}
+
+  async acquire(key: AcpPoolKey, launch: () => AcpClient, signal: AbortSignal): Promise<AcpLease> {
+    const id = poolId(key);
+    for (;;) {
+      signal.throwIfAborted();
+      if (this.closing) throw new Error("ACP session pool is closing");
+      const entries = [...this.entries];
+      const existing = entries.find((entry) => entry.id === id);
+      if (existing) {
+        if (existing.usable && !existing.busy) return this.lease(existing, true);
+        if (!existing.usable && !existing.retirement) throw new Error("An ACP process must exit before its session can be reused");
+      } else if (entries.length < this.limits.maximum) {
+        const client = launch();
+        const ready = client.start();
+        const entry: Entry = { key, id, client, ready, busy: true, usable: true };
+        this.entries.add(entry);
+        const exited = () => { if (entry.usable) void this.retire(entry); };
+        void client.processExited?.then(exited, exited);
+        void ready.catch(exited);
+        return this.lease(entry, false);
+      } else {
+        const oldest = entries.filter((entry) => entry.usable && !entry.busy)
+          .sort((first, second) => first.idleSince! - second.idleSince!)[0];
+        if (oldest) {
+          await this.retire(oldest);
+          continue;
+        }
+        if (!entries.some((entry) => entry.usable || entry.retirement)) throw new Error("ACP process exits could not be verified");
+      }
+      await this.wait(signal);
+    }
+  }
+
+  async invalidate(match: (key: AcpPoolKey) => boolean): Promise<boolean> {
+    const outcomes = await Promise.all([...this.entries].filter(({ key }) => match(key)).map((entry) => this.retire(entry)));
+    return outcomes.every(({ verifiedExited }) => verifiedExited);
+  }
+
+  owns(roomId: string, pid: number): boolean {
+    return [...this.entries].some(({ key, client }) => key.roomId === roomId && client.pid === pid);
+  }
+
+  close(): Promise<boolean> {
+    this.closing = true;
+    this.notify();
+    return this.invalidate(() => true);
+  }
+
+  private lease(entry: Entry, hot: boolean): AcpLease {
+    clearTimeout(entry.timer);
+    entry.busy = true;
+    return {
+      client: entry.client, ready: entry.ready, hot,
+      release: async (reuse) => {
+        if (!reuse || !entry.usable) return this.retire(entry);
+        entry.busy = false;
+        entry.idleSince = performance.now();
+        entry.timer = setTimeout(() => { void this.retire(entry); }, this.limits.idleMs).unref();
+        this.notify();
+      },
+      retire: () => this.retire(entry),
+    };
+  }
+
+  private retire(entry: Entry): Promise<Exit> {
+    entry.usable = false;
+    clearTimeout(entry.timer);
+    return entry.retirement ??= entry.client.forceKillTree().then((outcome) => {
+      this.onRetired(entry.key, entry.client.pid, outcome);
+      if (outcome.verifiedExited) this.entries.delete(entry);
+      else entry.retirement = undefined;
+      this.notify();
+      return outcome;
+    });
+  }
+
+  private wait(signal: AbortSignal): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const abort = () => {
+        this.waiters.delete(wake);
+        reject(signal.reason);
+      };
+      const wake = () => {
+        signal.removeEventListener("abort", abort);
+        resolve();
+      };
+      this.waiters.add(wake);
+      signal.addEventListener("abort", abort, { once: true });
+    });
+  }
+
+  private notify(): void {
+    for (const wake of this.waiters) wake();
+    this.waiters.clear();
+  }
+}
