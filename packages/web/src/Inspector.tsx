@@ -3,7 +3,8 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
   type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { heldWriterTarget, type GitSnapshot, type RoleProfile } from "@myharness/shared";
+import { heldWriterTarget, type DiffSourceKind, type DiffSourceResult, type GitSnapshot, type LocalBranches, type RoleProfile } from "@myharness/shared";
+import { api, errorText, roomPath, workspacePath } from "./api.js";
 import { DiffReviewActions, PatchLines, useDiffComments } from "./DiffReview.js";
 import { MarkdownLink } from "./MarkdownLink.js";
 import { MemorySourceBadges, memorySources } from "./Memory.js";
@@ -17,9 +18,8 @@ const initialWidth = 408;
 const minimumWidth = 320;
 const tabs = [
   { id: "diff", label: "改动 Diff" },
-  { id: "plan", label: "方案 Plan" },
-  { id: "runtime", label: "运行状态" },
   { id: "files", label: "文件 Files" },
+  { id: "status", label: "状态与方案" },
 ] as const;
 type Tab = typeof tabs[number]["id"];
 
@@ -51,14 +51,56 @@ function FileCounts({ file }: { file: PatchFile }) {
   </span>;
 }
 
-function DiffPanel({ roomId, files, error, worktree, scroller, roles, onComposeReview }: {
+function ReadonlyPatchLines({ file }: { file: PatchFile }) {
+  return <div className="mh-inspector-patch" aria-label={`Git patch ${file.path}`} tabIndex={0} role="region">
+    {file.lines.map((line, index) => <div key={index} className="mh-inspector-patch-line" data-kind={line.kind}>
+      <span className="mh-inspector-line-number" aria-hidden="true">{line.before ?? ""}</span>
+      <span className="mh-inspector-line-number" aria-hidden="true">{line.after ?? ""}</span>
+      <span>{line.text || " "}</span>
+    </div>)}
+  </div>;
+}
+
+function DiffSourcePicker({ source, onSourceChange, hasTask, branches, branch, onBranchChange, branchesError }: {
+  source: DiffSourceKind;
+  onSourceChange(source: DiffSourceKind): void;
+  hasTask: boolean;
+  branches?: LocalBranches;
+  branch?: string;
+  onBranchChange(branch: string): void;
+  branchesError?: string;
+}) {
+  return <div className="mh-inspector-diff-source">
+    <label>对比源
+      <select className="field" value={source} onChange={(event) => onSourceChange(event.currentTarget.value as DiffSourceKind)}>
+        <option value="task" disabled={!hasTask}>任务工作树</option>
+        <option value="working_tree">主仓库未提交改动</option>
+        <option value="branch">本地分支对比</option>
+      </select>
+    </label>
+    {source === "branch" && <label>目标分支
+      <select className="field" aria-label="目标分支" value={branch ?? ""} disabled={!branches?.branches.length}
+        onChange={(event) => onBranchChange(event.currentTarget.value)}>
+        {!branch && <option value="">{branchesError ? "读取失败" : branches ? "没有本地分支" : "读取分支中…"}</option>}
+        {branches?.branches.map((name) => <option key={name} value={name}>{name}{name === branches.current ? "（当前）" : ""}</option>)}
+      </select>
+    </label>}
+    {source !== "task" && <span className="mh-inspector-readonly">只读</span>}
+  </div>;
+}
+
+function DiffPanel({ roomId, files, error, loading, empty, meta, scroller, roles, onComposeReview, readOnly, sourcePicker }: {
   roomId: string;
   files: PatchFile[];
   error?: string;
-  worktree: boolean;
+  loading?: boolean;
+  empty: string;
+  meta?: string;
   scroller: RefObject<HTMLDivElement | null>;
   roles: RoleProfile[];
   onComposeReview(text: string): void;
+  readOnly: boolean;
+  sourcePicker: ReactNode;
 }) {
   const id = useId();
   const review = useDiffComments(roomId);
@@ -90,11 +132,17 @@ function DiffPanel({ roomId, files, error, worktree, scroller, roles, onComposeR
     }
   }, [focusFile, scroller]);
 
-  const actions = <DiffReviewActions files={files} review={review} roles={roles} onCompose={onComposeReview} />;
-  if (error) return <>{actions}<p className="mh-inspector-error" role="status">{error}</p></>;
-  if (!files.length) return <>{actions}<p className="mh-inspector-empty">{worktree ? "任务工作区暂无改动" : "等待任务工作区"}</p></>;
-  return <>
+  const actions = readOnly ? null : <DiffReviewActions files={files} review={review} roles={roles} onCompose={onComposeReview} />;
+  const header = <>
+    {sourcePicker}
+    {meta && <p className="mh-inspector-diff-meta">{meta}</p>}
     {actions}
+  </>;
+  if (loading) return <>{header}<p className="mh-inspector-empty" role="status">正在读取 Diff…</p></>;
+  if (error) return <>{header}<p className="mh-inspector-error" role="status">{error}</p></>;
+  if (!files.length) return <>{header}<p className="mh-inspector-empty">{empty}</p></>;
+  return <>
+    {header}
     <ul className="mh-inspector-files" aria-label="Git diff 文件">
       {files.map((file, index) => <li key={file.path}>
         <button type="button" aria-controls={`${id}-file-${index}`} onClick={() => {
@@ -128,7 +176,8 @@ function DiffPanel({ roomId, files, error, worktree, scroller, roles, onComposeR
             <FileCounts file={file} />
           </button>
           <div id={patchId} hidden={!expanded}>
-            {expanded && (file.lines.length ? <PatchLines file={file} review={review} /> : <p className="mh-inspector-empty">暂无可显示的补丁。</p>)}
+            {expanded && (file.lines.length ? (readOnly ? <ReadonlyPatchLines file={file} /> : <PatchLines file={file} review={review} />)
+              : <p className="mh-inspector-empty">暂无可显示的补丁。</p>)}
           </div>
         </section>;
       })}
@@ -136,21 +185,21 @@ function DiffPanel({ roomId, files, error, worktree, scroller, roles, onComposeR
   </>;
 }
 
-function PlanPanel({ room }: { room: RoomDetail }) {
+function PlanCard({ room }: { room: RoomDetail }) {
   const { plan, taskState: task } = room;
   const draft = currentPendingPlan(room);
   const summary = draft?.summary ?? plan?.summaryMd ?? task.activePlanSummary;
-  if (!summary) return <p className="mh-inspector-empty">尚未采纳方案。</p>;
-  return <div className="mh-inspector-plan">
-    <strong>{draft ? "待采纳方案" : plan ? `Plan v${plan.version}` : "直接开工"}</strong>
-    <div className="mh-inspector-plan-copy">
+  if (!draft && !plan && !summary) return null;
+  return <details className="mh-inspector-plan" open={draft ? true : undefined}>
+    <summary><ChevronRight size={14} aria-hidden="true" /><strong>{draft ? "待采纳方案" : plan ? `Plan v${plan.version}` : "当前方案"}</strong></summary>
+    {summary ? <div className="mh-inspector-plan-copy">
       <ReactMarkdown skipHtml remarkPlugins={[remarkGfm]} components={{ a: MarkdownLink, img: ({ alt }) => alt ?? null }}>{summary}</ReactMarkdown>
-    </div>
+    </div> : <p className="mh-inspector-empty">方案暂无摘要。</p>}
     {!draft && plan && plan.constraints.length > 0 && <div className="mh-inspector-constraints">
       <b>补充约束</b>
       <ul>{plan.constraints.map((constraint, index) => <li key={index}>{constraint}</li>)}</ul>
     </div>}
-  </div>;
+  </details>;
 }
 
 function RuntimePanel({ room, onOpenSource, deliveryActions }: { room: RoomDetail; onOpenSource(hit: MemoryHit): void; deliveryActions?: ReactNode }) {
@@ -182,6 +231,7 @@ function RuntimePanel({ room, onOpenSource, deliveryActions }: { room: RoomDetai
       <div><dt><CheckCircle2 size={14} aria-hidden="true" /> 审计</dt><dd data-tone={audit === "已通过" ? "good" : undefined}>{audit}</dd></div>
       <div><dt><GitCommitHorizontal size={14} aria-hidden="true" /> 提交</dt><dd title={task.finalCommitSha}>{task.finalCommitSha?.slice(0, 12) ?? "—"}</dd></div>
     </dl>
+    <PlanCard room={room} />
     {deliveryActions}
     {task.lastTestCommand && <code className="mh-inspector-test-command">{testSummary(task.lastTestCommand)}</code>}
     {sources.some(({ sourceEventId }) => sourceEventId !== undefined) && <section className="mh-inspector-sources">
@@ -203,14 +253,80 @@ function InspectorTabs({ room, onOpenSource, onClose, roles, onComposeReview, de
   const scroller = useRef<HTMLDivElement>(null);
   const tabButtons = useRef<Array<HTMLButtonElement | null>>([]);
   const [tab, setTab] = useState<Tab>("diff");
-  const change = room.diff && "patch" in room.diff ? room.diff : undefined;
-  const error = room.diff && "error" in room.diff ? room.diff.error : undefined;
-  const files = useMemo(() => change ? parsePatch(change.patch, change.files) : [], [change]);
+  const hasTask = !!(room.taskState.worktreePath && room.taskState.baseCommitSha);
+  const [source, setSource] = useState<DiffSourceKind>(hasTask ? "task" : "working_tree");
+  const [branch, setBranch] = useState<string>();
+  const [branches, setBranches] = useState<LocalBranches>();
+  const [branchesError, setBranchesError] = useState("");
+  const [remote, setRemote] = useState<{ source: DiffSourceKind; ref?: string; value: DiffSourceResult }>();
+  const [remoteError, setRemoteError] = useState("");
+  const [remoteLoading, setRemoteLoading] = useState(false);
+  const taskDiff = room.diff && "patch" in room.diff ? room.diff : undefined;
+  const taskError = room.diff && "error" in room.diff ? room.diff.error : undefined;
+  const remoteMatches = remote?.source === source && (source !== "branch" || remote.ref === branch);
+  const activeDiff = source === "task" ? taskDiff : remoteMatches ? remote.value : undefined;
+  const activeError = source === "task" ? taskError : remoteError;
+  const files = useMemo(() => activeDiff ? parsePatch(activeDiff.patch, activeDiff.files) : [], [activeDiff]);
   const current = tabs.findIndex(({ id: label }) => label === tab);
+
+  useEffect(() => {
+    if (!hasTask && source === "task") setSource("working_tree");
+  }, [hasTask, source]);
+
+  useEffect(() => {
+    if (source !== "branch" || branches) return;
+    const controller = new AbortController();
+    setBranchesError("");
+    void api<LocalBranches>(workspacePath(room.workspaceId) + "/branches", { signal: controller.signal })
+      .then((value) => { if (!controller.signal.aborted) setBranches(value); })
+      .catch((error: unknown) => { if (!controller.signal.aborted) setBranchesError(errorText(error)); });
+    return () => controller.abort();
+  }, [source, branches, room.workspaceId]);
+
+  useEffect(() => {
+    if (source !== "branch" || branch || !branches) return;
+    const candidate = branches.branches.find((name) => name !== branches.current && name !== branches.defaultBranch)
+      ?? branches.branches.find((name) => name !== branches.current) ?? branches.branches[0];
+    if (candidate) setBranch(candidate);
+  }, [source, branch, branches]);
+
+  useEffect(() => {
+    if (source === "task") {
+      setRemote(undefined);
+      setRemoteError("");
+      setRemoteLoading(false);
+      return;
+    }
+    if (source === "branch" && !branch) {
+      setRemote(undefined);
+      setRemoteError("");
+      setRemoteLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    setRemoteLoading(true);
+    setRemoteError("");
+    const query = new URLSearchParams({ source });
+    if (source === "branch" && branch) query.set("ref", branch);
+    void api<DiffSourceResult>(roomPath(room.id) + "/diffs?" + query, { signal: controller.signal })
+      .then((value) => {
+        if (!controller.signal.aborted) setRemote({ source, ref: branch, value });
+      })
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) {
+          setRemote(undefined);
+          setRemoteError(errorText(error));
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setRemoteLoading(false);
+      });
+    return () => controller.abort();
+  }, [room.id, source, branch]);
 
   useLayoutEffect(() => {
     if (scroller.current) scroller.current.scrollTop = 0;
-  }, [tab]);
+  }, [tab, source, branch]);
 
   function navigateTabs(event: KeyboardEvent<HTMLButtonElement>, index: number) {
     const offset = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
@@ -221,6 +337,16 @@ function InspectorTabs({ room, onOpenSource, onClose, roles, onComposeReview, de
     setTab(tabs[next]!.id);
     tabButtons.current[next]?.focus();
   }
+
+  const sourceMeta = source === "task"
+    ? room.taskState.baseCommitSha ? `${room.taskState.baseCommitSha.slice(0, 12)} → 任务工作区` : undefined
+    : source === "working_tree" ? "HEAD → 主仓库工作区"
+    : branch ? `${branches?.defaultBranch ?? "HEAD"}...${branch}` : undefined;
+  const empty = source === "task" ? (hasTask ? "任务工作区暂无改动" : "房间还没有任务工作树")
+    : source === "working_tree" ? "主仓库没有未提交改动"
+    : branch ? "所选分支没有可显示的差异" : "选择一个本地分支进行对比";
+  const sourcePicker = <DiffSourcePicker source={source} onSourceChange={setSource} hasTask={hasTask}
+    branches={branches} branch={branch} onBranchChange={setBranch} branchesError={branchesError} />;
 
   return <>
     <div className="mh-inspector-bar">
@@ -240,11 +366,12 @@ function InspectorTabs({ room, onOpenSource, onClose, roles, onComposeReview, de
     <div className="mh-inspector-scroll" ref={scroller}>
       {tabs.map(({ id: value }, index) => <div key={value} hidden={index !== current} role="tabpanel"
         className="mh-inspector-content" id={`${id}-panel-${value}`} aria-labelledby={`${id}-tab-${value}`}>
-        {value === "diff" && <DiffPanel roomId={room.id} files={files} error={error} worktree={!!room.taskState.worktreePath}
-          scroller={scroller} roles={roles} onComposeReview={onComposeReview} />}
-        {value === "plan" && index === current && <PlanPanel room={room} />}
-        {value === "runtime" && index === current && <RuntimePanel room={room} onOpenSource={onOpenSource} deliveryActions={deliveryActions} />}
+        {value === "diff" && <DiffPanel key={source === "branch" ? "branch:" + (branch ?? "") : source}
+          roomId={room.id} files={files} error={activeError} loading={source !== "task" && remoteLoading}
+          empty={empty} meta={sourceMeta} scroller={scroller} roles={roles} onComposeReview={onComposeReview}
+          readOnly={source !== "task"} sourcePicker={sourcePicker} />}
         {value === "files" && index === current && <FileBrowser room={room} />}
+        {value === "status" && index === current && <RuntimePanel room={room} onOpenSource={onOpenSource} deliveryActions={deliveryActions} />}
       </div>)}
     </div>
   </>;

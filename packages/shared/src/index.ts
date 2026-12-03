@@ -90,6 +90,24 @@ export interface DeliveryResult {
   mode: Exclude<DeliveryPreview["mode"], "conflict">;
 }
 
+export type DiffSourceKind = "task" | "working_tree" | "branch";
+
+export interface LocalBranches {
+  defaultBranch: string;
+  current?: string;
+  branches: string[];
+}
+
+export interface DiffSourceResult {
+  source: DiffSourceKind;
+  base: string;
+  target: string;
+  stat: string;
+  files: string[];
+  patch: string;
+  reviewable: boolean;
+}
+
 export type RoomFileSource = "repo" | "task";
 
 export interface RoomFileDirectory {

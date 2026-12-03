@@ -51,4 +51,10 @@ flowchart LR
 - `DiffReview.tsx` 保存按房间区分的批注草稿，`diff-review.ts` 按文件、变更侧和行号生成修订请求。已审阅提交发生变化时，控制面拒绝使用旧锚点。
 - `RoomNotifications.tsx` 监听已打开的当前房间，基于后台可见性和授权调用浏览器通知。完成消息的 `durationMs` 记录 ACP 回合耗时。
 
+## V5 · 多源 Diff 与任务解绑
+
+- `git/diff-sources.ts` 提供三种只读对比源：房间任务 Worktree、主仓库工作目录和本地分支三点 Diff。本地分支名先经 `check-ref-format --branch` 与 `--end-of-options` 校验，Git 调用使用隔离环境变量，不经过 shell。
+- 检视台收敛为「改动 Diff」「文件 Files」「状态与方案」三栏。Diff 顶部切换对比源；非任务源只读渲染，不绑定行内批注和 `reviewTaskHead`。方案卡片仅在存在草稿、已采纳方案或任务摘要时出现。
+- `POST /api/rooms/:roomId/task/reset` 在房间空闲且任务已提交或工作树已清理时清空任务上下文，保留事件与记忆并递增 `mandateEpoch`。合并成功提示和状态面板提供「开始新任务 / 解绑分支」入口。侧栏只为实际挂接任务分支的房间显示分支徽章。
+
 安装、启动和验收入口见 [README.md](../README.md)。协议与持久化字段以 [CONTRACTS.md](../CONTRACTS.md) 为准。

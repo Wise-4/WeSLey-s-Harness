@@ -3,13 +3,15 @@ import { mkdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { appendTurnChunk, findRoleMentions, heldWriterTarget, normalizeRoleHandle, resolveMessageRoutePreview, resolveMessageTaskRoles,
   type AgentChunk, type AgentToolActivity, type ApprovalScope, type CommandSpec, type ContinueTarget, type DeleteResult, type DeniedTool,
-  type EmptyFailure, type GitSnapshot, type LiveTurn, type ManagedWorktree, type MessageMedia, type MessageRoutePreview, type PendingPlan, type PlanApproval, type RoleProfile, type RoomStatus, type RoomUpdateInput,
+  type DiffSourceKind, type DiffSourceResult, type EmptyFailure, type GitSnapshot, type LiveTurn, type LocalBranches, type ManagedWorktree, type MessageMedia,
+  type MessageRoutePreview, type PendingPlan, type PlanApproval, type RoleProfile, type RoomStatus, type RoomUpdateInput,
   type RoomFileReference, type RoomFileSource, type StopTurnResult, type TaskState, type WorkspaceSettingsUpdate, type WorktreeSetup, type WsEnvelope } from "@myharness/shared";
 import { AcpClient, AcpConfigurationError, AcpProviderError, type AcpPermissionRequest } from "../acp/acp-client.js";
 import { AcpSessionPool, type AcpLease, type AcpPoolKey } from "../acp/acp-session-pool.js";
 import { roleLaunchArgs } from "../acp/launch-args.js";
 import { commitAudited, copyProtectedWorkspaceFiles, createExperimentWorktree, createTaskWorktree, currentHead, diff, GitConflictError,
   inspectRepository, protectWorkspacePaths, removeRoomWorktrees, restore, roomTaskFileRoot, snapshot } from "../git/git-guard.js";
+import { DiffSourceError, inspectDiffSource, listLocalBranches } from "../git/diff-sources.js";
 import { WorktreeProtectionError } from "../git/worktree-environment.js";
 import { cleanOwnedWorktree, deliveryPreflight, mergeDelivery, openWorkspacePath, ownedWorktrees,
   type DeliveryHeads, type OwnedWorktree } from "../git/delivery.js";
@@ -302,39 +304,6 @@ export class RoomRuntime {
     return this.getRoom(roomId);
   }
 
-  resetTaskState(roomId: string): RoomRecord {
-    const room = this.getRoom(roomId);
-    if (this.jobs.has(roomId) || this.maintenance.has(roomId) ||
-      ["coding", "auditing", "discussing", "stopping", "needs_check"].includes(room.status)) {
-      conflict("Room is active or waiting for verification");
-    }
-    return this.change(room, "idle", {
-      mandateEpoch: room.taskState.mandateEpoch + 1,
-      activePlanVersion: 0,
-      activePlanSummary: "",
-      pendingPlan: undefined,
-      planApproval: undefined,
-      writerRoleId: undefined,
-      auditRoleId: undefined,
-      activeWriterRoleId: undefined,
-      taskBranch: undefined,
-      worktreePath: undefined,
-      baseCommitSha: undefined,
-      turnSnapshot: undefined,
-      stoppedSnapshot: undefined,
-      lastShadowTreeSha: undefined,
-      lastAuditedTreeSha: undefined,
-      finalCommitSha: undefined,
-      lastTestCommand: undefined,
-      lastTestExitCode: undefined,
-      pauseReason: undefined,
-      discussionResume: undefined,
-      taskSourceEventId: undefined,
-      setup: undefined,
-      consecutiveStallCount: 0,
-    }, undefined, () => { this.store.supersedePlan(roomId); });
-  }
-
   async deleteRoom(roomId: string): Promise<DeleteResult> {
     const room = this.getRoom(roomId);
     if (this.jobs.has(roomId) || this.maintenance.has(roomId) ||
@@ -537,6 +506,68 @@ export class RoomRuntime {
       pendingApprovals: [...this.approvals.values()].filter((approval) => approval.roomId === roomId)
         .map(({ answer: _, context: _context, ...approval }) => approval),
     };
+  }
+
+  private diffFailure(error: unknown): never {
+    if (error instanceof DiffSourceError) throw new HttpError(400, error.message);
+    if (error instanceof GitConflictError) conflict(error.message);
+    conflict(errorMessage(error));
+  }
+
+  async listBranches(workspaceId: string): Promise<LocalBranches> {
+    const workspace = this.workspace(workspaceId);
+    try {
+      return { defaultBranch: workspace.defaultBranch, ...await listLocalBranches(workspace.repoRoot) };
+    } catch (error) {
+      this.diffFailure(error);
+    }
+  }
+
+  async inspectDiff(roomId: string, source: DiffSourceKind, ref?: string): Promise<DiffSourceResult> {
+    const room = this.getRoom(roomId);
+    const workspace = this.workspace(room.workspaceId);
+    try {
+      if (source === "task") {
+        const { worktreePath, baseCommitSha } = room.taskState;
+        if (!worktreePath || !baseCommitSha) throw new HttpError(404, "Room has no task worktree");
+        const root = await this.fileRoot(roomId, "task");
+        return await inspectDiffSource(workspace.repoRoot, { source, task: { worktreePath: root, baseCommitSha } });
+      }
+      if (source === "working_tree") return await inspectDiffSource(workspace.repoRoot, { source });
+      if (source === "branch") {
+        if (!ref) throw new HttpError(400, "Choose a local branch to compare");
+        return await inspectDiffSource(workspace.repoRoot, { source, ref, baseRef: workspace.defaultBranch });
+      }
+      throw new HttpError(400, "Invalid diff source");
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      this.diffFailure(error);
+    }
+  }
+
+  async resetTask(roomId: string): Promise<RoomRecord> {
+    const room = this.getRoom(roomId);
+    this.available(room);
+    if (this.jobs.has(roomId) || this.maintenance.has(roomId) || room.status !== "idle") {
+      conflict("Room must be idle with no active work before starting a new task");
+    }
+    const { taskBranch, worktreePath, finalCommitSha } = room.taskState;
+    if (!finalCommitSha && worktreePath) conflict("The task worktree still has work; finish or clean it before starting a new task");
+    const hasContext = !!finalCommitSha || !!taskBranch || !!worktreePath ||
+      !!room.taskState.activePlanSummary || room.taskState.activePlanVersion > 0;
+    if (!hasContext) conflict("Room has no task context to reset");
+    if (this.getRoom(roomId).taskState.ownedProcessIds?.some(processTreeIsAlive)) conflict("Room processes still need verification");
+    this.change(room, "idle", {
+      mandateEpoch: room.taskState.mandateEpoch + 1,
+      taskBranch: undefined, worktreePath: undefined, baseCommitSha: undefined, finalCommitSha: undefined,
+      lastAuditedTreeSha: undefined, lastShadowTreeSha: undefined, activePlanVersion: 0, activePlanSummary: "",
+      setup: undefined, lastTestCommand: undefined, lastTestExitCode: undefined, test: undefined, experiment: undefined,
+      activeWriterRoleId: undefined, writerRoleId: undefined, auditRoleId: undefined, taskSourceEventId: undefined,
+      pendingPlan: undefined, planApproval: undefined, pauseReason: undefined, turnSnapshot: undefined,
+      stoppedSnapshot: undefined, discussionResume: undefined, ownedProcessIds: undefined, consecutiveStallCount: 0,
+    }, undefined, () => { this.store.supersedePlan(roomId); });
+    this.emit(roomId, "diff.updated", { files: [], stat: "", patch: "" });
+    return this.getRoom(roomId);
   }
 
   importMemory(workspaceId: string, input: { title: string; text: string }) {

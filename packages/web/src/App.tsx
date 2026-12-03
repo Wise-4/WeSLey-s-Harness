@@ -173,7 +173,7 @@ export function App() {
   const composer = useRef<ComposerHandle>(null);
   const stoppingById = useRef(new Set<string>());
   const [stoppingTurns, setStoppingTurns] = useState<ReadonlySet<string>>(() => new Set());
-  const [alert, setAlert] = useState<{ text: string; tone: "error" | "success" }>();
+  const [alert, setAlert] = useState<{ text: string; tone: "error" | "success"; action?: { label: string; run(): void } }>();
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [focusedSource, setFocusedSource] = useState<RoomEvent>();
   const sourceRequest = useRef<AbortController | undefined>(undefined);
@@ -364,7 +364,28 @@ export function App() {
       body: { expectedDefaultHead: preview.defaultHead, expectedTaskHead: preview.taskHead },
     });
     if (visibleRoom.current === id) refresh();
-    setAlert({ tone: "success", text: `已合入 ${result.defaultBranch} · ${result.commitSha.slice(0, 12)}` });
+    setAlert({ tone: "success", text: `已合入 ${result.defaultBranch} · ${result.commitSha.slice(0, 12)}`,
+      action: { label: "开始新任务", run: () => { void resetTask(id); } } });
+  }
+
+  async function resetTask(id: string) {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setAlert(undefined);
+    try {
+      await api(roomPath(id) + "/task/reset", { method: "POST" });
+      if (visibleRoom.current === id) {
+        setAlert({ tone: "success", text: "已解绑当前任务，可以开始新任务。" });
+        refresh();
+      }
+      setRoomsAttempt((value) => value + 1);
+    } catch (error) {
+      if (visibleRoom.current === id) setAlert({ tone: "error", text: errorText(error) });
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
   }
 
   async function deleteRoom(id: string) {
@@ -422,7 +443,6 @@ export function App() {
     void roomAction(`/turns/${encodeURIComponent(turnId)}/retry`, { trustGrantKey }).catch(() => {});
   };
   const delegatePlan = () => { void roomAction("/messages", { text: "可放权" }).catch(() => {}); };
-  const resetTask = () => { void roomAction("/task/reset", {}, "已清空当前房间的置顶方案与任务状态。").catch(() => {}); };
   const stop = () => { void roomAction("/stop", {}).catch(() => {}); };
   const revert = (expected: GitSnapshot) => { void roomAction("/revert-turn", { expected }, "已退回本轮修改前。").catch(() => {}); };
   const approval = (id: string, decision: "allow" | "deny", scope?: ApprovalScope) => {
@@ -497,6 +517,11 @@ export function App() {
         </div>}
         {alert && <div className={"flash " + (alert.tone === "error" ? "flash-error" : "flash-success")} role={alert.tone === "error" ? "alert" : "status"}>
           {alert.tone === "error" ? <CircleAlert size={17} /> : <Check size={17} />}<span>{alert.text}</span>
+          {alert.action && <button type="button" className="button secondary" disabled={busy} onClick={() => {
+            const action = alert.action;
+            setAlert(undefined);
+            action?.run();
+          }}>{alert.action.label}</button>}
           <button type="button" className="icon-button" aria-label="关闭提示" onClick={() => setAlert(undefined)}><X size={16} /></button>
         </div>}
         {room ? <>
@@ -531,7 +556,8 @@ export function App() {
           {room.taskState.finalCommitSha && <button type="button" className="button secondary" disabled={busy || room.hasActiveJob}
             onClick={() => setDialog({ kind: "delivery", room })}><GitMerge size={15} aria-hidden="true" />合入默认分支</button>}
           {(room.plan || room.taskState.activePlanSummary || room.taskState.writerRoleId || room.taskState.taskBranch || room.taskState.pendingPlan) &&
-            <button type="button" className="button secondary" disabled={busy || room.hasActiveJob} onClick={resetTask}>清空任务状态</button>}
+            <button type="button" className="button secondary" disabled={busy || room.hasActiveJob}
+              onClick={() => { void resetTask(room.id); }}>清空任务状态</button>}
           <button type="button" className="button secondary" onClick={() => setDialog({ kind: "worktrees", workspace })}>Worktree 管理</button>
         </div>} />}
       {memoryOpen && workspace && <MemorySearch key={`${workspace.id}:${roomId ?? ""}`} workspace={workspace} rooms={sidebarRooms} roomId={roomId}
