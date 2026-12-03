@@ -129,3 +129,14 @@ macOS 验收使用 `pnpm typecheck`、`pnpm --filter @myharness/web build` 和 `
 - [x] 纯讨论房间不再显示默认分支徽章；合并成功提示和状态面板提供「开始新任务 / 解绑分支」，解绑保留聊天历史与记忆。
 
 验收使用 `pnpm typecheck`、`pnpm --filter @myharness/web build` 和 `pnpm p2:accept`。`v5-diff-decouple.ts` 使用真实临时 Git 仓库、本地 ACP 测试进程和真实合并，覆盖工作区 Diff、多分支对比、恶意 ref 拦截、任务 Diff、合并后解绑及新任务分支。浏览器中的对比源切换视觉与 Windows 实机待验证。
+
+---
+
+## V5 Track 2B：房间 Leader 自主编排
+
+- [x] 房间 Leader、自动采纳选项与共享预览。现有显式路由和恢复入口保留。
+- [x] Leader 花名册、每轮一次非阻塞委派、并发只读调查与有界报告回收。
+- [x] 方案确认或放权、单写者编码、独立审计返工、真实本地提交及 Leader 汇总。
+- [x] 既有权限和 epoch 门禁、独立 Stop、全局 Stop 及六波熔断回归。
+
+`pnpm v5:leader:accept` 使用真实本地 ACP stdio 进程、临时 Git 和 SQLite，已挂入 `pnpm p2:accept`。Chromium 验证设置、路由预览和真实分派。Windows 实机待验证。

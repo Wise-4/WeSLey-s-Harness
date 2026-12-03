@@ -10,6 +10,7 @@ import { exactPackageFilter, filteredWorkspaceManifest } from "./pnpm-workspace-
 type ToolCall = AcpPermissionRequest["toolCall"];
 
 const mcpTools = new Set<string>(Object.values(builtInMcpTools));
+const leaderTools = new Set<string>([builtInMcpTools.delegateReadonlyBatch, builtInMcpTools.delegateExecution]);
 const run = promisify(execFile);
 const mutationKinds = new Set(["edit", "delete", "move"]);
 const pathFields = [
@@ -507,16 +508,17 @@ export async function roomCommandPrefix(call: ToolCall, cwd: string, mode: "read
   }
 }
 
-function matchesBuiltInMcp(call: ToolCall, mcpServer: string): "allow" | "deny" | undefined {
+function matchesBuiltInMcp(call: ToolCall, mcpServer: string, leaderAuthorized: boolean): "allow" | "deny" | undefined {
   if (call.mcp) {
-    if (call.mcp.server === mcpServer && mcpTools.has(call.mcp.tool)) return "allow";
+    if (call.mcp.server === mcpServer && mcpTools.has(call.mcp.tool)) return leaderTools.has(call.mcp.tool) && !leaderAuthorized ? "deny" : "allow";
     if (call.mcp.server === myHarnessMcpName || call.mcp.server.startsWith(myHarnessMcpName + "-")) return "deny";
     return;
   }
   const name = call.name;
   if (!name) return;
   for (const prefix of ["mcp_" + mcpServer + "_", "mcp__" + mcpServer + "__"]) {
-    if (name.startsWith(prefix) && mcpTools.has(name.slice(prefix.length))) return "allow";
+    const tool = name.slice(prefix.length);
+    if (name.startsWith(prefix) && mcpTools.has(tool)) return leaderTools.has(tool) && !leaderAuthorized ? "deny" : "allow";
   }
   if (name.startsWith(`mcp_${myHarnessMcpName}_`) || name.startsWith(`mcp_${myHarnessMcpName}-`) ||
       name.startsWith(`mcp__${myHarnessMcpName}__`) || name.startsWith(`mcp__${myHarnessMcpName}-`)) return "deny";
@@ -538,9 +540,9 @@ function remotePushOrPublish(text: string): boolean {
 }
 
 async function fullAutoPermission(
-  call: ToolCall, cwd: string, mode: "readonly" | "edit", mcpServer: string,
+  call: ToolCall, cwd: string, mode: "readonly" | "edit", mcpServer: string, leaderAuthorized: boolean,
 ): Promise<"allow" | "deny"> {
-  const builtIn = matchesBuiltInMcp(call, mcpServer);
+  const builtIn = matchesBuiltInMcp(call, mcpServer, leaderAuthorized);
   if (builtIn) return builtIn;
   const raw = inputOf(call.rawInput);
   const mcpArgs = inputOf(raw.arguments);
@@ -573,7 +575,7 @@ async function fullAutoPermission(
 }
 
 export async function automaticPermission(
-  call: ToolCall, cwd: string, mode: "readonly" | "edit", mcpServer: string,
+  call: ToolCall, cwd: string, mode: "readonly" | "edit", mcpServer: string, leaderAuthorized = false,
 ): Promise<"allow" | "deny" | undefined> {
   const raw = inputOf(call.rawInput);
   const mcpArgs = inputOf(raw.arguments);
@@ -602,7 +604,7 @@ export async function automaticPermission(
   ];
   if (!await scopedPaths(cwd, base, paths, kind === "edit")) return "deny";
 
-  const builtIn = matchesBuiltInMcp(call, mcpServer);
+  const builtIn = matchesBuiltInMcp(call, mcpServer, leaderAuthorized);
   if (builtIn) return builtIn;
 
   if (call.mcp || call.name?.startsWith("mcp_")) {
@@ -631,10 +633,10 @@ export interface ToolPermissionCheck {
 }
 
 export async function inspectToolPermission(
-  call: ToolCall, cwd: string, mode: "readonly" | "edit", mcpServer: string, policy: ToolPolicy = "ask_unknown",
+  call: ToolCall, cwd: string, mode: "readonly" | "edit", mcpServer: string, policy: ToolPolicy = "ask_unknown", leaderAuthorized = false,
 ): Promise<ToolPermissionCheck> {
-  if (policy === "full_auto") return { decision: await fullAutoPermission(call, cwd, mode, mcpServer) };
-  const decision = await automaticPermission(call, cwd, mode, mcpServer);
+  if (policy === "full_auto") return { decision: await fullAutoPermission(call, cwd, mode, mcpServer, leaderAuthorized) };
+  const decision = await automaticPermission(call, cwd, mode, mcpServer, leaderAuthorized);
   if (decision !== undefined) return { decision };
   const server = mcpServerIdentity(call);
   if (server && mcpReadLike(call) &&

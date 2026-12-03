@@ -160,12 +160,14 @@ export function roomInput(value: unknown): RoomRenameInput {
 export function roomUpdateInput(value: unknown): RoomUpdateInput {
   const data = object(value);
   const title = optional(data.title, "title");
-  const { toolPolicy } = data;
-  if (toolPolicy !== undefined && toolPolicy !== "full_auto" && toolPolicy !== "ask_unknown" && toolPolicy !== "auto_deny") {
-    throw new HttpError(400, "Invalid tool policy");
+  const { toolPolicy, leaderAutoApprove } = data;
+  const leaderRoleId = data.leaderRoleId === null ? null : optional(data.leaderRoleId, "leaderRoleId");
+  if (toolPolicy !== undefined && toolPolicy !== "full_auto" && toolPolicy !== "ask_unknown" && toolPolicy !== "auto_deny") throw new HttpError(400, "Invalid tool policy");
+  if (leaderAutoApprove !== undefined && typeof leaderAutoApprove !== "boolean") throw new HttpError(400, "leaderAutoApprove must be a boolean");
+  if (title === undefined && toolPolicy === undefined && leaderRoleId === undefined && leaderAutoApprove === undefined) {
+    throw new HttpError(400, "No room settings to update");
   }
-  if (title === undefined && toolPolicy === undefined) throw new HttpError(400, "No room settings to update");
-  return { title, toolPolicy };
+  return { title, toolPolicy, ...(leaderRoleId !== undefined && { leaderRoleId }), ...(leaderAutoApprove !== undefined && { leaderAutoApprove }) };
 }
 
 export function messageInput(value: unknown): MessageInput {
