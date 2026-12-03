@@ -173,7 +173,7 @@ export function App() {
   const composer = useRef<ComposerHandle>(null);
   const stoppingById = useRef(new Set<string>());
   const [stoppingTurns, setStoppingTurns] = useState<ReadonlySet<string>>(() => new Set());
-  const [alert, setAlert] = useState<{ text: string; tone: "error" | "success" }>();
+  const [alert, setAlert] = useState<{ text: string; tone: "error" | "success"; action?: { label: string; run(): void } }>();
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [focusedSource, setFocusedSource] = useState<RoomEvent>();
   const sourceRequest = useRef<AbortController | undefined>(undefined);
@@ -364,7 +364,28 @@ export function App() {
       body: { expectedDefaultHead: preview.defaultHead, expectedTaskHead: preview.taskHead },
     });
     if (visibleRoom.current === id) refresh();
-    setAlert({ tone: "success", text: `已合入 ${result.defaultBranch} · ${result.commitSha.slice(0, 12)}` });
+    setAlert({ tone: "success", text: `已合入 ${result.defaultBranch} · ${result.commitSha.slice(0, 12)}`,
+      action: { label: "开始新任务", run: () => { void resetTask(id); } } });
+  }
+
+  async function resetTask(id: string) {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setAlert(undefined);
+    try {
+      await api(roomPath(id) + "/task/reset", { method: "POST" });
+      if (visibleRoom.current === id) {
+        setAlert({ tone: "success", text: "已解绑当前任务，可以开始新任务。" });
+        refresh();
+      }
+      setRoomsAttempt((value) => value + 1);
+    } catch (error) {
+      if (visibleRoom.current === id) setAlert({ tone: "error", text: errorText(error) });
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
   }
 
   async function deleteRoom(id: string) {
@@ -496,6 +517,11 @@ export function App() {
         </div>}
         {alert && <div className={"flash " + (alert.tone === "error" ? "flash-error" : "flash-success")} role={alert.tone === "error" ? "alert" : "status"}>
           {alert.tone === "error" ? <CircleAlert size={17} /> : <Check size={17} />}<span>{alert.text}</span>
+          {alert.action && <button type="button" className="button secondary" disabled={busy} onClick={() => {
+            const action = alert.action;
+            setAlert(undefined);
+            action?.run();
+          }}>{alert.action.label}</button>}
           <button type="button" className="icon-button" aria-label="关闭提示" onClick={() => setAlert(undefined)}><X size={16} /></button>
         </div>}
         {room ? <>
@@ -529,6 +555,10 @@ export function App() {
           }}><FolderOpen size={15} aria-hidden="true" />在本地打开目录</button>
           {room.taskState.finalCommitSha && <button type="button" className="button secondary" disabled={busy || room.hasActiveJob}
             onClick={() => setDialog({ kind: "delivery", room })}><GitMerge size={15} aria-hidden="true" />合入默认分支</button>}
+          {room.status === "idle" && !room.hasActiveJob &&
+            (!!room.taskState.finalCommitSha || (!!room.taskState.taskBranch && !room.taskState.worktreePath)) &&
+            <button type="button" className="button secondary" disabled={busy} title="清空当前任务分支与方案，保留聊天历史"
+              onClick={() => { void resetTask(room.id); }}>开始新任务 / 解绑分支</button>}
           <button type="button" className="button secondary" onClick={() => setDialog({ kind: "worktrees", workspace })}>Worktree 管理</button>
         </div>} />}
       {memoryOpen && workspace && <MemorySearch key={`${workspace.id}:${roomId ?? ""}`} workspace={workspace} rooms={sidebarRooms} roomId={roomId}

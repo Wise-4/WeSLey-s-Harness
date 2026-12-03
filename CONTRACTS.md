@@ -252,6 +252,7 @@ V4 MCP 的作用域过滤支持 `all`（默认）、`room`、`workspace`、`glob
 - `PATCH /api/workspaces/:wsId`：更新 `WorkspaceSettings`，省略字段保留，`setupCommand: null` 清除命令。
 - `POST /api/workspaces/:wsId/open`：接收 `{worktreeId?}`，只打开该工作区的注册仓库或已验证的任务工作树，按工作区的 `opener` 选择系统打开器、`code` 或 `agy`。无需传入客户端路径或命令。
 - `GET /api/workspaces/:wsId/worktrees`：返回 `ManagedWorktree[]`，包含 ID、路径、分支、HEAD、状态与关联房间。只纳入 Git 注册、所有权和目录均一致的持久任务工作树。
+- `GET /api/workspaces/:wsId/branches`：只读列出主仓库本地分支，返回 `{defaultBranch, current?, branches: string[]}`。`current` 是当前检出的本地分支；命令使用隔离 Git 环境变量，不经过 shell。
 - `DELETE /api/workspaces/:wsId/worktrees/:id`：接收 `{expectedHead, confirmDirty?}`，清理已完成或废弃且无活跃进程的工作树，保留分支与记录。脏工作树二次确认后移至 daemon 同卷归档，返回 `{id, removed, archivePath?}`。
 - `GET /api/workspaces/directories?path=<绝对路径>`：工作区选择器列出当前目录的可见子目录和 Git 标识，默认浏览用户主目录。返回 `{path, name, parent?, isRepository, entries:[{name,path,isRepository}], shortcuts:[{label,path}]}`，选择结果仍由注册接口验证。
 - `GET/POST/PUT /api/roles`：全局角色增删改查（含 Agent、模型、effort、速度、Prompt）
@@ -259,7 +260,9 @@ V4 MCP 的作用域过滤支持 `all`（默认）、`room`、`workspace`、`glob
 - `GET /api/roles/presets`：返回本机角色预设 `[{id, label, acpCommand, acpArgs}]`。可用 ID 为 `agy`、`codex-acp`、`claude-agent-acp`，npm 适配器使用已安装的 Node 入口。
 - `GET /api/roles/presets/:presetId/options?model=<模型 ID>`：返回 `{configOptions}`，通过所选预设的临时 ACP 会话读取模型、思考深度和速度选项。传模型 ID 时先切换该屏选中的模型，再返回其可用选项。探测只连接预设，不发送模型消息或接触项目目录。成功结果按预设和模型短期缓存，`refresh=1` 强制重拉。
 - `GET/POST /api/workspaces/:wsId/rooms`：列出/新建任务房间
-- `GET /api/rooms/:roomId`：获取房间完整状态（`TaskState`、活跃方案、事件流、角色会话状态、当前 Diff 摘要）
+- `GET /api/rooms/:roomId`：获取房间完整状态（`TaskState`、活跃方案、事件流、角色会话状态、当前任务 Diff 摘要）
+- `GET /api/rooms/:roomId/diffs?source=task|working_tree|branch&ref=<本地分支>`：只读对比源。`task` 返回当前房间任务 Worktree 相对 `baseCommitSha` 的 Diff，支持行内批注；`working_tree` 返回主仓库工作目录（暂存与未暂存）相对 `HEAD` 的 Diff；`branch` 返回主仓库默认分支（或 `HEAD`）与所选本地分支的三点 Diff。响应为 `DiffSourceResult`：`{source, base, target, stat, files, patch, reviewable}`。`ref` 仅用于 `branch`，先经 `check-ref-format --branch` 与 `--end-of-options` 校验，只接受本地分支名，拒绝选项注入与任意 rev 表达式。非 `task` 源 `reviewable: false`。
+- `POST /api/rooms/:roomId/task/reset`：解绑当前任务上下文并准备新任务。仅在房间 `idle`、无活跃任务或维护操作、且已有 `finalCommitSha` 或任务 Worktree 已清理时允许。清空任务分支、Worktree、基准/最终提交、审计树、方案版本与摘要、初始化状态、测试与快照等任务字段，保留全部聊天事件和记忆；`mandateEpoch` 递增。返回更新后的房间记录。
 - `GET /api/rooms/:roomId/delivery/preflight`：对已审计的 `finalCommitSha` 和工作区默认分支执行 `git merge-tree` 预检，返回 `DeliveryPreview`（两端提交、合并方式、冲突路径）。
 - `POST /api/rooms/:roomId/delivery/merge`：接收 `{expectedDefaultHead, expectedTaskHead}`，重复预检并核对两端 ref、索引、默认分支检出状态与主目录现场，只在条件仍满足时执行本地快进或普通合并。冲突或现场变化返回 `409`，保留未提交改动。
 - `GET /api/rooms/:roomId/files?source=repo|task&path=<相对目录>&root=<预期根目录>` 与 `/files/content`：只读目录与源码预览，返回共享 `RoomFileDirectory` 或 `RoomFileContent`。根只能是已注册仓库或受管任务 worktree。拒绝越界、Git 元数据、嵌套仓库、符号链接、硬链接和忽略路径。源码只读 UTF-8 文本，限制 256 KiB。

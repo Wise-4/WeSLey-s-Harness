@@ -213,7 +213,7 @@ export function Sidebar({
           <ul className="harness-room-list">
             {rooms.map((roomItem) => {
               const status = statusLabels[roomItem.status];
-              const branch = roomItem.taskState.taskBranch ?? workspace?.defaultBranch;
+              const branch = roomItem.taskState.taskBranch;
               const pending = roomItem.id === roomId ? approvalCount : 0;
               return (
                 <li key={roomItem.id} className="harness-room-row" data-selected={roomItem.id === roomId || undefined}>

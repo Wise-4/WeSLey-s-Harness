@@ -118,3 +118,14 @@ macOS 验收使用 `pnpm typecheck`、`pnpm --filter @myharness/web build` 和 `
 - [x] 项目记忆页提供作用域切换、目录选择、章节阅读、重同步、删除和原话定位。
 
 验收使用 `pnpm typecheck`、`pnpm --filter @myharness/web build` 和 `pnpm p2:accept`。新增的 `v4:memory:accept` 使用真实旧版 SQLite、临时 Markdown 目录和本地 ACP 测试进程。Chromium 验证三层界面与文档管理。Windows 实机待验证。
+
+---
+
+## V5 Track 2A：多源 Diff 与房间/分支解耦
+
+- [x] 检视台收敛为「改动 Diff」「文件 Files」「状态与方案」三栏，方案并入状态页并按需折叠。
+- [x] 新增任务工作树、主仓库未提交改动、本地分支三点对比三种只读 Diff 源；分支 ref 经 `check-ref-format --branch` 与 `--end-of-options` 校验，非任务源不绑定行内批注。
+- [x] 新增 `GET /api/workspaces/:wsId/branches`、`GET /api/rooms/:roomId/diffs` 与 `POST /api/rooms/:roomId/task/reset`。
+- [x] 纯讨论房间不再显示默认分支徽章；合并成功提示和状态面板提供「开始新任务 / 解绑分支」，解绑保留聊天历史与记忆。
+
+验收使用 `pnpm typecheck`、`pnpm --filter @myharness/web build` 和 `pnpm p2:accept`。`v5-diff-decouple.ts` 使用真实临时 Git 仓库、本地 ACP 测试进程和真实合并，覆盖工作区 Diff、多分支对比、恶意 ref 拦截、任务 Diff、合并后解绑及新任务分支。浏览器中的对比源切换视觉与 Windows 实机待验证。

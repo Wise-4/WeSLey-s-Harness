@@ -242,6 +242,7 @@ async function handleApi(
           return respond(response, 200, await runtime.removeManagedWorktree(id, key, expectedHead, confirmDirty));
         }
       }
+      if (get && action === "branches" && parts.length === 4) return respond(response, 200, await runtime.listBranches(id));
       if (action === "tool-grants" && parts.length === 4 && (get || request.method === "DELETE")) {
         if (!runtime.store.getWorkspace(id)) throw new HttpError(404, "Workspace not found");
         if (get) return respond(response, 200, runtime.store.listWorkspaceToolGrants(id));
@@ -295,6 +296,13 @@ async function handleApi(
     if (action === "delivery" && parts.length === 5) {
       if (get && key === "preflight") return respond(response, 200, await runtime.deliveryPreflight(id));
       if (post && key === "merge") return respond(response, 200, await runtime.deliver(id, deliveryHeadsInput(await readJsonBody(request))));
+    }
+    if (get && action === "diffs" && parts.length === 4) {
+      const source = url.searchParams.get("source");
+      if (source !== "task" && source !== "working_tree" && source !== "branch") throw new HttpError(400, "Invalid diff source");
+      const ref = url.searchParams.get("ref");
+      if (source !== "branch" && ref !== null) throw new HttpError(400, "ref is only supported for branch diffs");
+      return respond(response, 200, await runtime.inspectDiff(id, source, ref ?? undefined));
     }
     if (get && action === "files" && (parts.length === 4 || parts.length === 5 && key === "content")) {
       const source = roomFileSource(url.searchParams.get("source"));
@@ -353,6 +361,9 @@ async function handleApi(
       if (action === "revert-turn") {
         return respond(response, 200, await runtime.revertTurn(id, revertInput(await readJsonBody(request)).expected));
       }
+    }
+    if (post && action === "task" && key === "reset" && parts.length === 5) {
+      return respond(response, 200, await runtime.resetTask(id));
     }
     if (post && action === "plans" && key === "adopt" && parts.length === 5) {
       return respond(response, 202, await runtime.adoptPlan(id, planInput(await readJsonBody(request))));
