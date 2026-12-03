@@ -1,7 +1,7 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import { AlertTriangle, Check, ChevronRight, CircleAlert, ClipboardCheck, FolderGit2, FolderOpen, GitBranch, GitMerge, Menu, MessageSquare, PanelLeftClose, PanelLeftOpen, PanelRight, Play, RefreshCw, Search, ShieldCheck, Square, X } from "lucide-react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { AlertTriangle, Check, ChevronRight, CircleAlert, ClipboardCheck, FolderGit2, FolderOpen, GitBranch, GitMerge, Menu, MessageSquare, Network, PanelLeftClose, PanelLeftOpen, PanelRight, Play, RefreshCw, Search, ShieldCheck, Square, X } from "lucide-react";
 import { resolveMessageRoutePreview, type ApprovalScope, type ContinueTarget, type DeleteResult, type GitSnapshot, type PendingPlan, type RoleProfile,
-  type DeliveryPreview, type DeliveryResult, type RoomStatus, type StopTurnResult, type ToolPolicy, type WorkspaceSettingsUpdate } from "@myharness/shared";
+  type DeliveryPreview, type DeliveryResult, type RoomStatus, type RoomUpdateInput, type StopTurnResult, type ToolPolicy, type WorkspaceSettingsUpdate } from "@myharness/shared";
 import { api, ApiError, errorText, roomPath, workspacePath, workspaceRooms } from "./api.js";
 import { ChatTimeline, Composer, type ComposerHandle } from "./Chat.js";
 import type { DialogRequest } from "./Dialogs.js";
@@ -40,6 +40,75 @@ function storeSelection(selection: Selection) {
   else url.searchParams.delete("room");
   window.history.replaceState(null, "", url);
   try { localStorage.setItem(selectionKey, JSON.stringify(selection)); } catch { /* URL remains usable. */ }
+}
+
+type LeaderSettings = Pick<RoomUpdateInput, "leaderRoleId" | "leaderAutoApprove">;
+
+function LeaderSettingsDialog({ room, roles, onSave, onClose }: {
+  room: RoomDetail;
+  roles: RoleProfile[];
+  onSave(input: LeaderSettings): Promise<void>;
+  onClose(): void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const roleSelect = useRef<HTMLSelectElement>(null);
+  const [leaderRoleId, selectLeader] = useState(room.taskState.leaderRoleId ?? "");
+  const [autoApprove, setAutoApprove] = useState(!!room.taskState.leaderAutoApprove);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+
+  useLayoutEffect(() => {
+    const element = dialog.current!;
+    element.showModal();
+    roleSelect.current?.focus();
+    return () => element.close();
+  }, []);
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (pending) return;
+    setPending(true);
+    setError("");
+    try {
+      await onSave({ leaderRoleId: leaderRoleId || null, leaderAutoApprove: !!leaderRoleId && autoApprove });
+      onClose();
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return <dialog ref={dialog} className="harness-dialog" aria-labelledby="leader-settings-title"
+    onCancel={(event) => { event.preventDefault(); if (!pending) onClose(); }}>
+    <header className="harness-dialog-head">
+      <div><h2 id="leader-settings-title">房间 Leader</h2><p>自动模式下，未点名其他角色的消息由 Leader 接单。</p></div>
+      <button type="button" className="icon-button" aria-label="关闭 Leader 设置" onClick={onClose} disabled={pending}>
+        <X size={18} aria-hidden="true" />
+      </button>
+    </header>
+    <form className="harness-dialog-body" onSubmit={(event) => { void save(event); }}>
+      <label className="harness-field">Leader 角色
+        <select ref={roleSelect} className="field" value={leaderRoleId} disabled={pending} onChange={(event) => {
+          selectLeader(event.currentTarget.value);
+          if (!event.currentTarget.value) setAutoApprove(false);
+        }}>
+          <option value="">未设置</option>
+          {roles.map(({ id, handle, displayName }) => <option key={id} value={id}>@{handle} · {displayName}</option>)}
+        </select>
+      </label>
+      <label className="mh-leader-approve">
+        <input type="checkbox" checked={autoApprove && !!leaderRoleId} disabled={!leaderRoleId || pending}
+          onChange={(event) => setAutoApprove(event.currentTarget.checked)} />自动采纳 Leader 的开工方案
+      </label>
+      <p className="harness-dialog-hint">关闭时先审阅方案。消息中的只读和人工确认要求优先。</p>
+      {error && <p className="harness-dialog-error" role="alert">{error}</p>}
+      <div className="harness-dialog-actions">
+        <button type="button" className="button secondary" disabled={pending} onClick={onClose}>取消</button>
+        <button type="submit" className="button primary" disabled={pending}>{pending ? "保存中…" : "保存 Leader 设置"}</button>
+      </div>
+    </form>
+  </dialog>;
 }
 
 function Notices({ room, roles, busy, onContinue, onOverride, onApproval, onReviewPlan, onDelegatePlan }: {
@@ -163,6 +232,7 @@ export function App() {
   const [roomsError, setRoomsError] = useState("");
   const [roomsAttempt, setRoomsAttempt] = useState(0);
   const [dialog, setDialog] = useState<DialogRequest>();
+  const [leaderSettingsRoomId, setLeaderSettingsRoomId] = useState<string>();
   const [inspector, setInspector] = useState(window.innerWidth >= 1100);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(readSidebarCollapsed);
   const [profile, setProfile] = useState<OperatorProfile>(readOperatorProfile);
@@ -428,6 +498,7 @@ export function App() {
     void roomAction("/approvals/" + encodeURIComponent(id), { decision, scope }).catch(() => {});
   };
   const headerRoom = room ?? (selectedRoom?.id === roomId ? selectedRoom : undefined);
+  const roomLeader = roles.find(({ id }) => id === headerRoom?.taskState.leaderRoleId);
   const pendingPlan = currentPendingPlan(headerRoom);
   const running = headerRoom && (["coding", "discussing", "auditing", "stopping"].includes(headerRoom.status) ||
     headerRoom.status === "awaiting_approval" && !!room?.pendingApprovals.length);
@@ -479,6 +550,9 @@ export function App() {
               <Square size={12} fill="currentColor" />{pendingPlan && !running ? "取消草稿" : "全部停止"}
             </button>}
             <RoomNotificationButton controls={notifications} />
+            {room && <button type="button" className="icon-button" aria-label="房间 Leader 设置" aria-haspopup="dialog"
+              title={roomLeader ? `房间 Leader @${roomLeader.handle}` : "设置房间 Leader"}
+              onClick={() => setLeaderSettingsRoomId(room.id)}><Network size={18} aria-hidden="true" /></button>}
             {room && <button className="icon-button" type="button" aria-label="工具权限设置" title="工具权限设置"
               onClick={() => setDialog({ kind: "toolSettings", room })}><ShieldCheck size={18} /></button>}
             {room && <button className="icon-button inspection-toggle" type="button" onClick={() => { setNav(false); setInspector(!inspector); }}
@@ -535,6 +609,11 @@ export function App() {
         onClose={() => setMemoryOpen(false)} onOpen={openMemorySource} />}
       {profileOpen && <ProfileDialog profile={profile} onClose={() => setProfileOpen(false)}
         onSave={(next) => { setProfile(saveOperatorProfile(next)); setProfileOpen(false); }} />}
+      {room && room.id === leaderSettingsRoomId && <LeaderSettingsDialog room={room} roles={roles} onClose={() => setLeaderSettingsRoomId(undefined)}
+        onSave={async (body) => {
+          await api<RoomSummary>(roomPath(room.id), { method: "PATCH", body });
+          if (visibleRoom.current === room.id) refresh();
+        }} />}
       {dialog && <Suspense fallback={null}>
         <Dialogs dialog={dialog} roles={roles} presets={presets} workspaces={workspaces} room={room} onClose={() => setDialog(undefined)}
           onRegisterWorkspace={registerWorkspace} onCreateRoom={createRoom} onSaveRole={saveRole} onOverrideRole={overrideRole} onAdoptPlan={adoptPlan}

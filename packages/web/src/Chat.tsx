@@ -10,7 +10,7 @@ import {
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
-  findRoleMentions, maskRoleMentionCode, normalizeRoleHandle, resolveMessageRoutePreview, roleHandlePattern,
+  findRoleMentions, leaderExecutionForbidden, maskRoleMentionCode, normalizeRoleHandle, resolveMessageRoutePreview, roleHandlePattern,
   type AgentToolActivity, type CommandSpec, type EmptyFailure, type MessageMedia, type MessageImageInput,
   type MessageRoutePreview, type RoleProfile, type RoomFileReference,
 } from "@myharness/shared";
@@ -431,7 +431,18 @@ function TimelineEvent({ event, roles, rolesByHandle, operator, adopted, current
         {event.contentText && <p>{event.contentText}</p>}
       </EvidenceCard>;
     case "handoff_queued": {
-      const id = (event.payload as { targetRoleId?: string } | undefined)?.targetRoleId;
+      const payload = event.payload as { targetRoleId?: string; delegation?: "readonly_batch" | "execution"; wave?: number;
+        tasks?: Array<{ targetRoleId: string; targetHandle?: string; summary: string }> } | undefined;
+      if (payload?.delegation && payload.tasks?.length) {
+        return <EvidenceCard event={event} focused={focused} Icon={ArrowRight}
+          title={payload.delegation === "readonly_batch" ? "Leader 分派只读调查" : "Leader 分派执行与审计"}
+          result={payload.wave ? `第 ${payload.wave} 波` : undefined}>
+          <ul>{payload.tasks.map(({ targetRoleId, targetHandle, summary }) => <li key={targetRoleId}>
+            <strong>@{roles.get(targetRoleId)?.handle ?? targetHandle ?? "已删除角色"}</strong> · {summary}
+          </li>)}</ul>
+        </EvidenceCard>;
+      }
+      const id = payload?.targetRoleId;
       const target = id ? roles.get(id) : undefined;
       return <EvidenceCard event={event} focused={focused} Icon={ArrowRight} title="交棒已登记"
         result={target ? `→ @${target.handle}` : undefined}>
@@ -565,11 +576,13 @@ const composerModes = [
 type ComposerMode = typeof composerModes[number]["id"];
 const emptyDelivery = { writer: "", auditor: "" };
 
-function routeHint(route: MessageRoutePreview, roles: readonly RoleProfile[]) {
+function routeHint(route: MessageRoutePreview, roles: readonly RoleProfile[], text: string) {
   const name = (id: string) => `@${roles.find((role) => role.id === id)?.handle ?? id}`;
   const names = (ids: string[]) => ids.map(name).join("、");
   switch (route.kind) {
     case "note": return "仅记录消息";
+    case "leader": return `Leader 接单 · ${name(route.leaderRoleId)} · ${leaderExecutionForbidden(text) ? "只读调查"
+      : route.planApproval === "delegated" ? "开工方案自动采纳" : "开工方案待确认"}`;
     case "discuss": return `只读讨论 · ${names(route.roleIds)}`;
     case "start": return `直接开工 · ${name(route.writerRoleId)} 写入 · ${name(route.auditRoleId)} 审计`;
     case "coordinate": {
@@ -646,7 +659,7 @@ function RoomComposer({ room, roles, sending, onSend, ref }: ComposerProps) {
   const staleReview = route?.kind === "invalid" && route.reason === "review_stale";
   const invalidRoute = needsRoles || invalidDelivery || route?.kind === "invalid";
   const hint = needsRoles ? "请点名至少两位已配置的角色。"
-    : invalidDelivery ? "请指定两位不同的写入和审计角色。" : route ? routeHint(route, roles) : "";
+    : invalidDelivery ? "请指定两位不同的写入和审计角色。" : route ? routeHint(route, roles, text) : "";
   const showHint = !!hint && (hasContent || invalidRoute || !!reviewTaskHead);
   const lastHumanText = useMemo(() =>
     room.events.findLast((event) => event.kind === "human_message" && !!event.contentText?.trim())?.contentText ?? "", [room.events]);

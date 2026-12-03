@@ -157,6 +157,7 @@ export interface PendingPlan {
   coordinatorRoleId: string;
   writerRoleId: string;
   auditRoleId: string;
+  checkRequirements?: string[];
   test?: CommandSpec;
   experiment?: CommandSpec;
 }
@@ -273,6 +274,8 @@ export interface RoomRenameInput {
 export interface RoomUpdateInput {
   title?: string;
   toolPolicy?: ToolPolicy;
+  leaderRoleId?: string | null;
+  leaderAutoApprove?: boolean;
 }
 
 export interface DeleteResult {
@@ -287,6 +290,8 @@ export interface TaskState {
   activePlanSummary: string;
   pendingPlan?: PendingPlan;
   planApproval?: PlanApproval;
+  leaderRoleId?: string;
+  leaderAutoApprove?: boolean;
   toolPolicy?: ToolPolicy;
   taskBranch?: string;
   worktreePath?: string;
@@ -407,4 +412,5 @@ export interface WsEnvelope<T = unknown> {
 
 export { findRoleMentions, maskRoleMentionCode, isRoleHandle, normalizeRoleHandle, roleHandlePattern, type RoleMention } from "./mentions.js";
 
-export { heldWriterTarget, resolveMessageRoutePreview, resolveMessageTaskRoles, type MessageRouteContext, type MessageRouteInput, type MessageRoutePreview } from "./message-route.js";
+export { heldWriterTarget, leaderExecutionForbidden, resolveMessageRoutePreview, resolveMessageTaskRoles,
+  type MessageRouteContext, type MessageRouteInput, type MessageRoutePreview } from "./message-route.js";

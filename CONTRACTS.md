@@ -234,6 +234,10 @@ P1 ACP 池按房间、角色、真实 cwd、角色版本及有效模型/effort/�
 
 AGY 热加载时可能保留旧 MCP 工具并生成冲突别名。myHarness 为每个 AGY 回合绑定唯一服务名和令牌，提示词指定当前服务。权限只接受当前服务的精确名称和内置工具名，旧名称与冲突别名直接拒绝。
 - `propose_handoff({ target_handle, task_summary, check_requirements? })` → **非阻塞返回 `{ queued: true, handoffId }`**，调用方随即结束本轮 Turn，由顶层状态机拉起目标角色。入队事件记录来源、目标与 epoch，一轮最多接受一棒。
+- `delegate_readonly_batch({ tasks: [{target_handle, task_summary}] })` → `{queued: true, count}`。每批 1–4 个不同的非 Leader 角色，Leader 回合结束后并发只读调查。所有回合结算后向 Leader 返回带状态的结论。
+- `delegate_execution({ writer_handle, auditor_handle, plan_summary, check_requirements? })` → `{queued: true}`。两角色必须存在且彼此不同。回合结束后记录 `plan_proposed`，按确认或放权门禁进入同一单写者和审计提交链路。审计通过后交回 Leader 汇总。
+
+V5 编排工具只在有权进行编排的 Leader 回合公布和放行，每回合只接受一次。子回合与最终汇总不能派发。花名册使用 `<team_roster>` 提供其他角色的 handle、名称、模型和最多 120 字角色说明。每次请求最多六波，排队及回收均核对当前 epoch，达到上限仍需下一波时进入 `awaiting_approval`。批次入队用 `handoff_queued` 记录目标、摘要和波次。单回合 Stop 只结束目标只读子任务，全局 Stop 作废所有待执行工作。
 - `search_project_memory({ query, limit? })` → 走 `memory_fts`（限定当前 `workspaceId`），返回 `{ id, roomId, sourceEventId, sourceKind, title, snippet, createdAt }[]`。
 - `get_memory_source({ event_id })` → 返回对应原始消息上下文。
 - `list_knowledge_index({ scope?, limit? })` → 返回 `KnowledgeDocIndex[]`，只含 `docId`、`scope`、`title`、`sectionCount`、`summary`、`tags` 和 `updatedAt`。
@@ -264,7 +268,7 @@ V4 MCP 的作用域过滤支持 `all`（默认）、`room`、`workspace`、`glob
 - `POST /api/rooms/:roomId/delivery/merge`：接收 `{expectedDefaultHead, expectedTaskHead}`，重复预检并核对两端 ref、索引、默认分支检出状态与主目录现场，只在条件仍满足时执行本地快进或普通合并。冲突或现场变化返回 `409`，保留未提交改动。
 - `GET /api/rooms/:roomId/files?source=repo|task&path=<相对目录>&root=<预期根目录>` 与 `/files/content`：只读目录与源码预览，返回共享 `RoomFileDirectory` 或 `RoomFileContent`。根只能是已注册仓库或受管任务 worktree。拒绝越界、Git 元数据、嵌套仓库、符号链接、硬链接和忽略路径。源码只读 UTF-8 文本，限制 256 KiB。
 - `GET /api/rooms/:roomId/files?source=repo|task&query=<子串>`：返回 `RoomFileSearch`，用同样的可见性边界查找仓库相对文件路径，结果有界。文件引用的 `{source, path}` 在发送时重新校验。
-- `PATCH /api/rooms/:roomId`：用 `{title?, toolPolicy?}` 修改标题或工具策略。
+- `PATCH /api/rooms/:roomId`：用 `{title?, toolPolicy?, leaderRoleId?, leaderAutoApprove?}` 修改房间设置。Leader ID 须对应现有角色，`null` 清除，`leaderAutoApprove` 默认关闭。更换 Leader 时须显式重新开启自动采纳。执行中或有待确认方案时变更 Leader 设置返回 `409`。
 - `DELETE /api/rooms/:roomId`：删除房间及关联事件、记忆与会话。运行中、清理状态无法确认或存在未提交工作区变更时拒绝，已提交分支仍可访问。
 - `POST /api/rooms/:roomId/messages`：发送人类消息（支持 `@handle`、直接开工、暂停质疑或回复“继续”）
 - `GET /api/rooms/:roomId/attachments/:attachmentId`：返回该房间已登记的附件原图。使用同源门禁、服务端确定的 MIME 和不可猜测的 ID。
@@ -322,6 +326,8 @@ V2 的 `agent.chunk` 可附 `toolUpdate`，包含 ACP 工具调用 `id`、`updat
 正常启动的守护进程自动放行已校验的任务内动作。非红线未知工具先查工作区信任，默认首次确认。房间设为 `auto_deny` 时直接拒绝未信任的未知请求。工作区信任不会覆盖硬拒规则，也不会随方案放权自动授予。旧房间级命令信任继续可复查使用。
 
 房间快照提供当前可继续的 `continueTarget: {roleIds, action: "code" | "discuss"}`。单独的挂起编码任务由现有作者和任务分支标识。只读讨论启动时用可选 `task_state_json.discussionResume: {sourceEventId, roleIds}` 记录原始人类请求和当次角色。讨论成功完成后清除该指针，保留已挂起编码任务。明确的 `{intent: "continue", roleHandle}` 指定要恢复的角色。同一角色同时有编码和只读讨论待恢复时，可用 `continueAction: "code" | "discuss"` 指定恢复范围。前端发送前和控制面接收时使用共享 `resolveMessageRoutePreview`，同样的消息、房间状态与角色表产生同一意图、执行者和校验结果。
+
+设有 `TaskState.leaderRoleId` 的房间可由共享路由返回 `{kind: "leader", leaderRoleId, planApproval}`。显式点名其他角色、用户选择的消息模式、继续、放权与暂停质疑沿用原有路由。首条消息的「可放权」或房间 `leaderAutoApprove` 可自动采纳方案。明确的只读要求阻止执行，明确要求先确认时优先使用人工确认。Leader 默认先形成待确认草稿。没有派发时以正文结束。已有未完成写任务时可调查，原写手的任务仍保留。
 
 ### WebSocket 推送事件（`/ws?roomId=...`）
 统一包络：`{ type: string, roomId: string, seq: number, ts: number, payload: unknown }`

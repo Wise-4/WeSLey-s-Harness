@@ -69,6 +69,8 @@ a { color: var(--accent); text-underline-offset: 3px; }
   font-size: 17px; font-weight: 630; letter-spacing: -.025em; line-height: 1.3;
 }
 .header-controls { display: flex; align-items: center; gap: 7px; flex: none; }
+.mh-leader-approve { display: flex; align-items: center; gap: 7px; font-size: 13px; }
+.mh-leader-approve input { margin: 0; accent-color: var(--accent); }
 .nav-toggle { display: none !important; }
 .connection, .status-badge { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-size: 11px; }
 .connection { color: var(--muted); padding-inline: 3px; }

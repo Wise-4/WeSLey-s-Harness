@@ -118,3 +118,14 @@ macOS 验收使用 `pnpm typecheck`、`pnpm --filter @myharness/web build` 和 `
 - [x] 项目记忆页提供作用域切换、目录选择、章节阅读、重同步、删除和原话定位。
 
 验收使用 `pnpm typecheck`、`pnpm --filter @myharness/web build` 和 `pnpm p2:accept`。新增的 `v4:memory:accept` 使用真实旧版 SQLite、临时 Markdown 目录和本地 ACP 测试进程。Chromium 验证三层界面与文档管理。Windows 实机待验证。
+
+---
+
+## V5 Track 2B：房间 Leader 自主编排
+
+- [x] 房间 Leader、自动采纳选项与共享预览。现有显式路由和恢复入口保留。
+- [x] Leader 花名册、每轮一次非阻塞委派、并发只读调查与有界报告回收。
+- [x] 方案确认或放权、单写者编码、独立审计返工、真实本地提交及 Leader 汇总。
+- [x] 既有权限和 epoch 门禁、独立 Stop、全局 Stop 及六波熔断回归。
+
+`pnpm v5:leader:accept` 使用真实本地 ACP stdio 进程、临时 Git 和 SQLite，已挂入 `pnpm p2:accept`。Chromium 验证设置、路由预览和真实分派。Windows 实机待验证。

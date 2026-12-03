@@ -9,6 +9,7 @@ import { exactPackageFilter, filteredWorkspaceManifest } from "./pnpm-workspace-
 type ToolCall = AcpPermissionRequest["toolCall"];
 
 const mcpTools = new Set<string>(Object.values(builtInMcpTools));
+const leaderTools = new Set<string>([builtInMcpTools.delegateReadonlyBatch, builtInMcpTools.delegateExecution]);
 const run = promisify(execFile);
 const mutationKinds = new Set(["edit", "delete", "move"]);
 const pathFields = [
@@ -507,7 +508,7 @@ export async function roomCommandPrefix(call: ToolCall, cwd: string, mode: "read
 }
 
 export async function automaticPermission(
-  call: ToolCall, cwd: string, mode: "readonly" | "edit", mcpServer: string,
+  call: ToolCall, cwd: string, mode: "readonly" | "edit", mcpServer: string, leaderAuthorized = false,
 ): Promise<"allow" | "deny" | undefined> {
   const raw = inputOf(call.rawInput);
   const mcpArgs = inputOf(raw.arguments);
@@ -537,8 +538,15 @@ export async function automaticPermission(
   if (!await scopedPaths(cwd, base, paths, kind === "edit")) return "deny";
 
   const prefix = "mcp_" + mcpServer + "_";
-  if (call.mcp ? call.mcp.server === mcpServer && mcpTools.has(call.mcp.tool)
-    : call.name?.startsWith(prefix) && mcpTools.has(call.name.slice(prefix.length))) return "allow";
+  const exactTool = call.mcp ? (call.mcp.server === mcpServer ? call.mcp.tool : undefined)
+    : call.name?.startsWith(prefix) ? call.name.slice(prefix.length) : undefined;
+  const flatLeader = call.name?.startsWith("mcp_") && [...leaderTools].some((tool) => call.name?.endsWith("_" + tool));
+  if (leaderTools.has(name) || leaderTools.has(call.name ?? "") || flatLeader) {
+    if (!leaderAuthorized || !exactTool || !leaderTools.has(exactTool) ||
+      flatLeader && call.name !== prefix + exactTool) return "deny";
+    return "allow";
+  }
+  if (exactTool && mcpTools.has(exactTool)) return "allow";
   if (call.mcp ? call.mcp.server === myHarnessMcpName || call.mcp.server.startsWith(myHarnessMcpName + "-")
     : call.name?.startsWith(`mcp_${myHarnessMcpName}_`) || call.name?.startsWith(`mcp_${myHarnessMcpName}-`)) return "deny";
 
@@ -568,9 +576,9 @@ export interface ToolPermissionCheck {
 }
 
 export async function inspectToolPermission(
-  call: ToolCall, cwd: string, mode: "readonly" | "edit", mcpServer: string,
+  call: ToolCall, cwd: string, mode: "readonly" | "edit", mcpServer: string, leaderAuthorized = false,
 ): Promise<ToolPermissionCheck> {
-  const decision = await automaticPermission(call, cwd, mode, mcpServer);
+  const decision = await automaticPermission(call, cwd, mode, mcpServer, leaderAuthorized);
   if (decision !== undefined) return { decision };
   const server = mcpServerIdentity(call);
   if (server && mcpReadLike(call) &&

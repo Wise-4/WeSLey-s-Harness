@@ -1,12 +1,18 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { fileURLToPath } from "node:url";
-import type { CommandSpec, KnowledgeDocIndex, MemoryScopeFilter, MemorySectionResult, MemorySectionSelector, ScopedMemoryHit } from "@myharness/shared";
+import { isRoleHandle, normalizeRoleHandle, type CommandSpec, type KnowledgeDocIndex, type MemoryScopeFilter,
+  type MemorySectionResult, type MemorySectionSelector, type ScopedMemoryHit } from "@myharness/shared";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
 import type { AcpMcpServer } from "../acp/acp-client.js";
 import { readJsonBody } from "./http-server.js";
+
+export interface LeaderDelegationTools {
+  readonlyBatch(tasks: Array<{ targetHandle: string; taskSummary: string }>): { queued: true; count: number };
+  execution(writerHandle: string, auditorHandle: string, planSummary: string, checkRequirements?: string[]): { queued: true };
+}
 
 export interface TurnTools {
   handoff(target: string, summary: string, requirements?: string[]): unknown;
@@ -16,6 +22,7 @@ export interface TurnTools {
   searchMemory(query: string, scope: MemoryScopeFilter, limit: number): ScopedMemoryHit[];
   readMemorySection(selector: MemorySectionSelector): MemorySectionResult | undefined;
   experiment(description: string, command?: CommandSpec): Promise<unknown>;
+  leader?: LeaderDelegationTools;
 }
 
 export const myHarnessMcpName = "myharness-mcp";
@@ -26,6 +33,8 @@ export const builtInMcpTools = {
   listKnowledge: "list_knowledge_index",
   searchMemory: "search_memory",
   readMemorySection: "read_memory_section",
+  delegateReadonlyBatch: "delegate_readonly_batch",
+  delegateExecution: "delegate_execution",
   experiment: "run_experiment_in_sandbox",
 } as const;
 const stdioEntry = fileURLToPath(new URL("./mcp-stdio.mjs", import.meta.url));
@@ -40,6 +49,20 @@ const memorySectionInput = z.object({
 }).strict().refine(({ item_id, doc_id, section_path }) => item_id !== undefined
   ? doc_id === undefined && section_path === undefined : doc_id !== undefined,
   "Provide item_id, or doc_id with an optional section_path.");
+const normalizeHandle = (handle: string) => normalizeRoleHandle(handle.replace(/^@/u, ""));
+const delegationHandle = z.string().trim().refine((handle) => isRoleHandle(normalizeHandle(handle)), "Enter a role handle");
+const delegationText = z.string().trim().min(1).refine((text) => !text.includes("\0"), "Null characters are not supported");
+const readonlyDelegationInput = z.object({
+  tasks: z.array(z.object({ target_handle: delegationHandle, task_summary: delegationText }).strict()).min(1).max(4),
+}).strict().refine(({ tasks }) => new Set(tasks.map(({ target_handle }) => normalizeHandle(target_handle))).size === tasks.length,
+  "Select distinct target roles");
+const executionDelegationInput = z.object({
+  writer_handle: delegationHandle,
+  auditor_handle: delegationHandle,
+  plan_summary: delegationText,
+  check_requirements: z.array(delegationText).optional(),
+}).strict().refine(({ writer_handle, auditor_handle }) => normalizeHandle(writer_handle) !== normalizeHandle(auditor_handle),
+  "Select different writer and auditor roles");
 
 function content(value: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(value) }] };
@@ -86,6 +109,20 @@ export class McpBridge {
         check_requirements: z.array(z.string()).optional(),
       },
     }, ({ target_handle, task_summary, check_requirements }) => content(tools.handoff(target_handle, task_summary, check_requirements)));
+    const { leader } = tools;
+    if (leader) {
+      server.registerTool(builtInMcpTools.delegateReadonlyBatch, {
+        description: "Queue one to four distinct teammates for parallel read-only investigation. End this turn so the room can run the tasks and return their results.",
+        inputSchema: readonlyDelegationInput,
+      }, ({ tasks }) => content(leader.readonlyBatch(tasks.map(({ target_handle, task_summary }) => ({
+        targetHandle: normalizeHandle(target_handle), taskSummary: task_summary,
+      })))));
+      server.registerTool(builtInMcpTools.delegateExecution, {
+        description: "Queue a plan for a writer and a separate auditor. End this turn so the room can apply its plan approval policy before execution.",
+        inputSchema: executionDelegationInput,
+      }, ({ writer_handle, auditor_handle, plan_summary, check_requirements }) =>
+        content(leader.execution(normalizeHandle(writer_handle), normalizeHandle(auditor_handle), plan_summary, check_requirements)));
+    }
     server.registerTool(builtInMcpTools.search, {
       description: "Search this workspace's saved plans and experiments. Use a short keyword such as 空表.",
       inputSchema: { query: z.string().min(1), limit: z.number().int().min(1).max(20).optional() },

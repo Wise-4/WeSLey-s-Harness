@@ -14,7 +14,8 @@ export interface MessageRouteInput extends CoordinationFields {
 
 export interface MessageRouteContext {
   status: RoomStatus;
-  taskState: Pick<TaskState, "mandateEpoch" | "pendingPlan" | "writerRoleId" | "auditRoleId" | "activeWriterRoleId" | "taskBranch" | "worktreePath" | "finalCommitSha">;
+  taskState: Pick<TaskState, "mandateEpoch" | "pendingPlan" | "writerRoleId" | "auditRoleId" | "activeWriterRoleId" |
+    "taskBranch" | "worktreePath" | "finalCommitSha" | "leaderRoleId" | "leaderAutoApprove">;
   continueTarget?: ContinueTarget;
   hasActiveJob?: boolean;
 }
@@ -31,6 +32,7 @@ type CoordinationRoute = {
 
 export type MessageRoutePreview = InvalidRoute | CoordinationRoute
   | { kind: "note" }
+  | { kind: "leader"; leaderRoleId: string; planApproval: PlanApproval }
   | { kind: "discuss"; roleIds: string[] }
   | { kind: "start"; writerRoleId: string; auditRoleId: string }
   | { kind: "interrupt"; reviewerRoleId: string; autoContinue: boolean }
@@ -67,6 +69,34 @@ const readonlyDelivery = /(?:本次|这次|全程|全部角色|所有角色)[^\n
 const reviewAssignment = new RegExp("@(" + roleHandlePattern + ")\\s*(?:去|来|负责)?\\s*(?:查|审|复核|检查|review\\b|audit\\b)", "iu");
 const grantPlan = /^(?:可放权|可以放权)(?:[。！!.]?|[\s，,。；;：:]+((?:(?:但(?:是)?|不过|前提是)\s*)?(?:不许|不得|禁止|不准|不允许|不要|不能|仅限|只允许)[\s\S]+))$/u;
 const embeddedGrant = /(?:^|[\s，,、（(：:])(?:可以放权|可放权|全程无需我的允许|无需我审批)(?=$|[\s，,、）)。：:！!])/u;
+
+const leaderReadOnly = [
+  /^(?:(?:请|本次任务|本次|本轮|这次|全程|各角色|所有角色|保持|严格|但|并)\s*)*(?:只读|(?:只|仅)(?:做(?:只读)?)?(?:分析|调查|排查|讨论|审阅|复核))/u,
+  /^(?:(?:please|stay|only)\s+)*read[- ]?only\b/iu,
+  /^(?:(?:请|本次|本轮|这次|全程|但|并且)\s*)*(?:不要|禁止|不许|不准|不得|不允许|不能|别|不)\s*(?:(?:修改|更改|改动|改|写入|编辑|变更|动)\s*(?:(?:任何|所有|当前|现有|本地)\s*)*(?:代码|文件|项目|源码|仓库|工作树|工作区)|写代码|写入|动手|落地实现)(?=$|\s)/u,
+  /^(?:please\s+)?(?:do not|don't|never)\s+(?:write code|edit files|change (?:the )?(?:code|repository|worktree)|make changes)\s*$/iu,
+];
+const leaderConfirmation = [
+  /(?:不要|禁止|不许|不准|不得|不允许|不能|不想|不|别|先别|暂不|无需|不用|不必)\s*自动(?:采纳|开工|执行|放权|审批|批准|确认)|(?:不|不可|不要|别|不许|暂不)\s*放权/u,
+  /(?:等|待|需要|必须|先)(?:我|人类|用户|人工)(?:先)?(?:确认|同意|批准|审批|拍板|授权)/u,
+  /(?:确认|批准|同意|审批|拍板|授权)后(?:再)?(?:开工|执行|写入|修改|动手)|(?:开工|执行|写入|修改|动手)(?:前|之前)[^，,。；;]{0,20}(?:确认|批准|审批|拍板|授权)/u,
+  /(?:未经|没有)(?:我|用户|人工)(?:的)?(?:确认|同意|批准|审批|拍板|授权)|^(?:请)?(?:只|仅)(?:出|给|提供)(?:我)?(?:方案|计划)/u,
+  /(?:先别|暂不|先不要|暂时不要)\s*(?:开工|执行|改代码|写代码|写入)/u,
+  /\b(?:do not|don't|never)\s+auto[- ]?(?:approve|start|execute)\b|\b(?:wait for|requires?)\s+(?:my\s+|human\s+)?(?:confirmation|approval)\b|\bask me (?:first|before)\b/iu,
+];
+
+const withoutQuotedLines = (text: string) => text.replace(/^\s*>[^\r\n]*/gmu, "");
+
+function leaderDirectives(raw: string): string[] {
+  return withoutQuotedLines(raw).replace(leadingGrant, "").replace(leadingMentions, "")
+    .split(/[。!！？?；;，,：:\r\n]|\.(?=\s|$)/u)
+    .map((clause) => clause.trim().replace(/^(?:[-+*]\s+|\d+[)）]\s*)/u, ""))
+    .filter(Boolean);
+}
+
+export function leaderExecutionForbidden(text: string): boolean {
+  return leaderDirectives(maskRoleMentionCode(text).trim()).some((clause) => leaderReadOnly.some((rule) => rule.test(clause)));
+}
 
 function grantsPlanApproval(text: string): boolean {
   return text.split(/[。！？；;\r\n]/u).some((clause) => {
@@ -181,13 +211,25 @@ export function resolveMessageRoutePreview(input: MessageRouteInput, room: Messa
       return invalid("审阅所对应的任务提交已变更或工作树已清理，请刷新改动后重新确认。", 409, "review_stale");
     }
   }
-  const release = draft && !input.intent && approval === "delegated" ? grantPlan.exec(input.text.trim()) : null;
-  if (draft && release) {
+  const release = !input.intent ? grantPlan.exec(input.text.trim()) : null;
+  if (draft && release && approval === "delegated") {
     if (active) return invalid("Wait for the planning turn to finish", 409);
     const constraint = release[1]?.trim();
     return { kind: "delegate_plan", sourceEventId: draft.sourceEventId, constraints: constraint ? [constraint] : [] };
   }
   if (draft && intent) return invalid("Review the pending plan, say 可放权, or stop it first", 409);
+  if (state.leaderRoleId && !active && !draft && !release && status !== "interrupted_on_restart" && intent !== "continue" &&
+    !input.intent && !input.roleHandle && !input.auditHandle && !input.coordinatorHandle && input.targetHandles === undefined &&
+    !input.reviewTaskHead && input.text.trim()) {
+    const leader = roles.find(({ id }) => id === state.leaderRoleId);
+    if (leader && handles.every((named) => named === leader.handle)) {
+      const requiresConfirmation = leaderDirectives(raw)
+        .some((clause) => leaderConfirmation.some((rule) => rule.test(clause)) || leaderReadOnly.some((rule) => rule.test(clause)));
+      const grant = state.leaderAutoApprove || grantsPlanApproval(withoutQuotedLines(raw));
+      const planApproval = requiresConfirmation ? "confirm" : input.planApproval ?? (grant ? "delegated" : "confirm");
+      return { kind: "leader", leaderRoleId: leader.id, planApproval };
+    }
+  }
   if (!intent) return { kind: "note" };
   if (intent === "interrupt") {
     if (!active || !state.activeWriterRoleId || !handle) return invalid("No active writer and reviewer to interrupt", 409);
