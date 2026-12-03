@@ -511,7 +511,7 @@ export function App() {
             onClick={() => setDialog({ kind: "delivery", room })}><GitMerge size={15} aria-hidden="true" />合入默认分支</button>}
           <button type="button" className="button secondary" onClick={() => setDialog({ kind: "worktrees", workspace })}>Worktree 管理</button>
         </div>} />}
-      {memoryOpen && workspace && <MemorySearch key={workspace.id} workspace={workspace} rooms={sidebarRooms}
+      {memoryOpen && workspace && <MemorySearch key={`${workspace.id}:${roomId ?? ""}`} workspace={workspace} rooms={sidebarRooms} roomId={roomId}
         onClose={() => setMemoryOpen(false)} onOpen={openMemorySource} />}
       {dialog && <Suspense fallback={null}>
         <Dialogs dialog={dialog} roles={roles} presets={presets} workspaces={workspaces} room={room} onClose={() => setDialog(undefined)}

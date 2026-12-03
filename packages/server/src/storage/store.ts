@@ -1,9 +1,16 @@
+import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
-import type { MessageImage, RoleProfile, RoomEventKind, RoomRoleOverride, RoomStatus, TaskState, WorkspaceSettings, WorkspaceToolGrant } from "@myharness/shared";
+import type { KnowledgeDoc, KnowledgeDocIndex, MemoryContext, MemoryScopeFilter, MemorySectionResult, MemorySectionSelector,
+  MessageImage, RoleProfile, RoomEventKind, RoomRoleOverride, RoomStatus, ScopedMemoryHit, TaskState, WorkspaceSettings, WorkspaceToolGrant } from "@myharness/shared";
+import { decodeKnowledgeDoc, decodeKnowledgeIndex, decodeKnowledgeSource, decodeScopedMemory, globalMemoryWorkspace, indexResult,
+  memoryOwner, sectionResult, visibleMemory, type KnowledgeDocInput, type KnowledgeDocRow, type KnowledgeDocSource,
+  type ScopedMemoryRow, type SectionIndexItem } from "./knowledge.js";
 import { tokenizeForMemory } from "./memory-tokenizer.js";
-import { schema } from "./schema.js";
+import { knowledgeIndexes, memoryItemColumns, schema } from "./schema.js";
+
+export type { KnowledgeDocInput, KnowledgeDocSource } from "./knowledge.js";
 
 export interface WorkspaceRecord {
   id: string;
@@ -102,6 +109,16 @@ const planColumns = `id, room_id AS roomId, version, source_event_id AS sourceEv
 const sessionColumns = `room_id AS roomId, role_id AS roleId, acp_session_id AS acpSessionId, cwd,
   profile_version AS profileVersion, override_json AS overrideJson, last_seen_event_id AS lastSeenEventId,
   session_status AS sessionStatus, updated_at AS updatedAt`;
+const memoryHitColumns = `item.id, item.room_id AS roomId, item.source_event_id AS sourceEventId,
+  item.source_kind AS sourceKind, item.title, substr(item.raw_text, 1, 240) AS snippet, item.created_at AS createdAt`;
+const scopedMemoryColumns = `${memoryHitColumns}, item.scope, item.doc_id AS docId, item.section_path AS sectionPath`;
+const knowledgeDocColumns = `doc.id AS docId, doc.scope, doc.workspace_id AS workspaceId, doc.room_id AS roomId, doc.title,
+  doc.summary, doc.tags_json AS tagsJson, doc.source_path AS sourcePath, doc.import_root AS importRoot,
+  doc.content_hash AS contentHash, doc.updated_at AS updatedAt,
+  (SELECT COUNT(*) FROM memory_items WHERE doc_id = doc.id) AS sectionCount`;
+const memoryPageSize = (limit: number) => Math.max(0, Math.min(100, limit));
+const memoryIndexText = (text: string) => tokenizeForMemory(text).map(({ indexed }) => indexed).join(" ");
+const memoryMatch = (query: string) => tokenizeForMemory(query).map(({ match }) => match).join(" AND ");
 
 type RoleRow = Omit<RoleProfile, "avatar" | "isolateHostPlugins" | "acpArgs" | "model" | "effort" | "speedTier"> & {
   avatar: string | null;
@@ -178,6 +195,13 @@ export class Store {
         if (!roleFields.has("isolate_host_plugins")) {
           this.db.exec("ALTER TABLE roles ADD COLUMN isolate_host_plugins INTEGER");
         }
+        const fields = new Set(this.db.prepare("PRAGMA table_info(memory_items)").all().map(({ name }) => name));
+        for (const [name, definition] of Object.entries(memoryItemColumns)) {
+          if (!fields.has(name)) this.db.exec(`ALTER TABLE memory_items ADD COLUMN ${name} ${definition}`);
+        }
+        this.db.exec(knowledgeIndexes);
+        this.db.prepare(`INSERT INTO workspaces (id, name, repo_root, default_branch, created_at)
+          VALUES (?, ?, ?, '', 0) ON CONFLICT (id) DO NOTHING`).run(globalMemoryWorkspace, globalMemoryWorkspace, globalMemoryWorkspace);
       });
     } catch (error) {
       this.db.close();
@@ -223,15 +247,18 @@ export class Store {
   }
 
   listWorkspaces(): WorkspaceRecord[] {
-    return this.all<WorkspaceRow>(`SELECT ${workspaceColumns} FROM workspaces ORDER BY created_at, id`).map(decodeWorkspace);
+    return this.all<WorkspaceRow>(`SELECT ${workspaceColumns} FROM workspaces WHERE id <> ? ORDER BY created_at, id`,
+      globalMemoryWorkspace).map(decodeWorkspace);
   }
 
   getWorkspace(id: string): WorkspaceRecord | undefined {
+    if (id === globalMemoryWorkspace) return;
     const workspace = this.get<WorkspaceRow>(`SELECT ${workspaceColumns} FROM workspaces WHERE id = ?`, id);
     return workspace && decodeWorkspace(workspace);
   }
 
   putWorkspace({ id, name, repoRoot, defaultBranch, createdAt, settings }: WorkspaceRecord): void {
+    if (id === globalMemoryWorkspace) throw new Error("Reserved workspace ID");
     this.statement(`INSERT INTO workspaces (id, name, repo_root, default_branch, created_at, settings_json) VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT (id) DO UPDATE SET name = excluded.name, repo_root = excluded.repo_root,
         default_branch = excluded.default_branch, settings_json = excluded.settings_json`)
@@ -268,6 +295,7 @@ export class Store {
   }
 
   listRooms(workspaceId?: string): RoomRecord[] {
+    if (workspaceId === globalMemoryWorkspace) return [];
     const rows = workspaceId === undefined
       ? this.all<RoomRow>(`SELECT ${roomColumns} FROM rooms ORDER BY created_at, id`)
       : this.all<RoomRow>(`SELECT ${roomColumns} FROM rooms WHERE workspace_id = ? ORDER BY created_at, id`, workspaceId);
@@ -280,6 +308,7 @@ export class Store {
   }
 
   createRoom({ id, workspaceId, title, status, taskState, createdAt, updatedAt }: RoomRecord): void {
+    if (workspaceId === globalMemoryWorkspace) throw new Error("Reserved workspace ID");
     this.statement(`INSERT INTO rooms (id, workspace_id, title, status, mandate_epoch, active_plan_version, task_branch,
       worktree_path, base_commit_sha, task_state_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(id, workspaceId, title, status, taskState.mandateEpoch, taskState.activePlanVersion,
@@ -414,7 +443,7 @@ export class Store {
       }
       roomId = source.roomId;
     }
-    const indexedText = tokenizeForMemory(`${item.title}\n${item.rawText}`).map(({ indexed }) => indexed).join(" ");
+    const indexedText = memoryIndexText(`${item.title}\n${item.rawText}`);
     const row = this.statement(`INSERT INTO memory_items (workspace_id, room_id, source_event_id, source_kind, title,
       raw_text, indexed_text, file_refs_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (workspace_id, source_event_id, source_kind) DO UPDATE SET title = excluded.title,
@@ -425,16 +454,134 @@ export class Store {
   }
 
   searchMemory(workspaceId: string, query: string, limit = 10): MemoryHit[] {
-    const match = tokenizeForMemory(query).map((token) => token.match).join(" AND ");
+    const match = memoryMatch(query);
     if (!match) return [];
-    return this.all<MemoryHitRow>(`SELECT item.id, item.room_id AS roomId, item.source_event_id AS sourceEventId,
-      item.source_kind AS sourceKind, item.title, substr(item.raw_text, 1, 240) AS snippet, item.created_at AS createdAt
+    return this.all<MemoryHitRow>(`SELECT ${memoryHitColumns}
       FROM memory_fts JOIN memory_items AS item ON item.id = memory_fts.rowid
-      WHERE memory_fts MATCH ? AND item.workspace_id = ? ORDER BY bm25(memory_fts), item.id DESC LIMIT ?`, match, workspaceId, limit)
+      WHERE memory_fts MATCH ? AND item.scope = 'workspace' AND item.workspace_id = ?
+      ORDER BY bm25(memory_fts), item.id DESC LIMIT ?`, match, workspaceId, limit)
       .map(({ roomId, sourceEventId, ...fields }) => ({
         ...fields,
         ...(roomId !== null && { roomId }),
         ...(sourceEventId !== null && { sourceEventId }),
       }));
+  }
+
+  private knowledgeRows(context: MemoryContext, scope: MemoryScopeFilter, limit: number, offset: number): KnowledgeDocRow[] {
+    const visible = visibleMemory(context, scope, "doc");
+    return this.all<KnowledgeDocRow>(`SELECT ${knowledgeDocColumns} FROM knowledge_docs AS doc WHERE ${visible.sql}
+      ORDER BY doc.updated_at DESC, doc.id LIMIT ? OFFSET ?`, ...visible.values, memoryPageSize(limit), Math.max(0, offset));
+  }
+
+  listKnowledge(context: MemoryContext, scope: MemoryScopeFilter, limit = 20, offset = 0): KnowledgeDoc[] {
+    return this.knowledgeRows(context, scope, limit, offset).map(decodeKnowledgeDoc);
+  }
+
+  listKnowledgeIndex(context: MemoryContext, scope: MemoryScopeFilter, limit = 20, offset = 0): KnowledgeDocIndex[] {
+    return this.knowledgeRows(context, scope, limit, offset).map(decodeKnowledgeIndex);
+  }
+
+  private findKnowledge(context: MemoryContext, docId: string): KnowledgeDocRow | undefined {
+    const visible = visibleMemory(context, "all", "doc");
+    return this.get<KnowledgeDocRow>(`SELECT ${knowledgeDocColumns} FROM knowledge_docs AS doc
+      WHERE doc.id = ? AND ${visible.sql}`, docId, ...visible.values);
+  }
+
+  getKnowledgeDocSource(context: MemoryContext, docId: string): KnowledgeDocSource | undefined {
+    const row = this.findKnowledge(context, docId);
+    return row && decodeKnowledgeSource(row);
+  }
+
+  putKnowledgeDoc(input: KnowledgeDocInput): { doc: KnowledgeDoc; status: "imported" | "updated" | "unchanged" } {
+    const [workspaceId, roomId] = memoryOwner(input);
+    const { scope, title, summary, tags, sourcePath, contentHash, sections } = input;
+    const tagsJson = JSON.stringify(tags);
+    return this.transaction(() => {
+      const prior = sourcePath === undefined ? undefined : this.get<KnowledgeDocRow>(`SELECT ${knowledgeDocColumns}
+        FROM knowledge_docs AS doc WHERE doc.scope = ? AND doc.workspace_id = ? AND doc.room_id IS ? AND doc.source_path = ?`,
+        scope, workspaceId, roomId, sourcePath);
+      const importRoot = input.importRoot ?? prior?.importRoot ?? null;
+      const sameContent = prior?.contentHash === contentHash;
+      if (sameContent && prior.title === title && prior.summary === summary && prior.tagsJson === tagsJson && prior.importRoot === importRoot) {
+        return { doc: decodeKnowledgeDoc(prior), status: "unchanged" };
+      }
+      const docId = prior?.docId ?? randomUUID();
+      const updatedAt = Date.now();
+      this.statement(`INSERT INTO knowledge_docs (id, workspace_id, room_id, scope, title, summary, tags_json,
+        source_path, import_root, content_hash, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (id) DO UPDATE SET title = excluded.title, summary = excluded.summary, tags_json = excluded.tags_json,
+          import_root = excluded.import_root, content_hash = excluded.content_hash, updated_at = excluded.updated_at`)
+        .run(docId, workspaceId, roomId, scope, title, summary, tagsJson, sourcePath ?? null, importRoot, contentHash, updatedAt);
+
+      const keywords = `${title}\n${tags.join(" ")}\n`;
+      const indexedSection = (path: string, heading: string, text: string) => memoryIndexText(`${keywords}${path}\n${heading}\n${text}`);
+      if (!sameContent) {
+        if (prior) this.statement("DELETE FROM memory_items WHERE doc_id = ?").run(docId);
+        const insert = this.statement(`INSERT INTO memory_items (workspace_id, room_id, source_kind, title, raw_text,
+          indexed_text, file_refs_json, created_at, scope, doc_id, section_path, section_order, summary)
+          VALUES (?, ?, 'imported', ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?)`);
+        sections.forEach((item, order) => {
+          insert.run(workspaceId, roomId, item.title, item.text, indexedSection(item.sectionPath, item.title, item.text),
+            updatedAt, scope, docId, item.sectionPath, order, item.summary);
+        });
+      } else if (prior.title !== title || prior.tagsJson !== tagsJson) {
+        const rows = this.all<{ id: number; path: string; title: string; text: string }>(`SELECT id, section_path AS path,
+          title, raw_text AS text FROM memory_items WHERE doc_id = ?`, docId);
+        const update = this.statement("UPDATE memory_items SET indexed_text = ? WHERE id = ?");
+        for (const row of rows) update.run(indexedSection(row.path, row.title, row.text), row.id);
+      }
+      return { status: prior ? "updated" : "imported", doc: { docId, scope, title, summary, tags, updatedAt,
+        sectionCount: sameContent ? prior.sectionCount : sections.length, ...(sourcePath !== undefined && { sourcePath }) } };
+    });
+  }
+
+  deleteMissingKnowledge(context: MemoryContext, scope: "workspace" | "global", importRoot: string, sourcePaths: readonly string[]): number {
+    const visible = visibleMemory(context, scope, "doc");
+    const deleted = this.statement(`DELETE FROM knowledge_docs AS doc WHERE ${visible.sql} AND doc.import_root = ?
+      AND NOT EXISTS (SELECT 1 FROM json_each(?) WHERE value = doc.source_path)`)
+      .run(...visible.values, importRoot, JSON.stringify(sourcePaths));
+    return Number(deleted.changes);
+  }
+
+  deleteKnowledgeDoc(context: MemoryContext, docId: string): boolean {
+    const visible = visibleMemory(context, "all", "doc");
+    return !!this.statement(`DELETE FROM knowledge_docs AS doc WHERE doc.id = ? AND ${visible.sql}`).run(docId, ...visible.values).changes;
+  }
+
+  deleteMemoryItem(context: MemoryContext, id: number): boolean {
+    const visible = visibleMemory(context, "all", "item");
+    return !!this.statement(`DELETE FROM memory_items AS item WHERE item.id = ? AND ${visible.sql}`).run(id, ...visible.values).changes;
+  }
+
+  searchScopedMemory(context: MemoryContext, query: string, scope: MemoryScopeFilter, limit = 20, offset = 0): ScopedMemoryHit[] {
+    const match = memoryMatch(query);
+    if (!match) return [];
+    const visible = visibleMemory(context, scope, "item");
+    return this.all<ScopedMemoryRow>(`SELECT ${scopedMemoryColumns} FROM memory_fts
+      JOIN memory_items AS item ON item.id = memory_fts.rowid WHERE memory_fts MATCH ? AND ${visible.sql}
+      ORDER BY bm25(memory_fts), item.id DESC LIMIT ? OFFSET ?`, match, ...visible.values, memoryPageSize(limit), Math.max(0, offset))
+      .map(decodeScopedMemory);
+  }
+
+  readMemorySection(context: MemoryContext, selector: MemorySectionSelector): MemorySectionResult | undefined {
+    const visible = visibleMemory(context, "all", "item");
+    const select = `SELECT ${scopedMemoryColumns}, item.raw_text AS text FROM memory_items AS item`;
+    type SectionRow = ScopedMemoryRow & { text: string };
+    if (selector.itemId !== undefined) {
+      const row = this.get<SectionRow>(`${select} WHERE item.id = ? AND ${visible.sql}`, selector.itemId, ...visible.values);
+      return row && sectionResult(decodeScopedMemory(row), row.text);
+    }
+    if (selector.docId === undefined) return;
+    const doc = this.findKnowledge(context, selector.docId);
+    if (!doc) return;
+    if (selector.sectionPath !== undefined) {
+      const row = this.get<SectionRow>(`${select} WHERE item.doc_id = ? AND item.section_path = ? AND ${visible.sql}
+        ORDER BY item.section_order LIMIT 1`, doc.docId, selector.sectionPath, ...visible.values);
+      return row && sectionResult(decodeScopedMemory(row), row.text);
+    }
+    const rows = this.statement(`SELECT item.id AS sectionId, item.section_path AS sectionPath, item.title, item.summary
+      FROM memory_items AS item WHERE item.doc_id = ? AND ${visible.sql} ORDER BY item.section_order`)
+      .iterate(doc.docId, ...visible.values) as Iterable<SectionIndexItem>;
+    return indexResult(decodeKnowledgeIndex(doc), rows);
   }
 }

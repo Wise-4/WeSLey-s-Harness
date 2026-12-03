@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { fileURLToPath } from "node:url";
-import type { CommandSpec } from "@myharness/shared";
+import type { CommandSpec, KnowledgeDocIndex, MemoryScopeFilter, MemorySectionResult, MemorySectionSelector, ScopedMemoryHit } from "@myharness/shared";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
@@ -12,6 +12,9 @@ export interface TurnTools {
   handoff(target: string, summary: string, requirements?: string[]): unknown;
   search(query: string, limit?: number): unknown;
   source(eventId: number): unknown;
+  listKnowledge(scope: MemoryScopeFilter, limit: number): KnowledgeDocIndex[];
+  searchMemory(query: string, scope: MemoryScopeFilter, limit: number): ScopedMemoryHit[];
+  readMemorySection(selector: MemorySectionSelector): MemorySectionResult | undefined;
   experiment(description: string, command?: CommandSpec): Promise<unknown>;
 }
 
@@ -20,9 +23,23 @@ export const builtInMcpTools = {
   handoff: "propose_handoff",
   search: "search_project_memory",
   source: "get_memory_source",
+  listKnowledge: "list_knowledge_index",
+  searchMemory: "search_memory",
+  readMemorySection: "read_memory_section",
   experiment: "run_experiment_in_sandbox",
 } as const;
 const stdioEntry = fileURLToPath(new URL("./mcp-stdio.mjs", import.meta.url));
+const memoryListFields = {
+  scope: z.enum(["all", "room", "workspace", "global"]).default("all"),
+  limit: z.number().int().min(1).max(50).default(20),
+};
+const memorySectionInput = z.object({
+  item_id: z.number().int().positive().optional(),
+  doc_id: z.string().trim().min(1).optional(),
+  section_path: z.string().trim().min(1).optional(),
+}).strict().refine(({ item_id, doc_id, section_path }) => item_id !== undefined
+  ? doc_id === undefined && section_path === undefined : doc_id !== undefined,
+  "Provide item_id, or doc_id with an optional section_path.");
 
 function content(value: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(value) }] };
@@ -77,6 +94,22 @@ export class McpBridge {
       description: "Open the source event referenced by a memory search hit.",
       inputSchema: { event_id: z.number().int().positive() },
     }, ({ event_id }) => content(tools.source(event_id)));
+    server.registerTool(builtInMcpTools.listKnowledge, {
+      description: "List the visible knowledge documents and summaries, including notes in this room by default.",
+      inputSchema: z.object(memoryListFields).strict(),
+    }, ({ scope, limit }) => content(tools.listKnowledge(scope, limit)));
+    server.registerTool(builtInMcpTools.searchMemory, {
+      description: "Search the current room's notes, this workspace, and global memory. Results include IDs to read matching sections.",
+      inputSchema: z.object({ ...memoryListFields, query: z.string().trim().min(1) }).strict(),
+    }, ({ query, scope, limit }) => content(tools.searchMemory(query, scope, limit)));
+    server.registerTool(builtInMcpTools.readMemorySection, {
+      description: "Read a visible memory item by item_id, get the document index by doc_id, or read a section by doc_id and section_path.",
+      inputSchema: memorySectionInput,
+    }, ({ item_id, doc_id, section_path }) => {
+      const result = tools.readMemorySection({ itemId: item_id, docId: doc_id, sectionPath: section_path });
+      if (!result) throw new Error("Memory item not found");
+      return content(result);
+    });
     server.registerTool(builtInMcpTools.experiment, {
       description: "Run an experiment in a disposable Git worktree. For autonomous read-only checks, pass argv for " +
         "git ls-files, git diff --stat (staged snapshot against HEAD), or git show HEAD:<relative-file>. " +

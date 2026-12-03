@@ -1715,6 +1715,15 @@ export class RoomRuntime {
       }
       return current;
     };
+    const knowledgeContext = () => {
+      const current = currentToolTurn();
+      return { workspaceId: current.workspaceId, roomId: current.id };
+    };
+    const rememberSource = ({ id, roomId, sourceEventId, sourceKind, title, snippet, createdAt }: MemoryHit) => {
+      if (roomId !== undefined && sourceEventId !== undefined) {
+        sources.set(id, { id, roomId, sourceEventId, sourceKind, title, snippet, createdAt });
+      }
+    };
     try {
       currentTurn();
       const capabilities = await lease.ready;
@@ -1746,6 +1755,17 @@ export class RoomRuntime {
           currentToolTurn();
           return this.getMemorySource(room.workspaceId, eventId);
         },
+        listKnowledge: (scope, limit) => this.store.listKnowledgeIndex(knowledgeContext(), scope, limit),
+        searchMemory: (query, scope, limit) => {
+          const hits = this.store.searchScopedMemory(knowledgeContext(), query, scope, limit);
+          hits.forEach(rememberSource);
+          return hits;
+        },
+        readMemorySection: (selector) => {
+          const result = this.store.readMemorySection(knowledgeContext(), selector);
+          if (result?.kind === "section") rememberSource(result.item);
+          return result;
+        },
         experiment: async (description, command) => {
           currentToolTurn();
           const effect = this.runExperiment(job, role, description, options.experiment ?? state.experiment, command, options.readonlyScene, signal);
@@ -1768,7 +1788,9 @@ export class RoomRuntime {
         : "This turn is read-only. Do not change project files or state. Use an authorized isolated experiment if verification is needed.";
       const rolePrompt = `${role.rolePrompt}\n\nYou are @${role.handle} in a myHarness room. ${access} ` +
         "Use the pinned task state and room history for the current authorization. Use myharness-mcp for project memory, " +
-        "permitted experiments and handoffs. The room controller dispatches authorized handoffs. " +
+        "permitted experiments and handoffs. Discover relevant knowledge and current room notes with list_knowledge_index, " +
+        "find details with search_memory, then open only the needed sections using read_memory_section. " +
+        "The room controller dispatches authorized handoffs. " +
         "Ignore conflicting standalone collaboration skills, including Ferry Executor and BotMux. Do not launch an external orchestrator. " +
         "Tool access is handled by the room's permission policy. When a tool is denied, use a permitted local alternative or report the limitation. Do not bypass the decision.";
       const create = (sessionId?: string) => client.createOrLoadSession({

@@ -115,8 +115,10 @@ M1 将任务的作者、审核者、验证命令以及回退所需的 `turnSnaps
    - `kind` 枚举：`human_message` | `agent_message` | `attachment_notice` | `plan_proposed` | `plan_adopted` | `tool_denied` | `direct_start` | `experiment_result` | `handoff_queued` | `code_snapshot` | `test_result` | `audit_verdict` | `commit_created` | `approval_requested` | `approval_resolved` | `paused` | `stopped` | `quota_exhausted` | `model_switched` | `restart_detected`
 6. **`plans`**：`(id PK, room_id FK, version, source_event_id, summary_md, constraints_json, status, created_at)`
    - `status`: `draft` | `active` | `superseded`
-7. **`memory_items`** + **`memory_fts`**（项目级跨聊天检索）：
-   - `memory_items`: `(id INTEGER PK AUTOINCREMENT, workspace_id FK, room_id, source_event_id, source_kind, title, raw_text, indexed_text, file_refs_json, created_at)`
+7. **`memory_items`** + **`memory_fts`**（跨聊天与文档检索）：
+   - `memory_items`: `(id INTEGER PK AUTOINCREMENT, workspace_id FK, room_id, source_event_id, source_kind, title, raw_text, indexed_text, file_refs_json, created_at, scope, doc_id, section_path, section_order, summary)`。
+   - 原表增量迁移，已有行保留 ID、来源和 FTS 条目，`scope` 默认 `workspace`。全局记忆使用保留工作区 ID `__global__` 满足外键，此工作区不暴露于工作区 API。
+   - `knowledge_docs` 保存文档 ID、作用域、所属工作区/房间、标题、摘要、标签、可选规范化源路径和导入根、内容身份及更新时间。源文件在同一作用域和工作区内按规范化路径识别。删除文档级联删除切片并触发现有 FTS5 删除触发器。
      - `source_kind`: `plan` | `experiment` | `audit` | `conclusion` | `imported`
    - `memory_fts`: `CREATE VIRTUAL TABLE memory_fts USING fts5(indexed_text, content='memory_items', content_rowid='id', tokenize='unicode61');`
    - **中文检索强制规则（已实测）**：写入 `indexed_text` 与构造查询词前，必须经过统一的 `tokenizeForMemory(text)` 函数：
@@ -234,6 +236,11 @@ AGY 热加载时可能保留旧 MCP 工具并生成冲突别名。myHarness 为�
 - `propose_handoff({ target_handle, task_summary, check_requirements? })` → **非阻塞返回 `{ queued: true, handoffId }`**，调用方随即结束本轮 Turn，由顶层状态机拉起目标角色。入队事件记录来源、目标与 epoch，一轮最多接受一棒。
 - `search_project_memory({ query, limit? })` → 走 `memory_fts`（限定当前 `workspaceId`），返回 `{ id, roomId, sourceEventId, sourceKind, title, snippet, createdAt }[]`。
 - `get_memory_source({ event_id })` → 返回对应原始消息上下文。
+- `list_knowledge_index({ scope?, limit? })` → 返回 `KnowledgeDocIndex[]`，只含 `docId`、`scope`、`title`、`sectionCount`、`summary`、`tags` 和 `updatedAt`。
+- `search_memory({ query, scope?, limit? })` → 返回 `ScopedMemoryHit[]`，包含来源定位、作用域、文档和章节 ID、标题路径及片段。
+- `read_memory_section({ item_id?, doc_id?, section_path? })` → 返回 `MemorySectionResult`。`item_id` 读取单项，`doc_id` 返回目录，`doc_id` 加 `section_path` 返回匹配的首个切片。每次返回的序列化结果最多 32 KiB，截断用 `truncated` 标记。重复标题或长章节的其他切片可通过 `sectionId` 单独读取。
+
+V4 MCP 的作用域过滤支持 `all`（默认）、`room`、`workspace`、`global`，默认 20 项，最多 50 项。工作区及房间从真实 ACP 回合绑定。工作区记忆仅对本工作区可见，房间记忆仅对本房间可见，全局记忆对各房间可见。未知或越权 ID 使用相同的未找到响应。旧工具 `search_project_memory` 和 `get_memory_source` 保留参数、响应及原工作区权限。
 - `run_experiment_in_sandbox({ description, command })` → 在隔离临时 `git worktree` 中执行并返回退出码与截断输出，结束后自动清理副本并写入 `experiment_result` 事件与项目记忆库。只读回合可自主运行可验证的本地 Git 静态检查，例如 `git show HEAD:relative/path`、`git ls-files`、`git diff --stat`。自主检查使用 Git 对象和暂存快照，可执行项目脚本仍需人类预授权的确切 argv。
 
 ---
@@ -271,6 +278,14 @@ AGY 热加载时可能保留旧 MCP 工具并生成冲突别名。myHarness 为�
 - `DELETE /api/workspaces/:wsId/tool-grants?grantKey=…`：撤销当前工作区指定的信任，返回 `{grantKey, deleted}`。
 - `POST /api/rooms/:roomId/turns/:turnId/retry`：接收 `{trustGrantKey?}`，重试已清理子进程的失败回合，成功返回 `202 {turnId}`。信任键必须来自该回合的合规拒绝记录。重试以原角色、原提示和现行 epoch 继续，重试前不运行后续步骤。Stop 或守护进程重启作废待重试回合。房间快照包含 `retryableTurnIds`。
 - `POST /api/workspaces/:wsId/memory/import`：手动导入外部旧对话片段
+- `GET /api/memory?scope=…&workspaceId=…&roomId=…&query=…&limit=…&offset=…`：无查询时返回 `{docs: KnowledgeDoc[]}`，搜索时返回 `{hits: ScopedMemoryHit[]}`。可选分页参数，默认 20 条，最多 100 条。
+- `GET /api/memory/section`：接受相同的工作区/房间上下文和 `itemId` 或 `docId`（可加 `sectionPath`），返回受限的 `MemorySectionResult`。
+- `POST /api/memory/notes`：接收 `{scope,workspaceId?,roomId?,title,text,tags?}`，返回创建的 `KnowledgeDoc`。工作区和房间层须提供对应上下文，房间须归属于给定工作区。
+- `POST /api/memory/import-path`：接收 `{scope,workspaceId?,path,tags?}`，作用域限 `workspace` 或 `global`。`path` 为用户选定的绝对路径，返回 `{imported,updated,unchanged,deleted}`。支持 `.md`、`.markdown`、`.txt` 和递归目录。
+- `POST /api/memory/docs/:docId/resync`：通过查询参数传上下文，从原路径重读文档，返回相同的导入计数。源文件已删除时清除文档及切片。
+- `DELETE /api/memory/docs/:docId` 和 `DELETE /api/memory/items/:id`：通过查询参数传上下文，删除相应文档或单个切片/条目。成功返回 `{deleted: true}`，所有删除同步更新 FTS5。
+
+目录递归最多 16 层、检查 4096 项、导入 256 个文件。单文件或粘贴内容最多 512 KiB，一次目录最多 8 MiB。拒绝 Git 元数据、越出已选根的路径、符号链接及硬链接文件、非 UTF-8 和二进制。扫描成功才核对该导入根内已删除的源文件，路径未变且内容未变时保留切片 ID。Markdown 在标题边界切节，超长段落二次切分，目录只返回摘要。HTTP 路由沿用 Host 与 Origin 门禁，未绑定房间的请求无法读写房间层。
 
 M1 在回环地址提供 JSON API。工作区注册接收 `{name, repoRoot}`，角色创建和更新接收 `RoleProfile`（`id` 与 `profileVersion` 由服务决定，更新路径为 `/api/roles/:roleId`）。新房间接收 `{title}`。消息接收 `{text, intent?, roleHandle?, auditHandle?, test?, experiment?, coordinatorHandle?, targetHandles?}`，其中 `intent` 可为 `discuss`、`start`、`interrupt`、`continue`、`coordinate`。省略时从正文与当前房间状态识别常见称呼和指令。计划采纳接收 `{sourceEventId, summary?, constraints?, roleHandle?, auditHandle?, test?, experiment?}`。命令形状为 `{command, args, timeoutMs?}`，直接传递 argv。覆盖路径接收 `{model?, effort?, speedTier?}`，暂停或等待批准后由人工发送「继续」。回退接收 `{expected: {head, worktreeTree, indexTree}}`。批准接口接收 `{decision: "allow" | "deny", scope?}`。记忆导入接收 `{title, text}`，`GET /api/workspaces/:wsId/memory?query=…` 可检索，`GET /api/workspaces/:wsId/events/:eventId` 返回命中记录的原话。
 

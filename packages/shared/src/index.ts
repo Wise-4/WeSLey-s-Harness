@@ -179,6 +179,61 @@ export interface AdoptPlanInput {
 export type ApprovalScope = "once" | "room" | "workspace";
 export type ToolPolicy = "ask_unknown" | "auto_deny";
 
+export type MemoryScope = "global" | "workspace" | "room";
+export type MemoryScopeFilter = MemoryScope | "all";
+
+export interface MemoryContext {
+  workspaceId?: string;
+  roomId?: string;
+}
+
+export interface KnowledgeDocIndex {
+  docId: string;
+  scope: MemoryScope;
+  title: string;
+  sectionCount: number;
+  summary: string;
+  tags: string[];
+  updatedAt: number;
+}
+
+export interface KnowledgeDoc extends KnowledgeDocIndex {
+  sourcePath?: string;
+}
+
+export interface ScopedMemoryHit {
+  id: number;
+  scope: MemoryScope;
+  docId?: string;
+  sectionId?: number;
+  sectionPath?: string;
+  roomId?: string;
+  sourceEventId?: number;
+  sourceKind: "plan" | "experiment" | "audit" | "conclusion" | "imported";
+  title: string;
+  snippet: string;
+  createdAt: number;
+}
+
+export interface MemorySectionSelector {
+  itemId?: number;
+  docId?: string;
+  sectionPath?: string;
+}
+
+export type MemorySectionResult =
+  | { kind: "section"; item: ScopedMemoryHit; text: string; truncated: boolean }
+  | { kind: "index"; doc: KnowledgeDocIndex; sections: Array<{
+      sectionId: number; sectionPath: string; title: string; summary: string;
+    }>; truncated: boolean };
+
+export interface KnowledgeImportResult {
+  imported: number;
+  updated: number;
+  unchanged: number;
+  deleted: number;
+}
+
 export interface WorkspaceToolGrant {
   workspaceId: string;
   grantKey: string;
