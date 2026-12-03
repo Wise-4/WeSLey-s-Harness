@@ -41,7 +41,8 @@ async function fixture() {
         return { stopReason: "end_turn" };
       }
       const { outcome } = await client.request(methods.client.session.requestPermission, {
-        sessionId, toolCall: { toolCallId, name: toolName, title: "Batch search", kind: "other", rawInput: { cwd, queries: ["local fixture"] } },
+        sessionId, toolCall: { toolCallId, name: toolName, title: "Batch search", kind: "other",
+          rawInput: { cwd, queries: [{ type: "text", pattern: "local fixture" }] } },
         options: [
           { optionId: "allow", name: "Allow once", kind: "allow_once" },
           { optionId: "deny", name: "Reject once", kind: "reject_once" },

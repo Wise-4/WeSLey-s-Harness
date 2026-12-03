@@ -24,9 +24,10 @@ interface DialogsProps {
   dialog: DialogRequest;
   roles: RoleProfile[];
   presets: RolePreset[];
+  workspaces: Workspace[];
   room?: RoomDetail;
   onClose(): void;
-  onRegisterWorkspace(input: { name: string; repoRoot: string }): Promise<void>;
+  onRegisterWorkspace(input: { name: string; repoRoot: string }): Promise<"created" | "existing">;
   onCreateRoom(title: string): Promise<void>;
   onRenameRoom(roomId: string, title: string): Promise<void>;
   onDeleteRoom(roomId: string): Promise<void>;
@@ -141,12 +142,18 @@ function breadcrumbs(path: string) {
   return trail;
 }
 
-function WorkspacePicker({ actions, onSave }: { actions: FormActions; onSave: DialogsProps["onRegisterWorkspace"] }) {
+function WorkspacePicker({ actions, onSave, workspaces }: {
+  actions: FormActions; onSave: DialogsProps["onRegisterWorkspace"]; workspaces: Workspace[];
+}) {
   const [request, setRequest] = useState<{ path?: string }>({});
   const [directory, setDirectory] = useState<DirectoryListing>();
   const [loading, setLoading] = useState(true);
   const [browseError, setBrowseError] = useState("");
   const [name, setName] = useState("");
+  const [batch, setBatch] = useState(false);
+  const [selected, setSelected] = useState<Array<{ name: string; repoRoot: string }>>([]);
+  const registered = new Set(workspaces.map(({ repoRoot }) => repoRoot));
+  const selectedPaths = new Set(selected.map(({ repoRoot }) => repoRoot));
   const pathNav = useRef<HTMLElement>(null);
 
   useLayoutEffect(() => {
@@ -177,8 +184,42 @@ function WorkspacePicker({ actions, onSave }: { actions: FormActions; onSave: Di
   }
 
   const ready = directory?.isRepository && !loading && !browseError;
+  const currentRegistered = !!directory && registered.has(directory.path);
+  function choose(repoRoot: string, folder: string, checked: boolean) {
+    actions.clearError();
+    setSelected((previous) => checked
+      ? previous.some((item) => item.repoRoot === repoRoot) ? previous : [...previous, { name: folder, repoRoot }]
+      : previous.filter((item) => item.repoRoot !== repoRoot));
+  }
+
+  async function saveSelected() {
+    let added = 0;
+    let existing = 0;
+    const failures: string[] = [];
+    for (const item of selected) {
+      try {
+        if (await onSave(item) === "created") added++;
+        else existing++;
+        setSelected((previous) => previous.filter(({ repoRoot }) => repoRoot !== item.repoRoot));
+      } catch (cause) {
+        failures.push(item.name + "：" + errorText(cause));
+      }
+    }
+    if (failures.length) {
+      const already = existing ? `，${existing} 个已注册` : "";
+      throw new Error(`本次添加 ${added} 个工作区${already}。失败项已保留，可重试。\n` + failures.join("\n"));
+    }
+  }
+
   return (
     <div className="harness-dialog-body harness-directory-picker">
+      <label className="harness-folder-multiselect">
+        <input type="checkbox" checked={batch} disabled={actions.pending} onChange={(event) => {
+          setBatch(event.currentTarget.checked);
+          actions.clearError();
+        }} />
+        多选仓库（可跨目录）
+      </label>
       {directory && directory.shortcuts.length > 0 && (
         <nav className="harness-folder-shortcuts" aria-label="快捷位置">
           {directory.shortcuts.map(({ label, path }) => (
@@ -210,10 +251,13 @@ function WorkspacePicker({ actions, onSave }: { actions: FormActions; onSave: Di
             <ul>
               {directory.entries.map(({ name: folder, path, isRepository }) => (
                 <li key={path}>
+                  {batch && isRepository && <input type="checkbox" aria-label={`选择仓库 ${folder}`} disabled={actions.pending || registered.has(path)}
+                    checked={registered.has(path) || selectedPaths.has(path)}
+                    onChange={(event) => choose(path, folder, event.currentTarget.checked)} />}
                   <button type="button" aria-label={folder} onClick={() => browse(path)} disabled={actions.pending}>
                     {isRepository ? <FolderGit2 size={17} aria-hidden="true" /> : <Folder size={17} aria-hidden="true" />}
                     <span>{folder}</span>
-                    {isRepository && <small>Git 仓库</small>}
+                    {isRepository && <small data-registered={registered.has(path) || undefined}>{registered.has(path) ? "已注册" : "Git 仓库"}</small>}
                     <ChevronRight size={14} aria-hidden="true" />
                   </button>
                 </li>
@@ -243,18 +287,39 @@ function WorkspacePicker({ actions, onSave }: { actions: FormActions; onSave: Di
       </details>
       <form className="harness-folder-confirm" onSubmit={(event) => {
         event.preventDefault();
-        if (ready && directory) actions.execute(() => onSave({ name: name.trim() || directory.name, repoRoot: directory.path }));
+        if (batch && selected.length) actions.execute(saveSelected);
+        else if (!batch && ready && directory) actions.execute(async () => {
+          await onSave({ name: name.trim() || directory.name, repoRoot: directory.path });
+        });
       }}>
-        {ready && directory ? (
-          <div className="harness-folder-selection">
-            <p title={directory.path}><FolderGit2 size={15} aria-hidden="true" /> <span>{name.trim() || directory.name}</span></p>
-            <details className="harness-folder-details">
-              <summary>更改名称</summary>
-              <label className="harness-field">工作区名称<input value={name} onChange={(event) => setName(event.currentTarget.value)} /></label>
-            </details>
-          </div>
-        ) : <p className="harness-dialog-hint">请选择包含 Git 仓库的目录。</p>}
-        <Footer actions={actions} label="添加工作区" disabled={!ready} />
+        {batch && ready && directory && <label className="harness-folder-multiselect">
+          <input type="checkbox" aria-label="选择当前仓库" disabled={actions.pending || currentRegistered}
+            checked={currentRegistered || selectedPaths.has(directory.path)}
+            onChange={(event) => choose(directory.path, name.trim() || directory.name, event.currentTarget.checked)} />
+          {currentRegistered ? "当前仓库已注册" : `选择当前仓库 ${directory.name}`}
+        </label>}
+        {batch ? <ul className="harness-folder-selected" aria-label="已选择仓库">
+          {selected.map((item) => <li key={item.repoRoot}>
+            <span title={item.repoRoot}><strong>{item.name}</strong><small>{item.repoRoot}</small></span>
+            <button type="button" className="icon-button" aria-label={`移除选择 ${item.name}`} disabled={actions.pending}
+              onClick={() => choose(item.repoRoot, item.name, false)}><X size={14} aria-hidden="true" /></button>
+          </li>)}
+          {!selected.length && <li className="harness-dialog-hint">勾选 Git 仓库后批量添加；每个房间仍属于一个仓库。</li>}
+        </ul> : <>
+          {ready && directory ? (
+            <div className="harness-folder-selection">
+              <p title={directory.path}><FolderGit2 size={15} aria-hidden="true" /> <span>{name.trim() || directory.name}</span>
+                {currentRegistered && <small data-registered>已注册</small>}
+              </p>
+              {!currentRegistered && <details className="harness-folder-details">
+                <summary>更改名称</summary>
+                <label className="harness-field">工作区名称<input value={name} disabled={actions.pending} onChange={(event) => setName(event.currentTarget.value)} /></label>
+              </details>}
+            </div>
+          ) : <p className="harness-dialog-hint">请选择包含 Git 仓库的目录。</p>}
+        </>}
+        <Footer actions={actions} label={batch ? `添加 ${selected.length} 个工作区` : currentRegistered ? "打开已注册工作区" : "添加工作区"}
+          disabled={batch ? !selected.length : !ready} />
       </form>
     </div>
   );
@@ -863,7 +928,7 @@ function DeliveryForm({ roomId, actions, onConfirm }: {
   </form>;
 }
 
-function DialogView({ dialog, roles, presets, room, onClose, onRegisterWorkspace, onCreateRoom, onRenameRoom, onDeleteRoom, onSaveToolPolicy,
+function DialogView({ dialog, roles, presets, workspaces, room, onClose, onRegisterWorkspace, onCreateRoom, onRenameRoom, onDeleteRoom, onSaveToolPolicy,
   onSaveWorkspace, onOpenDirectory, onWorktreeRemoved, onManageWorktrees, onConfirmDelivery,
   onSaveRole, onDeleteRole, onRequestDeleteRole, onOverrideRole, onAdoptPlan }: DialogsProps) {
   const [pending, setPending] = useState(false);
@@ -897,7 +962,7 @@ function DialogView({ dialog, roles, presets, room, onClose, onRegisterWorkspace
   if (dialog.kind === "workspace") {
     return (
       <Modal title="添加工作区" actions={actions} wide>
-        <WorkspacePicker actions={actions} onSave={onRegisterWorkspace} />
+        <WorkspacePicker actions={actions} onSave={onRegisterWorkspace} workspaces={workspaces} />
       </Modal>
     );
   }

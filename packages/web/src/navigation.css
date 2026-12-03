@@ -389,6 +389,13 @@
 
 .harness-folder-list > p { margin: 16px; color: var(--muted); font-size: 13px; }
 .harness-folder-list ul { margin: 0; padding: 4px; list-style: none; }
+.harness-folder-list li { display: flex; align-items: center; gap: 5px; }
+.harness-folder-list li > input { flex: none; margin-inline-start: 6px; }
+.harness-folder-multiselect { display: flex; align-items: center; gap: 7px; font-size: 13px; color: var(--muted); }
+.harness-folder-selected { display: grid; gap: 5px; max-height: 140px; margin: 0; padding: 0; overflow-y: auto; list-style: none; }
+.harness-folder-selected li { display: flex; align-items: center; justify-content: space-between; min-width: 0; gap: 8px; }
+.harness-folder-selected li > span { display: grid; min-width: 0; gap: 3px; font-size: 13px; }
+.harness-folder-selected small { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 
 .harness-folder-list li > button {
   display: flex;
@@ -434,6 +441,15 @@
 
 .harness-folder-selection p svg { flex: none; }
 .harness-folder-selection p span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.harness-directory-picker small[data-registered] {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: var(--good);
+  background: var(--good-soft);
+  font-size: 11px;
+}
+.harness-folder-confirm .harness-dialog-error { white-space: pre-line; }
 
 .harness-role-manager { display: grid; grid-template-columns: minmax(138px, .32fr) minmax(0, 1fr); }
 

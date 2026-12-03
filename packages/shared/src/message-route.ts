@@ -19,7 +19,7 @@ export interface MessageRouteContext {
   hasActiveJob?: boolean;
 }
 
-type InvalidRoute = { kind: "invalid"; status: 400 | 409; message: string };
+type InvalidRoute = { kind: "invalid"; status: 400 | 409; message: string; reason?: "review_requires_start" | "review_stale" };
 type CoordinationRoute = {
   kind: "coordinate";
   coordinatorRoleId: string;
@@ -39,7 +39,8 @@ export type MessageRoutePreview = InvalidRoute | CoordinationRoute
 
 const running = new Set<RoomStatus>(["discussing", "coding", "auditing", "stopping"]);
 const resumable = new Set<RoomStatus>(["paused", "interrupted_on_restart", "awaiting_approval"]);
-const invalid = (message: string, status: 400 | 409 = 400): InvalidRoute => ({ kind: "invalid", status, message });
+const invalid = (message: string, status: 400 | 409 = 400, reason?: InvalidRoute["reason"]): InvalidRoute =>
+  ({ kind: "invalid", status, message, ...(reason && { reason }) });
 const matchingRole = (handle: string, roles: readonly RoleProfile[]) =>
   roles.find((item) => item.handle === normalizeRoleHandle(handle));
 
@@ -56,10 +57,13 @@ const leadCue = new RegExp(leadAddress + "(?:你\\s*)?(?:(?:来|先)\\s*)?" +
 const leadDutyCue = new RegExp(leadAddress + "(?:你\\s*)?(?:(?:来|先)\\s*)?负责" +
   "(?<duty>[^@。！？!?\\r\\n]{1,160}?)[，,、；;]\\s*(?:(?:然后|再)\\s*)?" + delegationVerb +
   "\\s*@(?<target>" + roleHandlePattern + ")", "iu");
-const leadAuditDuty = /(?:^|以及|并(?:且|负责)?|和|与|[、，,])\s*(?:独立\s*)?(?:code\s*|代码\s*)?(?:审计|复核|验收)(?:\s*(?:代码|改动|结果))?\s*$/iu;
+const leadAuditDuty = /(?:^|以及|并(?:且|负责)?|和|与|[、，,])\s*(?:独立\s*)?(?:code\s*|代码\s*)?(?:审计|审核|复核|验收|audit|review)(?:\s*(?:代码|改动|结果))?\s*$/iu;
 const writingAssignment = new RegExp("(?:指挥|安排|指派|委派|交给|让)\\s*@(" + roleHandlePattern +
   ")\\s*(?:去|来|负责)?\\s*(?:改|修|写代码|落地实现|实现|开发|编码)", "iu");
-const conditionalWrite = /是否|考虑|建议|要不要|如果|等我|不要|不用|不必|无需|先别|暂不|仅讨论|只读/u;
+const assignmentBoundary = /[。!！？?；;\r\n]|\.(?=\s|$)/u;
+const conditionalWrite = /是否|考虑|建议|要不要|如果|等我|不要|不用|不必|无需|先别|暂不|讨论|只读|假设|能否|可否|不负责|不指挥|不安排|不做|不授权|不需要|不允许|不能|禁止|确认后|批准后|授权后|同意后|待我|示例|例如|引用|[“”「」『』"?？]|吗/u;
+const deferredAssignment = /等我|待我|确认后|批准后|授权后|同意后|(?:先别|暂不|不做|不授权)\s*(?:改|修|写|实现|开工)|[“”「」『』"?？]|吗/u;
+const readonlyDelivery = /(?:本次|这次|全程|全部角色|所有角色)[^\n。；;]{0,30}(?:只读|不写入)|(?:不要|禁止|未授权|没有授权|不授权|不允许)\s*(?:写入|写代码|修改|实现)(?=$|[，,。！？；;\r\n])/u;
 const reviewAssignment = new RegExp("@(" + roleHandlePattern + ")\\s*(?:去|来|负责)?\\s*(?:查|审|复核|检查|review\\b|audit\\b)", "iu");
 const grantPlan = /^(?:可放权|可以放权)(?:[。！!.]?|[\s，,。；;：:]+((?:(?:但(?:是)?|不过|前提是)\s*)?(?:不许|不得|禁止|不准|不允许|不要|不能|仅限|只允许)[\s\S]+))$/u;
 const embeddedGrant = /(?:^|[\s，,、（(：:])(?:可以放权|可放权|全程无需我的允许|无需我审批)(?=$|[\s，,、）)。：:！!])/u;
@@ -120,13 +124,19 @@ function coordination(input: MessageRouteInput, clean: string, actors: RoleProfi
   };
   let writerHandle = explicit ? input.roleHandle : undefined;
   let auditHandle = explicit ? input.auditHandle : undefined;
-  if (!input.intent) {
+  if (!input.intent && !readonlyDelivery.test(clean)) {
     const write = writingAssignment.exec(clean);
-    const prefix = write ? clean.slice(0, write.index).split(/[。！？.!?\n]/u).at(-1) ?? "" : "";
-    if (write && (!target || normalizeRoleHandle(write[1]!) === target) && !conditionalWrite.test(prefix)) {
-      writerHandle = write[1];
-      auditHandle = reviewAssignment.exec(clean.slice(write.index + write[0].length))?.[1] ??
-        (cue?.duty && leadAuditDuty.test(cue.duty) ? lead.handle : undefined);
+    if (write && (!target || normalizeRoleHandle(write[1]!) === target)) {
+      const prefix = clean.slice(0, write.index).split(assignmentBoundary).at(-1) ?? "";
+      const rest = clean.slice(write.index + write[0].length);
+      const suffix = rest.split(assignmentBoundary)[0] ?? "";
+      if (!conditionalWrite.test(prefix) && !deferredAssignment.test(suffix + rest.charAt(suffix.length))) {
+        const reviewer = reviewAssignment.exec(suffix)?.[1] ?? (cue?.duty && leadAuditDuty.test(cue.duty) ? lead.handle : undefined);
+        if (reviewer) {
+          writerHandle = write[1];
+          auditHandle = reviewer;
+        }
+      }
     }
   }
   if (!writerHandle && !auditHandle) return route;
@@ -163,8 +173,13 @@ export function resolveMessageRoutePreview(input: MessageRouteInput, room: Messa
       intent = /^(?:(?:请|帮我|麻烦|please|can you)\s*)*(?:修|改|补|实现|fix\b|patch\b|implement\b)/i.test(request) ? "start" : "discuss";
     }
   }
-  if (input.reviewTaskHead && (intent !== "start" || input.reviewTaskHead !== state.finalCommitSha || !state.worktreePath)) {
-    return invalid("审阅所对应的任务提交已变更或工作树已清理，请刷新改动后重新确认。", 409);
+  if (input.reviewTaskHead) {
+    if (intent !== "start") {
+      return invalid("沿用审计提交需要直接开工。若只需只读讨论，请取消沿用当前任务提交。", 400, "review_requires_start");
+    }
+    if (input.reviewTaskHead !== state.finalCommitSha || !state.worktreePath) {
+      return invalid("审阅所对应的任务提交已变更或工作树已清理，请刷新改动后重新确认。", 409, "review_stale");
+    }
   }
   const release = draft && !input.intent && approval === "delegated" ? grantPlan.exec(input.text.trim()) : null;
   if (draft && release) {

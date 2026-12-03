@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { access, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, link, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
@@ -15,6 +15,7 @@ import { startDaemon } from "../../packages/server/src/index.js";
 import { processTreeIsAlive } from "../../packages/server/src/process/process-supervisor.js";
 import type { RoomRuntime } from "../../packages/server/src/runtime/room-runtime.js";
 import { Store, type RoomRecord, type WorkspaceRecord } from "../../packages/server/src/storage/store.js";
+import type { ManagedWorktree } from "../../packages/shared/src/index.js";
 
 const run = promisify(execFile);
 const flag = "--p2-setup-acp";
@@ -90,7 +91,7 @@ async function verify(root: string) {
   const git = (cwd: string, ...args: string[]) => run("git", args, { cwd, windowsHide: true });
   await git(repo, "init", "--initial-branch=main", "--template=");
   await writeFile(join(repo, "sample.txt"), "Original\n");
-  await writeFile(join(repo, ".gitignore"), ".setup-marker\n");
+  await writeFile(join(repo, ".gitignore"), ".setup-marker\n.env\n");
   await git(repo, "add", "--all");
   await git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "Fixture");
   await writeFile(join(repo, ".env"), scope);
@@ -138,7 +139,20 @@ async function verify(root: string) {
     assert.deepEqual(delivered.taskState.setup, { status: "passed", exitCode: 0 });
     assert(!JSON.stringify(delivered).includes("SETUP_LOG_SECRET"));
     const cwd = delivered.taskState.worktreePath!;
+    const head = delivered.taskState.finalCommitSha!;
+    const list = ws + "/worktrees";
+    const clean = list + "/" + basename(cwd);
+    const worktree = async (path: string) => {
+      const tree = (await request<ManagedWorktree[]>(list)).find((entry) => entry.path === path);
+      assert(tree, "Task must be listed in its workspace");
+      return tree;
+    };
+    const remove = (status: number, confirmDirty = false) => request<{ removed: boolean; archivePath?: string }>(clean,
+      { expectedHead: head, confirmDirty }, status, "DELETE");
     assert.equal(await readFile(join(cwd, ".setup-marker"), "utf8"), "1");
+    assert.equal((await worktree(cwd)).dirty, true, "Unrelated ignored files still count as dirty");
+    await remove(409);
+    await rm(join(cwd, ".setup-marker"));
     assert.equal(await readFile(join(cwd, ".env"), "utf8"), scope);
     assert.equal(await readFile(join(repo, ".env"), "utf8"), scope);
     if (process.platform !== "win32") assert.equal((await stat(join(cwd, ".env"))).mode & 0o777, 0o400);
@@ -151,10 +165,12 @@ async function verify(root: string) {
     assert.deepEqual((await request<{ paths: string[] }>(success + "/files?source=task&query=local-config")).paths, []);
     await git(cwd, "add", "-f", "local-config.json");
     const unsafeTree = (await git(cwd, "write-tree")).stdout.trim();
-    const head = delivered.taskState.finalCommitSha!;
     await assert.rejects(snapshot(cwd), /protected workspace file is staged/u);
     await assert.rejects(diff(cwd, head, { head, worktreeTree: unsafeTree, indexTree: unsafeTree }), /protected workspace file is staged/u);
     await assert.rejects(commitAudited(cwd, { head, worktreeTree: unsafeTree, indexTree: unsafeTree }, "Unsafe"), /protected workspace file is staged/u);
+    assert.equal((await worktree(cwd)).dirty, true);
+    await remove(409, true);
+    assert.equal((await git(cwd, "show", ":local-config.json")).stdout, scope);
     assert.equal((await git(cwd, "rev-parse", "HEAD")).stdout.trim(), head);
     await git(cwd, "rm", "--cached", "-f", "local-config.json");
     const before = await snapshot(cwd);
@@ -162,13 +178,61 @@ async function verify(root: string) {
     await restore(cwd, before, await snapshot(cwd), delivered.taskState.taskBranch);
     assert.equal(await readFile(join(cwd, "sample.txt"), "utf8"), "Updated by fixture writer\n");
     assert.equal(await readFile(join(cwd, ".env"), "utf8"), scope);
+    const newFile = "[user-file].txt";
+    await writeFile(join(cwd, newFile), "Temporary user file\n");
+    assert.deepEqual((await diff(cwd, head)).files, [newFile]);
+    await rm(join(cwd, newFile));
+
+    const env = join(cwd, ".env");
+    const savedEnv = join(root, "untouched-copy");
+    await rename(env, savedEnv);
+    await writeFile(env, scope, { mode: 0o400 });
+    assert.equal((await worktree(cwd)).dirty, true, "A byte-identical replacement is still a user file");
+    await remove(409);
+    await chmod(env, 0o600);
+    await rm(env);
+    await link(join(repo, ".env"), env);
+    assert.equal((await worktree(cwd)).dirty, true);
+    await remove(409);
+    assert.equal((await stat(join(repo, ".env"))).nlink, 2);
+    await rm(env);
+    if (process.platform !== "win32") {
+      await symlink(join(repo, ".env"), env);
+      assert.equal((await worktree(cwd)).dirty, true);
+      await remove(409);
+      await rm(env);
+    }
+    await rename(savedEnv, env);
+    await chmod(env, 0o600);
+    await writeFile(env, "operator content");
+    await chmod(env, 0o400);
+    assert.equal((await worktree(cwd)).dirty, true);
+    await remove(409);
+    assert.equal(await readFile(env, "utf8"), "operator content");
+    await chmod(env, 0o600);
+    await writeFile(env, scope);
+    await chmod(env, 0o400);
+
+    await writeFile(join(cwd, "absent.env"), "File created after setup skipped the copy");
+    assert.equal((await worktree(cwd)).dirty, true);
+    await remove(409);
+    assert.equal(await readFile(join(cwd, "absent.env"), "utf8"), "File created after setup skipped the copy");
+    await rm(join(cwd, "absent.env"));
+    assert.equal((await worktree(cwd)).dirty, false, "Only the unchanged environment copies remain");
+    assert.equal((await remove(200)).archivePath, undefined);
+    await assert.rejects(access(cwd), { code: "ENOENT" });
+    assert.equal((await request<View>(success)).taskState.finalCommitSha, head);
+    assert.equal((await git(repo, "rev-parse", delivered.taskState.taskBranch!)).stdout.trim(), head);
+    assert.equal(await readFile(join(repo, ".env"), "utf8"), scope);
 
     const experiment = await room("Materialized experiment");
     await request(experiment + "/messages", { text: "@audit TEST_MATERIALIZED_EXPERIMENT", intent: "discuss", experiment:
       spec("const fs=require('node:fs'); if(!fs.existsSync('.env') || fs.existsSync('.setup-marker'))process.exit(8); console.log('MATERIALIZED_ENV_OK');"),
     }, 202);
     const evidence = await wait(experiment, (state) => !state.hasActiveJob);
-    assert(evidence.events.some(({ kind, contentText }) => kind === "experiment_result" && contentText?.includes("MATERIALIZED_ENV_OK")));
+    const experimentResult = evidence.events.find(({ kind, contentText }) => kind === "experiment_result" && contentText?.includes("MATERIALIZED_ENV_OK"));
+    assert(experimentResult);
+    await assert.rejects(access((experimentResult.payload as { worktreePath: string }).worktreePath), { code: "ENOENT" });
 
     const failure = await room("Failure and resume");
     await update({ setupCommand: spec("console.log('SETUP_LOG_SECRET'); process.exit(7);") });
@@ -180,6 +244,31 @@ async function verify(root: string) {
     await request(failure + "/messages", { text: "继续", intent: "continue", roleHandle: "writer", continueAction: "code" }, 202);
     const resumed = await wait(failure, (state) => !state.hasActiveJob && !!state.taskState.finalCommitSha);
     assert.deepEqual(resumed.taskState.setup, failed.taskState.setup, "Continuing must not rerun setup");
+    const resumedPath = resumed.taskState.worktreePath!;
+    assert.equal((await worktree(resumedPath)).dirty, false);
+    await request(failure, undefined, 200, "DELETE");
+    await assert.rejects(access(resumedPath), { code: "ENOENT" });
+    assert.equal((await git(repo, "rev-parse", resumed.taskState.taskBranch!)).stdout.trim(), resumed.taskState.finalCommitSha);
+
+    await update({ setupCommand: null });
+    const archiving = await room("Archive protected copies with user changes");
+    await start(archiving);
+    const readyArchive = await wait(archiving, (state) => !state.hasActiveJob && !!state.taskState.finalCommitSha);
+    const archiveSource = readyArchive.taskState.worktreePath!;
+    const metadata = (await git(archiveSource, "rev-parse", "--absolute-git-dir")).stdout.trimEnd();
+    const identityPath = join(metadata, "myharness-local-copies.jsonl");
+    const savedIdentities = join(root, "saved-copy-identities");
+    await rename(identityPath, savedIdentities);
+    assert.equal((await worktree(archiveSource)).dirty, true, "Legacy path reservations cannot prove a copy is app-owned");
+    await rename(savedIdentities, identityPath);
+    await writeFile(join(archiveSource, "absent.env"), "Unrecorded user file");
+    await request(archiving, undefined, 409, "DELETE");
+    const { archivePath } = await request<{ archivePath: string }>(list + "/" + basename(archiveSource),
+      { expectedHead: readyArchive.taskState.finalCommitSha, confirmDirty: true }, 200, "DELETE");
+    await assert.rejects(access(archiveSource), { code: "ENOENT" });
+    assert.equal(await readFile(join(archivePath, ".env"), "utf8"), scope);
+    assert.equal(await readFile(join(archivePath, "absent.env"), "utf8"), "Unrecorded user file");
+    if (process.platform !== "win32") assert.equal((await stat(join(archivePath, ".env"))).mode & 0o777, 0o400);
 
     const stopped = await room("Stop setup process");
     await update({ setupCommand: spec("require('node:fs').writeFileSync('.setup-marker',String(process.pid));setInterval(()=>{},1000);") });
@@ -229,6 +318,6 @@ else {
   const root = await realpath(await mkdtemp(join(tmpdir(), "myharness-p2-env-")));
   try {
     await verify(root);
-    console.log("P2 workspace setup: migration, protected env copies, commit/diff/browser exclusion, materialized experiments, setup failure/timeout/Stop passed.");
+    console.log("P2 workspace setup: protected copies, audited delivery, safe worktree cleanup and archive, experiments, setup failure/timeout/Stop passed.");
   } finally { await rm(root, { recursive: true, force: true }); }
 }

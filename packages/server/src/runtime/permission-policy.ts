@@ -4,6 +4,7 @@ import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { AcpPermissionRequest } from "../acp/acp-client.js";
 import { builtInMcpTools, myHarnessMcpName } from "../transport/mcp-bridge.js";
+import { exactPackageFilter, filteredWorkspaceManifest } from "./pnpm-workspace-policy.js";
 
 type ToolCall = AcpPermissionRequest["toolCall"];
 
@@ -104,15 +105,97 @@ function toolKind(call: ToolCall): string | undefined {
   return call.kind ?? undefined;
 }
 
+const agyFastServer = "agy-fast_fast";
+const agyFastPrefix = "mcp_" + agyFastServer + "_";
+const agyFastReadTools = new Set(["batch_search", "quick_outline", "read_slices"]);
+const readKinds = new Set(["other", "search", "read"]);
+
+function agyFastTool(call: ToolCall): string | undefined {
+  const flat = call.name?.startsWith(agyFastPrefix) ? call.name.slice(agyFastPrefix.length) : undefined;
+  if (call.mcp?.server === agyFastServer) return call.mcp.tool;
+  return flat;
+}
+
+function onlyKeys(value: Record<string, unknown>, allowed: readonly string[]): boolean {
+  return Object.keys(value).every((key) => allowed.includes(key));
+}
+
+function declaredPath(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.trim() === value;
+}
+
+function scopedGlob(value: unknown): boolean {
+  return declaredPath(value) && !/^[\/~!]|[\\:\p{Cc}]/u.test(value) &&
+    !/(?:^|[/,{])(?:\.{1,2}|\.git)(?:[/,}]|$)/iu.test(value);
+}
+
+function agyFastPaths(call: ToolCall, tool: string, raw: Record<string, unknown>): { base: string; paths: string[] } | undefined {
+  if (call.kind && !readKinds.has(call.kind) || call.fileChanges?.length) return;
+  if (call.mcp && (call.mcp.server !== agyFastServer || call.mcp.tool !== tool ||
+    call.name?.startsWith(agyFastPrefix) && call.name !== agyFastPrefix + tool)) return;
+  const args = Object.hasOwn(raw, "arguments") ? inputOf(raw.arguments) : raw;
+  if (args !== raw && (!call.mcp || !onlyKeys(raw, ["server", "tool", "arguments"]) ||
+    raw.server !== agyFastServer || raw.tool !== tool)) return;
+  const { cwd, maxChars, toolSummary } = args;
+  if (!declaredPath(cwd) || !isAbsolute(cwd) || maxChars !== undefined && !Number.isSafeInteger(maxChars) ||
+    toolSummary !== undefined && typeof toolSummary !== "string") return;
+  const general = ["cwd", "maxChars", "toolSummary"];
+  const paths: string[] = [];
+  if (tool === "quick_outline") {
+    if (!onlyKeys(args, [...general, "paths"]) || !Array.isArray(args.paths) || !args.paths.length || args.paths.length > 40 ||
+      !args.paths.every(declaredPath)) return;
+    return { base: cwd, paths: args.paths };
+  }
+  if (tool === "batch_search") {
+    if (!onlyKeys(args, [...general, "queries"]) || !Array.isArray(args.queries) || !args.queries.length || args.queries.length > 20) return;
+    for (const value of args.queries) {
+      const query = inputOf(value);
+      if (query !== value || !onlyKeys(query, ["type", "pattern", "path", "glob", "fileType", "caseSensitive", "contextLines",
+        "maxResults", "multiline", "outputMode", "sortBy"]) ||
+        !["text", "regex", "glob", "fuzzy"].some((type) => type === query.type) || typeof query.pattern !== "string" || !query.pattern.trim() ||
+        query.type === "glob" && !scopedGlob(query.pattern) || query.glob !== undefined && !scopedGlob(query.glob)) return;
+      if (query.path === undefined) continue;
+      if (!declaredPath(query.path)) return;
+      paths.push(query.path);
+    }
+    return { base: cwd, paths };
+  }
+  const { outlines = [], slices = [], lineRanges = [] } = args;
+  if (!onlyKeys(args, [...general, "outlines", "slices", "lineRanges"]) || !Array.isArray(outlines) || outlines.length > 40 ||
+    !outlines.every(declaredPath) || !Array.isArray(slices) || slices.length > 30 || !Array.isArray(lineRanges) || lineRanges.length > 30) return;
+  paths.push(...outlines);
+  for (const value of slices) {
+    const slice = inputOf(value);
+    if (slice !== value || !onlyKeys(slice, ["path", "ranges"]) || !declaredPath(slice.path) ||
+      !Array.isArray(slice.ranges) || !slice.ranges.length || !slice.ranges.every((pair: unknown) =>
+        Array.isArray(pair) && pair.length === 2 && pair.every((line) => Number.isSafeInteger(line) && line > 0) && pair[1] >= pair[0])) return;
+    paths.push(slice.path);
+  }
+  for (const value of lineRanges) {
+    if (!declaredPath(value)) return;
+    const path = /^(.+):[1-9]\d*(?:-[1-9]\d*)?(?:\s*,\s*[1-9]\d*(?:-[1-9]\d*)?)*$/u.exec(value)?.[1];
+    if (!declaredPath(path)) return;
+    paths.push(path);
+  }
+  if (paths.length) return { base: cwd, paths };
+}
+
 function mcpServerIdentity(call: ToolCall): string | undefined {
+  const agyTool = agyFastTool(call);
+  if (agyTool !== undefined) return agyFastReadTools.has(agyTool) ? agyFastServer : undefined;
   const identifier = /^[a-z0-9][a-z0-9_.-]{0,95}$/iu;
   if (call.mcp) return identifier.test(call.mcp.server) && identifier.test(call.mcp.tool) ? call.mcp.server : undefined;
-  if (call.name === "mcp_agy-fast_fast_batch_search" && (!call.kind || call.kind === "other" || call.kind === "search")) return "agy-fast_fast";
 }
 
 function mcpReadLike(call: ToolCall): boolean {
-  return call.mcp ? /^(?:search|read|get|list|view|lookup|find|fetch|query)(?:[_-]|$)/iu.test(call.mcp.tool)
-    : call.name === "mcp_agy-fast_fast_batch_search";
+  const agyTool = agyFastTool(call);
+  return agyTool !== undefined ? agyFastReadTools.has(agyTool)
+    : !!call.mcp && /^(?:search|read|get|list|view|lookup|find|fetch|query)(?:[_-]|$)/iu.test(call.mcp.tool);
+}
+
+function filteredPnpm(program: string, args: string[]): boolean {
+  return /^pnpm(?:\.(?:exe|cmd|bat))?$/iu.test(program.split(/[\\/]/u).at(-1)!) &&
+    args.some((arg) => /^--filter(?:-prod)?(?:=|$)|^-F/u.test(arg));
 }
 
 function redlineCommand([program, ...args]: [string, ...string[]]): boolean {
@@ -127,12 +210,14 @@ function redlineCommand([program, ...args]: [string, ...string[]]): boolean {
   if ((name === "jest" || name === "vitest") &&
     args.some((arg) => /^--(?:require|import|setupFiles|setupFilesAfterEnv|globalSetup|globalTeardown|resolver|testEnvironment)(?:=|$)/u.test(arg))) return true;
   if (/^(?:pnpm|npm|yarn|bun)$/u.test(name)) {
-    const [verb, first, ...rest] = args;
+    if (filteredPnpm(program, args) && !packageScript(program, args)?.packageFilter) return true;
+    const rest = name === "pnpm" && args[0] === "--filter" ? args.slice(2) : args;
+    const [verb, first, ...tail] = rest;
     const task = (verb === "run" ? first : verb) ?? "";
     if (/^(?:add|install|remove|uninstall|update|upgrade|publish|unpublish|push|deploy|release|dlx|link|unlink|login|logout)(?:$|[:.-])/iu.test(task)) return true;
     if (verb === "exec") {
       if (!first || first.startsWith("-") || /^(?:pnpm|npm|yarn|bun)$/iu.test(first)) return true;
-      return redlineCommand([first, ...rest]);
+      return redlineCommand([first, ...tail]);
     }
   }
   return /^(?:npx|pnpx|bunx|gh|glab)$/u.test(name);
@@ -261,32 +346,63 @@ function rgPaths(args: string[]): string[] | undefined {
   if (listing || foundPattern) return paths;
 }
 
-function packageScript(program: string, [verb, name, ...extra]: string[]): string | undefined {
+interface ScriptInvocation {
+  name: string;
+  packageFilter?: string;
+}
+
+const knownScriptPattern = /^(?:build|check|format:check|lint|test|typecheck|verify)(?::[a-z0-9_-]+)*$/u;
+const acceptScriptPattern = /^(?:m\d+|p\d+|ux:v\d+):accept$/u;
+const runScriptNamePattern = /^[a-z0-9][a-z0-9_:.-]*$/iu;
+const redlineScriptVerbPattern = /^(?:install|add|remove|update|upgrade|publish|unpublish|push|deploy|release|exec|dlx|link|unlink|login|logout)(?:$|[:.-])/iu;
+
+function knownScriptName(value: string): boolean {
+  return knownScriptPattern.test(value) || acceptScriptPattern.test(value);
+}
+
+function packageScript(program: string, args: string[]): ScriptInvocation | undefined {
   if (program !== "pnpm" && program !== "npm" && program !== "yarn") return;
-  if (verb === "run" && name && !extra.length && /^[a-z0-9][a-z0-9_:.-]*$/iu.test(name) &&
-    !/^(?:install|add|remove|update|upgrade|publish|unpublish|push|deploy|release|exec|dlx|link|unlink|login|logout)(?:$|[:.-])/iu.test(name)) {
-    return name;
+  if (program === "pnpm" && args[0] === "--filter") {
+    const [, packageFilter, verb, name, ...extra] = args;
+    if (!packageFilter || !exactPackageFilter(packageFilter)) return;
+    if (verb === "run" && name && !extra.length && knownScriptName(name)) {
+      return { name, packageFilter };
+    }
+    if (name === undefined && verb && knownScriptName(verb)) return { name: verb, packageFilter };
+    return;
+  }
+  const [verb, name, ...extra] = args;
+  if (verb === "run" && name && !extra.length && runScriptNamePattern.test(name) && !redlineScriptVerbPattern.test(name)) {
+    return { name };
   }
   // Shorthand resolves package manager built-ins before scripts. Only known
   // local task aliases are eligible here. Explicit run has no such ambiguity.
-  if (name === undefined && verb && (program === "npm" ? verb === "test"
-    : /^(?:build|check|format:check|lint|test|typecheck|verify)(?::[a-z0-9_-]+)*$/u.test(verb) ||
-      /^(?:m\d+|p\d+|ux:v\d+):accept$/u.test(verb))) return verb;
+  if (name === undefined && verb && (program === "npm" ? verb === "test" : knownScriptName(verb))) {
+    return { name: verb };
+  }
 }
 
-async function declaredScript(cwd: string, base: string, name: string): Promise<boolean> {
+async function headFile(root: string, filePath: string): Promise<string> {
+  const path = relative(root, await realpath(filePath)).split(sep).join("/");
+  return (await run("git", ["--no-pager", "show", "HEAD:" + path], { cwd: root, windowsHide: true, timeout: 5000 })).stdout;
+}
+
+async function declaredPackageManifest(cwd: string, base: string, root: string, packageFilter?: string) {
+  if (packageFilter) return filteredWorkspaceManifest(cwd, base, packageFilter);
   const manifest = resolve(base, "package.json");
-  if (!await scopedPaths(cwd, base, [manifest])) return false;
+  if (!await scopedPaths(cwd, base, [manifest]) || !(await lstat(manifest)).isFile()) return;
+  const [currentText, headText] = await Promise.all([readFile(manifest, "utf8"), headFile(root, manifest)]);
+  return { current: inputOf(JSON.parse(currentText)), trusted: inputOf(JSON.parse(headText)) };
+}
+
+async function declaredScript(cwd: string, base: string, invocation: ScriptInvocation): Promise<boolean> {
   try {
-    if (!(await lstat(manifest)).isFile()) return false;
     const root = await realpath(cwd);
-    const path = relative(root, await realpath(manifest)).split(sep).join("/");
-    const [current, original] = await Promise.all([
-      readFile(manifest, "utf8"),
-      run("git", ["--no-pager", "show", "HEAD:" + path], { cwd: root, windowsHide: true, timeout: 5000 }),
-    ]);
-    const scripts = inputOf(inputOf(JSON.parse(current)).scripts);
-    const trusted = inputOf(inputOf(JSON.parse(original.stdout)).scripts);
+    const manifests = await declaredPackageManifest(cwd, base, root, invocation.packageFilter);
+    if (!manifests) return false;
+    const scripts = inputOf(manifests.current.scripts);
+    const trusted = inputOf(manifests.trusted.scripts);
+    const { name } = invocation;
     return Object.hasOwn(scripts, name) && typeof scripts[name] === "string" && !!scripts[name].trim() &&
       [name, "pre" + name, "post" + name].every((key) => scripts[key] === trusted[key]);
   } catch {
@@ -403,13 +519,20 @@ export async function automaticPermission(
         !!(additionalPermissions || url || recursive || force) ||
         [action, operation].some((value) => typeof value === "string" && destructiveTool(value)))) return "deny";
   if (mode === "readonly" && ((kind && mutationKinds.has(kind)) || mutationName.test(name) || call.fileChanges?.length)) return "deny";
-  const base = raw.cwd ?? raw.Cwd ?? cwd;
+  const agyTool = agyFastTool(call);
+  const agyRead = agyTool !== undefined && agyFastReadTools.has(agyTool);
+  if (agyTool !== undefined && !agyRead && (mode === "readonly" || kind === "read" || kind === "search" ||
+    agyTool === "apply_edits" && kind !== "edit" || agyTool === "run_checks" && kind !== "execute")) return "deny";
+  const agyPaths = agyRead ? agyFastPaths(call, agyTool, raw) : undefined;
+  if (agyRead && !agyPaths) return "deny";
+  const base = agyPaths?.base ?? raw.cwd ?? raw.Cwd ?? cwd;
   if (typeof base !== "string" || !isAbsolute(base) || raw.cwd !== undefined && raw.Cwd !== undefined && raw.cwd !== raw.Cwd) return "deny";
   const paths = [
     ...(call.locations?.map(({ path }) => path) ?? []),
     ...(call.fileChanges?.map(({ path }) => path) ?? []),
     ...explicitPaths(raw), ...explicitPaths(mcpArgs),
     ...[mcpArgs.cwd, mcpArgs.Cwd].filter((value) => value !== undefined),
+    ...(agyPaths?.paths ?? []),
   ];
   if (!await scopedPaths(cwd, base, paths, kind === "edit")) return "deny";
 
@@ -430,7 +553,8 @@ export async function automaticPermission(
     if (!command || redlineCommand(command.argv) ||
         !await scopedPaths(cwd, command.base, await commandPaths(command.argv, command.base))) return "deny";
     if (await ordinaryCommand({ ...call, kind: "execute" }, cwd, mode)) return "allow";
-    return mode === "readonly" || command.argv[0] === "git" || command.argv[0] === "rg" ? "deny" : undefined;
+    return mode === "readonly" || command.argv[0] === "git" || command.argv[0] === "rg" ||
+      filteredPnpm(command.argv[0], command.argv.slice(1)) ? "deny" : undefined;
   }
   if (kind === "read" || kind === "edit") {
     return completeFileEvidence(call, base, paths, kind) ? "allow" : "deny";

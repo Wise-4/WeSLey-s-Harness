@@ -1,0 +1,54 @@
+# myHarness 架构
+
+## 分层
+
+```mermaid
+flowchart LR
+    Web[React Web UI] -->|同源 HTTP 和 WebSocket| HTTP[回环守护进程]
+    HTTP --> Runtime[RoomRuntime]
+    Runtime --> Store[SQLite 与原图附件]
+    Runtime --> Git[Git 工作树与本地交付]
+    Runtime --> Pool[ACP 进程池]
+    Pool --> ACP[本机 ACP 适配器]
+    ACP -->|回合独立令牌| MCP[myHarness MCP]
+    MCP --> Runtime
+```
+
+- `packages/shared` 提供房间、任务、附件、权限和交付类型。`message-route.ts` 与 `mentions.ts` 由 Web 预览和控制面共同引用。
+- `packages/server` 负责 Host/Origin 校验、房间状态机、Git 与 SQLite。运行中的唯一写者和当前 `mandate_epoch` 是行动权依据。
+- `packages/web` 通过 `/api` 和 `/ws` 工作。事件流保存消息和操作证据，实时推送临时流片段与状态。浏览器刷新时先取快照，再接游标之后的推送。
+
+## 从消息到交付
+
+1. 消息经过共享解析器，确定是讨论、牵头、直接写入、暂停插话或继续。牵头使用显式交棒计划，条件式、引用式与只读指令只产生调查安排。写任务须明确区分作者与审计者。
+2. 守护进程为编辑建立基于 `HEAD` 的任务工作树。讨论与审计使用独立只读场景。状态头注入当前方案、纪元、快照与测试结果，房间增量补齐上下文。
+3. 适配器经 SDK stdio 握手。`acp-session-pool.ts` 在房间、角色、`cwd`、配置与模式一致时复用进程。热载轮换 MCP 绑定，AGY 使用每轮独立服务名。Stop 撤销授权，确认退出后保留现场。进程异常、配置变化、`cwd` 变化和关闭服务时同样核查进程树。
+4. 写手结束后运行显式验证，将实际 Diff 和退出码交给审计角色。返工在同一状态机串行执行。同一问题停滞或轮数到顶会等待操作者。通过的代码树必须与审计树一致才能生成本地提交。
+5. 本地合入由操作者发起。`delivery.ts` 用 `merge-tree` 检查冲突，确认时核对两端 SHA、默认分支和真实索引。线性历史可快进，分叉可写双父提交。有写入冲突的未提交文件保持原样。
+
+## 状态、记忆与恢复
+
+- SQLite `events` 保存消息、方案、权限决定、工具证据和提交结果。`task_state_json` 保存当前权威任务头，`room_role_sessions` 保存 ACP 会话、角色版本和房间内覆盖。
+- `memory_items` 和 FTS5 按 `workspace_id` 隔离。方案、实验、审计与结论可通过 MCP 检索，并带回原房间与原事件。中文索引使用单字和相邻双字词元，英文标识符按名称处理。
+- 重启时检查遗留进程标识，未终态房间等待操作者继续。浏览器断开只影响显示，守护进程仍负责执行、审批与 Stop。
+
+## P0 · 权限与会话恢复
+
+- `permission-policy.ts` 区分硬拒、自动白名单和未知请求。工作区信任持久化于 `workspace_tool_grants`，每次调用重查硬拒和作用域。
+- 自动放行的本地构建校验 `HEAD`、当前 manifest 和目标包选择范围。外部 MCP 的工作区信任只覆盖符合权限策略的工具。
+- ACP 空回复伴随工具失败时，保存失败原因与可用的重试入口。暂停讨论和挂起写任务分别复用自己的角色入口。
+
+## P1 · 文件与多模态
+
+- `attachments.ts` 管理图片签名、房间作用域与文件写入。SQLite 事件仅保存附件元数据。`MessageMedia.tsx` 显示发送前缩略图和历史原图。
+- `room-files.ts` 解析仓库与任务文件范围，拒绝越界、Git 元数据与链接。受控路径搜索与消息文件引用走相同校验。`FileBrowser.tsx` 展示源码、Markdown 和目录浏览。
+- ACP `promptCapabilities.image` 决定是否发送图片内容块。缺少该能力会先向房间报告降级，再发送文字。
+
+## P2 · 环境、审阅与运维
+
+- `worktree-environment.ts` 验证并只读复制操作员选定的文件。局部保护清单阻止它们进入快照、审核、文件预览或提交。清理时区分可验证的环境副本和用户改动，归档脏工作树保留 Git 暂存区。
+- 初始化命令通过 `workspace-setup.ts` 和 `ProcessSupervisor` 准备任务。任务状态仅记录安全摘要和退出信息。Stop 或异常重启会显示中断，继续不会自动重复初始化。
+- `DiffReview.tsx` 保存按房间区分的批注草稿，`diff-review.ts` 按文件、变更侧和行号生成修订请求。已审阅提交发生变化时，控制面拒绝使用旧锚点。
+- `RoomNotifications.tsx` 监听已打开的当前房间，基于后台可见性和授权调用浏览器通知。完成消息的 `durationMs` 记录 ACP 回合耗时。
+
+安装、启动和验收入口见 [README.md](../README.md)。协议与持久化字段以 [CONTRACTS.md](../CONTRACTS.md) 为准。

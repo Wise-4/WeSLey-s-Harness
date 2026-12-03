@@ -295,10 +295,26 @@ export function App() {
     }
   }
 
-  async function registerWorkspace(input: { name: string; repoRoot: string }) {
-    const created = await api<Workspace>("/workspaces", { body: input });
-    setWorkspaces((current) => [...current, created]);
-    selectRoom({ workspaceId: created.id });
+  async function registerWorkspace(input: { name: string; repoRoot: string }): Promise<"created" | "existing"> {
+    const existing = workspaces.find(({ repoRoot }) => repoRoot === input.repoRoot);
+    if (existing) {
+      selectRoom({ workspaceId: existing.id });
+      return "existing";
+    }
+    try {
+      const created = await api<Workspace>("/workspaces", { body: input });
+      setWorkspaces((current) => current.some(({ id }) => id === created.id) ? current : [...current, created]);
+      selectRoom({ workspaceId: created.id });
+      return "created";
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.status !== 409) throw error;
+      const refreshed = await api<Workspace[]>("/workspaces").catch(() => undefined);
+      const existing = refreshed?.find(({ repoRoot }) => repoRoot === input.repoRoot);
+      if (!refreshed || !existing) throw error;
+      setWorkspaces(refreshed);
+      selectRoom({ workspaceId: existing.id });
+      return "existing";
+    }
   }
 
   async function createRoom(title: string) {
@@ -498,7 +514,7 @@ export function App() {
       {memoryOpen && workspace && <MemorySearch key={workspace.id} workspace={workspace} rooms={sidebarRooms}
         onClose={() => setMemoryOpen(false)} onOpen={openMemorySource} />}
       {dialog && <Suspense fallback={null}>
-        <Dialogs dialog={dialog} roles={roles} presets={presets} room={room} onClose={() => setDialog(undefined)}
+        <Dialogs dialog={dialog} roles={roles} presets={presets} workspaces={workspaces} room={room} onClose={() => setDialog(undefined)}
           onRegisterWorkspace={registerWorkspace} onCreateRoom={createRoom} onSaveRole={saveRole} onOverrideRole={overrideRole} onAdoptPlan={adoptPlan}
           onRenameRoom={renameRoom} onDeleteRoom={deleteRoom} onDeleteRole={deleteRole}
           onSaveToolPolicy={saveToolPolicy}

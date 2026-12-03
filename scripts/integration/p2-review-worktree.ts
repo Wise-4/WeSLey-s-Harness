@@ -85,7 +85,12 @@ async function verify() {
     const { finalCommitSha: reviewed, taskBranch, worktreePath } = delivered;
     assert(reviewed && taskBranch && worktreePath);
     const fix = { text: "@writer 修复以下行级批注\nanswer.ts:1\nREVIEW_REWRITE", auditHandle: "audit", reviewTaskHead: reviewed };
-    await api(path + "/messages", { ...fix, reviewTaskHead: original }, 409);
+    for (const anchor of [reviewed, original]) {
+      const rejected = await api<{ error: string }>(path + "/messages", { ...fix, text: "@writer 看看这条批注", reviewTaskHead: anchor }, 400);
+      assert.match(rejected.error, /需要直接开工/u);
+      assert.doesNotMatch(rejected.error, /已变更|已清理/u);
+    }
+    assert.match((await api<{ error: string }>(path + "/messages", { ...fix, reviewTaskHead: original }, 409)).error, /任务提交已变更/u);
     const ref = "refs/heads/" + taskBranch;
     const extra = await git(worktreePath, "commit-tree", "--no-gpg-sign", reviewed + "^{tree}", "-p", reviewed, "-m", "Externally moved ref");
     await git(worktreePath, "update-ref", ref, extra, reviewed);

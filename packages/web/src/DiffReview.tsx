@@ -40,7 +40,13 @@ export function useDiffComments(roomId: string) {
     if (editing && diffAnchorKey(editing.anchor) === id) setEditing(undefined);
   }
 
-  return { comments, editing, setEditing, save, remove };
+  function clear() {
+    try { sessionStorage.removeItem(key); } catch { /* Keep the local draft usable when browser storage is unavailable. */ }
+    setComments([]);
+    setEditing(undefined);
+  }
+
+  return { comments, editing, setEditing, save, remove, clear };
 }
 
 type ReviewDraft = ReturnType<typeof useDiffComments>;
@@ -120,7 +126,9 @@ export function DiffReviewActions({ files, review, roles, onCompose }: {
   if (!review.comments.length) return null;
   return <section className="mh-diff-review" aria-label="Diff 批注草稿">
     <div className="mh-diff-review-heading">
-      <strong>批注草稿</strong><small aria-live="polite">{review.comments.length} 条</small>
+      <strong>批注草稿</strong>
+      <small aria-live="polite">{review.comments.length} 条</small>
+      <button type="button" className="button secondary mh-diff-clear" onClick={review.clear}>清空全部</button>
     </div>
     {moved.length > 0 && <details className="mh-diff-moved">
       <summary>{moved.length} 条原始位置已变化</summary>

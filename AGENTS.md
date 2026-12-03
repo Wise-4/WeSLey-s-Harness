@@ -11,6 +11,7 @@
   - `packages/server`：本地守护服务（ACP Client、房间状态机、SQLite 记忆引擎、Git Guard、跨平台进程清理、内置 MCP）。
   - `packages/web`：本地 Web UI（React + Vite，仅通过 HTTP/WebSocket 与 `server` 通信）。
   - `scripts/probes`：M0 底层能力探路脚本。
+  - `scripts/integration`：使用本地 ACP 子进程、临时仓库与独立 SQLite 的集成测试。真实适配器验收入口见该目录的 `README.md`。
 
 ## 2. 跨平台硬性红线（macOS & Windows）
 1. **禁止依赖 Unix 专属能力**：禁止使用 `tmux`、`pty`、`.sh` 脚本、`which`、硬编码 `/` 路径拼接或 shell 管道拼装命令。
@@ -23,3 +24,10 @@
 3. **禁止假造验证**：涉及 ACP 握手、Git worktree 隔离、进程强杀、中文 FTS5 搜索的逻辑，必须用本机真实进程/临时 Git 仓库/真实 SQLite 实测验证，禁止仅靠 Mock 通过就宣称完成。
 4. **分支与提交纪律**：每个 Milestone 在独立 `feat/<milestone>` 分支开发；改动保持简洁克制，无死代码、无过度抽象、无遗留临时文件。
 5. **验收后更新进度**：完成验收后在 `MILESTONES.md` 勾选对应条目，汇报时固定给出：改动文件清单、实测命令与输出、已知未覆盖边界（例如尚待 Windows 实机验证项）。
+
+## 4. P0–P2 回归
+
+- 收口验收运行 `pnpm typecheck`、`pnpm --filter @myharness/web build` 与 `pnpm p2:accept`。`p2:accept` 包含 P0、P1 及 V3 路由、文件与 Markdown 回归。
+- 日常开发用独立数据目录和本地 ACP 测试进程。真实适配器验收尽量复用符合用例的会话或使用独立的测试配置目录，减少日常 Codex Recents 中的测试会话。
+- 复用现有权限门禁与共享消息解析器。Git 交付须经操作者确认。保持 MCP 轮次令牌、进程退出核查、环境文件隔离、默认分支 SHA 复核和脏工作树归档边界。
+- 新增文档同步维护 `README.md`、`CONTRACTS.md` 和 `docs/ARCHITECTURE.md`。更新 `MILESTONES.md` 时保留已有验收记录并追加结果。

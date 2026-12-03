@@ -667,6 +667,8 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
       : mode === "discuss" ? { intent: "discuss" } : {}),
   };
   const route = hasContent && !composing ? resolveMessageRoutePreview({ ...draft, attachments: media.images }, room, roles) : undefined;
+  const reviewRequiresStart = route?.kind === "invalid" && route.reason === "review_requires_start";
+  const staleReview = route?.kind === "invalid" && route.reason === "review_stale";
   const invalidRoute = needsRoles || invalidDelivery || route?.kind === "invalid";
   const hint = hasContent && (needsRoles ? "请点名至少两位已配置的角色。"
     : invalidDelivery ? "请指定两位不同的写入和审计角色。" : route ? routeHint(route, roles) : "");
@@ -766,6 +768,11 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
   }
 
   useImperativeHandle(ref, () => ({ insertMention, insertReviewDraft }));
+
+  function cancelReviewBase() {
+    draftRevision.current++;
+    setReviewTaskHead(undefined);
+  }
 
   async function submit() {
     if (!hasContent || invalidRoute || sending || composing || submitting.current) return;
@@ -876,12 +883,18 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
           {!invalidRoute && <ArrowRight size={12} aria-hidden="true" />}{hint}
         </p>}
       </div>
-      {reviewTaskHead && <div className="mh-review-base">
-        <span>基于本任务提交 <code title={reviewTaskHead}>{reviewTaskHead.slice(0, 12)}</code> 修订</span>
-        <button type="button" className="icon-button" aria-label="取消沿用当前任务提交" title="取消沿用当前任务提交" onClick={() => {
-          draftRevision.current++;
-          setReviewTaskHead(undefined);
-        }}><X size={13} aria-hidden="true" /></button>
+      {reviewTaskHead && <div className="mh-review-base" data-stale={staleReview || undefined}>
+        <span>{staleReview ? "原批注提交 " : "基于本任务提交 "}<code title={reviewTaskHead}>{reviewTaskHead.slice(0, 12)}</code>{staleReview ? " 已失效" : " 修订"}</span>
+        <div className="mh-review-base-actions">
+          {reviewRequiresStart && <button type="button" className="button secondary" onClick={() => {
+            draftRevision.current++;
+            setMode("start");
+          }}>切换直接开工</button>}
+          {reviewRequiresStart || staleReview
+            ? <button type="button" className="button secondary" onClick={cancelReviewBase}>取消沿用</button>
+            : <button type="button" className="icon-button" aria-label="取消沿用当前任务提交" title="取消沿用当前任务提交"
+              onClick={cancelReviewBase}><X size={13} aria-hidden="true" /></button>}
+        </div>
       </div>}
       <div className="mh-composer-preview-bar">
         <button type="button" aria-pressed={preview} disabled={composing} onClick={togglePreview}>

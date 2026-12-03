@@ -87,3 +87,11 @@ macOS 验收使用 `pnpm typecheck`、`pnpm --filter @myharness/web build` 和 `
 - [x] 房间后台通知、静音设置与 Agent 实际回合时长。
 
 macOS 验收使用 `pnpm typecheck`、`pnpm --filter @myharness/web build` 和 `pnpm p2:accept`。真实 Git 验证快进、双父合并、冲突与未提交改动护栏，真实进程验证初始化 Stop 和硬杀恢复。Chromium 验证合并确认、脏工作树归档、批注和后台通知触发。通知测试捕获浏览器调用，系统横幅与 Windows 实机待验证。
+
+---
+
+## UX V1–V3 历史与 P0–P2 收口
+
+- UX V1 提供独立停回合、角色与房间管理、中文点名及命令权限回归。UX V2 将主题、结构化 Agent 消息、输入框和 Diff 检视台接入 Web。
+- UX V3 文件浏览和 Markdown 能力进入 P1。收口补入跨目录批量注册和保守的自然牵头规则，迁移 `ux-v3-coordination.ts` 至共享解析器的 P2 集成验收。
+- 收口回归覆盖 `agy-fast` 三项只读 MCP、精确的 pnpm 工作区包构建、环境副本清理、批注清空及沿用已审阅提交的校验提示。运行 `pnpm typecheck`、`pnpm --filter @myharness/web build` 和 `pnpm p2:accept`。

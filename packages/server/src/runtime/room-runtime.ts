@@ -8,9 +8,9 @@ import { appendTurnChunk, findRoleMentions, heldWriterTarget, normalizeRoleHandl
 import { AcpClient, AcpConfigurationError, AcpProviderError, type AcpPermissionRequest } from "../acp/acp-client.js";
 import { AcpSessionPool, type AcpLease, type AcpPoolKey } from "../acp/acp-session-pool.js";
 import { roleLaunchArgs } from "../acp/launch-args.js";
-import { commitAudited, createExperimentWorktree, createTaskWorktree, currentHead, diff, GitConflictError,
+import { commitAudited, copyProtectedWorkspaceFiles, createExperimentWorktree, createTaskWorktree, currentHead, diff, GitConflictError,
   inspectRepository, protectWorkspacePaths, removeRoomWorktrees, restore, roomTaskFileRoot, snapshot } from "../git/git-guard.js";
-import { copyLocalWorkspaceFiles, WorktreeProtectionError } from "../git/worktree-environment.js";
+import { WorktreeProtectionError } from "../git/worktree-environment.js";
 import { cleanOwnedWorktree, deliveryPreflight, mergeDelivery, openWorkspacePath, ownedWorktrees,
   type DeliveryHeads, type OwnedWorktree } from "../git/delivery.js";
 import { processTreeIsAlive, ProcessExitUnconfirmedError, runCommand } from "../process/process-supervisor.js";
@@ -680,9 +680,10 @@ export class RoomRuntime {
     const opening = this.getRoom(roomId);
     this.available(opening);
     if (reviewTaskHead) {
-      if (opening.taskState.finalCommitSha !== reviewTaskHead || !opening.taskState.worktreePath || this.jobs.has(roomId)) {
-        conflict("The reviewed task commit is no longer available");
-      }
+      const busy = this.jobs.has(roomId);
+      const route = resolveMessageRoutePreview(input, { ...opening, hasActiveJob: busy,
+        continueTarget: this.continueTarget(opening, busy) }, this.store.listRoles());
+      if (route.kind === "invalid") throw new HttpError(route.status, route.message);
       const root = await this.fileRoot(roomId, "task");
       if (await currentHead(root) !== reviewTaskHead) conflict("The task branch changed after review");
     }
@@ -1372,7 +1373,7 @@ export class RoomRuntime {
     }
     this.change(this.current(job), "coding", { ...location, setup: { status: "running" } });
     try {
-      await copyLocalWorkspaceFiles(workspace.repoRoot, created.worktreePath, paths, signal);
+      await copyProtectedWorkspaceFiles(workspace.repoRoot, created.worktreePath, paths, signal);
     } catch (error) {
       if (signal.aborted && !(error instanceof WorktreeProtectionError)) throw error;
       job.protectionFailed = true;
@@ -1958,7 +1959,7 @@ export class RoomRuntime {
       if (authorized) {
         const paths = this.workspace(current.workspaceId).settings?.symlinkFiles ?? [];
         await protectWorkspacePaths(copy.path, paths);
-        await copyLocalWorkspaceFiles(scene.repoRoot, copy.path, paths, turnSignal ?? job.controller.signal);
+        await copyProtectedWorkspaceFiles(scene.repoRoot, copy.path, paths, turnSignal ?? job.controller.signal);
       }
       const executable = authorized ?? await prepareAutonomousExperiment(copy.path, requested);
       result = await this.execute(job, copy.path, executable, turnSignal);

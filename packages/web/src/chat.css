@@ -100,6 +100,7 @@
 
 .mh-review-base {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -110,7 +111,10 @@
   background: var(--accent-soft);
   font-size: 12px;
 }
+.mh-review-base-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+.mh-review-base-actions .button { min-height: 22px; padding: 2px 7px; font-size: 11px; }
 .mh-review-base .icon-button { width: 23px; height: 23px; }
+.mh-review-base[data-stale] { color: var(--danger); background: var(--danger-soft); }
 
 .mh-handle {
   max-width: 100%;

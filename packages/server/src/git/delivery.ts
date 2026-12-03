@@ -6,8 +6,8 @@ import { basename, delimiter, dirname, isAbsolute, join, relative, sep } from "n
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import type { DeliveryPreview, DeliveryResult, ManagedWorktree, WorkspaceSettings } from "@myharness/shared";
-import { currentHead, git, GitConflictError, gitProcess, registeredWorktrees, roomTaskFileRoot, temporaryDirectory,
-  withLockedIndex } from "./git-guard.js";
+import { checkProtectedCleanupIndex, currentHead, git, GitConflictError, gitProcess, registeredWorktrees, removeProtectedWorkspaceFiles,
+  roomTaskFileRoot, temporaryDirectory, withLockedIndex, worktreeHasUnprotectedChanges } from "./git-guard.js";
 
 interface DeliveryRepository {
   repoRoot: string;
@@ -239,11 +239,7 @@ export async function mergeDelivery(workspace: DeliveryRepository, task: Verifie
 
 async function hasWorktreeChanges(path: string): Promise<boolean> {
   await checkGitDrivers(path);
-  const [status, flags] = await Promise.all([
-    git(path, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"], { isolated: true }),
-    git(path, ["ls-files", "-v", "-z"], { isolated: true }),
-  ]);
-  return !!status || fields(flags).some((line) => /^[a-zS] /u.test(line));
+  return worktreeHasUnprotectedChanges(path, { isolated: true });
 }
 
 export async function ownedWorktrees(repoRoot: string, dataDir: string, onlyId?: string): Promise<OwnedWorktree[]> {
@@ -266,9 +262,12 @@ export async function cleanOwnedWorktree(repoRoot: string, dataDir: string, targ
   const { id, branch, roomId } = target;
   const path = await roomTaskFileRoot(repoRoot, dataDir, roomId, target.path, branch);
   if (await currentHead(path) !== expectedHead) throw new GitConflictError("Task worktree HEAD changed");
+  await checkProtectedCleanupIndex(path);
   const dirty = await hasWorktreeChanges(path);
   if (dirty && !confirmDirty) throw new GitConflictError("Task worktree contains uncommitted or ignored files. Confirm to archive it.");
   if (!dirty) {
+    await removeProtectedWorkspaceFiles(path);
+    if (await hasWorktreeChanges(path) || await currentHead(path) !== expectedHead) throw new GitConflictError("Task worktree changed during cleanup");
     await git(repoRoot, ["worktree", "remove", "--", path], { isolated: true });
     return { id, removed: true };
   }
@@ -283,6 +282,7 @@ export async function cleanOwnedWorktree(repoRoot: string, dataDir: string, targ
   const archivePath = join(directory, id);
   try {
     if (await currentHead(path) !== expectedHead) throw new GitConflictError("Task worktree HEAD changed");
+    await checkProtectedCleanupIndex(path);
     await git(repoRoot, ["worktree", "move", "--force", "--", path, archivePath], { isolated: true });
   } catch (error) {
     await rmdir(directory).catch(() => undefined);

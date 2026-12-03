@@ -27,6 +27,83 @@ async function approval(value: string | string[], access: "edit" | "readonly" = 
   return automaticPermission(command(value, base), cwd, access, mcpServer);
 }
 
+async function verifyFilteredPnpm() {
+  const worktree = join(await realpath(root), "pnpm fixture");
+  const packages = join(worktree, "packages");
+  const web = join(packages, "web");
+  const shared = join(packages, "shared");
+  const external = join(root, "external package");
+  await Promise.all([mkdir(web, { recursive: true }), mkdir(shared, { recursive: true }), mkdir(external)]);
+  const script = "node --test";
+  const writePackage = (directory: string, name: string, extra?: object) =>
+    writeFile(join(directory, "package.json"), JSON.stringify({ name, scripts: { typecheck: script, "custom:task": script }, ...extra }));
+  const manifest = { dependencies: { "@fixture/shared": "workspace:*" } };
+  const yaml = join(worktree, "pnpm-workspace.yaml");
+  const mapping = 'packages:\n  - "packages/*"\n';
+  await Promise.all([writeFile(yaml, mapping), writePackage(web, "@fixture/web", manifest),
+    writePackage(shared, "@fixture/shared"), writePackage(external, "@fixture/shared")]);
+  const git = (...args: string[]) => run("git", args, { cwd: worktree, windowsHide: true });
+  await git("init", "--initial-branch=main", "--template=");
+  const save = async () => {
+    await git("add", "--", "pnpm-workspace.yaml", "packages");
+    await git("-c", "user.name=myHarness fixture", "-c", "user.email=fixture@example.invalid",
+      "-c", "commit.gpgsign=false", "commit", "-m", "Workspace fixtures");
+  };
+  await save();
+  const exact = "pnpm --filter @fixture/web typecheck";
+  const inspect = (value: string | string[] = exact, access: "edit" | "readonly" = "edit", base = worktree) =>
+    inspectToolPermission(command(value, base), worktree, access, mcpServer);
+  assert.deepEqual(await inspect(), { decision: "allow" });
+  assert.deepEqual(await inspect("pnpm --filter @fixture/web run typecheck"), { decision: "allow" });
+  assert.deepEqual(await inspect(exact, "readonly"), { decision: "deny" });
+  assert.deepEqual(await inspect(exact, "edit", web), { decision: "deny" });
+  for (const selector of ["@fixture/web...", "...@fixture/web", "web", "{packages/web}", "./packages/web", "@fixture/*"]) {
+    assert.deepEqual(await inspect(["pnpm", "--filter", selector, "typecheck"]), { decision: "deny" }, selector);
+  }
+  for (const args of ["pnpm -r --filter @fixture/web typecheck", "pnpm --filter=@fixture/web typecheck",
+    "pnpm -F @fixture/web typecheck", "pnpm --filter @fixture/web exec node", "pnpm --filter @fixture/web run custom:task",
+    "pnpm --filter @fixture/web typecheck --filter @fixture/shared"]) {
+    assert.deepEqual(await inspect(args), { decision: "deny" }, args);
+  }
+  await writePackage(web, "@fixture/web", { ...manifest, scripts: { typecheck: script, pretypecheck: "npm test" } });
+  assert.deepEqual(await inspect(), { decision: "deny" });
+  await writePackage(web, "@fixture/web", { ...manifest, scripts: { typecheck: "npm test" } });
+  assert.deepEqual(await inspect(), { decision: "deny" });
+  await writePackage(web, "@fixture/renamed", manifest);
+  assert.deepEqual(await inspect(), { decision: "deny" });
+  await writePackage(web, "@fixture/web", manifest);
+  await writeFile(yaml, mapping + "# unreviewed mapping change\n");
+  assert.deepEqual(await inspect(), { decision: "deny" });
+  await writeFile(yaml, mapping);
+  const duplicate = join(packages, "duplicate");
+  await mkdir(duplicate);
+  await writePackage(duplicate, "@fixture/web");
+  assert.deepEqual(await inspect(), { decision: "deny" }, "A new untracked project can change pnpm's selector result");
+  await save();
+  assert.deepEqual(await inspect(), { decision: "deny" }, "Duplicate names in HEAD are ambiguous as well");
+  await rm(duplicate, { recursive: true });
+  await writePackage(web, "@fixture/web", { dependencies: { "@fixture/shared": "file:../../../external package" } });
+  await save();
+  assert.deepEqual(await inspect(), { decision: "deny" }, "An unchanged HEAD dependency may still point outside this worktree");
+  await writePackage(web, "@fixture/web", manifest);
+  await save();
+  const linkedDirectory = join(packages, "linked");
+  const linkType = process.platform === "win32" ? "junction" : "dir";
+  await symlink(external, linkedDirectory, linkType);
+  assert.deepEqual(await inspect(), { decision: "deny" }, "Workspace registration cannot follow a directory link");
+  await rm(linkedDirectory);
+  const scope = join(web, "node_modules", "@fixture");
+  await mkdir(scope, { recursive: true });
+  await symlink(external, join(scope, "shared"), linkType);
+  assert.deepEqual(await inspect(), { decision: "deny" }, "A resolved installed dependency cannot leave the worktree");
+  await rm(join(scope, "shared"));
+  await symlink(web, join(scope, "shared"), linkType);
+  assert.deepEqual(await inspect(), { decision: "deny" }, "A workspace install must resolve to the declared package");
+  await rm(join(scope, "shared"));
+  await symlink(shared, join(scope, "shared"), linkType);
+  assert.deepEqual(await inspect(), { decision: "allow" }, "An internal pnpm workspace link keeps its existing scope");
+}
+
 async function verifyRoomGrant(prefix: string) {
   const state = join(root, "state");
   let daemon = await startDaemon(state, 0);
@@ -268,9 +345,11 @@ try {
 
   const agySearch = {
     toolCallId: "agy-search", kind: "other", name: "mcp_agy-fast_fast_batch_search",
-    rawInput: { cwd, queries: ["local topic"], toolSummary: "Search" },
+    rawInput: { cwd, queries: [{ type: "text", pattern: "local topic", path: "scripts" }], toolSummary: "Search" },
   };
   assert.equal((await inspectToolPermission(agySearch, cwd, "readonly", mcpServer)).grantKey, "mcp:agy-fast_fast");
+  assert.equal((await inspectToolPermission({ ...agySearch, rawInput: { cwd, queries: [{ type: "glob", pattern: "scripts/**/*.{mjs,ts}" }] } },
+    cwd, "readonly", mcpServer)).grantKey, "mcp:agy-fast_fast");
   assert.equal((await inspectToolPermission({ ...agySearch, name: "mcp_agy-fast_fast_other" }, cwd, "readonly", mcpServer)).grantKey, undefined);
   assert.equal((await inspectToolPermission({ ...agySearch, name: "mcp_agy-fast_fast_delete_file" },
     cwd, mode, mcpServer)).decision, "deny");
@@ -280,6 +359,41 @@ try {
     cwd, "readonly", mcpServer)).decision, "deny");
   assert.equal((await inspectToolPermission({ ...agySearch, rawInput: { ...agySearch.rawInput, cwd: join(cwd, "..") } },
     cwd, "readonly", mcpServer)).decision, "deny");
+  const outline = { ...agySearch, name: "mcp_agy-fast_fast_quick_outline",
+    rawInput: { cwd, paths: ["scripts/verify.mjs"] } };
+  const slices = { ...agySearch, name: "mcp_agy-fast_fast_read_slices",
+    rawInput: { cwd, outlines: ["scripts/verify.mjs"], slices: [{ path: "scripts/other.mjs", ranges: [[1, 2]] }],
+      lineRanges: [join(cwd, "scripts", "verify.mjs") + ":1-2,4"] } };
+  for (const tool of [outline, slices]) {
+    assert.equal((await inspectToolPermission(tool, cwd, "readonly", mcpServer)).grantKey, "mcp:agy-fast_fast");
+    assert.deepEqual(await inspectToolPermission({ ...tool, kind: "execute" }, cwd, "readonly", mcpServer), { decision: "deny" });
+  }
+  const invalidAgy = [
+    { ...outline, rawInput: { cwd, paths: [outside] } },
+    { ...outline, rawInput: { cwd, files: ["scripts/verify.mjs"] } },
+    { ...slices, rawInput: { cwd, slices: [outside + ":1-3"] } },
+    { ...slices, rawInput: { cwd, lineRanges: [outside + ":1-3"] } },
+    { ...slices, rawInput: { cwd, slices: [{ path: "../outside.mjs", ranges: [[1, 3]] }] } },
+    { ...slices, rawInput: { cwd, slices: [{ path: "scripts/verify.mjs", ranges: [[1, 3]], options: { path: outside } }] } },
+    { ...slices, rawInput: { cwd, lineRanges: ["scripts/other.mjs:bad"] } },
+    { ...agySearch, rawInput: { cwd, queries: [{ type: "text", pattern: "fixture", path: outside }] } },
+    { ...agySearch, rawInput: { cwd, queries: [{ type: "git", pattern: "status" }] } },
+    ...["../*","/etc/*","C:/Windows/*",".git/**","{scripts,..}/**"].flatMap((glob) => [
+      { ...agySearch, rawInput: { cwd, queries: [{ type: "glob", pattern: glob }] } },
+      { ...agySearch, rawInput: { cwd, queries: [{ type: "text", pattern: "fixture", glob }] } },
+    ]),
+    { ...agySearch, rawInput: { cwd, queries: ["legacy unvalidated query"] } },
+    ...["apply_edits", "run_checks", "read_spill_file"].map((name) => ({
+      ...agySearch, name: "mcp_agy-fast_fast_" + name, kind: "read",
+    })),
+  ];
+  if (linked) invalidAgy.push({ ...slices, rawInput: { cwd, lineRanges: ["scripts/escape.mjs:1-3"] } });
+  for (const request of invalidAgy) {
+    assert.deepEqual(await inspectToolPermission(request, cwd, "readonly", mcpServer), { decision: "deny" }, JSON.stringify(request));
+  }
+  for (const name of ["mcp_agy-fast_fast_apply_edits", "mcp_agy-fast_fast_run_checks"]) {
+    assert.deepEqual(await inspectToolPermission({ ...agySearch, name }, cwd, mode, mcpServer), { decision: "deny" });
+  }
   const ambiguousRead = { toolCallId: "ambiguous", kind: "read", name: "mcp_unknown_read_file",
     rawInput: { cwd, path: "scripts/verify.mjs" } };
   assert.deepEqual(await inspectToolPermission(ambiguousRead, cwd, "readonly", mcpServer), {
@@ -288,6 +402,7 @@ try {
   assert.equal(await automaticPermission({ ...ambiguousRead, kind: "other", name: "write_special" },
     cwd, "readonly", mcpServer), "deny");
 
+  await verifyFilteredPnpm();
   await verifyRoomGrant(prefix);
   await rm(join(cwd, "scripts", "verify.mjs"));
   assert.equal(await roomCommandPrefix(normal, cwd, mode), undefined, "A previously scoped script must still exist");

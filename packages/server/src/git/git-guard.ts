@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
-import { copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { devNull, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { GitSnapshot } from "@myharness/shared";
-import { isProtectedPath, readProtectedManifest, WorktreeProtectionError, writeProtectedManifest } from "./worktree-environment.js";
+import { copyLocalWorkspaceFiles, isProtectedPath, mappedPathKey, readProtectedManifest, verifyWorkspaceCopies, WorktreeProtectionError,
+  writeProtectedManifest } from "./worktree-environment.js";
 
 export type { GitSnapshot } from "@myharness/shared";
 
@@ -137,24 +138,75 @@ export async function protectWorkspacePaths(cwd: string, paths: string[]): Promi
   await validateProtectedIndex(cwd, paths);
 }
 
+export async function copyProtectedWorkspaceFiles(repoRoot: string, cwd: string, paths: readonly string[], signal?: AbortSignal): Promise<void> {
+  if (paths.length) await copyLocalWorkspaceFiles(repoRoot, cwd, await worktreeGitDir(cwd), paths, signal);
+}
+
+export async function checkProtectedCleanupIndex(cwd: string): Promise<void> {
+  try {
+    await validateProtectedIndex(cwd, await protectedWorkspacePaths(cwd));
+  } catch (cause) {
+    if (cause instanceof WorktreeProtectionError) throw new GitConflictError(cause.message, { cause });
+    throw cause;
+  }
+}
+
+export async function removeProtectedWorkspaceFiles(cwd: string): Promise<void> {
+  const canonical = await realpath(cwd).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (!canonical) return;
+  try {
+    const directory = await worktreeGitDir(canonical);
+    const protectedPaths = await readProtectedManifest(directory);
+    await validateProtectedIndex(canonical, protectedPaths);
+    await verifyWorkspaceCopies(canonical, directory, protectedPaths, true);
+  } catch (cause) {
+    if (cause instanceof WorktreeProtectionError) throw new GitConflictError(cause.message, { cause });
+    throw cause;
+  }
+}
+
+export async function worktreeHasUnprotectedChanges(cwd: string, options: GitOptions = {}): Promise<boolean> {
+  const [status, ignored, indexFlags] = await Promise.all([
+    git(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"], options),
+    git(cwd, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"], options),
+    git(cwd, ["ls-files", "-v", "-z"], options),
+  ]);
+  if (indexFlags.split("\0").some((line) => /^[a-zS] /u.test(line))) return true;
+  const untracked = status.split("\0").filter(Boolean);
+  if (untracked.some((line) => !line.startsWith("?? "))) return true;
+  const others = [...untracked.map((line) => line.slice(3)), ...ignored.split("\0").filter(Boolean)];
+  const directory = await worktreeGitDir(cwd);
+  try {
+    const protectedPaths = await readProtectedManifest(directory);
+    requireUntrackedPaths(indexFlags.split("\0").map((line) => line.slice(2)).join("\0"), protectedPaths);
+    if (!others.length) return false;
+    const copies = await verifyWorkspaceCopies(cwd, directory, protectedPaths);
+    return others.some((path) => !copies.has(path));
+  } catch (cause) {
+    if (cause instanceof WorktreeProtectionError) throw new GitConflictError(cause.message, { cause });
+    throw cause;
+  }
+}
+
 async function verifyRemovableWorktree(entry: WorktreeRegistration, expectedPath: string, commonDir: string): Promise<void> {
   const name = basename(expectedPath);
   if (entry.blocked || !(await lstat(entry.path)).isDirectory() || await realpath(entry.path) !== expectedPath ||
     !(await lstat(join(entry.path, ".git"))).isFile()) {
     throw new GitConflictError(`Cannot verify ownership of task worktree ${name}`);
   }
-  const [top, common, branch, status, indexFlags] = await Promise.all([
+  const [top, common, branch, dirty] = await Promise.all([
     gitDirectory(entry.path, "--show-toplevel"),
     gitDirectory(entry.path, "--git-common-dir"),
     git(entry.path, ["symbolic-ref", "HEAD"]),
-    git(entry.path, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored", "--ignore-submodules=none"]),
-    git(entry.path, ["ls-files", "-v", "-z"]),
+    worktreeHasUnprotectedChanges(entry.path),
   ]);
   if (top !== expectedPath || common !== commonDir || branch.trim() !== entry.ref) {
     throw new GitConflictError(`Cannot verify ownership of task worktree ${name}`);
   }
-  // Git's standard removal check can miss ignored files and changes hidden by index flags.
-  if (status || indexFlags.split("\0").some((line) => /^[a-zS] /u.test(line))) {
+  if (dirty) {
     throw new GitConflictError(`Task worktree ${name} contains uncommitted files or hidden index entries`);
   }
 }
@@ -196,6 +248,8 @@ export async function removeRoomWorktrees(repoRoot: string, dataDir: string, roo
     for (const [name, entry] of owned) await verifyRemovableWorktree(entry, join(root, name), commonDir);
     for (const [name, entry] of owned) {
       if (owned.size > 1) await verifyRemovableWorktree(entry, join(root, name), commonDir);
+      await removeProtectedWorkspaceFiles(entry.path);
+      if (await worktreeHasUnprotectedChanges(entry.path)) throw new GitConflictError(`Task worktree ${name} changed during cleanup`);
       await git(repoRoot, ["worktree", "remove", "--", entry.path]);
     }
   } catch (error) {
@@ -238,6 +292,10 @@ export async function createExperimentWorktree(
   let registered = false;
   async function cleanup(): Promise<void> {
     if (registered) {
+      const hasGit = await lstat(join(path, ".git")).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+      });
+      if (hasGit) await removeProtectedWorkspaceFiles(path);
       await git(repoRoot, ["worktree", "remove", "--force", "--", path], { ...options, hooksPath: directory });
       registered = false;
     }
@@ -275,7 +333,21 @@ async function captureSnapshot(cwd: string, indexFile: string, indexPath: string
   const indexTree = (await git(cwd, ["write-tree"], { indexFile: stagedIndex })).trim();
   // A fresh index observes tracked files even when users have set assume-unchanged flags.
   await git(cwd, ["read-tree", indexTree], { indexFile });
-  await git(cwd, ["add", "--all", "--", ...(protectedPaths.length ? [".", ...protectedPaths.map((path) => ":(top,exclude,icase,literal)" + path)] : [])], { indexFile });
+  if (protectedPaths.length) {
+    await git(cwd, ["add", "--update", "--"], { indexFile });
+    const names = await git(cwd, ["ls-files", "--others", "--exclude-standard", "-z"], { indexFile });
+    const protectedKeys = protectedPaths.map(mappedPathKey);
+    // Git treats an explicitly ignored literal as an add error even inside an exclusion pathspec.
+    const unprotected = names.split("\0").filter((path) => path && !isProtectedPath(path, protectedPaths) &&
+      !protectedKeys.some((key) => key.startsWith(mappedPathKey(path) + "/")));
+    if (unprotected.length) {
+      const pathspec = indexFile + "-paths";
+      await writeFile(pathspec, unprotected.map((path) => ":(top,literal)" + path).join("\0") + "\0");
+      await git(cwd, ["add", "--pathspec-from-file=" + pathspec, "--pathspec-file-nul"], { indexFile });
+    }
+  } else {
+    await git(cwd, ["add", "--all", "--"], { indexFile });
+  }
   await validateProtectedIndex(cwd, protectedPaths, indexFile);
   const worktreeTree = (await git(cwd, ["write-tree"], { indexFile })).trim();
   return { head, worktreeTree, indexTree };

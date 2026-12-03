@@ -214,9 +214,13 @@ export interface AcpAdapter {
 
 Codex 的关联 MCP 审批可能只发送调用 ID、类型和状态。客户端用同一回合、同一调用 ID 的早先工具事件补齐描述，操作员授权只选择一次性允许选项。
 
-权限按当前回合与实际工作目录判断。已绑定的内置 MCP、可确认范围的读取、持锁编辑、已校验的只读 Git / rg 和本地验证直接放行。写手可以运行与 `HEAD:package.json` 一致的项目脚本及受控的 `go test`、`pytest`、`mvn test`、`cargo test`、`vitest`、`jest`。路径越界、`.git`、悬空符号链接、只读变更、破坏性外部操作、批量删除和 Git push / merge 硬拒并记 `tool_denied`。其余未知请求按当前房间策略决定是否询问。ACP 权限请求可附带同回合 diff 路径和变更类型，用于核对适配器公布的完整编辑范围。
+权限按当前回合与实际工作目录判断。已绑定的内置 MCP、可确认范围的读取、持锁编辑、已校验的只读 Git / rg 和本地验证直接放行。写手可以运行与 `HEAD` 对应 `package.json` 一致的项目脚本（含受控 `pnpm --filter <workspacePkg> <knownScript>`）及受控的 `go test`、`pytest`、`mvn test`、`cargo test`、`vitest`、`jest`。路径越界、`.git`、悬空符号链接、只读变更、破坏性外部操作、批量删除和 Git push / merge 硬拒并记 `tool_denied`。其余未知请求按当前房间策略决定是否询问。ACP 权限请求可附带同回合 diff 路径和变更类型，用于核对适配器公布的完整编辑范围。
 
-角色启用 `isolateHostPlugins` 时，`agy acp` 启动参数使用 `--include-default-customizations=false`，并将 `--gemini-dir` 指向 daemon 数据目录下该角色的独立配置目录。实测 `agy` 1.5.21 仅关闭默认自定义项时仍会加载宿主的 `agy-fast` 插件。该适配器的扁平 ACP 工具名 `mcp_agy-fast_fast_batch_search`、`kind: "other"` 和 `rawInput.cwd` 会映射至 `mcp:agy-fast_fast`。改变开关会更新 `profileVersion`，使旧会话失效。工具被拒或已报告的工具全部失败后，如果 ACP 以 `end_turn` 返回空白正文，`agent_message.payload.emptyFailure` 记录 `{reason: "tool_denied" | "tools_failed", deniedTools: [{label, grantKey?}]}`，该回合按失败结束，不继续自动派单或形成结论。
+`pnpm --filter` 仅接受工作树根执行的一次精确包名选择，支持已知脚本简写或 `run <knownScript>`，不接受追加参数。工作树的 `pnpm-workspace.yaml`、包路径与包名必须同 `HEAD` 一致，映射支持仓库相对目录或单层 `目录/*`。包名有歧义、脚本或前后置 hook 已改、包清单或本地依赖不可核对时直接拒绝。已安装的依赖不得解析到工作树外，显式工作区依赖只接受指向对应包的内部 pnpm 链接。
+
+角色启用 `isolateHostPlugins` 时，`agy acp` 启动参数使用 `--include-default-customizations=false`，并将 `--gemini-dir` 指向 daemon 数据目录下该角色的独立配置目录。实测 `agy` 1.5.21 仅关闭默认自定义项时仍会加载宿主的 `agy-fast` 插件。该适配器的扁平只读 ACP 工具名 `mcp_agy-fast_fast_batch_search`、`mcp_agy-fast_fast_quick_outline` 与 `mcp_agy-fast_fast_read_slices`（`kind: "other" | "search" | "read"` 且匹配工作目录作用域）会映射至 `mcp:agy-fast_fast`，编辑或命令执行类工具（如 `apply_edits` / `run_checks`）仍按未信任处理且在只读模式下硬拒。改变开关会更新 `profileVersion`，使旧会话失效。工具被拒或已报告的工具全部失败后，如果 ACP 以 `end_turn` 返回空白正文，`agent_message.payload.emptyFailure` 记录 `{reason: "tool_denied" | "tools_failed", deniedTools: [{label, grantKey?}]}`，该回合按失败结束，不继续自动派单或形成结论。
+
+AGY 只读信任校验显式 `cwd`，并核查 `queries[].path`、`paths`、`outlines`、`slices[].path` 和 `lineRanges` 中的路径。批量搜索支持文本、正则、glob 和模糊搜索；Git 查询模式、未声明的参数形状与伪装成读操作的变更工具直接拒绝。
 
 只有通过 session/load 复用已保存的 ACP 会话时，房间上下文才从角色上次已读事件继续。新建会话从零游标构造同一长度上限的房间历史窗口，包含该角色自己之前的回复。
 
@@ -274,11 +278,15 @@ M2 的房间详情包含 `streamSeq` 和 `liveTurns`。前者是此次快照所�
 
 P1 消息可带 `attachments?: [{name, mimeType, data}]` 和 `fileReferences?: [{source, path}]`。`data` 是标准 base64。每条至多 3 张图片，每张最多 5 MiB，仅 PNG、JPEG、WebP、GIF，校验文件签名。原图写入 daemon 数据目录的 `attachments/<roomId>/<id>.<ext>`，人类事件只记录 `{id,name,mimeType,size}`。空正文和至少一张图片可发送为房间记录。每条至多 12 个文件引用，作为路径上下文注入实际回合。任务续写可从 `taskSourceEventId` 找回启动消息的附件与引用。适配器声明图片能力时原图随 ACP `session/prompt` 发送。缺少能力时，发送文字 prompt 前写入 `attachment_notice` 供界面展示，并向模型注明本次图片不可用。
 
-P2 在新建任务工作树和操作者授权的物化实验中复制显式配置的仓库相对文件。跳过不存在项，拒绝 Git 元数据、越界和联接路径，不覆盖版本化文件。工作树私有 Git 元数据保存受保护路径清单，文件只读，快照、差异、审计提交与文件浏览排除这些路径。强制暂存受保护文件会阻止快照或提交。只读讨论与审计副本以及索引级实验不复制这些文件。任务初始化命令仅在新建任务工作树时按显式 argv 运行一次，经进程监管、超时与 Stop 机制。只记录退出状态及安全摘要。命令失败暂停，修正后显式继续不会重跑初始化。工作区文件无法安全复制时，工作树进入待核对状态。
+V3 批量注册由 Web 对每个选中仓库调用现有注册接口。已注册项显示标记并可直接打开，部分失败时保留未成功项供重试。自然牵头在同一语句判定写入和审计授权。条件式、引用式与本轮明确只读的请求保持只读。先前语句中的写入提及不能与后文审计提及拼成开工授权。
+
+P2 在新建任务工作树和操作者授权的物化实验中复制显式配置的仓库相对文件。跳过不存在项，拒绝 Git 元数据、越界和联接路径，不覆盖版本化文件。工作树私有 Git 元数据保存受保护路径清单，文件只读，快照、差异、审计提交、文件浏览与洁净工作树清理（`cleanOwnedWorktree` / `removeRoomWorktrees` / 实验工作树清理）排除这些受保护副本，删除前先恢复可写权限并安全移除副本，避免假脏态与 Windows `EPERM`。强制暂存受保护文件会阻止快照、清理或提交。只读讨论与审计副本以及索引级实验不复制这些文件。任务初始化命令仅在新建任务工作树时按显式 argv 运行一次，经进程监管、超时与 Stop 机制。只记录退出状态及安全摘要。命令失败暂停，修正后显式继续不会重跑初始化。工作区文件无法安全复制时，工作树进入待核对状态。
 
 交付要求注册目录是已检出登记默认分支的完整主工作树。暂存区、已跟踪修改或可能被覆盖的未跟踪及忽略文件会阻止操作。无冲突的分叉生成双父提交。交付和清理拒绝会执行外部命令的本地 Git 过滤器或合并驱动配置。
 
-Agent 完成事件可带 `payload.durationMs`。行级批注草稿含文件、变更侧、行号、代码和正文，操作者选择角色并发送。已交付且仍有工作树的批注草稿可携带 `reviewTaskHead`，请求在该已审计提交上继续修改。提交不符或工作树已清理时返回 409。接受后作废旧审计结果，保留同一任务分支并重新审计。浏览器后台且通知已授权时，当前房间的实时事件触发系统通知，顶栏支持静音。
+清理只忽略登记后仍匹配文件身份与内容的原始只读副本。旧版仅保存路径的清单仍保护快照和预览，这些路径上的现有文件需要按脏态归档。不可信替换、已修改副本和其他用户文件继续按脏态处理。
+
+Agent 完成事件可带 `payload.durationMs`。行级批注草稿含文件、变更侧、行号、代码和正文，操作者选择角色并发送，草稿栏提供「清空全部」一键清空当前房间批注。已交付且仍有工作树的批注草稿可携带 `reviewTaskHead`，请求在该已审计提交上继续修改。非直接开工意图（如自动模式下改为只读讨论）携带 `reviewTaskHead` 返回 `400` 并提示取消沿用提交。提交不符或工作树已清理时返回 `409`。接受后作废旧审计结果，保留同一任务分支并重新审计。浏览器后台且通知已授权时，当前房间的实时事件触发系统通知，顶栏支持静音。
 
 M2 新创建的本地提交事件在 `payload.branch` 记录提交发生的任务分支，`contentText` 仍为完整 commit SHA。
 
