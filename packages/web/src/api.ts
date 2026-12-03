@@ -1,3 +1,5 @@
+import type { MemoryProfileTarget } from "@myharness/shared";
+
 export class ApiError extends Error {
   constructor(readonly status: number, message: string) {
     super(message);
@@ -31,4 +33,6 @@ export const roomAttachmentUrl = (roomId: string, imageId: string) => "/api" + r
 export const workspacePath = (workspaceId: string) => "/workspaces/" + encodeURIComponent(workspaceId);
 export const workspaceRooms = (workspaceId: string) => workspacePath(workspaceId) + "/rooms";
 export const workspaceToolGrants = (workspaceId: string) => workspacePath(workspaceId) + "/tool-grants";
+export const memoryProfilePath = (target: MemoryProfileTarget, workspaceId: string) => "/memory/profile?" +
+  new URLSearchParams(target === "facts" ? { target, workspaceId } : { target });
 export const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);

@@ -201,6 +201,37 @@ export type ToolPolicy = "full_auto" | "ask_unknown" | "auto_deny";
 export type MemoryScope = "global" | "workspace" | "room";
 export type MemoryScopeFilter = MemoryScope | "all";
 
+export type MemoryProfileTarget = "preference" | "facts";
+
+export interface MemoryProfile {
+  target: MemoryProfileTarget;
+  workspaceId?: string;
+  markdown: string;
+  revision: string;
+  docId?: string;
+}
+
+export interface MemoryEntryInput {
+  target: MemoryProfileTarget;
+  section: string;
+  key: string;
+  content?: string;
+  action: "upsert" | "remove";
+  reason: string;
+}
+
+export interface MemoryUpdatedPayload extends Pick<MemoryEntryInput, "target" | "section" | "key" | "action" | "reason"> {
+  workspaceId?: string;
+  entryId: string;
+}
+
+export interface MemoryUndonePayload {
+  eventId: number;
+  target: MemoryProfileTarget;
+  workspaceId?: string;
+  entryId: string;
+}
+
 export interface MemoryContext {
   workspaceId?: string;
   roomId?: string;
@@ -335,6 +366,8 @@ export interface TaskState {
 }
 
 export type RoomEventKind =
+  | "memory.updated"
+  | "memory.undone"
   | "human_message"
   | "agent_message"
   | "attachment_notice"

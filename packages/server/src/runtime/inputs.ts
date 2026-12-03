@@ -1,5 +1,5 @@
 import { imageMimeTypes, isRoleHandle, messageMediaLimits, normalizeRoleHandle, type AdoptPlanInput, type ApprovalDecisionInput, type CommandSpec,
-  type GitSnapshot, type ImageMimeType, type MessageImageInput, type MessageRouteInput, type RoleProfile, type RoomFileReference,
+  type GitSnapshot, type ImageMimeType, type MemoryProfileTarget, type MessageImageInput, type MessageRouteInput, type RoleProfile, type RoomFileReference,
   type RoomRenameInput, type RoomRoleOverride, type RoomUpdateInput, type SpeedTier, type WorkspaceSettingsUpdate } from "@myharness/shared";
 import { mappedPathKey, validMappedPath } from "../git/worktree-environment.js";
 
@@ -7,6 +7,25 @@ export class HttpError extends Error {
   constructor(readonly status: number, message: string) {
     super(message);
   }
+}
+
+export function memoryProfileTarget(value: unknown): MemoryProfileTarget {
+  if (value !== "preference" && value !== "facts") throw new HttpError(400, "Expected preference or facts");
+  return value;
+}
+
+export function memoryProfileSaveInput(value: unknown): { markdown: string; expectedRevision: string } {
+  const { markdown, expectedRevision } = object(value);
+  if (typeof markdown !== "string") throw new HttpError(400, "markdown must be a string");
+  if (typeof expectedRevision !== "string" || !/^[a-f0-9]{64}$/u.test(expectedRevision)) {
+    throw new HttpError(400, "expectedRevision must be the current profile revision");
+  }
+  return { markdown, expectedRevision };
+}
+
+export function memoryUndoInput(value: unknown): { roomId: string; eventId: number } {
+  const data = object(value);
+  return { roomId: required(data.roomId, "roomId"), eventId: number(data.eventId, "eventId") };
 }
 
 export type RoleInput = Omit<RoleProfile, "id" | "profileVersion" | "defaultAccess" | "avatar"> &

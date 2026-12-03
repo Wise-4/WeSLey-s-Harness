@@ -4,10 +4,11 @@ import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
 import type { MemoryContext, MemoryScopeFilter, MemorySectionSelector, WsEnvelope } from "@myharness/shared";
 import {
-  approvalInput, deliveryHeadsInput, HttpError, memoryInput, messageInput, overrideInput, planInput, revertInput, roleInput, roomInput,
+  approvalInput, deliveryHeadsInput, HttpError, memoryInput, memoryProfileSaveInput, memoryProfileTarget, memoryUndoInput, messageInput, overrideInput, planInput, revertInput, roleInput, roomInput,
   retryTurnInput, roomUpdateInput, workspaceInput, workspaceOpenInput, workspaceSettingsInput, worktreeRemovalInput,
 } from "../runtime/inputs.js";
 import type { RoomRuntime } from "../runtime/room-runtime.js";
+import { readMemoryProfile } from "../runtime/memory-context.js";
 import { messageBodyLimit } from "../storage/attachments.js";
 import { importKnowledgePath, knowledgeImportLimits, resyncKnowledgeDoc, saveKnowledgeNote } from "../storage/knowledge-import.js";
 import { rolePresetOptions, rolePresets } from "./role-presets.js";
@@ -145,12 +146,29 @@ async function handleKnowledgeMemory(runtime: RoomRuntime, request: IncomingMess
   const store = runtime.store;
   const context = (scope: MemoryScopeFilter = "all") => memoryContext(runtime,
     query.get("workspaceId") ?? undefined, query.get("roomId") ?? undefined, scope);
+  const sync = ({ workspaceId }: MemoryContext, scope: MemoryScopeFilter) => {
+    if (scope === "all" || scope === "global") readMemoryProfile(runtime.memoryProfiles, "preference");
+    if (workspaceId && (scope === "all" || scope === "workspace")) readMemoryProfile(runtime.memoryProfiles, "facts", workspaceId);
+  };
+  if (action === "profile" && parts.length === 3 && (method === "GET" || method === "PUT")) {
+    const target = memoryProfileTarget(query.get("target"));
+    if (target === "preference" && query.has("workspaceId")) throw new HttpError(400, "Personal preference is global");
+    const workspaceId = target === "facts" ? context("workspace").workspaceId : undefined;
+    if (method === "GET") return respond(response, 200, runtime.memoryProfiles.read(target, workspaceId));
+    const { markdown, expectedRevision } = memoryProfileSaveInput(await readJsonBody(request));
+    return respond(response, 200, runtime.memoryProfiles.save(target, workspaceId, markdown, expectedRevision));
+  }
+  if (action === "undo" && parts.length === 3 && method === "POST") {
+    const { roomId, eventId } = memoryUndoInput(await readJsonBody(request, 4096));
+    return respond(response, 200, runtime.undoMemoryWrite(roomId, eventId));
+  }
   if (method === "GET" && parts.length === 2) {
     const scope = memoryScope(query.get("scope") ?? "all");
     const visible = context(scope);
     const limit = memoryNumber(query.get("limit") ?? "20", "limit", 1, 100);
     const offset = memoryNumber(query.get("offset") ?? "0", "offset", 0);
     const search = query.get("query")?.trim();
+    sync(visible, scope);
     return respond(response, 200, search
       ? { hits: store.searchScopedMemory(visible, memoryString(search, "query", 4096), scope, limit, offset) }
       : { docs: store.listKnowledge(visible, scope, limit, offset) });
@@ -166,7 +184,9 @@ async function handleKnowledgeMemory(runtime: RoomRuntime, request: IncomingMess
       docId: memoryString(docId, "docId", 128),
       sectionPath: sectionPath === null ? undefined : memoryString(sectionPath, "sectionPath", 4096),
     };
-    const section = store.readMemorySection(context(), selector);
+    const visible = context();
+    sync(visible, "all");
+    const section = store.readMemorySection(visible, selector);
     if (!section) throw new HttpError(404, "Memory section not found");
     return respond(response, 200, section);
   }
@@ -180,11 +200,12 @@ async function handleKnowledgeMemory(runtime: RoomRuntime, request: IncomingMess
   if (method !== "POST") throw new HttpError(404, "Route not found");
 
   const controller = new AbortController();
+  const excludeManaged = (path: string) => runtime.memoryProfiles.isManagedPath(path);
   const cancel = () => { if (!response.writableEnded) controller.abort(); };
   response.on("close", cancel);
   try {
     if (action === "docs" && id && extra === "resync" && parts.length === 5) {
-      return respond(response, 200, await resyncKnowledgeDoc(store, context(), memoryString(id, "docId", 128), controller.signal));
+      return respond(response, 200, await resyncKnowledgeDoc(store, context(), memoryString(id, "docId", 128), controller.signal, excludeManaged));
     }
     if (parts.length === 3 && (action === "notes" || action === "import-path")) {
       const value = await readJsonBody(request, action === "notes" ? knowledgeImportLimits.bytes * 6 + 16 * 1024 : 64 * 1024);
@@ -203,7 +224,7 @@ async function handleKnowledgeMemory(runtime: RoomRuntime, request: IncomingMess
         return respond(response, 201, saveKnowledgeNote(store, target, memoryString(body.title, "title", 512).trim(), body.text));
       }
       if (scope === "room") throw new HttpError(400, "Invalid import scope");
-      return respond(response, 200, await importKnowledgePath(store, { ...target, scope }, memoryString(body.path, "path", 4096), controller.signal));
+      return respond(response, 200, await importKnowledgePath(store, { ...target, scope }, memoryString(body.path, "path", 4096), controller.signal, excludeManaged));
     }
     throw new HttpError(404, "Route not found");
   } finally {

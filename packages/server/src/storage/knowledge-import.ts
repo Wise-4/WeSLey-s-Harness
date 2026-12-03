@@ -139,9 +139,11 @@ async function readFile(entry: FileIdentity, signal: AbortSignal): Promise<{ fil
   return { file: { sourcePath: entry.path, text: checkedText(text) }, bytes: size };
 }
 
-async function scanImport(input: string, signal: AbortSignal, resync = false): Promise<{ root?: string; files: SourceFile[] }> {
+async function scanImport(input: string, signal: AbortSignal, resync = false,
+  excludePath?: (path: string) => boolean): Promise<{ root?: string; files: SourceFile[] }> {
   try {
     signal.throwIfAborted();
+    if (excludePath?.(input)) throw new HttpError(403, "Managed memory is edited through its profile");
     const selected = await choosePath(input, resync);
     if (!selected) return { files: [] };
     if (resync && !selected.info.isFile()) throw new HttpError(409, "The original source is no longer a file");
@@ -159,7 +161,9 @@ async function scanImport(input: string, signal: AbortSignal, resync = false): P
           if (gitComponent(child.name)) continue;
           if (pathControls.test(child.name)) throw new HttpError(400, "An import path contains invalid characters");
           if (!child.isDirectory() && !child.isSymbolicLink() && !textExtensions.has(extname(child.name).toLowerCase())) continue;
-          const current = await inspectPath(join(entry.path, child.name));
+          const path = join(entry.path, child.name);
+          if (excludePath?.(path)) continue;
+          const current = await inspectPath(path);
           const fromRoot = relative(selected!.path, current.path);
           if (!fromRoot || isAbsolute(fromRoot) || fromRoot === ".." || fromRoot.startsWith(".." + sep)) {
             throw new HttpError(403, "Import source leaves its selected root");
@@ -218,8 +222,8 @@ export function saveKnowledgeNote(store: Store, target: ImportTarget, title: str
 }
 
 export async function importKnowledgePath(store: Store, target: ImportTarget & { scope: "workspace" | "global" }, path: string,
-  signal: AbortSignal): Promise<KnowledgeImportResult> {
-  const { root, files } = await scanImport(path, signal);
+  signal: AbortSignal, excludePath?: (path: string) => boolean): Promise<KnowledgeImportResult> {
+  const { root, files } = await scanImport(path, signal, false, excludePath);
   const counts = emptyCounts();
   const documents = files.map(({ text, sourcePath }) => draft(target, text, undefined, sourcePath, root));
   signal.throwIfAborted();
@@ -230,11 +234,12 @@ export async function importKnowledgePath(store: Store, target: ImportTarget & {
   });
 }
 
-export async function resyncKnowledgeDoc(store: Store, context: MemoryContext, docId: string, signal: AbortSignal): Promise<KnowledgeImportResult> {
+export async function resyncKnowledgeDoc(store: Store, context: MemoryContext, docId: string, signal: AbortSignal,
+  excludePath?: (path: string) => boolean): Promise<KnowledgeImportResult> {
   const source = store.getKnowledgeDocSource(context, docId);
   if (!source) throw new HttpError(404, "Memory document not found");
   if (source.scope === "room" || !source.sourcePath) throw new HttpError(409, "This document has no file source");
-  const result = await scanImport(source.sourcePath, signal, true);
+  const result = await scanImport(source.sourcePath, signal, true, excludePath);
   const counts = emptyCounts();
   const file = result.files[0];
   const document = file ? draft({ scope: source.scope, workspaceId: source.workspaceId, roomId: source.roomId, tags: source.tags },

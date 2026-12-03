@@ -5,7 +5,7 @@ import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlit
 import type { KnowledgeDoc, KnowledgeDocIndex, MemoryContext, MemoryScopeFilter, MemorySectionResult, MemorySectionSelector,
   MessageImage, RoleProfile, RoomEventKind, RoomRoleOverride, RoomStatus, ScopedMemoryHit, TaskState, WorkspaceSettings, WorkspaceToolGrant } from "@myharness/shared";
 import { decodeKnowledgeDoc, decodeKnowledgeIndex, decodeKnowledgeSource, decodeScopedMemory, globalMemoryWorkspace, indexResult,
-  memoryOwner, sectionResult, visibleMemory, type KnowledgeDocInput, type KnowledgeDocRow, type KnowledgeDocSource,
+  memoryOwner, memoryProfileDocPrefix, sectionResult, visibleMemory, type KnowledgeDocInput, type KnowledgeDocRow, type KnowledgeDocSource,
   type ScopedMemoryRow, type SectionIndexItem } from "./knowledge.js";
 import { tokenizeForMemory } from "./memory-tokenizer.js";
 import { knowledgeIndexes, memoryItemColumns, schema } from "./schema.js";
@@ -351,6 +351,22 @@ export class Store {
     return row && decodeEvent(row);
   }
 
+  hasMemoryUndo(roomId: string, eventId: number): boolean {
+    return this.get("SELECT 1 FROM events WHERE room_id = ? AND kind = 'memory.undone' AND json_extract(payload_json, '$.eventId') = ? LIMIT 1",
+      roomId, eventId) !== undefined;
+  }
+
+  hasNewerMemoryUpdate(entryId: string, eventId: number): boolean {
+    return this.get(`SELECT 1 FROM events AS update_event
+      WHERE update_event.id > ? AND update_event.kind = 'memory.updated' AND json_extract(update_event.payload_json, '$.entryId') = ?
+        AND NOT EXISTS (
+          SELECT 1 FROM events AS undo_event
+          WHERE undo_event.room_id = update_event.room_id AND undo_event.kind = 'memory.undone'
+            AND json_extract(undo_event.payload_json, '$.eventId') = update_event.id
+        )
+      LIMIT 1`, eventId, entryId) !== undefined;
+  }
+
   getMessageImage(roomId: string, id: string): MessageImage | undefined {
     const row = this.get<{ value: string }>(`SELECT image.value FROM events, json_each(events.payload_json, '$.attachments') AS image
       WHERE events.room_id = ? AND events.kind = 'human_message' AND json_extract(image.value, '$.id') = ? LIMIT 1`, roomId, id);
@@ -475,12 +491,29 @@ export class Store {
     return row && decodeKnowledgeSource(row);
   }
 
+  memoryProfileRevision(docId: string): string | undefined {
+    return this.get<{ revision: string }>("SELECT content_hash AS revision FROM knowledge_docs WHERE id = ?", docId)?.revision;
+  }
+
+  putMemoryProfile(docId: string, input?: KnowledgeDocInput): void {
+    if (!input) {
+      this.statement("DELETE FROM knowledge_docs WHERE id = ?").run(docId);
+      return;
+    }
+    this.writeKnowledgeDoc(input, docId);
+  }
+
   putKnowledgeDoc(input: KnowledgeDocInput): { doc: KnowledgeDoc; status: "imported" | "updated" | "unchanged" } {
+    return this.writeKnowledgeDoc(input);
+  }
+
+  private writeKnowledgeDoc(input: KnowledgeDocInput, managedId?: string): { doc: KnowledgeDoc; status: "imported" | "updated" | "unchanged" } {
     const [workspaceId, roomId] = memoryOwner(input);
     const { scope, title, summary, tags, sourcePath, contentHash, sections } = input;
     const tagsJson = JSON.stringify(tags);
     return this.transaction(() => {
-      const prior = sourcePath === undefined ? undefined : this.get<KnowledgeDocRow>(`SELECT ${knowledgeDocColumns}
+      const prior = managedId ? this.get<KnowledgeDocRow>(`SELECT ${knowledgeDocColumns} FROM knowledge_docs AS doc WHERE doc.id = ?`, managedId)
+        : sourcePath === undefined ? undefined : this.get<KnowledgeDocRow>(`SELECT ${knowledgeDocColumns}
         FROM knowledge_docs AS doc WHERE doc.scope = ? AND doc.workspace_id = ? AND doc.room_id IS ? AND doc.source_path = ?`,
         scope, workspaceId, roomId, sourcePath);
       const importRoot = input.importRoot ?? prior?.importRoot ?? null;
@@ -488,7 +521,7 @@ export class Store {
       if (sameContent && prior.title === title && prior.summary === summary && prior.tagsJson === tagsJson && prior.importRoot === importRoot) {
         return { doc: decodeKnowledgeDoc(prior), status: "unchanged" };
       }
-      const docId = prior?.docId ?? randomUUID();
+      const docId = managedId ?? prior?.docId ?? randomUUID();
       const updatedAt = Date.now();
       this.statement(`INSERT INTO knowledge_docs (id, workspace_id, room_id, scope, title, summary, tags_json,
         source_path, import_root, content_hash, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -527,13 +560,15 @@ export class Store {
   }
 
   deleteKnowledgeDoc(context: MemoryContext, docId: string): boolean {
+    if (docId.startsWith(memoryProfileDocPrefix)) return false;
     const visible = visibleMemory(context, "all", "doc");
     return !!this.statement(`DELETE FROM knowledge_docs AS doc WHERE doc.id = ? AND ${visible.sql}`).run(docId, ...visible.values).changes;
   }
 
   deleteMemoryItem(context: MemoryContext, id: number): boolean {
     const visible = visibleMemory(context, "all", "item");
-    return !!this.statement(`DELETE FROM memory_items AS item WHERE item.id = ? AND ${visible.sql}`).run(id, ...visible.values).changes;
+    return !!this.statement(`DELETE FROM memory_items AS item WHERE item.id = ? AND ${visible.sql}
+      AND (item.doc_id IS NULL OR item.doc_id NOT LIKE ?)`).run(id, ...visible.values, memoryProfileDocPrefix + "%").changes;
   }
 
   searchScopedMemory(context: MemoryContext, query: string, scope: MemoryScopeFilter, limit = 20, offset = 0): ScopedMemoryHit[] {

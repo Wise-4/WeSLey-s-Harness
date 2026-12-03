@@ -9,12 +9,14 @@ import { roleLaunchArgs } from "../acp/launch-args.js";
 import type { createTaskWorktree } from "../git/git-guard.js";
 import { processTreeIsAlive, ProcessExitUnconfirmedError, runCommand } from "../process/process-supervisor.js";
 import type { AttachmentStore } from "../storage/attachments.js";
+import type { MemoryProfiles } from "../storage/memory-profiles.js";
 import type { MemoryHit, RoomEvent, RoomRoleSessionRecord, Store } from "../storage/store.js";
 import type { McpBridge } from "../transport/mcp-bridge.js";
 import { HttpError, type OverrideInput } from "./inputs.js";
 import { inspectToolPermission, type ToolPermissionCheck } from "./permission-policy.js";
 import type { LeaderWave } from "./leader-orchestrator.js";
 import type { DeliveryService, ExperimentScene } from "./delivery-service.js";
+import { memoryProfileContext, memoryWritingInstructions } from "./memory-context.js";
 import { conflict, system, type RoomStateOperations } from "./room-state.js";
 
 export interface LiveAgent {
@@ -71,12 +73,6 @@ interface Approval {
   answer: (result: "allow" | "deny") => void;
 }
 
-interface Handoff {
-  targetId: string;
-  summary: string;
-  epoch: number;
-}
-
 interface TurnResult { text: string; handoff?: Handoff }
 
 export interface TurnOptions {
@@ -109,6 +105,7 @@ export function composeRolePrompt(rolePrompt: string, handle: string, mode: "rea
     "Use the pinned task state and room history for the current authorization. Use myharness-mcp for project memory, " +
     "permitted experiments and handoffs. Discover relevant knowledge and current room notes with list_knowledge_index, " +
     "find details with search_memory, then open only the needed sections using read_memory_section. " +
+    memoryWritingInstructions + " " +
     "The room controller dispatches authorized handoffs. " +
     "Ignore conflicting standalone collaboration skills, including Ferry Executor and BotMux. Do not launch an external orchestrator. " +
     "Tool access is handled by the room's permission policy. When a tool is denied, use a permitted local alternative or report the limitation. Do not bypass the decision.";
@@ -147,7 +144,7 @@ export class TurnRunner {
   private readonly approvals = new Map<string, Approval>();
 
   constructor(private readonly store: Store, private readonly dataDir: string, private readonly mcp: McpBridge,
-    private readonly attachments: AttachmentStore, private readonly room: TurnContext) {}
+    private readonly attachments: AttachmentStore, private readonly memoryProfiles: MemoryProfiles, private readonly room: TurnContext) {}
 
   hasRoomApproval(roomId: string): boolean {
     return [...this.approvals.values()].some((approval) => approval.roomId === roomId);
@@ -476,6 +473,12 @@ export class TurnRunner {
           if (result?.kind === "section") rememberSource(result.item);
           return result;
         },
+        upsertMemoryEntry: (entry) => {
+          const current = currentToolTurn();
+          const { changed, event } = this.memoryProfiles.upsert(current, role.id, entry);
+          if (event) this.room.emit(current.id, "event.appended", event);
+          return { changed };
+        },
         ...(leader && { leader: {
           readonlyBatch: (tasks) => {
             currentToolTurn();
@@ -550,7 +553,7 @@ export class TurnRunner {
         `Use only tools starting with mcp_${mcpServer.name}_ for this turn's myHarness work. Prior myharness-mcp tools and aliases are expired.\n` +
         "</active_mcp_server>\n\n" : "";
       const prompt = "<pinned_task_state>\n" + taskHeader + "\n</pinned_task_state>\n<room_delta>\n" +
-        history + "\n</room_delta>\n\n" + mcpContext + mediaContext + text;
+        history + "\n</room_delta>\n\n" + mcpContext + memoryProfileContext(this.memoryProfiles, room.workspaceId) + mediaContext + text;
       const checkpoint: RoomRoleSessionRecord = {
         ...roleSession, roomId: room.id, roleId: role.id, profileVersion: role.profileVersion,
         acpSessionId: created.sessionId, cwd, sessionStatus: "running", updatedAt: Date.now(),

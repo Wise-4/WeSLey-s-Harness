@@ -2,6 +2,7 @@ import type { SQLInputValue } from "node:sqlite";
 import type { KnowledgeDoc, KnowledgeDocIndex, MemoryContext, MemoryScope, MemoryScopeFilter, MemorySectionResult, ScopedMemoryHit } from "@myharness/shared";
 
 export const globalMemoryWorkspace = "__global__";
+export const memoryProfileDocPrefix = "memory-profile:";
 const sectionResponseBytes = 32 * 1024;
 
 export interface KnowledgeDocInput extends MemoryContext {

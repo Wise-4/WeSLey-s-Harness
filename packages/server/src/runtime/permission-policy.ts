@@ -9,6 +9,7 @@ import { exactPackageFilter, filteredWorkspaceManifest } from "./pnpm-workspace-
 
 type ToolCall = AcpPermissionRequest["toolCall"];
 
+// Managed memory writes use the turn-bound MCP service, including during read-only turns.
 const mcpTools = new Set<string>(Object.values(builtInMcpTools));
 const leaderTools = new Set<string>([builtInMcpTools.delegateReadonlyBatch, builtInMcpTools.delegateExecution]);
 const run = promisify(execFile);

@@ -11,13 +11,14 @@ import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
   findRoleMentions, leaderExecutionForbidden, maskRoleMentionCode, normalizeRoleHandle, resolveMessageRoutePreview, roleHandlePattern,
-  type AgentToolActivity, type CommandSpec, type EmptyFailure, type MessageMedia, type MessageImageInput,
+  type AgentToolActivity, type CommandSpec, type EmptyFailure, type MemoryUndonePayload, type MemoryUpdatedPayload, type MessageMedia, type MessageImageInput,
   type MessageRoutePreview, type RoleProfile, type RoomFileReference,
 } from "@myharness/shared";
 import { RoleAvatar, roleTone } from "./Avatar.js";
 import { errorText } from "./api.js";
 import { MarkdownLink } from "./MarkdownLink.js";
 import { MemorySourceBadges, memorySources } from "./MemorySourceBadges.js";
+import { MemoryWriteNotice } from "./MemoryWriteNotice.js";
 import { AddImagesButton, DraftMedia, StoredMessageMedia, fileSourceLabel, useComposerMedia, useFileSuggestions } from "./MessageMedia.js";
 import { defaultOperatorProfile, type OperatorProfile } from "./preferences.js";
 import { currentPendingPlan, type ConfigOption, type LiveTurn, type MemoryHit, type MessageDraft, type RoomDetail, type RoomEvent } from "./types.js";
@@ -27,7 +28,7 @@ const timeFormat = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "
 const visibleEvents = new Set<RoomEvent["kind"]>([
   "human_message", "agent_message", "experiment_result", "test_result",
   "audit_verdict", "commit_created", "plan_adopted", "restart_detected", "handoff_queued", "quota_exhausted", "paused",
-  "plan_proposed", "tool_denied", "attachment_notice", "worktree_missing",
+  "plan_proposed", "tool_denied", "attachment_notice", "worktree_missing", "memory.updated",
 ]);
 const markdownPlugins = [remarkGfm];
 
@@ -365,7 +366,7 @@ function EvidenceCard({ event, focused, Icon, title, result, tone, children }: {
   </article>;
 }
 
-function TimelineEvent({ event, roles, rolesByHandle, operator, adopted, currentBranch, focused, onAdopt, onOpenSource, retryableTurnIds, onRetry, retryBusy }: {
+function TimelineEvent({ event, roles, rolesByHandle, operator, adopted, currentBranch, focused, onAdopt, onOpenSource, retryableTurnIds, onRetry, retryBusy, undoneMemory }: {
   event: RoomEvent;
   roles: Map<string, RoleProfile>;
   rolesByHandle: ReadonlyMap<string, RoleProfile>;
@@ -378,9 +379,13 @@ function TimelineEvent({ event, roles, rolesByHandle, operator, adopted, current
   retryableTurnIds?: string[];
   onRetry: RetryTurn;
   retryBusy: boolean;
+  undoneMemory: boolean;
 }) {
   const role = roles.get(event.actorId);
   switch (event.kind) {
+    case "memory.updated":
+      return <MemoryWriteNotice event={event} actor={role?.handle} payload={event.payload as MemoryUpdatedPayload}
+        undone={undoneMemory} focused={focused} />;
     case "human_message":
     case "agent_message":
       return <ChatMessage event={event} role={role} rolesByHandle={rolesByHandle} operator={operator} adopted={adopted} focused={focused}
@@ -514,10 +519,15 @@ export function ChatTimeline({ room, roles, operator = defaultOperatorProfile, f
   }
 
   const target = focusedSource?.roomId === room.id ? focusedSource : undefined;
-  const events = useMemo(() => {
-    const list = room.events.filter(({ id, kind }) => visibleEvents.has(kind) || id === target?.id);
+  const { events, undoneMemory } = useMemo(() => {
+    const list: RoomEvent[] = [];
+    const undoneMemory = new Set<number>();
+    for (const event of room.events) {
+      if (event.kind === "memory.undone") undoneMemory.add((event.payload as MemoryUndonePayload).eventId);
+      if (visibleEvents.has(event.kind) || event.id === target?.id) list.push(event);
+    }
     if (target && !list.some(({ id }) => id === target.id)) list.push(target);
-    return target ? list.sort((left, right) => left.seq - right.seq) : list;
+    return { events: target ? list.sort((left, right) => left.seq - right.seq) : list, undoneMemory };
   }, [room.events, target]);
   return <section className="mh-timeline" aria-label="房间消息">
     <div className="mh-timeline-scroll" ref={scroller} onScroll={trackScroll} tabIndex={0}>
@@ -530,7 +540,7 @@ export function ChatTimeline({ room, roles, operator = defaultOperatorProfile, f
         {events.map((event) => <TimelineEvent key={event.id} event={event} roles={roleById} rolesByHandle={roleByHandle} operator={operator} focused={event.id === target?.id}
           currentBranch={event.kind === "commit_created" && event.contentText === room.taskState.finalCommitSha ? room.taskState.taskBranch : undefined}
           adopted={room.plan?.sourceEventId === event.id} onAdopt={pendingPlan ? undefined : onAdopt} onOpenSource={onOpenSource}
-          retryableTurnIds={room.retryableTurnIds} onRetry={onRetry} retryBusy={retryBusy} />)}
+          retryableTurnIds={room.retryableTurnIds} onRetry={onRetry} retryBusy={retryBusy} undoneMemory={undoneMemory.has(event.id)} />)}
         {room.liveTurns.map((turn) => <LiveMessage key={turn.turnId} turn={turn} role={roleById.get(turn.roleId)} rolesByHandle={roleByHandle}
           stopping={stoppingTurnIds?.has(turn.turnId) ?? false} onStop={() => onStopTurn(turn.turnId)} />)}
       </div>

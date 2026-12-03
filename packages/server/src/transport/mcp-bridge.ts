@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { fileURLToPath } from "node:url";
-import { isRoleHandle, normalizeRoleHandle, type CommandSpec, type KnowledgeDocIndex, type MemoryScopeFilter,
+import { isRoleHandle, normalizeRoleHandle, type CommandSpec, type KnowledgeDocIndex, type MemoryEntryInput, type MemoryScopeFilter,
   type MemorySectionResult, type MemorySectionSelector, type ScopedMemoryHit } from "@myharness/shared";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -20,6 +20,7 @@ export interface TurnTools {
   listKnowledge(scope: MemoryScopeFilter, limit: number): KnowledgeDocIndex[];
   searchMemory(query: string, scope: MemoryScopeFilter, limit: number): ScopedMemoryHit[];
   readMemorySection(selector: MemorySectionSelector): MemorySectionResult | undefined;
+  upsertMemoryEntry(input: MemoryEntryInput): { changed: boolean };
   experiment(description: string, command?: CommandSpec): Promise<unknown>;
   leader?: LeaderDelegationTools;
 }
@@ -32,6 +33,7 @@ export const builtInMcpTools = {
   listKnowledge: "list_knowledge_index",
   searchMemory: "search_memory",
   readMemorySection: "read_memory_section",
+  upsertMemoryEntry: "upsert_memory_entry",
   delegateReadonlyBatch: "delegate_readonly_batch",
   delegateExecution: "delegate_execution",
   experiment: "run_experiment_in_sandbox",
@@ -48,6 +50,14 @@ const memorySectionInput = z.object({
 }).strict().refine(({ item_id, doc_id, section_path }) => item_id !== undefined
   ? doc_id === undefined && section_path === undefined : doc_id !== undefined,
   "Provide item_id, or doc_id with an optional section_path.");
+const memoryEntryInput = z.object({
+  target: z.enum(["preference", "facts"]),
+  section: z.string().trim().min(1).max(100),
+  key: z.string().trim().regex(/^[A-Za-z0-9_-]{1,64}$/u),
+  action: z.enum(["upsert", "remove"]),
+  content: z.string().trim().min(1).max(600).optional(),
+  reason: z.string().trim().min(1).max(500),
+}).strict().refine(({ action, content }) => action !== "upsert" || content !== undefined, "Upsert requires content");
 const normalizeHandle = (handle: string) => normalizeRoleHandle(handle.replace(/^@/u, ""));
 const delegationHandle = z.string().trim().refine((handle) => isRoleHandle(normalizeHandle(handle)), "Enter a role handle");
 const delegationText = z.string().trim().min(1).refine((text) => !text.includes("\0"), "Null characters are not supported");
@@ -147,6 +157,11 @@ export class McpBridge {
       if (!result) throw new Error("Memory item not found");
       return content(result);
     });
+    server.registerTool(builtInMcpTools.upsertMemoryEntry, {
+      description: "Record or remove a durable verified workspace fact, or an explicitly stated long-term operator preference. " +
+        "Use a stable key, one line of Markdown, and a concrete evidence reason. Skip guesses, temporary progress and secrets.",
+      inputSchema: memoryEntryInput,
+    }, (entry) => content(tools.upsertMemoryEntry(entry)));
     server.registerTool(builtInMcpTools.experiment, {
       description: "Run an experiment in a disposable Git worktree. For autonomous read-only checks, pass argv for " +
         "git ls-files, git diff --stat (staged snapshot against HEAD), or git show HEAD:<relative-file>. " +

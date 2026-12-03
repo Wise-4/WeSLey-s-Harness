@@ -67,8 +67,55 @@
 .mh-memory-result-footer .mh-memory-actions { justify-content: flex-end; }
 .mh-memory-unlinked { margin-left: auto; color: var(--faint); }
 
+.mh-memory-profiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.mh-memory-profile {
+  display: grid;
+  align-content: start;
+  gap: 7px;
+  min-width: 0;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--raised);
+}
+.mh-memory-profile[data-editing] { grid-column: 1 / -1; }
+.mh-memory-profile h3 { margin: 0; font-size: 13px; }
+.mh-memory-profile h3 code { margin-inline-start: 4px; color: var(--muted); font: 11px var(--mono); }
+.mh-memory-profile > header .button { min-height: 27px; padding: 3px 7px; font-size: 12px; }
+.mh-memory-profile form, .mh-memory-profile form label, .mh-memory-profile-conflict { display: grid; gap: 7px; }
+.mh-memory-profile form label { font-size: 13px; }
+.mh-memory-profile textarea { width: 100%; resize: vertical; font: 12px/1.55 var(--mono); }
+.mh-memory-profile-text {
+  max-height: 8em;
+  overflow: auto;
+  margin: 0;
+  color: var(--muted);
+  font: 12px/1.4 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.mh-memory-profile-conflict p { margin: 0; font-size: 12px; }
+
+.mh-memory-write-notice {
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 4px 8px;
+  border-inline-start: 2px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.mh-memory-write-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 7px; }
+.mh-memory-write-row button { color: var(--accent); font: inherit; }
+.mh-memory-write-row button:hover:not(:disabled) { text-decoration: underline; }
+.mh-memory-write-row code, .mh-memory-write-details code { font: 11px var(--mono); }
+.mh-memory-write-details { margin-block-start: 4px; }
+.mh-memory-write-notice p { margin: 4px 0 0; white-space: pre-wrap; }
+.mh-memory-write-notice [role="alert"] { color: var(--danger); }
+
 @media (max-width: 690px) {
   .mh-memory-body { padding: 13px 15px 16px; }
+  .mh-memory-profiles { grid-template-columns: minmax(0, 1fr); }
   .mh-memory-result-heading { flex-wrap: wrap; }
   .mh-memory-result-footer { flex-wrap: wrap; }
   .mh-memory-result-footer .mh-memory-actions { justify-content: flex-start; }

@@ -8,6 +8,7 @@ import { currentHead, diff, GitConflictError, inspectRepository } from "../git/g
 import type { DeliveryHeads } from "../git/delivery.js";
 import { processTreeIsAlive, ProcessExitUnconfirmedError } from "../process/process-supervisor.js";
 import { AttachmentStore, attachmentIdPattern } from "../storage/attachments.js";
+import { MemoryProfiles } from "../storage/memory-profiles.js";
 import type { MemoryItemInput, RoomEvent, RoomEventInput, RoomRecord, Store } from "../storage/store.js";
 import type { McpBridge } from "../transport/mcp-bridge.js";
 import { roomFileError, validateRoomFileReference } from "../transport/room-files.js";
@@ -34,12 +35,14 @@ export class RoomRuntime {
   private readonly listeners = new Set<(event: WsEnvelope) => void>();
   private readonly sequences = new Map<string, number>();
   private readonly attachments: AttachmentStore;
+  readonly memoryProfiles: MemoryProfiles;
   private readonly delivery: DeliveryService;
   private readonly turns: TurnRunner;
   private closing = false;
 
   constructor(readonly store: Store, dataDir: string, mcp: McpBridge) {
     this.attachments = new AttachmentStore(dataDir);
+    this.memoryProfiles = new MemoryProfiles(store, dataDir);
     const state = {
       getRoom: (id: string) => this.getRoom(id),
       workspace: (id: string) => this.workspace(id),
@@ -51,7 +54,7 @@ export class RoomRuntime {
       append: this.append.bind(this),
       emit: this.emit.bind(this),
     };
-    this.turns = new TurnRunner(store, dataDir, mcp, this.attachments, {
+    this.turns = new TurnRunner(store, dataDir, mcp, this.attachments, this.memoryProfiles, {
       ...state,
       role: (id) => this.role(id),
       seq: (id) => this.sequences.get(id) ?? 0,
@@ -76,6 +79,12 @@ export class RoomRuntime {
     const room = this.store.getRoom(id);
     if (!room) throw new HttpError(404, "Room not found");
     return room;
+  }
+
+  undoMemoryWrite(roomId: string, eventId: number): { undone: true } {
+    const event = this.memoryProfiles.undo(this.getRoom(roomId), eventId);
+    this.emit(roomId, "event.appended", event);
+    return { undone: true };
   }
 
   private workspace(id: string) {

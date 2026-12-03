@@ -1,8 +1,8 @@
 import { ArrowUpRight, FolderOpen, Plus, Search, Upload, X } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-import type { KnowledgeDoc, KnowledgeImportResult, MemoryScope, MemoryScopeFilter,
+import type { KnowledgeDoc, KnowledgeImportResult, MemoryProfile, MemoryProfileTarget, MemoryScope, MemoryScopeFilter,
   MemorySectionResult, MemorySectionSelector, ScopedMemoryHit } from "@myharness/shared";
-import { api, errorText } from "./api.js";
+import { api, ApiError, errorText, memoryProfilePath } from "./api.js";
 import type { DirectoryListing, MemoryHit, RoomSummary, Workspace } from "./types.js";
 import "./memory.css";
 
@@ -12,6 +12,120 @@ const scopeLabels: Record<MemoryScopeFilter, string> = {
 };
 const scopes = ["room", "workspace", "global", "all"] as const;
 const pageSize = 20;
+
+function MemoryProfileCard({ target, workspaceId, onSaved }: {
+  target: MemoryProfileTarget; workspaceId: string; onSaved(): void;
+}) {
+  const heading = useId();
+  const title = target === "preference" ? "个人偏好" : "项目事实";
+  const path = memoryProfilePath(target, workspaceId);
+  const writeRequest = useRef<AbortController | undefined>(undefined);
+  const [profile, setProfile] = useState<MemoryProfile>();
+  const [draft, setDraft] = useState<string>();
+  const [latest, setLatest] = useState<MemoryProfile>();
+  const [notice, setNotice] = useState<{ text: string; error?: boolean }>();
+  const [reload, setReload] = useState(0);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void api<MemoryProfile>(path, { signal: controller.signal })
+      .then((value) => { if (!controller.signal.aborted) setProfile(value); })
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) setNotice({ error: true, text: errorText(error) });
+      });
+    return () => controller.abort();
+  }, [path, reload]);
+  useEffect(() => () => writeRequest.current?.abort(), []);
+
+  function resolveConflict(keepDraft: boolean) {
+    if (!latest) return;
+    setProfile(latest);
+    if (!keepDraft) setDraft(latest.markdown);
+    setLatest(undefined);
+    setNotice(undefined);
+  }
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!profile || draft === undefined || latest || writeRequest.current || draft === profile.markdown) return;
+    const request = new AbortController();
+    writeRequest.current = request;
+    const { signal } = request;
+    setSaving(true);
+    setNotice(undefined);
+    try {
+      const updated = await api<MemoryProfile>(path, {
+        method: "PUT", body: { markdown: draft, expectedRevision: profile.revision }, signal,
+      });
+      if (signal.aborted) return;
+      setProfile(updated);
+      setDraft(undefined);
+      setNotice({ text: "已保存。" });
+      onSaved();
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error instanceof ApiError && error.status === 409) {
+        try {
+          const current = await api<MemoryProfile>(path, { signal });
+          if (!signal.aborted) setLatest(current);
+        } catch (refreshError) {
+          if (!signal.aborted) setNotice({ error: true, text: `档案已更新，草稿已保留。无法读取新版本（${errorText(refreshError)}）。` });
+        }
+      } else {
+        setNotice({ error: true, text: errorText(error) });
+      }
+    } finally {
+      writeRequest.current = undefined;
+      if (!signal.aborted) setSaving(false);
+    }
+  }
+
+  return <section className="mh-memory-profile" data-editing={draft !== undefined || undefined} aria-labelledby={heading}>
+    <header className="mh-memory-result-heading">
+      <h3 id={heading}>{title} <code>{target}.md</code></h3>
+      {profile && draft === undefined && <button type="button" className="button secondary"
+        onClick={() => { setDraft(profile.markdown); setNotice(undefined); }} aria-label={`编辑${title}`}>编辑</button>}
+    </header>
+    {!profile && (notice
+      ? <button type="button" className="button secondary"
+        onClick={() => { setNotice(undefined); setReload((value) => value + 1); }}>重试</button>
+      : <p className="mh-memory-status" role="status">正在读取…</p>)}
+    {profile && draft === undefined && (profile.markdown.trim()
+      ? <pre className="mh-memory-profile-text" tabIndex={0}>{profile.markdown}</pre>
+      : <p className="mh-memory-status">暂无内容。</p>)}
+    {draft !== undefined && <form onSubmit={save}>
+      <label>{title} Markdown
+        <textarea className="field" value={draft} rows={7} disabled={saving}
+          onChange={(event) => setDraft(event.currentTarget.value)} />
+      </label>
+      {latest && <div className="mh-memory-profile-conflict">
+        <p role="alert">档案已有更新，草稿已保留。核对最新版本后再保存。</p>
+        <pre className="mh-memory-profile-text" tabIndex={0} aria-label="最新版本">{latest.markdown}</pre>
+        <div className="mh-memory-actions">
+          <button type="button" className="button secondary" onClick={() => resolveConflict(false)}>使用最新版本</button>
+          <button type="button" className="button secondary" onClick={() => resolveConflict(true)}>保留草稿继续编辑</button>
+        </div>
+      </div>}
+      <div className="mh-memory-actions">
+        <button type="button" className="button secondary" disabled={saving}
+          onClick={() => {
+            if (latest) setProfile(latest);
+            setDraft(undefined);
+            setLatest(undefined);
+            setNotice(undefined);
+          }}>取消</button>
+        <button type="submit" className="button primary" disabled={saving || !!latest || draft === profile?.markdown}>
+          {saving ? "保存中…" : "保存"}
+        </button>
+      </div>
+    </form>}
+    {notice && <p className={notice.error ? "harness-dialog-error" : "mh-memory-status"}
+      role={notice.error ? "alert" : "status"}>{notice.text}</p>}
+  </section>;
+}
+
+const managedProfileDoc = (docId?: string) => docId?.startsWith("memory-profile:");
 
 function MemoryDirectoryPicker({ start, onSelect, onClose }: {
   start: string; onSelect(path: string): void; onClose(): void;
@@ -144,6 +258,10 @@ export function MemorySearch({ workspace, rooms, roomId, onClose, onOpen }: {
   const list = listing?.key === listKey ? listing : undefined;
   const page = list?.page;
   const size = page ? "docs" in page ? page.docs.length : page.hits.length : 0;
+
+  function refreshList() {
+    setRevision((value) => value + 1);
+  }
 
   useLayoutEffect(() => {
     const modal = dialog.current!;
@@ -296,6 +414,10 @@ export function MemorySearch({ workspace, rooms, roomId, onClose, onOpen }: {
       <button type="button" className="icon-button" aria-label="关闭项目记忆" onClick={onClose} disabled={busy}><X size={18} aria-hidden="true" /></button>
     </header>
     <div className="mh-memory-body">
+      <div className="mh-memory-profiles">
+        <MemoryProfileCard target="preference" workspaceId={workspace.id} onSaved={refreshList} />
+        <MemoryProfileCard key={workspace.id} target="facts" workspaceId={workspace.id} onSaved={refreshList} />
+      </div>
       <div className="mh-memory-tabs" role="tablist" aria-label="记忆范围">
         {scopes.map((item, index) => <button key={item} type="button" role="tab" id={`${viewId}-${item}`}
           aria-selected={scope === item} aria-controls={viewId} tabIndex={scope === item ? 0 : -1}
@@ -353,9 +475,11 @@ export function MemorySearch({ workspace, rooms, roomId, onClose, onOpen }: {
                 <div className="mh-memory-actions">
                   <button type="button" className="button secondary" disabled={busy || detailPending}
                     onClick={() => { void readSection({ docId: doc.docId }); }}>查看章节</button>
-                  {doc.sourcePath && <button type="button" className="button secondary" disabled={busy} onClick={() => resync(doc.docId)}>重新同步</button>}
-                  <button type="button" className="button secondary" disabled={busy}
-                    onClick={() => setRemoval({ kind: "doc", id: doc.docId, title: doc.title })}>删除文档</button>
+                  {!managedProfileDoc(doc.docId) && <>
+                    {doc.sourcePath && <button type="button" className="button secondary" disabled={busy} onClick={() => resync(doc.docId)}>重新同步</button>}
+                    <button type="button" className="button secondary" disabled={busy}
+                      onClick={() => setRemoval({ kind: "doc", id: doc.docId, title: doc.title })}>删除文档</button>
+                  </>}
                 </div>
               </div>
             </li>)}
@@ -373,8 +497,8 @@ export function MemorySearch({ workspace, rooms, roomId, onClose, onOpen }: {
                   </button>}
                   <button type="button" className="button secondary" disabled={busy || detailPending}
                     onClick={() => { void readSection({ itemId: hit.id }); }}>阅读片段</button>
-                  <button type="button" className="button secondary" disabled={busy}
-                    onClick={() => setRemoval({ kind: "item", id: hit.id, title: hit.title })}>删除条目</button>
+                  {!managedProfileDoc(hit.docId) && <button type="button" className="button secondary" disabled={busy}
+                    onClick={() => setRemoval({ kind: "item", id: hit.id, title: hit.title })}>删除条目</button>}
                 </div>
               </div>
             </li>)}

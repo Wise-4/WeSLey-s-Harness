@@ -112,7 +112,7 @@ M1 将任务的作者、审核者、验证命令以及回退所需的 `turnSnaps
 4. **`room_role_sessions`**：`(room_id, role_id, acp_session_id, cwd, profile_version, override_json, last_seen_event_id, session_status, updated_at, PRIMARY KEY(room_id, role_id))`，其中 `cwd` 用于识别可恢复的 ACP 会话。
 5. **`events`**（Append-only 真相源）：
    `(id INTEGER PK AUTOINCREMENT, room_id FK, workspace_id FK, seq, kind, actor_type, actor_id, mandate_epoch, content_text, payload_json, created_at)`
-   - `kind` 枚举：`human_message` | `agent_message` | `attachment_notice` | `plan_proposed` | `plan_adopted` | `tool_denied` | `direct_start` | `experiment_result` | `handoff_queued` | `code_snapshot` | `test_result` | `audit_verdict` | `commit_created` | `approval_requested` | `approval_resolved` | `paused` | `stopped` | `quota_exhausted` | `model_switched` | `restart_detected` | `worktree_missing`
+   - `kind` 枚举：`human_message` | `agent_message` | `attachment_notice` | `plan_proposed` | `plan_adopted` | `tool_denied` | `direct_start` | `experiment_result` | `handoff_queued` | `code_snapshot` | `test_result` | `audit_verdict` | `commit_created` | `approval_requested` | `approval_resolved` | `paused` | `stopped` | `quota_exhausted` | `model_switched` | `restart_detected` | `worktree_missing` | `memory.updated` | `memory.undone`
 6. **`plans`**：`(id PK, room_id FK, version, source_event_id, summary_md, constraints_json, status, created_at)`
    - `status`: `draft` | `active` | `superseded`
 7. **`memory_items`** + **`memory_fts`**（跨聊天与文档检索）：
@@ -339,3 +339,11 @@ V2 的 `agent.chunk` 可附 `toolUpdate`，包含 ACP 工具调用 `id`、`updat
 - `event.appended` 内的 `worktree_missing`：任务目录缺失时记录一次系统提示。只读对话从已注册仓库的 HEAD 获取快照。
 - `turn.retries_changed`：`{retryableTurnIds}`，可重试的空回复失败回合。
 - `approval.requested` / `approval.resolved`：工具确认事件。
+
+## 6. V6 自主维护长期记忆
+
+- 全局偏好保存在 `<dataDir>/memory/preference.md`，工作区事实保存在 `<dataDir>/memory/workspaces/<workspaceId>/facts.md`。Markdown 是内容真源。使用二级标题组织条目，以 `- **[key]** 内容` 保存单行条目。键在单份文件内唯一，由 ASCII 字母、数字、下划线或连字符组成，最多 64 字符。通过现有知识文档和 FTS5 读取索引。服务在读取时核对磁盘版本，文件失效则移除旧索引。专用档案 API 管理这些文档，通用导入和删除接口不给它们另建副本或删减索引。
+- `upsert_memory_entry({target, section, key, content?, action, reason})` 仅对当前有效 ACP 回合开放。目标为 `preference` 或 `facts`，操作为 `upsert` 或 `remove`，写入须提供 `content`，两种操作都须说明依据。使用当前房间绑定的工作区，所有工具策略下自动放行，适用于只读回合。重复写入相同条目或删除不存在的键返回 `{changed:false}`。
+- 每轮 prompt 注入最多 2 KiB 的个人偏好，以及当前工作区最多 2 KiB 的 `Pinned` 节或事实标题目录。系统提示要求事实基于已验证证据，偏好源于用户明确的长期要求或纠正。记忆作为参考数据，当前用户指令和回合权限优先。Agent 写入的偏好文件最多 2 KiB，人工可编辑最多 64 KiB 的 Markdown，注入超出预算时带截断提示。
+- `GET /api/memory/profile?target=preference|facts&workspaceId=...` 返回 `{target,workspaceId?,markdown,revision,docId?}`。只有 `facts` 需要工作区。相同地址用 `PUT` 提交 `{markdown,expectedRevision}`，旧版本返回 `409`。
+- 有效的 Agent 写入通过 `event.appended` 推送 `memory.updated`，事件包含目标、工作区、节名、键、操作、理由、条目标识和回滚快照。`POST /api/memory/undo` 接收 `{roomId,eventId}`，成功后返回 `{undone:true}` 并推送含原事件 ID 的 `memory.undone`。整份档案仍处于写入后的版本时原样恢复，否则只回滚对应条目并保留其他编辑。当前条目已变更、已有同键后续有效写入或该事件已撤销时返回 `409`。
