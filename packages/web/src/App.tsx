@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import { AlertTriangle, Check, ChevronRight, CircleAlert, ClipboardCheck, FolderGit2, Menu, MessageSquare, PanelRight, Play, RefreshCw, Search, Square, X } from "lucide-react";
-import type { ApprovalScope, DeleteResult, GitSnapshot, PendingPlan, RoleProfile, RoomStatus, StopTurnResult } from "@myharness/shared";
+import { AlertTriangle, Check, ChevronRight, CircleAlert, ClipboardCheck, FolderGit2, GitBranch, Menu, MessageSquare, PanelRight, Play, RefreshCw, Search, ShieldCheck, Square, X } from "lucide-react";
+import { resolveMessageRoutePreview, type ApprovalScope, type ContinueTarget, type DeleteResult, type GitSnapshot, type PendingPlan, type RoleProfile,
+  type RoomStatus, type StopTurnResult, type ToolPolicy } from "@myharness/shared";
 import { api, ApiError, errorText, roomPath, workspaceRooms } from "./api.js";
 import { ChatTimeline, Composer, type ComposerHandle } from "./Chat.js";
 import type { DialogRequest } from "./Dialogs.js";
@@ -42,7 +43,7 @@ function Notices({ room, roles, busy, onContinue, onOverride, onApproval, onRevi
   room: RoomDetail;
   roles: RoleProfile[];
   busy: boolean;
-  onContinue(): void;
+  onContinue(roleHandle: string, action: ContinueTarget["action"]): void;
   onOverride(role: RoleProfile): void;
   onApproval(id: string, decision: "allow" | "deny", scope?: ApprovalScope): void;
   onReviewPlan(draft: PendingPlan): void;
@@ -57,9 +58,19 @@ function Notices({ room, roles, busy, onContinue, onOverride, onApproval, onRevi
   const restart = room.status === "interrupted_on_restart" ? room.events.findLast(({ kind }) => kind === "restart_detected")?.payload as {
     previousStatus?: RoomStatus; diff?: { files?: string[] }; testCommand?: string; testExitCode?: number;
   } | undefined : undefined;
-  const role = roles.find(({ id }) => id === room.taskState.writerRoleId) ??
+  const quotaRoleId = room.continueTarget?.roleIds[0] ?? room.taskState.writerRoleId;
+  const role = roles.find(({ id }) => id === quotaRoleId) ??
     roles.find(({ id }) => id === room.sessions.at(-1)?.roleId) ?? roles[0];
-  if (!approvals.length && !pendingPlan && !paused && !waiting && room.status !== "needs_check") return null;
+  const retryable = !!room.retryableTurnIds?.length;
+  const canContinue = !retryable && !quota && !pendingPlan && !approvals.length && !room.hasActiveJob;
+  const writer = roles.find(({ id }) => id === room.taskState.writerRoleId);
+  const suspendedCode = !pendingPlan && room.taskState.taskBranch && !room.taskState.finalCommitSha && writer &&
+    room.status !== "coding" && room.status !== "auditing" && room.status !== "stopping";
+  const writerRoute = suspendedCode && canContinue && resolveMessageRoutePreview({ text: "继续", intent: "continue",
+    roleHandle: writer.handle, continueAction: "code" }, room, roles);
+  const continuation = canContinue && room.continueTarget;
+  const continueRoles = continuation ? roles.filter(({ id }) => continuation.roleIds.includes(id)) : [];
+  if (!approvals.length && !pendingPlan && !paused && !waiting && !suspendedCode && !continuation && room.status !== "needs_check") return null;
 
   return (
     <section className="room-notices" aria-label="房间状态与确认">
@@ -92,14 +103,16 @@ function Notices({ room, roles, busy, onContinue, onOverride, onApproval, onRevi
             <div className="notice-actions">
               <button className="button primary" type="button" disabled={busy || !canAllow}
                 onClick={() => onApproval(approval.id, "allow", "once")}>允许本次</button>
-              {approval.roomScopeAvailable && <button className="button secondary" type="button" disabled={busy || !canAllow}
+              {approval.roomScopeAvailable && !approval.workspaceScopeAvailable && <button className="button secondary" type="button" disabled={busy || !canAllow}
                 onClick={() => onApproval(approval.id, "allow", "room")}>本房间放行同类命令</button>}
+              {approval.workspaceScopeAvailable && <button className="button secondary" type="button" disabled={busy || !canAllow}
+                onClick={() => onApproval(approval.id, "allow", "workspace")}>本工作区信任该工具</button>}
               <button className="button secondary" type="button" disabled={busy} onClick={() => onApproval(approval.id, "deny")}>拒绝</button>
             </div>
           </div>
         );
       })}
-      {(paused || waiting || room.status === "needs_check") && (
+      {(paused || waiting || room.status === "needs_check" || continuation && continuation.action === "discuss") && (
         <div className="notice">
           <AlertTriangle size={18} aria-hidden="true" />
           <div className="notice-content">
@@ -112,10 +125,24 @@ function Notices({ room, roles, busy, onContinue, onOverride, onApproval, onRevi
             </dl> : <p>{room.taskState.pauseReason || (waiting ? "等待确认后继续。" : "已保留当前工作区现场。")}</p>}
             {quota && <p>为当前聊天选择模型后继续。</p>}
           </div>
-          {quota && role && <button className="button secondary" type="button" onClick={() => onOverride(role)}>本聊天切模</button>}
-          {(paused || waiting && !quota) && <button className="button secondary" type="button" disabled={busy} onClick={onContinue}><Play size={15} />继续</button>}
+          <div className="notice-actions">
+            {quota && role && <button className="button secondary" type="button" onClick={() => onOverride(role)}>本聊天切模</button>}
+            {continuation && continuation.action === "discuss" && continueRoles.map((target) => <button key={target.id} className="button secondary" type="button"
+              disabled={busy} onClick={() => onContinue(target.handle, "discuss")}><Play size={15} />继续 @{target.handle} 的只读回合</button>)}
+            {continuation && continuation.action === "code" && !suspendedCode && continueRoles.map((target) => <button key={target.id} className="button secondary" type="button"
+              disabled={busy} onClick={() => onContinue(target.handle, "code")}><Play size={15} />继续 @{target.handle} 的编码任务</button>)}
+          </div>
         </div>
       )}
+      {suspendedCode && <div className="notice notice-code-task">
+        <GitBranch size={18} aria-hidden="true" />
+        <div className="notice-content">
+          <strong>挂起的编码任务</strong>
+          <p>@{writer.handle} · <code>{room.taskState.taskBranch}</code></p>
+        </div>
+        {writerRoute && writerRoute.kind === "continue" && writerRoute.target.action === "code" && <button className="button secondary" type="button" disabled={busy}
+          onClick={() => onContinue(writer.handle, "code")}><Play size={15} />继续 @{writer.handle} 的编码任务</button>}
+      </div>}
     </section>
   );
 }
@@ -295,6 +322,11 @@ export function App() {
     setRoomsAttempt((value) => value + 1);
   }
 
+  async function saveToolPolicy(id: string, toolPolicy: ToolPolicy) {
+    await api<RoomSummary>(roomPath(id), { method: "PATCH", body: { toolPolicy } });
+    if (visibleRoom.current === id) refresh();
+  }
+
   async function deleteRoom(id: string) {
     await api<DeleteResult>(roomPath(id), { method: "DELETE" });
     setRoomLists((current) => current && ({ ...current, rooms: current.rooms.filter((item) => item.id !== id) }));
@@ -334,7 +366,12 @@ export function App() {
 
   const openOverride = (role: RoleProfile) => setDialog({ kind: "override", roleId: role.id });
   const send = (draft: MessageDraft) => roomAction("/messages", draft);
-  const continueWork = () => { void roomAction("/messages", { text: "继续", intent: "continue" }).catch(() => {}); };
+  const continueWork = (roleHandle: string, continueAction: ContinueTarget["action"]) => {
+    void roomAction("/messages", { text: "继续", intent: "continue", roleHandle, continueAction }).catch(() => {});
+  };
+  const retryTurn = (turnId: string, trustGrantKey?: string) => {
+    void roomAction(`/turns/${encodeURIComponent(turnId)}/retry`, { trustGrantKey }).catch(() => {});
+  };
   const delegatePlan = () => { void roomAction("/messages", { text: "可放权" }).catch(() => {}); };
   const stop = () => { void roomAction("/stop", {}).catch(() => {}); };
   const revert = (expected: GitSnapshot) => { void roomAction("/revert-turn", { expected }, "已退回本轮修改前。").catch(() => {}); };
@@ -378,12 +415,15 @@ export function App() {
           </div>
           <div className="header-controls">
             <span className="connection" data-connected={connecting === "online"} role="status"><i />{connectionText}</span>
-            {headerRoom && <span className="status-badge" data-status={headerRoom.status}><i className="status-dot" />{pendingPlan ? "待采纳" : statusLabels[headerRoom.status]}</span>}
+            {headerRoom && <span className="status-badge" data-status={room?.retryableTurnIds?.length ? "paused" : headerRoom.status}>
+              <i className="status-dot" />{room?.retryableTurnIds?.length ? "等待重试" : pendingPlan ? "待采纳" : statusLabels[headerRoom.status]}</span>}
             {workspace && <button className="button secondary mh-memory-toggle" type="button" onClick={() => setMemoryOpen(true)}
               aria-label="搜索项目记忆" title="搜索项目记忆"><Search size={16} aria-hidden="true" /><span>项目记忆</span></button>}
             {(running || pendingPlan) && <button className="button stop-button" type="button" onClick={stop} disabled={busy || headerRoom?.status === "stopping"}>
               <Square size={12} fill="currentColor" />{pendingPlan && !running ? "取消草稿" : "全部停止"}
             </button>}
+            {room && <button className="icon-button" type="button" aria-label="工具权限设置" title="工具权限设置"
+              onClick={() => setDialog({ kind: "toolSettings", room })}><ShieldCheck size={18} /></button>}
             {room && <button className="icon-button inspection-toggle" type="button" onClick={() => { setNav(false); setInspector(!inspector); }}
               aria-label={inspector ? "隐藏检视台" : "打开检视台"} aria-expanded={inspector} title="检视台"><PanelRight size={18} /></button>}
           </div>
@@ -405,7 +445,7 @@ export function App() {
           <Notices room={room} roles={roles} busy={busy} onContinue={continueWork} onOverride={openOverride} onApproval={approval}
             onReviewPlan={(draft) => setDialog({ kind: "pendingPlan", draft })} onDelegatePlan={delegatePlan} />
           <ChatTimeline key={"timeline-" + room.id} room={room} roles={roles} focusedSource={source} onOpenSource={openMemoryBadge}
-            stoppingTurnIds={stoppingTurns} onStopTurn={(turnId) => { void stopTurn(turnId); }}
+            stoppingTurnIds={stoppingTurns} onStopTurn={(turnId) => { void stopTurn(turnId); }} onRetry={retryTurn} retryBusy={busy}
             onAdopt={(event) => setDialog({ kind: "plan", event })} />
           <Composer ref={composer} key={"composer-" + room.id} room={room} roles={roles} sending={busy} onSend={send} onOverride={openOverride} />
         </> : (
@@ -427,6 +467,7 @@ export function App() {
         <Dialogs dialog={dialog} roles={roles} presets={presets} room={room} onClose={() => setDialog(undefined)}
           onRegisterWorkspace={registerWorkspace} onCreateRoom={createRoom} onSaveRole={saveRole} onOverrideRole={overrideRole} onAdoptPlan={adoptPlan}
           onRenameRoom={renameRoom} onDeleteRoom={deleteRoom} onDeleteRole={deleteRole}
+          onSaveToolPolicy={saveToolPolicy}
           onRequestDeleteRole={(roleId) => setDialog({ kind: "deleteRole", roleId })} />
       </Suspense>}
     </div>

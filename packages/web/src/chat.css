@@ -460,6 +460,14 @@
 .mh-command-settings { flex: 0 0 auto; }
 .mh-composer-bar .mh-send { margin-left: auto; }
 
+.mh-route-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 9px;
+  padding: 6px 9px;
+  border-block-end: 1px solid var(--line);
+}
 .mh-composer-modes {
   display: inline-flex;
   gap: 2px;
@@ -488,11 +496,21 @@
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  justify-content: space-between;
+  justify-content: flex-start;
   gap: 5px 10px;
   padding: 0 10px 7px;
 }
-.mh-mode-hint { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.6; }
+.mh-mode-hint { display: flex; align-items: center; gap: 5px; margin: 0; color: var(--muted); font-size: 11px; line-height: 1.6; }
+.mh-mode-hint > svg { flex: none; color: var(--accent); }
+.mh-mode-hint[data-invalid="true"] { color: var(--warning); }
+.mh-failed-reply {
+  display: grid; justify-items: start; gap: 7px; margin-block: 6px 8px; padding: 8px 10px;
+  background: var(--warning-soft); border: 1px solid var(--line); border-radius: 7px; font-size: 12px;
+}
+.mh-failed-reply > strong { display: flex; align-items: center; gap: 5px; color: var(--warning); }
+.mh-failed-reply ul { display: grid; gap: 4px; list-style: none; margin: 0; padding: 0; }
+.mh-failed-reply li { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 8px; overflow-wrap: anywhere; }
+.mh-failed-reply .button { min-height: 27px; padding: 3px 7px; }
 .mh-coordinate-delivery > summary { min-height: 23px; font-size: 11px; }
 .mh-coordinate-delivery label { display: grid; gap: 4px; min-width: 0; color: var(--muted); font-size: 12px; }
 .mh-coordinate-delivery .mh-coordinate-autonomy { display: flex; align-items: center; gap: 6px; }

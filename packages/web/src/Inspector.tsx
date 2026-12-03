@@ -3,7 +3,7 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
   type CSSProperties, type KeyboardEvent, type PointerEvent, type RefObject } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import type { GitSnapshot } from "@myharness/shared";
+import { heldWriterTarget, type GitSnapshot } from "@myharness/shared";
 import { MarkdownLink } from "./MarkdownLink.js";
 import { MemorySourceBadges, memorySources } from "./Memory.js";
 import { parsePatch, type PatchFile } from "./patch.js";
@@ -249,7 +249,8 @@ export function Inspector({ room, onClose, onRevert, onOpenSource, busy }: {
   const maximumWidth = Math.max(minimumWidth, Math.floor(viewport * 0.65));
   const clamp = (value: number) => Math.max(minimumWidth, Math.min(maximumWidth, Math.round(value)));
   const width = clamp(requestedWidth);
-  const stopped = room.status === "paused" ? room.taskState.stoppedSnapshot : undefined;
+  const stopped = !room.hasActiveJob && (room.status === "paused" || room.status === "idle" && heldWriterTarget(room))
+    ? room.taskState.stoppedSnapshot : undefined;
 
   useEffect(() => {
     const update = () => setViewport(window.innerWidth);

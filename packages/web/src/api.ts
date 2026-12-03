@@ -28,4 +28,5 @@ export async function api<T>(
 
 export const roomPath = (roomId: string) => "/rooms/" + encodeURIComponent(roomId);
 export const workspaceRooms = (workspaceId: string) => "/workspaces/" + encodeURIComponent(workspaceId) + "/rooms";
+export const workspaceToolGrants = (workspaceId: string) => "/workspaces/" + encodeURIComponent(workspaceId) + "/tool-grants";
 export const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);

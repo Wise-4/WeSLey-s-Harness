@@ -122,7 +122,7 @@ try {
   await git("add", "--all");
   await git("commit", "-m", "Fixture base");
 
-  daemon = await startDaemon(join(root, "state"), 0, { manualToolApproval: true });
+  daemon = await startDaemon(join(root, "state"), 0);
   const workspace = await request<WorkspaceRecord>("/api/workspaces", { name: "ACP permission fixture", repoRoot: repo }, 201);
   const rooms = `/api/workspaces/${workspace.id}/rooms`;
   const reviewer = await role("reviewer");
@@ -177,28 +177,21 @@ try {
     text: "@writer Fix source.txt", auditHandle: auditor.handle,
     test: { command: process.execPath, args: ["--test", "test.mjs"] },
   }, 202);
-  const manual = [
+  const hardDenied = [
     "outside-absolute", "outside-relative", ...(testSymlink ? ["outside-symlink"] : []), "recursive-delete", "git-push",
     "opaque-shell", "agy-opaque-shell", "codex-missing-diff", "codex-delete", "codex-rename-outside",
   ];
   const { room, reply } = await waitForReply(editing.id, writer.id, start.id,
-    manual.map((label) => label.startsWith("codex-") ? "Editing files" : label), writer.handle);
+    ["unknown-local-tool"], writer.handle);
   assert.deepEqual(reply.decisions, {
     "edit-read": "allow-once", "edit-write": "allow-once", "node-test": "allow-once", "agy-node-test": "allow-once",
     "codex-update": "allow-once",
-    ...Object.fromEntries(manual.map((title) => [title, "reject-once"])),
+    ...Object.fromEntries([...hardDenied, "unknown-local-tool"].map((title) => [title, "reject-once"])),
   });
   const { worktreePath } = room.taskState;
   assert(worktreePath);
-  const editedPath = join(worktreePath, "source.txt");
-  const codexApprovals = room.events.filter(({ kind, contentText }) => kind === "approval_requested" && contentText === "Editing files")
-    .map(({ payload }) => (payload as { request: AcpPermissionRequest }).request.toolCall);
-  assert(codexApprovals.every(({ locations }) => locations?.length === 1 && locations[0]?.path === editedPath));
-  assert.deepEqual(codexApprovals.map(({ fileChanges }) => fileChanges ?? []), [
-    [],
-    [{ path: editedPath, kind: "delete" }],
-    [{ path: outsideFile, kind: "update" }],
-  ]);
+  assert.deepEqual(room.events.filter(({ kind }) => kind === "tool_denied").map(({ contentText }) => contentText),
+    [...hardDenied.map((label) => label.startsWith("codex-") ? "Editing files" : label), "unknown-local-tool"]);
   assert.equal(room.taskState.lastTestExitCode, 0);
   assert(room.taskState.finalCommitSha);
   const review = room.events.find(({ kind }) => kind === "audit_verdict");
@@ -210,7 +203,7 @@ try {
   assert.equal(await readFile(outsideFile, "utf8"), "outside sentinel\n");
   assert.equal(await readFile(join(repo, "source.txt"), "utf8"), "original\n");
   assert.equal(await git("status", "--porcelain"), "");
-  console.log(`M1 edit fixture: read/edit/Node test and complete Codex update auto allowed, ${manual.length} risky or incomplete requests denied through HTTP`);
+  console.log(`M1 edit fixture: routine tools allowed, ${hardDenied.length} hard denials recorded, one unknown tool held for approval`);
   const legacy = await request<RoleProfile>("/api/roles/" + writer.id, { ...writer, defaultAccess: "code" }, 200, "PUT");
   const kept = await request<RoleProfile>("/api/roles/" + writer.id, { ...legacy, defaultAccess: undefined }, 200, "PUT");
   assert.equal(kept.defaultAccess, "code");

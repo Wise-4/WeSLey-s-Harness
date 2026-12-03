@@ -169,7 +169,7 @@ async function verify(): Promise<void> {
     await git(repo, "add", "--all");
     await git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "Base");
     const initialHead = await git(repo, "rev-parse", "HEAD");
-    daemon = await startDaemon(join(root, "data"), 0, { manualToolApproval: true });
+    daemon = await startDaemon(join(root, "data"), 0);
     const base = daemon.url;
     async function request<T>(path: string, body?: unknown, status = 200, method = "POST"): Promise<T> {
       const signal = AbortSignal.timeout(10_000);

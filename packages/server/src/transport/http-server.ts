@@ -5,7 +5,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import type { WsEnvelope } from "@myharness/shared";
 import {
   approvalInput, HttpError, memoryInput, messageInput, overrideInput, planInput, revertInput, roleInput, roomInput,
-  workspaceInput,
+  retryTurnInput, roomUpdateInput, workspaceInput,
 } from "../runtime/inputs.js";
 import type { RoomRuntime } from "../runtime/room-runtime.js";
 import { rolePresetOptions, rolePresets } from "./role-presets.js";
@@ -115,6 +115,13 @@ async function handleApi(
       return respond(response, 200, await workspaceDirectories(url.searchParams.get("path")));
     }
     if (id) {
+      if (action === "tool-grants" && parts.length === 4 && (get || request.method === "DELETE")) {
+        if (!runtime.store.getWorkspace(id)) throw new HttpError(404, "Workspace not found");
+        if (get) return respond(response, 200, runtime.store.listWorkspaceToolGrants(id));
+        const grantKey = url.searchParams.get("grantKey");
+        if (!grantKey || Buffer.byteLength(grantKey) > 8192 || /\p{Cc}/u.test(grantKey)) throw new HttpError(400, "Invalid grant key");
+        return respond(response, 200, { grantKey, deleted: runtime.store.deleteWorkspaceToolGrant(id, grantKey) });
+      }
       if (action === "rooms" && parts.length === 4) {
         if (get) {
           if (!runtime.store.getWorkspace(id)) throw new HttpError(404, "Workspace not found");
@@ -160,11 +167,15 @@ async function handleApi(
   if (resource === "rooms" && id) {
     if (get && parts.length === 3) return respond(response, 200, await runtime.readRoom(id));
     if (request.method === "PATCH" && parts.length === 3) {
-      return respond(response, 200, runtime.renameRoom(id, roomInput(await readJsonBody(request)).title));
+      return respond(response, 200, runtime.updateRoom(id, roomUpdateInput(await readJsonBody(request))));
     }
     if (request.method === "DELETE" && parts.length === 3) return respond(response, 200, await runtime.deleteRoom(id));
     if (post && action === "turns" && key && subAction === "stop" && parts.length === 6) {
       return respond(response, 200, await runtime.stopTurn(id, key));
+    }
+    if (post && action === "turns" && key && subAction === "retry" && parts.length === 6) {
+      const { trustGrantKey } = retryTurnInput(await readJsonBody(request));
+      return respond(response, 202, runtime.retryTurn(id, key, trustGrantKey));
     }
     if (post && parts.length === 4) {
       if (action === "messages") {

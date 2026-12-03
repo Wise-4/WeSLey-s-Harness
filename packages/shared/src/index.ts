@@ -7,6 +7,7 @@ export interface RoleProfile {
   handle: string;
   displayName: string;
   avatar?: string;
+  isolateHostPlugins?: boolean;
   acpCommand: string;
   acpArgs: string[];
   model?: string;
@@ -78,7 +79,30 @@ export interface AdoptPlanInput {
   experiment?: CommandSpec;
 }
 
-export type ApprovalScope = "once" | "room";
+export type ApprovalScope = "once" | "room" | "workspace";
+export type ToolPolicy = "ask_unknown" | "auto_deny";
+
+export interface WorkspaceToolGrant {
+  workspaceId: string;
+  grantKey: string;
+  label: string;
+  createdAt: number;
+}
+
+export interface DeniedTool {
+  label: string;
+  grantKey?: string;
+}
+
+export interface EmptyFailure {
+  reason: "tool_denied" | "tools_failed";
+  deniedTools: DeniedTool[];
+}
+
+export interface ContinueTarget {
+  roleIds: string[];
+  action: "code" | "discuss";
+}
 
 export interface ApprovalDecisionInput {
   decision: "allow" | "deny";
@@ -94,6 +118,11 @@ export interface RoomRenameInput {
   title: string;
 }
 
+export interface RoomUpdateInput {
+  title?: string;
+  toolPolicy?: ToolPolicy;
+}
+
 export interface DeleteResult {
   id: string;
   deleted: true;
@@ -106,6 +135,7 @@ export interface TaskState {
   activePlanSummary: string;
   pendingPlan?: PendingPlan;
   planApproval?: PlanApproval;
+  toolPolicy?: ToolPolicy;
   taskBranch?: string;
   worktreePath?: string;
   baseCommitSha?: string;
@@ -119,6 +149,7 @@ export interface TaskState {
   pauseReason?: string;
   writerRoleId?: string;
   auditRoleId?: string;
+  discussionResume?: { sourceEventId: number; roleIds: string[] };
   test?: CommandSpec;
   experiment?: CommandSpec;
   turnSnapshot?: GitSnapshot;
@@ -210,6 +241,7 @@ export interface WsEnvelope<T = unknown> {
     | "event.appended"
     | "agent.chunk"
     | "diff.updated"
+    | "turn.retries_changed"
     | "approval.requested"
     | "approval.resolved";
   roomId: string;
@@ -219,3 +251,5 @@ export interface WsEnvelope<T = unknown> {
 }
 
 export { findRoleMentions, maskRoleMentionCode, isRoleHandle, normalizeRoleHandle, roleHandlePattern, type RoleMention } from "./mentions.js";
+
+export { heldWriterTarget, resolveMessageRoutePreview, resolveMessageTaskRoles, type MessageRouteContext, type MessageRouteInput, type MessageRoutePreview } from "./message-route.js";

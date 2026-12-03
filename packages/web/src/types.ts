@@ -1,4 +1,4 @@
-import type { AcpConfigOptionView, AdoptPlanInput, CommandSpec, CoordinationFields, MessageIntent, PlanApproval, RoleProfile,
+import type { AcpConfigOptionView, AdoptPlanInput, CommandSpec, ContinueTarget, CoordinationFields, MessageIntent, PlanApproval, RoleProfile,
   RoomEventKind, RoomRoleOverride, RoomStatus, TaskState } from "@myharness/shared";
 import type { LiveTurn } from "@myharness/shared";
 
@@ -86,6 +86,7 @@ export interface Approval {
   id: string;
   roleId: string;
   roomScopeAvailable?: boolean;
+  workspaceScopeAvailable?: boolean;
   request: {
     toolCall: {
       name?: string | null;
@@ -110,6 +111,9 @@ export interface RoomDetail extends RoomSummary {
   sessions: RoleSession[];
   diff?: GitDiff | { error: string };
   pendingApprovals: Approval[];
+  continueTarget?: ContinueTarget;
+  hasActiveJob?: boolean;
+  retryableTurnIds?: string[];
   streamSeq: number;
   liveTurns: LiveTurn[];
 }

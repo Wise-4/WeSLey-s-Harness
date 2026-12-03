@@ -10,8 +10,8 @@ import {
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
-  findRoleMentions, maskRoleMentionCode, normalizeRoleHandle, roleHandlePattern,
-  type AgentToolActivity, type CommandSpec, type RoleProfile,
+  findRoleMentions, maskRoleMentionCode, normalizeRoleHandle, resolveMessageRoutePreview, roleHandlePattern,
+  type AgentToolActivity, type CommandSpec, type EmptyFailure, type MessageRoutePreview, type RoleProfile,
 } from "@myharness/shared";
 import { RoleAvatar, roleTone } from "./Avatar.js";
 import { MarkdownLink } from "./MarkdownLink.js";
@@ -232,7 +232,26 @@ const stopLabels: Record<string, string> = {
   cancelled: "回复已中断", max_tokens: "达到输出上限", max_turn_requests: "达到请求上限", refusal: "角色拒绝回复",
 };
 
-function ChatMessage({ event, role, rolesByHandle, adopted, focused, onAdopt, onOpenSource }: {
+type RetryTurn = (turnId: string, trustGrantKey?: string) => void;
+
+function FailedReply({ failure, turnId, onRetry, busy }: { failure: EmptyFailure; turnId?: string; onRetry?: RetryTurn; busy?: boolean }) {
+  return <div className="mh-failed-reply">
+    <strong><CircleAlert size={14} aria-hidden="true" />{failure.reason === "tool_denied" ? "工具被拒绝，角色未给出回复" : "工具运行失败，角色未给出回复"}</strong>
+    {failure.deniedTools.length > 0 && <ul>
+      {failure.deniedTools.map(({ label, grantKey }, index) => <li key={`${label}:${index}`}>
+        <code>{label}</code>
+        {turnId && grantKey && onRetry && <button type="button" className="button secondary" disabled={busy}
+          aria-label={`在工作区信任 ${label} 并重试`} title="信任将应用于整个工作区"
+          onClick={() => onRetry(turnId, grantKey)}>工作区信任并重试</button>}
+      </li>)}
+    </ul>}
+    {turnId && onRetry && <button type="button" className="button secondary" disabled={busy} onClick={() => onRetry(turnId)}>
+      <RotateCcw size={13} aria-hidden="true" />按现有权限重试
+    </button>}
+  </div>;
+}
+
+function ChatMessage({ event, role, rolesByHandle, adopted, focused, onAdopt, onOpenSource, retryableTurnIds, onRetry, retryBusy }: {
   event: RoomEvent;
   role?: RoleProfile;
   rolesByHandle: ReadonlyMap<string, RoleProfile>;
@@ -240,24 +259,30 @@ function ChatMessage({ event, role, rolesByHandle, adopted, focused, onAdopt, on
   focused: boolean;
   onAdopt?: (event: RoomEvent) => void;
   onOpenSource: (hit: MemoryHit) => void;
+  retryableTurnIds?: string[];
+  onRetry: RetryTurn;
+  retryBusy: boolean;
 }) {
   const human = event.kind === "human_message";
-  const payload = event.payload as { configOptions?: ConfigOption[]; stopReason?: string; activity?: Activity } | undefined;
+  const payload = event.payload as { configOptions?: ConfigOption[]; stopReason?: string; activity?: Activity; emptyFailure?: EmptyFailure; turnId?: string } | undefined;
   const body = event.contentText;
   const sources = memorySources(event);
   const reason = payload?.stopReason;
   const incomplete = !!reason && reason !== "end_turn";
-  if (!body && !payload?.activity?.thought && !payload?.activity?.tool?.length && !payload?.activity?.toolActivity?.length && !sources.length && !focused && !incomplete) return null;
+  if (!body && !payload?.emptyFailure && !payload?.activity?.thought && !payload?.activity?.tool?.length && !payload?.activity?.toolActivity?.length && !sources.length && !focused && !incomplete) return null;
   const author = human ? undefined : role ?? { handle: event.actorId, displayName: "角色" };
+  const turnId = payload?.turnId;
   return <article id={`event-${event.id}`} tabIndex={-1} data-memory-target={focused || undefined} data-kind={event.kind}
     data-role-tone={author ? roleTone(author) : undefined} className={`mh-message mh-message--${human ? "human" : "agent"}`}>
     <RoleAvatar role={author} />
     <div className="mh-message-content">
       <MessageHeading role={role} human={human} at={event.createdAt} options={payload?.configOptions} />
       {body && (human ? <div className="mh-human-text"><MentionText text={body} roles={rolesByHandle} /></div> : <MessageMarkdown text={body} roles={rolesByHandle} />)}
+      {payload?.emptyFailure && <FailedReply failure={payload.emptyFailure} turnId={turnId} busy={retryBusy}
+        onRetry={turnId && retryableTurnIds?.includes(turnId) ? onRetry : undefined} />}
       {payload?.activity && <ThoughtAndTools activity={payload.activity} />}
       <MemorySourceBadges hits={sources} onOpen={onOpenSource} />
-      {!human && (incomplete || adopted || (onAdopt && body && reason === "end_turn")) && <div className="mh-message-actions">
+      {!human && !payload?.emptyFailure && (incomplete || adopted || (onAdopt && body && reason === "end_turn")) && <div className="mh-message-actions">
         {incomplete ? <span className="mh-message-note mh-incomplete" title={reason}><CircleAlert size={13} aria-hidden="true" /> {stopLabels[reason] ?? "回复未完成"}</span>
           : adopted ? <span className="mh-message-note mh-adopted"><Check size={13} aria-hidden="true" /> 已采纳</span>
           : <button type="button" className="mh-adopt" onClick={() => onAdopt?.(event)}>
@@ -309,7 +334,7 @@ function EvidenceCard({ event, focused, Icon, title, result, tone, children }: {
   </article>;
 }
 
-function TimelineEvent({ event, roles, rolesByHandle, adopted, currentBranch, focused, onAdopt, onOpenSource }: {
+function TimelineEvent({ event, roles, rolesByHandle, adopted, currentBranch, focused, onAdopt, onOpenSource, retryableTurnIds, onRetry, retryBusy }: {
   event: RoomEvent;
   roles: Map<string, RoleProfile>;
   rolesByHandle: ReadonlyMap<string, RoleProfile>;
@@ -318,12 +343,16 @@ function TimelineEvent({ event, roles, rolesByHandle, adopted, currentBranch, fo
   focused: boolean;
   onAdopt?: (event: RoomEvent) => void;
   onOpenSource: (hit: MemoryHit) => void;
+  retryableTurnIds?: string[];
+  onRetry: RetryTurn;
+  retryBusy: boolean;
 }) {
   const role = roles.get(event.actorId);
   switch (event.kind) {
     case "human_message":
     case "agent_message":
-      return <ChatMessage event={event} role={role} rolesByHandle={rolesByHandle} adopted={adopted} focused={focused} onAdopt={onAdopt} onOpenSource={onOpenSource} />;
+      return <ChatMessage event={event} role={role} rolesByHandle={rolesByHandle} adopted={adopted} focused={focused} onAdopt={onAdopt} onOpenSource={onOpenSource}
+        retryableTurnIds={retryableTurnIds} onRetry={onRetry} retryBusy={retryBusy} />;
     case "experiment_result":
     case "test_result":
       return <CommandEvidence event={event} focused={focused} />;
@@ -362,7 +391,7 @@ function TimelineEvent({ event, roles, rolesByHandle, adopted, currentBranch, fo
       return <EvidenceCard event={event} focused={focused} Icon={RotateCcw} title="守护进程重启，等待继续" tone="warn" />;
     case "paused":
     case "quota_exhausted":
-      return <EvidenceCard event={event} focused={focused} Icon={CircleAlert} title={event.kind === "paused" ? "等待继续" : "模型额度受限"} tone="warn">
+      return <EvidenceCard event={event} focused={focused} Icon={CircleAlert} title={event.kind === "paused" ? "任务已暂停" : "模型额度受限"} tone="warn">
         {event.contentText && <p>{event.contentText}</p>}
       </EvidenceCard>;
     case "handoff_queued": {
@@ -380,7 +409,7 @@ function TimelineEvent({ event, roles, rolesByHandle, adopted, currentBranch, fo
   }
 }
 
-export function ChatTimeline({ room, roles, focusedSource, onOpenSource, onAdopt, onStopTurn, stoppingTurnIds }: {
+export function ChatTimeline({ room, roles, focusedSource, onOpenSource, onAdopt, onStopTurn, stoppingTurnIds, onRetry, retryBusy }: {
   room: RoomDetail;
   roles: RoleProfile[];
   focusedSource?: RoomEvent;
@@ -388,6 +417,8 @@ export function ChatTimeline({ room, roles, focusedSource, onOpenSource, onAdopt
   onAdopt: (event: RoomEvent) => void;
   onStopTurn: (turnId: string) => void;
   stoppingTurnIds?: ReadonlySet<string>;
+  onRetry: RetryTurn;
+  retryBusy: boolean;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
   const followTail = useRef(true);
@@ -410,7 +441,7 @@ export function ChatTimeline({ room, roles, focusedSource, onOpenSource, onAdopt
   useLayoutEffect(() => {
     const view = scroller.current;
     if (view && followTail.current) view.scrollTop = view.scrollHeight;
-  }, [room.id, room.events, room.liveTurns]);
+  }, [room.id, room.events, room.liveTurns, room.retryableTurnIds]);
 
   useLayoutEffect(() => {
     if (!focusedSource || focusedSource.roomId !== room.id) return;
@@ -446,7 +477,8 @@ export function ChatTimeline({ room, roles, focusedSource, onOpenSource, onAdopt
         </div>}
         {events.map((event) => <TimelineEvent key={event.id} event={event} roles={roleById} rolesByHandle={roleByHandle} focused={event.id === target?.id}
           currentBranch={event.kind === "commit_created" && event.contentText === room.taskState.finalCommitSha ? room.taskState.taskBranch : undefined}
-          adopted={room.plan?.sourceEventId === event.id} onAdopt={pendingPlan ? undefined : onAdopt} onOpenSource={onOpenSource} />)}
+          adopted={room.plan?.sourceEventId === event.id} onAdopt={pendingPlan ? undefined : onAdopt} onOpenSource={onOpenSource}
+          retryableTurnIds={room.retryableTurnIds} onRetry={onRetry} retryBusy={retryBusy} />)}
         {room.liveTurns.map((turn) => <LiveMessage key={turn.turnId} turn={turn} role={roleById.get(turn.roleId)} rolesByHandle={roleByHandle}
           stopping={stoppingTurnIds?.has(turn.turnId) ?? false} onStop={() => onStopTurn(turn.turnId)} />)}
       </div>
@@ -512,11 +544,33 @@ interface ComposerProps {
 
 const composerModes = [
   { id: "auto", label: "自动识别", Icon: Sparkles },
+  { id: "discuss", label: "只读讨论", Icon: MessageSquare },
   { id: "coordinate", label: "牵头交付", Icon: Network },
   { id: "start", label: "直接开工", Icon: Terminal },
 ] as const;
 type ComposerMode = typeof composerModes[number]["id"];
 const emptyDelivery = { writer: "", auditor: "" };
+
+function routeHint(route: MessageRoutePreview, roles: readonly RoleProfile[]) {
+  const name = (id: string) => `@${roles.find((role) => role.id === id)?.handle ?? id}`;
+  const names = (ids: string[]) => ids.map(name).join("、");
+  switch (route.kind) {
+    case "note": return "仅记录消息";
+    case "discuss": return `只读讨论 · ${names(route.roleIds)}`;
+    case "start": return `直接开工 · ${name(route.writerRoleId)} 写入 · ${name(route.auditRoleId)} 审计`;
+    case "coordinate": {
+      const lead = `牵头交付 · ${name(route.coordinatorRoleId)} 牵头`;
+      const review = route.reviewerRoleIds.length ? ` · ${names(route.reviewerRoleIds)} 只读评审` : "";
+      return route.writerRoleId && route.auditRoleId
+        ? `${lead}${review} · ${route.planApproval === "delegated" ? "自动采纳" : "待确认"}后 ${name(route.writerRoleId)} 写入 · ${name(route.auditRoleId)} 审计`
+        : `${lead}${review} · 只读`;
+    }
+    case "interrupt": return `暂停编码，交给 ${name(route.reviewerRoleId)} 只读复核${route.autoContinue ? "，复核后自动继续" : ""}`;
+    case "continue": return `继续 ${names(route.target.roleIds)} 的${route.target.action === "code" ? "编码任务" : "只读回合"}`;
+    case "delegate_plan": return "采纳待确认方案并开工";
+    case "invalid": return route.message;
+  }
+}
 
 export function Composer(props: ComposerProps) {
   return <RoomComposer key={props.room.id} {...props} />;
@@ -551,11 +605,23 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
   const selectedRole = handles[0] ? byHandle.get(handles[0]) : undefined;
   const currentModel = selectedRole && (room.sessions.find(({ roleId }) => roleId === selectedRole.id)?.override?.model ??
     roleOptions(room, selectedRole.id).find(({ key }) => key === "model")?.currentValue ?? selectedRole.model);
-  const needsRoles = mode !== "auto" && (handles.length < 2 || handles.some((handle) => !byHandle.has(handle)));
+  const needsRoles = mode === "coordinate" && (handles.length < 2 || handles.some((handle) => !byHandle.has(handle)));
   const targets = handles.slice(1).filter((handle) => byHandle.has(handle));
   const auditors = handles.filter((handle) => byHandle.has(handle));
   const grantsWrite = mode === "coordinate" && !!(delivery.writer || delivery.auditor);
   const invalidDelivery = grantsWrite && (delivery.writer === delivery.auditor || !targets.includes(delivery.writer) || !auditors.includes(delivery.auditor));
+  const [first, second] = handles;
+  const draft: MessageDraft = {
+    text: text.trim(), test: commandFrom(test), experiment: commandFrom(experiment),
+    ...(mode === "coordinate" ? { intent: "coordinate", coordinatorHandle: first, targetHandles: handles.slice(1),
+      ...(grantsWrite && { roleHandle: delivery.writer, auditHandle: delivery.auditor, ...(delegatedPlan && { planApproval: "delegated" }) }) }
+      : mode === "start" ? { intent: "start", roleHandle: first, auditHandle: second }
+      : mode === "discuss" ? { intent: "discuss" } : {}),
+  };
+  const route = draft.text && !composing ? resolveMessageRoutePreview(draft, room, roles) : undefined;
+  const invalidRoute = needsRoles || invalidDelivery || route?.kind === "invalid";
+  const hint = draft.text && (needsRoles ? "请点名至少两位已配置的角色。"
+    : invalidDelivery ? "请指定两位不同的写入和审计角色。" : route ? routeHint(route, roles) : "");
 
   function updateText(value: string, position: number) {
     draftRevision.current++;
@@ -615,16 +681,11 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
   useImperativeHandle(ref, () => ({ insertMention }));
 
   async function submit() {
-    const trimmed = text.trim();
-    if (!trimmed || needsRoles || invalidDelivery || sending || submitting.current) return;
+    if (!draft.text || invalidRoute || sending || submitting.current) return;
     const revision = draftRevision.current;
     submitting.current = true;
-    const [first, second] = handles;
-    const intent = mode === "coordinate" ? { intent: "coordinate" as const, coordinatorHandle: first, targetHandles: handles.slice(1),
-      ...(grantsWrite && { roleHandle: delivery.writer, auditHandle: delivery.auditor, ...(delegatedPlan && { planApproval: "delegated" as const }) }) }
-      : mode === "start" ? { intent: "start" as const, roleHandle: first, auditHandle: second } : {};
     try {
-      await onSend({ text: trimmed, test: commandFrom(test), experiment: commandFrom(experiment), ...intent });
+      await onSend(draft);
       if (draftRevision.current === revision) {
         updateText("", 0);
         setMode("auto");
@@ -673,6 +734,17 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
 
   return <div className="mh-composer-wrap">
     <form className="mh-composer" onSubmit={handleSubmit}>
+      <div className="mh-route-bar">
+        <div className="mh-composer-modes" role="group" aria-label="消息模式">
+          {composerModes.map(({ id, label, Icon }) => <button type="button" key={id} aria-pressed={mode === id}
+            onClick={() => { if (mode === id) return; draftRevision.current++; setMode(id); setDelivery(emptyDelivery); setDelegatedPlan(false); }}>
+            <Icon size={13} aria-hidden="true" />{label}
+          </button>)}
+        </div>
+        {hint && <p className="mh-mode-hint" data-invalid={invalidRoute} role="status" aria-label="路由预览">
+          {!invalidRoute && <ArrowRight size={12} aria-hidden="true" />}{hint}
+        </p>}
+      </div>
       <div className="mh-composer-field" data-composing={composing || undefined}>
         <div aria-hidden="true" className="mh-composer-highlight" ref={overlay}>
           <MentionText text={text} roles={byHandle} />{"\u200b"}
@@ -712,12 +784,6 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
         </div>
       </div>}
       <div className="mh-composer-bar">
-        <div className="mh-composer-modes" role="group" aria-label="消息模式">
-          {composerModes.map(({ id, label, Icon }) => <button type="button" key={id} aria-pressed={mode === id}
-            onClick={() => { if (mode === id) return; draftRevision.current++; setMode(id); setDelivery(emptyDelivery); setDelegatedPlan(false); }}>
-            <Icon size={13} aria-hidden="true" />{label}
-          </button>)}
-        </div>
         <details className="mh-command-settings" ref={tools}>
           <summary title="为本条消息配置测试或实验命令"><Wrench size={14} aria-hidden="true" /> 工具</summary>
           <div className="mh-command-settings-fields">
@@ -737,20 +803,13 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
             </button>)}
           </div>
         </details>}
-        <button type="submit" className="button primary mh-send" disabled={sending || !text.trim() || needsRoles || invalidDelivery}
+        <button type="submit" className="button primary mh-send" disabled={sending || !draft.text || invalidRoute}
           title="Enter 发送，Shift + Enter 换行">
           {sending ? "发送中" : "发送"} <ArrowUp size={15} aria-hidden="true" />
         </button>
       </div>
-      {mode !== "auto" && <div className="mh-mode-footer">
-        <p className="mh-mode-hint" role="status">
-          {needsRoles ? "请点名至少两位已配置的角色。"
-            : invalidDelivery ? "请指定两位不同的写入和审计角色。"
-            : mode === "start" ? `@${handles[0]} 写入，@${handles[1]} 审计。`
-            : grantsWrite ? `@${handles[0]} 牵头，@${delivery.writer} 写入，@${delivery.auditor} 审计。`
-            : `@${handles[0]} 牵头，${targets.length} 位角色只读参与。`}
-        </p>
-        {mode === "coordinate" && targets.length > 0 && <details className="mh-coordinate-delivery mh-command-settings">
+      {mode === "coordinate" && targets.length > 0 && <div className="mh-mode-footer">
+        <details className="mh-coordinate-delivery mh-command-settings">
           <summary><ShieldCheck size={13} aria-hidden="true" /> 授权写入</summary>
           <div className="mh-command-settings-fields">
             {([ ["writer", "写入角色"], ["auditor", "审计角色"] ] as const).map(([key, label]) => <label key={key}>
@@ -770,7 +829,7 @@ function RoomComposer({ room, roles, sending, onSend, onOverride, ref }: Compose
               允许自动采纳本轮方案
             </label>
           </div>
-        </details>}
+        </details>
       </div>}
     </form>
   </div>;

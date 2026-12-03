@@ -13,7 +13,17 @@ const mutationKinds = new Set(["edit", "delete", "move"]);
 const pathFields = [
   "path", "file", "filePath", "file_path", "paths", "filePaths", "file_paths",
   "source", "destination", "sourcePath", "destinationPath", "oldPath", "newPath",
+  "AbsolutePath", "TargetFile", "DirectoryPath", "FilePath",
 ];
+const readTools = new Set(["view_file", "read_file", "list_dir", "list_directory"]);
+const editTools = new Set(["write_to_file", "write_file", "replace_file_content", "multi_replace_file_content", "replace", "apply_patch"]);
+const destructiveName = /^(?:delete|remove|unlink|move|rename|truncate|destroy|deploy|push|merge)(?:[_-]|$)/iu;
+const mutationName = /^(?:write|append|overwrite|save|edit|update|create)(?:[_-]|$)/iu;
+
+function destructiveTool(name: string): boolean {
+  return destructiveName.test(name) || /^(?:mcp_|(?:git|github|file|batch|bulk)[_.-])/iu.test(name) &&
+    name.split(/[_.-]/u).some((part) => destructiveName.test(part));
+}
 
 function inputOf(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -38,10 +48,15 @@ async function existingPath(path: string): Promise<string | undefined> {
 }
 
 async function scopedPaths(cwd: string, base: string, paths: unknown[], edit = false): Promise<boolean> {
-  const root = await realpath(cwd);
+  const canonical = await realpath(cwd).catch(() => undefined);
+  if (!canonical) return false;
+  const root = canonical;
   async function scoped(path: unknown, from: string, excludeRoot: boolean) {
-    if (typeof path !== "string" || !path || /[\0*?]/u.test(path) || path.startsWith("~") || /^[a-z][a-z0-9+.-]*:\/\//i.test(path) ||
+    if (typeof path !== "string" || !path || /[\p{Cc}*?]/u.test(path) || path.startsWith("~") ||
       path.split(/[\\/]/u).includes("..")) return false;
+    const portable = process.platform === "win32" ? path.replace(/^[a-z]:([\\/])/iu, "$1") : path;
+    if (portable.includes(":") || process.platform === "win32" &&
+      portable.split(/[\\/]/u).some((part) => part !== "." && /[. ]$/u.test(part))) return false;
     const absolute = resolve(from, path);
     if ((!within(cwd, absolute) && !within(root, absolute)) ||
       (excludeRoot && (relative(cwd, absolute) === "" || relative(root, absolute) === ""))) return false;
@@ -51,22 +66,19 @@ async function scopedPaths(cwd: string, base: string, paths: unknown[], edit = f
   return await scoped(base, cwd, false) && (await Promise.all(paths.map((path) => scoped(path, base, edit)))).every(Boolean);
 }
 
-function filePaths(call: ToolCall, raw: Record<string, unknown>, cwd: string): unknown[] {
+function completeFileEvidence(call: ToolCall, cwd: string, paths: unknown[], kind: "read" | "edit"): boolean {
+  if (!paths.length) return false;
   const locations = call.locations?.map(({ path }) => path) ?? [];
   const changes = call.fileChanges ?? [];
-  if (changes.some(({ kind }) => kind === "delete")) return [];
   // Codex locations are source paths for a rename, and some diffs can be
   // omitted by the adapter. Require matching add/update evidence for its batch edits.
-  if (call.kind === "edit" && (call.title === "Edit files" || call.title === "Editing files")) {
+  if (kind === "edit" && (call.title === "Edit files" || call.title === "Editing files")) {
     const ids = new Set(changes.map(({ path }) => resolve(cwd, path)));
     if (!locations.length || changes.some(({ kind }) => kind !== "add" && kind !== "update") ||
       locations.some((path) => !ids.has(resolve(cwd, path))) ||
-      ids.size !== new Set(locations.map((path) => resolve(cwd, path))).size) return [];
+      ids.size !== new Set(locations.map((path) => resolve(cwd, path))).size) return false;
   }
-  return [...locations, ...changes.map(({ path }) => path), ...pathFields.flatMap((key) => {
-    const value = raw[key];
-    return value === undefined ? [] : Array.isArray(value) ? value : [value];
-  })];
+  return true;
 }
 
 function commandInput(call: ToolCall, raw: Record<string, unknown>): Record<string, unknown> {
@@ -75,6 +87,77 @@ function commandInput(call: ToolCall, raw: Record<string, unknown>): Record<stri
     return { command: raw.CommandLine, cwd: raw.Cwd };
   }
   return raw;
+}
+
+function explicitPaths(raw: Record<string, unknown>): unknown[] {
+  return pathFields.flatMap((key) => {
+    const value = raw[key];
+    return value === undefined ? [] : Array.isArray(value) ? value : [value];
+  });
+}
+
+function toolKind(call: ToolCall): string | undefined {
+  const name = call.name ?? "";
+  if (readTools.has(name)) return "read";
+  if (editTools.has(name)) return "edit";
+  if (name === "run_command" || name === "run_shell_command") return "execute";
+  return call.kind ?? undefined;
+}
+
+function mcpServerIdentity(call: ToolCall): string | undefined {
+  const identifier = /^[a-z0-9][a-z0-9_.-]{0,95}$/iu;
+  if (call.mcp) return identifier.test(call.mcp.server) && identifier.test(call.mcp.tool) ? call.mcp.server : undefined;
+  if (call.name === "mcp_agy-fast_fast_batch_search" && (!call.kind || call.kind === "other" || call.kind === "search")) return "agy-fast_fast";
+}
+
+function mcpReadLike(call: ToolCall): boolean {
+  return call.mcp ? /^(?:search|read|get|list|view|lookup|find|fetch|query)(?:[_-]|$)/iu.test(call.mcp.tool)
+    : call.name === "mcp_agy-fast_fast_batch_search";
+}
+
+function redlineCommand([program, ...args]: [string, ...string[]]): boolean {
+  const name = program.split(/[\\/]/u).at(-1)!.replace(/\.(?:exe|cmd|bat)$/iu, "").toLowerCase();
+  if (/^(?:sh|bash|zsh|dash|fish|cmd|powershell|pwsh|env|sudo|doas|eval|exec|source|command|xargs|busybox|toybox|nohup|rm|rmdir|del|erase|mv|move|ren|shred|unlink|truncate|curl|wget|ssh|scp|sftp|rsync)$/u.test(name)) return true;
+  if (name === "git") return gitPaths(args) === undefined;
+  if (name === "rg") return rgPaths(args) === undefined;
+  if (/^(?:node(?:js)?|tsx|ts-node|bun|py|python(?:\d+(?:\.\d+)*)?|pypy(?:\d+)?|ruby|perl)$/u.test(name) &&
+      args.some((arg) => /^(?:-[a-z]*[epcr]|--(?:eval|print|require|import|(?:experimental-)?loader|env-file(?:-if-exists)?)(?:=|$))/iu.test(arg))) return true;
+  if (name === "go" && args.some((arg) => /^-(?:exec|toolexec|vettool)(?:=|$)/u.test(arg))) return true;
+  if (name === "cargo" && args.some((arg) => /^--config(?:=|$)/u.test(arg))) return true;
+  if ((name === "jest" || name === "vitest") &&
+    args.some((arg) => /^--(?:require|import|setupFiles|setupFilesAfterEnv|globalSetup|globalTeardown|resolver|testEnvironment)(?:=|$)/u.test(arg))) return true;
+  if (/^(?:pnpm|npm|yarn|bun)$/u.test(name)) {
+    const [verb, first, ...rest] = args;
+    const task = (verb === "run" ? first : verb) ?? "";
+    if (/^(?:add|install|remove|uninstall|update|upgrade|publish|unpublish|push|deploy|release|dlx|link|unlink|login|logout)(?:$|[:.-])/iu.test(task)) return true;
+    if (verb === "exec") {
+      if (!first || first.startsWith("-") || /^(?:pnpm|npm|yarn|bun)$/iu.test(first)) return true;
+      return redlineCommand([first, ...rest]);
+    }
+  }
+  return /^(?:npx|pnpx|bunx|gh|glab)$/u.test(name);
+}
+
+function goOperand(value: string): string {
+  return /[\\/]\.\.\.$/u.test(value) ? value.slice(0, -4) || "." : value;
+}
+
+async function commandPaths([program, ...args]: [string, ...string[]], base: string): Promise<string[]> {
+  if (program === "git") return gitPaths(args) ?? [];
+  if (program === "rg") return rgPaths(args) ?? [];
+  if (packageScript(program, args)) return [];
+  const operands = (program === process.execPath ? args : [program, ...args]).map((arg) => {
+    const value = arg.startsWith("-") && arg.includes("=") ? arg.slice(arg.indexOf("=") + 1) : arg;
+    return /^(?:go|go\.exe)$/iu.test(program) && args[0] === "test" ? goOperand(value) : value;
+  });
+  const candidates = await Promise.all(operands.map(async (value) => {
+    if (/[\\/:]/u.test(value) || value === "." || value === ".." || value.startsWith("~")) return value;
+    if (!value || value.startsWith("-")) return;
+    // A bare operand can designate a symlink or dangling link just as an explicit path can.
+    const exists = await lstat(resolve(base, value)).then(() => true, (error: NodeJS.ErrnoException) => error.code !== "ENOENT");
+    if (exists) return value;
+  }));
+  return candidates.filter((value): value is string => value !== undefined);
 }
 
 function literalCommand(call: ToolCall, cwd: string): { argv: [string, ...string[]]; base: string } | undefined {
@@ -187,7 +270,8 @@ function packageScript(program: string, [verb, name, ...extra]: string[]): strin
   // Shorthand resolves package manager built-ins before scripts. Only known
   // local task aliases are eligible here. Explicit run has no such ambiguity.
   if (name === undefined && verb && (program === "npm" ? verb === "test"
-    : /^(?:build|check|format:check|lint|test|typecheck|verify)(?::[a-z0-9_-]+)*$/u.test(verb))) return verb;
+    : /^(?:build|check|format:check|lint|test|typecheck|verify)(?::[a-z0-9_-]+)*$/u.test(verb) ||
+      /^(?:m\d+|p\d+|ux:v\d+):accept$/u.test(verb))) return verb;
 }
 
 async function declaredScript(cwd: string, base: string, name: string): Promise<boolean> {
@@ -210,6 +294,49 @@ async function declaredScript(cwd: string, base: string, name: string): Promise<
   }
 }
 
+const testFlags: Record<string, ReadonlySet<string>> = {
+  go: new Set(["-v", "-short", "-race", "-json", "-failfast", "-cover"]),
+  pytest: new Set(["-q", "-v", "-vv", "-s", "-x", "--quiet", "--verbose", "--disable-warnings", "--collect-only", "--strict-markers"]),
+  vitest: new Set(["--run", "--passWithNoTests", "--silent"]),
+  jest: new Set(["--runInBand", "--ci", "--silent", "--passWithNoTests", "--detectOpenHandles", "--watch=false"]),
+};
+const mavenFlags = new Set(["-q", "-B", "-o", "-e", "--quiet", "--batch-mode", "--offline", "--no-transfer-progress"]);
+const cargoFlags = new Set(["--lib", "--bins", "--tests", "--all-targets", "--doc", "--offline", "--locked", "--frozen", "-q", "--quiet"]);
+
+function localTestPaths(program: string, args: string[]): string[] | undefined {
+  let tool = process.platform === "win32" ? program.replace(/\.exe$/iu, "").toLowerCase() : program;
+  let operands = args;
+  if (/^(?:python(?:\d+(?:\.\d+)*)?|py)(?:\.exe)?$/u.test(program) && args[0] === "-m" && args[1] === "pytest") {
+    tool = "pytest";
+    operands = args.slice(2);
+  } else if (program === "pnpm" && args[0] === "exec" && (args[1] === "vitest" || args[1] === "jest")) {
+    tool = args[1];
+    operands = args.slice(2);
+  }
+  if (tool === "mvn" || tool === "mvnw") {
+    return operands.filter((arg) => arg === "test").length === 1 &&
+      operands.every((arg) => mavenFlags.has(arg) || arg === "test" || /^-Dtest=[a-z0-9_.,-]+$/iu.test(arg)) ? [] : undefined;
+  }
+  if (tool === "cargo") {
+    return operands[0] === "test" && operands.slice(1).every((arg) => cargoFlags.has(arg)) ? [] : undefined;
+  }
+  if (tool === "go") {
+    if (operands[0] !== "test") return;
+    operands = operands.slice(1);
+  } else if (tool === "vitest") {
+    if (operands[0] !== "run" && operands[0] !== "--run") return;
+    operands = operands.slice(1);
+  }
+  if (!Object.hasOwn(testFlags, tool)) return;
+  const paths: string[] = [];
+  for (const arg of operands) {
+    if (testFlags[tool]!.has(arg) || tool === "go" && /^-(?:count|parallel|timeout)=[a-z0-9.]+$/iu.test(arg)) continue;
+    if (arg.startsWith("-")) return;
+    paths.push(tool === "go" ? goOperand(arg) : arg);
+  }
+  return paths;
+}
+
 async function ordinaryCommand(call: ToolCall, cwd: string, mode: "readonly" | "edit"): Promise<boolean> {
   const command = literalCommand(call, cwd);
   if (!command) return false;
@@ -230,6 +357,8 @@ async function ordinaryCommand(call: ToolCall, cwd: string, mode: "readonly" | "
     return scopedPaths(cwd, base, [...files, ...locations]);
   }
   if (program === "bun" && verb === "test" && !files.length) return scopedPaths(cwd, base, locations);
+  const localTest = localTestPaths(program, args);
+  if (localTest) return scopedPaths(cwd, base, [...localTest, ...locations]);
   const script = packageScript(program, args);
   return !!script && await scopedPaths(cwd, base, locations) && declaredScript(cwd, base, script);
 }
@@ -264,19 +393,62 @@ export async function roomCommandPrefix(call: ToolCall, cwd: string, mode: "read
 export async function automaticPermission(
   call: ToolCall, cwd: string, mode: "readonly" | "edit", mcpServer: string,
 ): Promise<"allow" | "deny" | undefined> {
+  const raw = inputOf(call.rawInput);
+  const mcpArgs = inputOf(raw.arguments);
+  const kind = toolKind(call);
+  const name = call.mcp?.tool ?? call.name ?? "";
+  if ((call.rawInput != null && call.rawInput !== raw) || kind === "delete" || kind === "move" || destructiveTool(name) ||
+      call.fileChanges?.some(({ kind: change }) => change === "delete" || change === "move" || change === "rename") ||
+      [raw, mcpArgs].some(({ additionalPermissions, url, recursive, force, action, operation }) =>
+        !!(additionalPermissions || url || recursive || force) ||
+        [action, operation].some((value) => typeof value === "string" && destructiveTool(value)))) return "deny";
+  if (mode === "readonly" && ((kind && mutationKinds.has(kind)) || mutationName.test(name) || call.fileChanges?.length)) return "deny";
+  const base = raw.cwd ?? raw.Cwd ?? cwd;
+  if (typeof base !== "string" || !isAbsolute(base) || raw.cwd !== undefined && raw.Cwd !== undefined && raw.cwd !== raw.Cwd) return "deny";
+  const paths = [
+    ...(call.locations?.map(({ path }) => path) ?? []),
+    ...(call.fileChanges?.map(({ path }) => path) ?? []),
+    ...explicitPaths(raw), ...explicitPaths(mcpArgs),
+    ...[mcpArgs.cwd, mcpArgs.Cwd].filter((value) => value !== undefined),
+  ];
+  if (!await scopedPaths(cwd, base, paths, kind === "edit")) return "deny";
+
   const prefix = "mcp_" + mcpServer + "_";
   if (call.mcp ? call.mcp.server === mcpServer && mcpTools.has(call.mcp.tool)
     : call.name?.startsWith(prefix) && mcpTools.has(call.name.slice(prefix.length))) return "allow";
-  if (mode === "readonly" && ((call.kind && mutationKinds.has(call.kind)) || call.fileChanges?.length)) return "deny";
-  if (call.kind === "execute") return await ordinaryCommand(call, cwd, mode) ? "allow" : undefined;
-  if (call.kind !== "read" && call.kind !== "edit") return;
 
-  const raw = inputOf(call.rawInput);
-  if (call.rawInput != null && call.rawInput !== raw) return;
-  if (raw.additionalPermissions || raw.url || raw.recursive || raw.force) return;
-  const base = raw.cwd === undefined ? cwd : raw.cwd;
-  if (typeof base !== "string" || !isAbsolute(base)) return;
-  if (raw.command !== undefined || raw.argv !== undefined) return;
-  const paths = filePaths(call, raw, base);
-  if (paths.length && await scopedPaths(cwd, base, paths, call.kind === "edit")) return "allow";
+  if (call.mcp || call.name?.startsWith("mcp_")) {
+    if (raw.command !== undefined || raw.argv !== undefined || raw.CommandLine !== undefined ||
+      mcpArgs.command !== undefined || mcpArgs.argv !== undefined || mcpArgs.CommandLine !== undefined ||
+      mode === "readonly" && !(mcpReadLike(call) || kind === "read" || kind === "search")) return "deny";
+    return;
+  }
+  if (kind === "execute" || raw.command !== undefined || raw.argv !== undefined || raw.CommandLine !== undefined) {
+    const command = literalCommand({ ...call, kind: "execute" }, cwd);
+    if (!command || redlineCommand(command.argv) ||
+        !await scopedPaths(cwd, command.base, await commandPaths(command.argv, command.base))) return "deny";
+    if (await ordinaryCommand({ ...call, kind: "execute" }, cwd, mode)) return "allow";
+    return mode === "readonly" || command.argv[0] === "git" || command.argv[0] === "rg" ? "deny" : undefined;
+  }
+  if (kind === "read" || kind === "edit") {
+    return completeFileEvidence(call, base, paths, kind) ? "allow" : "deny";
+  }
+}
+
+export interface ToolPermissionCheck {
+  decision?: "allow" | "deny";
+  roomPrefix?: string;
+  grantKey?: string;
+}
+
+export async function inspectToolPermission(
+  call: ToolCall, cwd: string, mode: "readonly" | "edit", mcpServer: string,
+): Promise<ToolPermissionCheck> {
+  const decision = await automaticPermission(call, cwd, mode, mcpServer);
+  if (decision !== undefined) return { decision };
+  const server = mcpServerIdentity(call);
+  if (server && mcpReadLike(call) &&
+      !call.fileChanges?.length && !mutationKinds.has(toolKind(call) ?? "")) return { decision, grantKey: "mcp:" + server };
+  const roomPrefix = await roomCommandPrefix({ ...call, kind: toolKind(call) }, cwd, mode);
+  return { decision, roomPrefix, ...(roomPrefix && { grantKey: "command:" + roomPrefix }) };
 }

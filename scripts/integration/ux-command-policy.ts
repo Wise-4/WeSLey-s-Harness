@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import type { RoleProfile } from "../../packages/shared/src/index.js";
 import type { AcpPermissionRequest } from "../../packages/server/src/acp/acp-client.js";
 import { startDaemon } from "../../packages/server/src/index.js";
-import { automaticPermission, roomCommandPrefix } from "../../packages/server/src/runtime/permission-policy.js";
+import { automaticPermission, inspectToolPermission, roomCommandPrefix } from "../../packages/server/src/runtime/permission-policy.js";
 import type { RoomEvent, RoomRecord, WorkspaceRecord } from "../../packages/server/src/storage/store.js";
 
 const run = promisify(execFile);
@@ -29,7 +29,7 @@ async function approval(value: string | string[], access: "edit" | "readonly" = 
 
 async function verifyRoomGrant(prefix: string) {
   const state = join(root, "state");
-  let daemon = await startDaemon(state, 0, { manualToolApproval: true });
+  let daemon = await startDaemon(state, 0);
   type Room = RoomRecord & {
     events: RoomEvent[];
     pendingApprovals: Array<{ id: string; request: AcpPermissionRequest; roomScopeAvailable?: true }>;
@@ -51,10 +51,10 @@ async function verifyRoomGrant(prefix: string) {
       acpArgs: ["--import", import.meta.resolve("tsx"), entry, handle],
     }, 201);
     const [writer, auditor] = await Promise.all([register("writer"), register("auditor")]);
-    const newRoom = (title: string) => request<RoomRecord>(`/api/workspaces/${workspace.id}/rooms`, { title }, 201);
+    const newRoom = (title: string, workspaceId = workspace.id) => request<RoomRecord>(`/api/workspaces/${workspaceId}/rooms`, { title }, 201);
     const room = await newRoom("Room scoped approval");
 
-    async function turn(roomId: string, edit: boolean, planned: Array<{ title: string; scoped?: boolean; rejectScope?: boolean }>) {
+    async function turn(roomId: string, edit: boolean, planned: Array<{ title: string; scope?: "room" | "workspace"; rejectScope?: boolean }>) {
       const path = "/api/rooms/" + roomId;
       const input = await request<RoomEvent>(path + "/messages", {
         intent: edit ? "start" : "discuss", text: edit ? "Verify the fixture in the assigned worktree" : "Review without writing",
@@ -73,7 +73,7 @@ async function verifyRoomGrant(prefix: string) {
           if (expected?.rejectScope) {
             await request(endpoint, { decision: "allow", scope: "room" }, 400);
           }
-          const body = expected?.scoped ? { decision: "allow", scope: "room" } : { decision: "deny" };
+          const body = expected?.scope ? { decision: "allow", scope: expected.scope } : { decision: "deny" };
           assert.deepEqual(await request(endpoint, body), { id: approval.id, ...body });
         }
         const answer = view.events.find(({ id, kind, actorId }) => id > input.id && kind === "agent_message" && actorId === writer.id);
@@ -90,7 +90,7 @@ async function verifyRoomGrant(prefix: string) {
       mode: "edit", decisions: { "verify-base": "allow", "verify-operand": "allow", "verify-option": "deny" },
       outputs: ["verified", "verified"],
     };
-    const grant = await turn(room.id, true, [{ title: "verify-base", scoped: true }, { title: "verify-option", rejectScope: true }]);
+    const grant = await turn(room.id, true, [{ title: "verify-base", scope: "room" }, { title: "verify-option", rejectScope: true }]);
     assert.deepEqual(grant.reply, expectedAllowed);
     const resolved = grant.view.events.filter(({ kind }) => kind === "approval_resolved").map(({ payload }) =>
       payload as { decision?: string; scope?: string; commandPrefix?: string });
@@ -98,10 +98,10 @@ async function verifyRoomGrant(prefix: string) {
       [decision, commandPrefix]), [["allow", prefix]]);
 
     await daemon.close();
-    daemon = await startDaemon(state, 0, { manualToolApproval: true });
+    daemon = await startDaemon(state, 0);
     const preserved = await turn(room.id, true, [{ title: "verify-option" }]);
     assert.deepEqual(preserved.reply, expectedAllowed, "Another writer turn in this room should inherit the persisted allowance");
-    const readonly = await turn(room.id, false, [{ title: "verify-base", rejectScope: true }]);
+    const readonly = await turn(room.id, false, []);
     assert.deepEqual(readonly.reply, { mode: "readonly", decisions: { "verify-base": "deny" }, outputs: [] });
     const other = await newRoom("Separate room before approval");
     const denied = await turn(other.id, true, [
@@ -110,7 +110,23 @@ async function verifyRoomGrant(prefix: string) {
     assert.deepEqual(denied.reply, {
       mode: "edit", decisions: { "verify-base": "deny", "verify-operand": "deny", "verify-option": "deny" }, outputs: [],
     });
-    console.log("Room scope: real ACP approval reused a validated positional-file variant, survived daemon restart, and did not reach readonly or another room.");
+    const shared = await newRoom("Grant in workspace");
+    const workspaceGrant = await turn(shared.id, true, [{ title: "verify-base", scope: "workspace" }, { title: "verify-option" }]);
+    assert.deepEqual(workspaceGrant.reply, expectedAllowed);
+    assert(workspaceGrant.view.events.some(({ kind, payload }) => kind === "approval_resolved" &&
+      (payload as { grantKey?: string }).grantKey === "command:" + prefix));
+    await daemon.close();
+    daemon = await startDaemon(state, 0);
+    const sameWorkspace = await newRoom("Reuse workspace grant");
+    assert.deepEqual((await turn(sameWorkspace.id, true, [{ title: "verify-option" }])).reply, expectedAllowed);
+    const otherRepo = join(root, "separate workspace");
+    await run("git", ["clone", "--quiet", "--", cwd, otherRepo], { cwd: root, windowsHide: true });
+    const separate = await request<WorkspaceRecord>("/api/workspaces", { name: "Separate scope", repoRoot: otherRepo }, 201);
+    const separateRoom = await newRoom("No grant from another workspace", separate.id);
+    assert.deepEqual((await turn(separateRoom.id, true, [
+      { title: "verify-base" }, { title: "verify-operand" }, { title: "verify-option" },
+    ])).reply, denied.reply);
+    console.log("Real ACP command grants: scoped positional variants reused after restart, workspace grants crossed rooms, and readonly/other workspaces did not inherit writer grants.");
   } finally {
     await daemon.close();
   }
@@ -127,6 +143,9 @@ try {
     lint: "eslint .",
     typecheck: "tsc -p tsconfig.json && tsc -p scripts",
     "validate:exports": "node ./scripts/verify.mjs",
+    "m1:accept": "node ./scripts/verify.mjs",
+    "m3:accept": "node ./scripts/verify.mjs",
+    "p0:accept": "node ./scripts/verify.mjs",
     publish: "node ./scripts/other.mjs",
   };
   const manifest = join(cwd, "package.json");
@@ -140,7 +159,10 @@ try {
 
   const editable = [
     "pnpm typecheck", "pnpm build", "pnpm run validate:exports", "npm run lint", "npm test", "yarn build",
+    "pnpm m1:accept", "pnpm m3:accept", "pnpm p0:accept",
     ["node", "--test", "scripts/verify.mjs"],
+    "go test ./...", "go test -v ./scripts/...", "pytest -q scripts/verify.mjs", "python3 -m pytest -q",
+    "mvn -B test", "cargo test --lib", "vitest run scripts/verify.mjs", "pnpm exec vitest run", "jest --runInBand",
   ];
   const inspect = [
     "git status -sb", ["git", "diff", "--stat", "--", "scripts/verify.mjs"], "git log --oneline -n 2",
@@ -148,24 +170,24 @@ try {
   ];
   for (const args of editable) {
     assert.equal(await approval(args), "allow", JSON.stringify(args));
-    assert.equal(await approval(args, "readonly"), undefined, JSON.stringify(args));
+    assert.equal(await approval(args, "readonly"), "deny", JSON.stringify(args));
   }
   for (const args of inspect) {
     assert.equal(await approval(args), "allow", JSON.stringify(args));
     assert.equal(await approval(args, "readonly"), "allow", JSON.stringify(args));
   }
   await git("config", "core.fsmonitor", "external-helper");
-  assert.equal(await approval("git status", "readonly"), undefined);
+  assert.equal(await approval("git status", "readonly"), "deny");
   await git("config", "--unset", "core.fsmonitor");
   await git("config", "diff.external", "external-helper");
-  assert.equal(await approval("git diff --stat", "readonly"), undefined);
+  assert.equal(await approval("git diff --stat", "readonly"), "deny");
   await git("config", "--unset", "diff.external");
   const previousRgConfig = process.env.RIPGREP_CONFIG_PATH;
   try {
     process.env.RIPGREP_CONFIG_PATH = join(cwd, "rg-config");
-    assert.equal(await approval("rg verified scripts", "readonly"), undefined);
+    assert.equal(await approval("rg verified scripts", "readonly"), "deny");
     assert.equal(await approval("rg --no-config verified scripts", "readonly"), "allow");
-    assert.equal(await approval("rg -- verified --no-config", "readonly"), undefined);
+    assert.equal(await approval("rg -- verified --no-config", "readonly"), "deny");
   } finally {
     if (previousRgConfig === undefined) delete process.env.RIPGREP_CONFIG_PATH;
     else process.env.RIPGREP_CONFIG_PATH = previousRgConfig;
@@ -176,17 +198,25 @@ try {
   };
   assert.equal(await automaticPermission(agy, cwd, mode, mcpServer), "allow");
 
-  const pending = [
+  const redlines = [
     "git push", "git fetch", ["git", "-c", "core.fsmonitor=outside", "status"], ["git", "diff", "--ext-diff"],
     ["git", "log", "--output=" + outside], ["git", "status", "--", ".git/config"],
     ["git", "diff", "--", "../outside.mjs"], ["git", "log", "--", ":(top)file"],
-    "pnpm publish", "pnpm run publish", "pnpm install", "pnpm exec node", "pnpm run missing", "pnpm typecheck && git push",
+    "pnpm publish", "pnpm run publish", "pnpm install", "pnpm typecheck && git push",
     ["pnpm", "typecheck", "&&", "git", "push"],
     ["rg", "--pre", outside, "foo"], ["rg", "--follow", "foo"], ["rg", "foo", outside],
-    ["rg", "foo", ".git"], "rg foo > output.txt", "node ./scripts/verify.mjs",
+    ["rg", "foo", ".git"], "rg foo > output.txt", "git merge main",
+    ["python3", "-c", "x"], ["python3", "-Ic", "x"], ["py", "-c", "x"], ["busybox", "sh", "-c", "x"],
+    ["node", "--eval=x"], ["node", "--import", "./scripts/verify.mjs"],
+    ["go", "test", "-exec", "tool", "./..."], ["cargo", "test", "--config=runner"],
+    ["jest", "--globalSetup", "tool"], ["pnpm", "exec", "vitest", "run", "--require", "tool"],
+    ["pnpm", "exec", "node", "-e", "x"], ["node", "C:outside.mjs"], [outside],
   ];
-  for (const args of pending) assert.equal(await approval(args), undefined, JSON.stringify(args));
-  assert.equal(await approval("git status", mode, join(cwd, "..")), undefined);
+  for (const args of redlines) assert.equal(await approval(args), "deny", JSON.stringify(args));
+  for (const args of ["pnpm run missing", "pnpm exec node", "node ./scripts/verify.mjs"]) {
+    assert.equal(await approval(args), undefined, JSON.stringify(args));
+  }
+  assert.equal(await approval("git status", mode, join(cwd, "..")), "deny");
   assert.equal(await approval("pnpm typecheck", mode, join(cwd, "scripts")), undefined);
 
   await writeManifest({ ...scripts, typecheck: "node ./scripts/other.mjs" });
@@ -224,16 +254,44 @@ try {
     console.log("Command policy: symlink case skipped because this Windows session cannot create file symlinks");
   }
   if (linked) {
-    assert.equal(await approval(["rg", "console", "scripts/escape.mjs"]), undefined);
-    assert.equal(await approval(["git", "diff", "--", "scripts/escape.mjs"]), undefined);
+    assert.equal(await approval(["rg", "console", "scripts/escape.mjs"]), "deny");
+    assert.equal(await approval(["git", "diff", "--", "scripts/escape.mjs"]), "deny");
     assert.equal(await roomCommandPrefix(command(["node", escape]), cwd, mode), undefined);
     assert.equal(await roomCommandPrefix(command(["node", "scripts/verify.mjs", escape]), cwd, mode), undefined);
+    const dangling = join(cwd, "scripts", "dangling");
+    await symlink(join(root, "missing-parent"), dangling, "file");
+    assert.equal(await automaticPermission({ toolCallId: "dangling", kind: "edit",
+      rawInput: { path: join(dangling, "created.txt") } }, cwd, mode, mcpServer), "deny");
+    await symlink(outside, join(cwd, "escape-spec.mjs"), "file");
+    assert.equal(await approval("vitest run escape-spec.mjs"), "deny");
   }
+
+  const agySearch = {
+    toolCallId: "agy-search", kind: "other", name: "mcp_agy-fast_fast_batch_search",
+    rawInput: { cwd, queries: ["local topic"], toolSummary: "Search" },
+  };
+  assert.equal((await inspectToolPermission(agySearch, cwd, "readonly", mcpServer)).grantKey, "mcp:agy-fast_fast");
+  assert.equal((await inspectToolPermission({ ...agySearch, name: "mcp_agy-fast_fast_other" }, cwd, "readonly", mcpServer)).grantKey, undefined);
+  assert.equal((await inspectToolPermission({ ...agySearch, name: "mcp_agy-fast_fast_delete_file" },
+    cwd, mode, mcpServer)).decision, "deny");
+  assert.equal((await inspectToolPermission({ ...agySearch, rawInput: { ...agySearch.rawInput, action: "delete" } },
+    cwd, mode, mcpServer)).decision, "deny");
+  assert.equal((await inspectToolPermission({ ...agySearch, mcp: { server: "foreign", tool: "write_file" } },
+    cwd, "readonly", mcpServer)).decision, "deny");
+  assert.equal((await inspectToolPermission({ ...agySearch, rawInput: { ...agySearch.rawInput, cwd: join(cwd, "..") } },
+    cwd, "readonly", mcpServer)).decision, "deny");
+  const ambiguousRead = { toolCallId: "ambiguous", kind: "read", name: "mcp_unknown_read_file",
+    rawInput: { cwd, path: "scripts/verify.mjs" } };
+  assert.deepEqual(await inspectToolPermission(ambiguousRead, cwd, "readonly", mcpServer), {
+    decision: undefined, roomPrefix: undefined,
+  });
+  assert.equal(await automaticPermission({ ...ambiguousRead, kind: "other", name: "write_special" },
+    cwd, "readonly", mcpServer), "deny");
 
   await verifyRoomGrant(prefix);
   await rm(join(cwd, "scripts", "verify.mjs"));
   assert.equal(await roomCommandPrefix(normal, cwd, mode), undefined, "A previously scoped script must still exist");
-  console.log("Command policy: declared tasks, local Git and rg use bounded argv. Unsafe requests stay pending. Room keys revalidate script, cwd, operands and mode.");
+  console.log("Command policy: automatic local work, hard redlines, scoped file and cwd checks, and validated MCP identities passed.");
 } finally {
   await rm(root, { recursive: true, force: true });
 }

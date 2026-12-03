@@ -1,0 +1,225 @@
+import type { ContinueTarget, CoordinationFields, MessageIntent, PlanApproval, RoleProfile, RoomStatus, TaskState } from "./index.js";
+import { findRoleMentions, maskRoleMentionCode, normalizeRoleHandle, roleHandlePattern } from "./mentions.js";
+
+export interface MessageRouteInput extends CoordinationFields {
+  text: string;
+  intent?: MessageIntent;
+  roleHandle?: string;
+  auditHandle?: string;
+  planApproval?: PlanApproval;
+  continueAction?: ContinueTarget["action"];
+}
+
+export interface MessageRouteContext {
+  status: RoomStatus;
+  taskState: Pick<TaskState, "mandateEpoch" | "pendingPlan" | "writerRoleId" | "auditRoleId" | "activeWriterRoleId" | "taskBranch" | "finalCommitSha">;
+  continueTarget?: ContinueTarget;
+  hasActiveJob?: boolean;
+}
+
+type InvalidRoute = { kind: "invalid"; status: 400 | 409; message: string };
+type CoordinationRoute = {
+  kind: "coordinate";
+  coordinatorRoleId: string;
+  reviewerRoleIds: string[];
+  writerRoleId?: string;
+  auditRoleId?: string;
+  planApproval: PlanApproval;
+};
+
+export type MessageRoutePreview = InvalidRoute | CoordinationRoute
+  | { kind: "note" }
+  | { kind: "discuss"; roleIds: string[] }
+  | { kind: "start"; writerRoleId: string; auditRoleId: string }
+  | { kind: "interrupt"; reviewerRoleId: string; autoContinue: boolean }
+  | { kind: "continue"; target: ContinueTarget }
+  | { kind: "delegate_plan"; sourceEventId: number; constraints: string[] };
+
+const running = new Set<RoomStatus>(["discussing", "coding", "auditing", "stopping"]);
+const resumable = new Set<RoomStatus>(["paused", "interrupted_on_restart", "awaiting_approval"]);
+const invalid = (message: string, status: 400 | 409 = 400): InvalidRoute => ({ kind: "invalid", status, message });
+const matchingRole = (handle: string, roles: readonly RoleProfile[]) =>
+  roles.find((item) => item.handle === normalizeRoleHandle(handle));
+
+const courtesy = "(?:(?:可以|好的?|行|没问题|同意|麻烦|拜托|请)[\\s,，。:：]*)*";
+const address = "@" + roleHandlePattern + "[\\s,，:：]*";
+const delegationVerb = "(?:指挥|安排|指派|委派|让|叫|交给)";
+const grantPrefix = "(?:可以放权|可放权)[\\s，,。；:：]+";
+const leadingGrant = new RegExp("^" + grantPrefix, "u");
+const leadingMentions = new RegExp("^" + courtesy + "(?:" + address + ")+", "iu");
+const leadAddress = "^" + courtesy + address + courtesy + "(?:" + grantPrefix + courtesy + ")?";
+const leadCue = new RegExp(leadAddress + "(?:你\\s*)?(?:(?:来|先)\\s*)?" +
+  "(?:" + delegationVerb + "\\s*@(?<target>" + roleHandlePattern +
+  ")|拉着|带着|牵头|组织|统筹|delegate\\b|coordinate\\b|hand.?off\\b)", "iu");
+const leadDutyCue = new RegExp(leadAddress + "(?:你\\s*)?(?:(?:来|先)\\s*)?负责" +
+  "(?<duty>[^@。！？!?\\r\\n]{1,160}?)[，,、；;]\\s*(?:(?:然后|再)\\s*)?" + delegationVerb +
+  "\\s*@(?<target>" + roleHandlePattern + ")", "iu");
+const leadAuditDuty = /(?:^|以及|并(?:且|负责)?|和|与|[、，,])\s*(?:独立\s*)?(?:code\s*|代码\s*)?(?:审计|复核|验收)(?:\s*(?:代码|改动|结果))?\s*$/iu;
+const writingAssignment = new RegExp("(?:指挥|安排|指派|委派|交给|让)\\s*@(" + roleHandlePattern +
+  ")\\s*(?:去|来|负责)?\\s*(?:改|修|写代码|落地实现|实现|开发|编码)", "iu");
+const conditionalWrite = /是否|考虑|建议|要不要|如果|等我|不要|不用|不必|无需|先别|暂不|仅讨论|只读/u;
+const reviewAssignment = new RegExp("@(" + roleHandlePattern + ")\\s*(?:去|来|负责)?\\s*(?:查|审|复核|检查|review\\b|audit\\b)", "iu");
+const grantPlan = /^(?:可放权|可以放权)(?:[。！!.]?|[\s，,。；;：:]+((?:(?:但(?:是)?|不过|前提是)\s*)?(?:不许|不得|禁止|不准|不允许|不要|不能|仅限|只允许)[\s\S]+))$/u;
+const embeddedGrant = /(?:^|[\s，,、（(：:])(?:可以放权|可放权|全程无需我的允许|无需我审批)(?=$|[\s，,、）)。：:！!])/u;
+
+function grantsPlanApproval(text: string): boolean {
+  return text.split(/[。！？；;\r\n]/u).some((clause) => {
+    const grant = embeddedGrant.exec(clause);
+    if (!grant || /^\s*>/u.test(clause)) return false;
+    const prefix = clause.slice(0, grant.index);
+    return !/是否|考虑|如果|除非|等我|暂不|不能|不可|不要|别说|不代表|例如|示例|引用/u.test(prefix);
+  });
+}
+
+export function resolveMessageTaskRoles(roles: readonly RoleProfile[], authorHandle: string | undefined, auditHandle: string | undefined,
+  previous: Pick<TaskState, "writerRoleId" | "auditRoleId">, mentioned: string[] = []): [RoleProfile, RoleProfile] | InvalidRoute {
+  const selectedAuditor = auditHandle ? matchingRole(auditHandle, roles) : undefined;
+  if (auditHandle && !selectedAuditor) return invalid("No matching role @" + auditHandle);
+  // Match SQLite's binary handle order even when the browser's role list was just edited.
+  const ordered = roles.toSorted((left, right) => {
+    const a = [...left.handle];
+    const b = [...right.handle];
+    for (let index = 0; index < Math.min(a.length, b.length); index++) {
+      const difference = a[index]!.codePointAt(0)! - b[index]!.codePointAt(0)!;
+      if (difference) return difference;
+    }
+    return a.length - b.length;
+  });
+  const writers = ordered.filter(({ id }) => id !== selectedAuditor?.id);
+  const author = authorHandle ? matchingRole(authorHandle, roles) :
+    writers.find(({ id }) => id === previous.writerRoleId) ?? writers.find(({ defaultAccess }) => defaultAccess === "code") ?? writers[0];
+  if (authorHandle && !author) return invalid("No matching role @" + authorHandle);
+  const auditors = ordered.filter(({ id }) => id !== author?.id);
+  const auditor = selectedAuditor ?? auditors.find(({ id }) => id === previous.auditRoleId) ??
+    auditors.find(({ defaultAccess, handle }) => defaultAccess === "audit" && mentioned.includes(handle)) ??
+    auditors.find(({ defaultAccess }) => defaultAccess === "audit") ?? auditors[0];
+  if (!author || !auditor) return invalid("Configure two distinct roles first");
+  if (author.id === auditor.id) return invalid("Use a separate auditor");
+  return [author, auditor];
+}
+
+export function heldWriterTarget(room: MessageRouteContext): ContinueTarget | undefined {
+  const { taskState: state, status } = room;
+  if (!state.writerRoleId || !state.auditRoleId || state.finalCommitSha ||
+    (!resumable.has(status) && (status !== "idle" || !state.taskBranch))) return;
+  return { roleIds: [state.writerRoleId], action: "code" };
+}
+
+function coordination(input: MessageRouteInput, clean: string, actors: RoleProfile[], approval: PlanApproval):
+  CoordinationRoute | InvalidRoute | undefined {
+  const [lead, ...named] = actors;
+  const explicit = input.intent === "coordinate";
+  const cue = explicit ? undefined : (leadCue.exec(clean) ?? leadDutyCue.exec(clean))?.groups;
+  if (!lead || !named.length || (!explicit && !cue)) return;
+  const target = cue?.target ? normalizeRoleHandle(cue.target) : undefined;
+  const reviewers = target ? named.filter(({ handle }) => handle === target) : named;
+  const route: CoordinationRoute = {
+    kind: "coordinate", coordinatorRoleId: lead.id, reviewerRoleIds: reviewers.map(({ id }) => id), planApproval: approval,
+  };
+  let writerHandle = explicit ? input.roleHandle : undefined;
+  let auditHandle = explicit ? input.auditHandle : undefined;
+  if (!input.intent) {
+    const write = writingAssignment.exec(clean);
+    const prefix = write ? clean.slice(0, write.index).split(/[。！？.!?\n]/u).at(-1) ?? "" : "";
+    if (write && (!target || normalizeRoleHandle(write[1]!) === target) && !conditionalWrite.test(prefix)) {
+      writerHandle = write[1];
+      auditHandle = reviewAssignment.exec(clean.slice(write.index + write[0].length))?.[1] ??
+        (cue?.duty && leadAuditDuty.test(cue.duty) ? lead.handle : undefined);
+    }
+  }
+  if (!writerHandle && !auditHandle) return route;
+  const writer = writerHandle ? matchingRole(writerHandle, named) : undefined;
+  const auditor = auditHandle ? matchingRole(auditHandle, actors) : undefined;
+  if (!writer || !auditor || writer.id === auditor.id) return invalid("分别点名作者和审计者，例如「安排 @cc 改、@dd 查」");
+  return { ...route, writerRoleId: writer.id, auditRoleId: auditor.id,
+    reviewerRoleIds: route.reviewerRoleIds.filter((id) => id !== writer.id && id !== auditor.id) };
+}
+
+export function resolveMessageRoutePreview(input: MessageRouteInput, room: MessageRouteContext,
+  roles: readonly RoleProfile[]): MessageRoutePreview {
+  const { status, taskState: state } = room;
+  if (!input.text.trim()) return invalid("text must be a nonempty string");
+  if (input.continueAction && (input.intent !== "continue" || !input.roleHandle)) {
+    return invalid("Choose a role for the requested continue action");
+  }
+  if (status === "stopping" || status === "needs_check") return invalid("Room is waiting for process or Git verification", 409);
+  const handles = [...new Set(findRoleMentions(input.text).map(({ handle }) => handle))];
+  const handle = input.roleHandle ?? handles[0];
+  const active = room.hasActiveJob ?? running.has(status);
+  const writer = roles.find(({ id }) => id === state.writerRoleId);
+  const raw = maskRoleMentionCode(input.text).trim();
+  const approval = input.planApproval ?? (grantsPlanApproval(raw) ? "delegated" : "confirm");
+  const draft = status === "awaiting_approval" && state.pendingPlan?.epoch === state.mandateEpoch ? state.pendingPlan : undefined;
+
+  let intent = input.intent;
+  if (!intent) {
+    if (/^(?:继续|continue|resume)[。！!.]?$/i.test(raw)) intent = "continue";
+    else if (active && state.activeWriterRoleId && handle && normalizeRoleHandle(handle) !== writer?.handle &&
+      /复杂|做法|方向|方案|暂停|质疑|核对|review|too complex/i.test(raw)) intent = "interrupt";
+    else if (!active && handle) {
+      const request = raw.replace(leadingGrant, "").replace(leadingMentions, "").trim().replace(leadingGrant, "");
+      intent = /^(?:(?:请|帮我|麻烦|please|can you)\s*)*(?:修|改|补|实现|fix\b|patch\b|implement\b)/i.test(request) ? "start" : "discuss";
+    }
+  }
+  const release = draft && !input.intent && approval === "delegated" ? grantPlan.exec(input.text.trim()) : null;
+  if (draft && release) {
+    if (active) return invalid("Wait for the planning turn to finish", 409);
+    const constraint = release[1]?.trim();
+    return { kind: "delegate_plan", sourceEventId: draft.sourceEventId, constraints: constraint ? [constraint] : [] };
+  }
+  if (draft && intent) return invalid("Review the pending plan, say 可放权, or stop it first", 409);
+  if (!intent) return { kind: "note" };
+  if (intent === "interrupt") {
+    if (!active || !state.activeWriterRoleId || !handle) return invalid("No active writer and reviewer to interrupt", 409);
+    const reviewer = matchingRole(handle, roles);
+    if (!reviewer) return invalid("No matching role @" + handle);
+    if (reviewer.id === state.activeWriterRoleId) return invalid("Pick a different role for the interruption");
+    return { kind: "interrupt", reviewerRoleId: reviewer.id, autoContinue: /没问题就让.*继续|if.*(?:fine|ok).*continue/i.test(raw) };
+  }
+  if (active) return invalid("Wait for the current turn or stop it first", 409);
+  if (intent === "continue") {
+    const held = writer && roles.some(({ id }) => id === state.auditRoleId) ? heldWriterTarget(room) : undefined;
+    const discuss = room.continueTarget?.action === "discuss" ? room.continueTarget : undefined;
+    const target = input.continueAction === "code" ? held : input.continueAction === "discuss" ? discuss : discuss ?? held;
+    if (!target || (!resumable.has(status) && !(status === "idle" && target.action === "code"))) {
+      return invalid("There is no paused task or discussion to continue", 409);
+    }
+    if (!input.roleHandle) return { kind: "continue", target };
+    const role = matchingRole(input.roleHandle, roles);
+    if (!role) return invalid("No matching role @" + input.roleHandle);
+    if (target.roleIds.includes(role.id)) return { kind: "continue", target: { ...target, roleIds: [role.id] } };
+    if (!input.continueAction && held?.roleIds.includes(role.id)) return { kind: "continue", target: held };
+    return invalid("This role has no paused action to continue", 409);
+  }
+  if (status === "interrupted_on_restart") return invalid("Send Continue to resume an interrupted task", 409);
+  if (intent === "start") {
+    const result = resolveMessageTaskRoles(roles, handle, input.auditHandle,
+      { auditRoleId: state.finalCommitSha ? undefined : state.auditRoleId }, handles);
+    if ("kind" in result) return result;
+    const [author, auditor] = result;
+    if (writer && !state.finalCommitSha && writer.id !== author.id) return invalid("Continue the current writer or adopt a new plan", 409);
+    return { kind: "start", writerRoleId: author.id, auditRoleId: auditor.id };
+  }
+  let names = input.roleHandle ? [input.roleHandle] : handles;
+  if (intent === "coordinate") {
+    const coordinator = input.coordinatorHandle && normalizeRoleHandle(input.coordinatorHandle);
+    const targets = input.targetHandles?.map(normalizeRoleHandle);
+    if (!coordinator || !targets?.length) return invalid("Choose a coordinator and targets");
+    if (targets.includes(coordinator) || new Set(targets).size !== targets.length) {
+      return invalid("Choose distinct coordination targets other than the coordinator");
+    }
+    names = [coordinator, ...targets];
+  }
+  const actors: RoleProfile[] = [];
+  for (const name of names) {
+    const role = matchingRole(name, roles);
+    if (!role) return invalid("No matching role @" + name);
+    actors.push(role);
+  }
+  if (!actors.length) return invalid("Mention at least one role for discussion");
+  const route = coordination(input, raw.replace(leadingGrant, ""), actors, approval);
+  if (route?.kind === "coordinate" && route.writerRoleId && writer && !state.finalCommitSha) {
+    return invalid("Finish the current writing task or adopt a new plan before delegating another delivery", 409);
+  }
+  return route ?? { kind: "discuss", roleIds: actors.map(({ id }) => id) };
+}

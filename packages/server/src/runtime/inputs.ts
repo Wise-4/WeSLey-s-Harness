@@ -1,5 +1,5 @@
-import { isRoleHandle, normalizeRoleHandle, type AdoptPlanInput, type ApprovalDecisionInput, type CommandSpec, type CoordinationFields,
-  type GitSnapshot, type MessageIntent, type PlanApproval, type RoleProfile, type RoomRenameInput, type RoomRoleOverride, type SpeedTier } from "@myharness/shared";
+import { isRoleHandle, normalizeRoleHandle, type AdoptPlanInput, type ApprovalDecisionInput, type CommandSpec,
+  type GitSnapshot, type MessageRouteInput, type RoleProfile, type RoomRenameInput, type RoomRoleOverride, type RoomUpdateInput, type SpeedTier } from "@myharness/shared";
 
 export class HttpError extends Error {
   constructor(readonly status: number, message: string) {
@@ -18,11 +18,7 @@ interface TaskInput {
   experiment?: CommandSpec;
 }
 
-export interface MessageInput extends TaskInput, CoordinationFields {
-  text: string;
-  intent?: MessageIntent;
-  planApproval?: PlanApproval;
-}
+export interface MessageInput extends TaskInput, MessageRouteInput {}
 
 export type PlanInput = AdoptPlanInput;
 
@@ -105,10 +101,15 @@ export function roleInput(value: unknown): RoleInput {
   if (access !== undefined && access !== "code" && access !== "discuss" && access !== "audit") {
     throw new HttpError(400, "Invalid role access");
   }
+  const { isolateHostPlugins } = data;
+  if (isolateHostPlugins !== undefined && typeof isolateHostPlugins !== "boolean") {
+    throw new HttpError(400, "isolateHostPlugins must be a boolean");
+  }
   return {
     handle,
     displayName: required(data.displayName, "displayName"),
     avatar: avatarInput(data.avatar),
+    isolateHostPlugins,
     acpCommand: required(data.acpCommand, "acpCommand"),
     acpArgs: strings(data.acpArgs, "acpArgs"),
     model: optional(data.model, "model"),
@@ -123,16 +124,29 @@ export function roomInput(value: unknown): RoomRenameInput {
   return { title: required(object(value).title, "title") };
 }
 
+export function roomUpdateInput(value: unknown): RoomUpdateInput {
+  const data = object(value);
+  const title = optional(data.title, "title");
+  const { toolPolicy } = data;
+  if (toolPolicy !== undefined && toolPolicy !== "ask_unknown" && toolPolicy !== "auto_deny") throw new HttpError(400, "Invalid tool policy");
+  if (title === undefined && toolPolicy === undefined) throw new HttpError(400, "No room settings to update");
+  return { title, toolPolicy };
+}
+
 export function messageInput(value: unknown): MessageInput {
   const data = object(value);
-  const { intent, planApproval } = data;
+  const { intent, planApproval, continueAction } = data;
   if (intent !== undefined && intent !== "start" && intent !== "discuss" && intent !== "interrupt" && intent !== "continue" && intent !== "coordinate") {
     throw new HttpError(400, "Invalid message intent");
   }
   if (planApproval !== undefined && planApproval !== "confirm" && planApproval !== "delegated") {
     throw new HttpError(400, "Invalid planApproval");
   }
-  const message: MessageInput = { ...task(data), text: required(data.text, "text"), intent, planApproval };
+  if (continueAction !== undefined && continueAction !== "code" && continueAction !== "discuss") {
+    throw new HttpError(400, "Invalid continueAction");
+  }
+  const message: MessageInput = { ...task(data), text: required(data.text, "text"), intent, planApproval, continueAction };
+  if (continueAction && (intent !== "continue" || !message.roleHandle)) throw new HttpError(400, "Choose a role for the requested continue action");
   if (intent !== "coordinate") return message;
   const coordinatorHandle = checkedHandle(data.coordinatorHandle, "coordinatorHandle");
   const targetHandles = strings(data.targetHandles, "targetHandles").map((handle) => checkedHandle(handle, "target handle"));
@@ -170,11 +184,15 @@ export function revertInput(value: unknown): { expected: GitSnapshot } {
 export function approvalInput(value: unknown): ApprovalDecisionInput {
   const { decision, scope } = object(value);
   if (decision !== "allow" && decision !== "deny") throw new HttpError(400, "Invalid approval decision");
-  if (scope !== undefined && scope !== "once" && scope !== "room") throw new HttpError(400, "Invalid approval scope");
+  if (scope !== undefined && scope !== "once" && scope !== "room" && scope !== "workspace") throw new HttpError(400, "Invalid approval scope");
   return { decision, scope };
 }
 
 export function memoryInput(value: unknown) {
   const data = object(value);
   return { title: required(data.title, "title"), text: required(data.text, "text") };
+}
+
+export function retryTurnInput(value: unknown) {
+  return { trustGrantKey: optional(object(value).trustGrantKey, "trustGrantKey") };
 }

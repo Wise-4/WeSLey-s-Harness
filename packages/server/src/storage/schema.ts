@@ -6,11 +6,19 @@ export const schema = `
     default_branch TEXT NOT NULL,
     created_at INTEGER NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS workspace_tool_grants (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    grant_key TEXT NOT NULL,
+    label TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (workspace_id, grant_key)
+  );
   CREATE TABLE IF NOT EXISTS roles (
     id TEXT PRIMARY KEY NOT NULL,
     handle TEXT NOT NULL UNIQUE,
     display_name TEXT NOT NULL,
     avatar TEXT,
+    isolate_host_plugins INTEGER,
     acp_command TEXT NOT NULL,
     acp_args_json TEXT NOT NULL,
     model TEXT,

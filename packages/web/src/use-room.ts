@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { appendTurnChunk, type AgentChunk, type LiveTurn, type RoomStatus, type TaskState, type WsEnvelope } from "@myharness/shared";
+import { appendTurnChunk, type AgentChunk, type ContinueTarget, type LiveTurn, type RoomStatus, type TaskState, type WsEnvelope } from "@myharness/shared";
 import { api, errorText, roomPath } from "./api.js";
 import type { Approval, GitDiff, RoomDetail, RoomEvent } from "./types.js";
 
@@ -10,10 +10,13 @@ function roomUpdate(view: RoomDetail, envelope: WsEnvelope): RoomDetail {
   const next = { ...view, streamSeq: envelope.seq };
   switch (envelope.type) {
     case "room.state_changed": {
-      const { status, taskState } = envelope.payload as { status: RoomStatus; taskState: TaskState };
+      const { status, taskState, continueTarget, hasActiveJob } = envelope.payload as {
+        status: RoomStatus; taskState: TaskState; continueTarget?: ContinueTarget; hasActiveJob?: boolean;
+      };
       const clear = taskState.mandateEpoch !== view.taskState.mandateEpoch ||
         status === "idle" || status === "paused" || status === "needs_check" || status === "interrupted_on_restart";
-      return { ...next, status, taskState, liveTurns: clear ? [] : view.liveTurns };
+      const routing = hasActiveJob === undefined ? {} : { continueTarget, hasActiveJob };
+      return { ...next, status, taskState, ...routing, liveTurns: clear ? [] : view.liveTurns };
     }
     case "event.appended": {
       const event = envelope.payload as RoomEvent;
@@ -35,6 +38,10 @@ function roomUpdate(view: RoomDetail, envelope: WsEnvelope): RoomDetail {
     }
     case "diff.updated":
       return { ...next, diff: envelope.payload as GitDiff };
+    case "turn.retries_changed": {
+      const { retryableTurnIds } = envelope.payload as { retryableTurnIds: string[] };
+      return { ...next, retryableTurnIds };
+    }
     case "approval.requested": {
       const approval = envelope.payload as Approval;
       return { ...next, pendingApprovals: [...view.pendingApprovals.filter(({ id }) => id !== approval.id), approval] };

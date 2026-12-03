@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
-import type { RoleProfile, RoomEventKind, RoomRoleOverride, RoomStatus, TaskState } from "@myharness/shared";
+import type { RoleProfile, RoomEventKind, RoomRoleOverride, RoomStatus, TaskState, WorkspaceToolGrant } from "@myharness/shared";
 import { tokenizeForMemory } from "./memory-tokenizer.js";
 import { schema } from "./schema.js";
 
@@ -87,7 +87,7 @@ export interface MemoryHit {
 const workspaceColumns = "id, name, repo_root AS repoRoot, default_branch AS defaultBranch, created_at AS createdAt";
 const roleColumns = `id, handle, display_name AS displayName, avatar, acp_command AS acpCommand, acp_args_json AS acpArgsJson,
   model, effort, speed_tier AS speedTier, role_prompt AS rolePrompt, profile_version AS profileVersion,
-  default_access AS defaultAccess`;
+  default_access AS defaultAccess, isolate_host_plugins AS isolateHostPlugins`;
 const roomColumns = `id, workspace_id AS workspaceId, title, status, task_state_json AS taskStateJson,
   created_at AS createdAt, updated_at AS updatedAt`;
 const eventColumns = `id, room_id AS roomId, workspace_id AS workspaceId, seq, kind, actor_type AS actorType,
@@ -99,8 +99,9 @@ const sessionColumns = `room_id AS roomId, role_id AS roleId, acp_session_id AS 
   profile_version AS profileVersion, override_json AS overrideJson, last_seen_event_id AS lastSeenEventId,
   session_status AS sessionStatus, updated_at AS updatedAt`;
 
-type RoleRow = Omit<RoleProfile, "avatar" | "acpArgs" | "model" | "effort" | "speedTier"> & {
+type RoleRow = Omit<RoleProfile, "avatar" | "isolateHostPlugins" | "acpArgs" | "model" | "effort" | "speedTier"> & {
   avatar: string | null;
+  isolateHostPlugins: number | null;
   acpArgsJson: string;
   model: string | null;
   effort: NonNullable<RoleProfile["effort"]> | null;
@@ -117,10 +118,11 @@ type SessionRow = Omit<RoomRoleSessionRecord, "acpSessionId" | "cwd" | "override
 };
 type MemoryHitRow = Omit<MemoryHit, "roomId" | "sourceEventId"> & { roomId: string | null; sourceEventId: number | null };
 
-function decodeRole({ avatar, acpArgsJson, model, effort, speedTier, ...fields }: RoleRow): RoleProfile {
+function decodeRole({ avatar, isolateHostPlugins, acpArgsJson, model, effort, speedTier, ...fields }: RoleRow): RoleProfile {
   return {
     ...fields,
     ...(avatar !== null && { avatar }),
+    ...(isolateHostPlugins !== null && { isolateHostPlugins: isolateHostPlugins === 1 }),
     acpArgs: JSON.parse(acpArgsJson) as string[],
     ...(model !== null && { model }),
     ...(effort !== null && { effort }),
@@ -162,8 +164,12 @@ export class Store {
       this.db.exec("PRAGMA busy_timeout = 3000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
       this.transaction(() => {
         this.db.exec(schema);
-        if (!this.db.prepare("PRAGMA table_info(roles)").all().some(({ name }) => name === "avatar")) {
+        const roleFields = new Set(this.db.prepare("PRAGMA table_info(roles)").all().map(({ name }) => name));
+        if (!roleFields.has("avatar")) {
           this.db.exec("ALTER TABLE roles ADD COLUMN avatar TEXT");
+        }
+        if (!roleFields.has("isolate_host_plugins")) {
+          this.db.exec("ALTER TABLE roles ADD COLUMN isolate_host_plugins INTEGER");
         }
       });
     } catch (error) {
@@ -236,13 +242,15 @@ export class Store {
 
   putRole(role: RoleProfile): void {
     this.statement(`INSERT INTO roles (id, handle, display_name, avatar, acp_command, acp_args_json, model, effort, speed_tier,
-      role_prompt, profile_version, default_access, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      role_prompt, profile_version, default_access, isolate_host_plugins, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (id) DO UPDATE SET handle = excluded.handle, display_name = excluded.display_name,
         avatar = excluded.avatar, acp_command = excluded.acp_command, acp_args_json = excluded.acp_args_json, model = excluded.model,
         effort = excluded.effort, speed_tier = excluded.speed_tier, role_prompt = excluded.role_prompt,
-        profile_version = excluded.profile_version, default_access = excluded.default_access, updated_at = excluded.updated_at`)
+        profile_version = excluded.profile_version, default_access = excluded.default_access,
+        isolate_host_plugins = excluded.isolate_host_plugins, updated_at = excluded.updated_at`)
       .run(role.id, role.handle, role.displayName, role.avatar ?? null, role.acpCommand, JSON.stringify(role.acpArgs), role.model ?? null,
-        role.effort ?? null, role.speedTier ?? null, role.rolePrompt, role.profileVersion, role.defaultAccess, Date.now());
+        role.effort ?? null, role.speedTier ?? null, role.rolePrompt, role.profileVersion, role.defaultAccess,
+        role.isolateHostPlugins === undefined ? null : Number(role.isolateHostPlugins), Date.now());
   }
 
   deleteRole(roleId: string): void {
@@ -313,6 +321,26 @@ export class Store {
     return this.statement(`SELECT 1 FROM events WHERE room_id = ? AND kind = 'approval_resolved'
       AND json_extract(payload_json, '$.decision') = 'allow' AND json_extract(payload_json, '$.scope') = 'room'
       AND json_extract(payload_json, '$.commandPrefix') = ? LIMIT 1`).get(roomId, prefix) !== undefined;
+  }
+
+  putWorkspaceToolGrant(workspaceId: string, grantKey: string, label: string): void {
+    this.statement(`INSERT INTO workspace_tool_grants (workspace_id, grant_key, label, created_at)
+      VALUES (?, ?, ?, ?) ON CONFLICT (workspace_id, grant_key) DO NOTHING`).run(workspaceId, grantKey, label, Date.now());
+  }
+
+  hasWorkspaceToolGrant(workspaceId: string, grantKey: string): boolean {
+    return this.statement("SELECT 1 FROM workspace_tool_grants WHERE workspace_id = ? AND grant_key = ?")
+      .get(workspaceId, grantKey) !== undefined;
+  }
+
+  listWorkspaceToolGrants(workspaceId: string): WorkspaceToolGrant[] {
+    return this.all<WorkspaceToolGrant>(`SELECT workspace_id AS workspaceId, grant_key AS grantKey, label, created_at AS createdAt
+      FROM workspace_tool_grants WHERE workspace_id = ? ORDER BY created_at DESC, grant_key`, workspaceId);
+  }
+
+  deleteWorkspaceToolGrant(workspaceId: string, grantKey: string): boolean {
+    return !!this.statement("DELETE FROM workspace_tool_grants WHERE workspace_id = ? AND grant_key = ?")
+      .run(workspaceId, grantKey).changes;
   }
 
   getPlan(roomId: string): PlanRecord | undefined {

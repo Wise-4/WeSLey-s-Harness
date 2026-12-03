@@ -116,10 +116,10 @@ async function verify() {
       "-c", "commit.gpgsign=false", "commit", "-m", "Autonomy fixture base");
     daemon = await startDaemon(join(root, "state"), 0);
     const base = daemon.url;
-    async function request<T>(path: string, body?: unknown, status = 200): Promise<T> {
+    async function request<T>(path: string, body?: unknown, status = 200, method = "POST"): Promise<T> {
       const signal = AbortSignal.timeout(5000);
       const response = await fetch(base + path, body === undefined ? { signal } : {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal,
+        method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal,
       });
       const result = await response.text();
       assert.equal(response.status, status, `${path}: ${result}`);
@@ -135,6 +135,7 @@ async function verify() {
     for (const mode of ["readonly", "edit"] as const) {
       const room = await request<RoomRecord>(`/api/workspaces/${workspace.id}/rooms`, { title: mode }, 201);
       const path = "/api/rooms/" + room.id;
+      await request(path, { toolPolicy: "auto_deny" }, 200, "PATCH");
       await request(path + "/messages", mode === "edit"
         ? { text: "Fix sample.txt", intent: "start", roleHandle: writer.handle, auditHandle: auditor.handle }
         : { text: "Inspect sample.txt", intent: "discuss", roleHandle: writer.handle }, 202);
@@ -173,7 +174,7 @@ async function verify() {
     assert.equal(await readFile(join(repo, "sample.txt"), "utf8"), initial);
     assert.equal(await readFile(outside, "utf8"), "outside remains untouched\n");
     assert.equal(await git("status", "--porcelain"), "");
-    console.log("Default tool policy: both ACP modes finished with no approvals. Scoped reads and the writer edit ran, push/merge/shell/escapes were denied and attributed without raw command input.");
+    console.log("Auto-deny room policy: both ACP modes finished with no approvals. Scoped reads and the writer edit ran, push/merge/shell/escapes were denied and attributed without raw command input.");
   } finally {
     try {
       await daemon?.close();

@@ -56,3 +56,13 @@ macOS arm64 上 `pnpm typecheck && pnpm probe:all` 退出 0。`agy` 与 Codex �
 - [ ] 支持同一工作区多 Room 并行各自绑定独立任务 Worktree，互不干扰。
 - [ ] Windows 实机回归测试：验证 ACP 子进程启动（无 `.cmd` `EINVAL`）、`taskkill /T /F` 进程树清理、Git 影子快照回退与中文 FTS5 检索全绿。
 - [ ] （可选）套一层轻量 Tauri / Electron 壳提供桌面图标与托盘管理。
+
+---
+
+## P0：工具信任与聊天路由清晰度
+
+- [x] 红线硬拒落盘，常规项目操作和受控多语言测试自动放行。未知工具支持工作区信任与撤销。
+- [x] AGY 角色插件隔离。空回复工具失败可原地重试，Stop 作废待重试回合。
+- [x] 挂起编码任务与只读讨论分别恢复。输入框显示与控制面共用规则的路由预览。
+
+macOS 验收使用 `pnpm typecheck`、`pnpm --filter @myharness/web build` 和 `pnpm p0:accept`。真实 AGY ACP 完成首次工具确认、同工作区免确认复用和宿主插件隔离。Chromium 验证路由切换、明确角色的继续操作、工具信任与空回复重试。Windows 实机回归见 M4。

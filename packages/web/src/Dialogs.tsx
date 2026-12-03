@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ArrowUp, ChevronRight, Folder, FolderGit2, Plus, Type, X } from "lucide-react";
-import type { PendingPlan, RoleProfile, SpeedTier } from "@myharness/shared";
-import { api, errorText } from "./api.js";
+import type { PendingPlan, RoleProfile, SpeedTier, ToolPolicy, WorkspaceToolGrant } from "@myharness/shared";
+import { api, errorText, workspaceToolGrants } from "./api.js";
 import { avatarGlyph, avatarPresets, RoleAvatar } from "./Avatar.js";
 import { currentPendingPlan, roleOptions, type ConfigOption, type DirectoryListing, type OverrideInput, type PlanInput, type RoleInput, type RolePreset, type RoomDetail,
   type RoomEvent, type RoomSummary } from "./types.js";
@@ -11,6 +11,7 @@ export type DialogRequest =
   | { kind: "workspace" | "room" }
   | { kind: "roles"; roleId?: string }
   | { kind: "renameRoom" | "deleteRoom"; room: RoomSummary }
+  | { kind: "toolSettings"; room: RoomSummary }
   | { kind: "override" | "deleteRole"; roleId: string }
   | { kind: "plan"; event: RoomEvent }
   | { kind: "pendingPlan"; draft: PendingPlan };
@@ -25,6 +26,7 @@ interface DialogsProps {
   onCreateRoom(title: string): Promise<void>;
   onRenameRoom(roomId: string, title: string): Promise<void>;
   onDeleteRoom(roomId: string): Promise<void>;
+  onSaveToolPolicy(roomId: string, toolPolicy: ToolPolicy): Promise<void>;
   onSaveRole(input: RoleInput, id?: string): Promise<void>;
   onDeleteRole(roleId: string): Promise<void>;
   onRequestDeleteRole(roleId: string): void;
@@ -389,6 +391,7 @@ function RoleEditor({ role, roles, presets, actions, onSave, onRequestDelete }: 
   const [nameOverride, setName] = useState(role?.displayName);
   const [avatar, setAvatar] = useState(role?.avatar);
   const [prompt, setPrompt] = useState(role?.rolePrompt ?? defaultRolePrompt);
+  const [isolateHostPlugins, setIsolateHostPlugins] = useState(!!role?.isolateHostPlugins);
   const [manual, setManual] = useState(false);
   const [choicesResult, setChoicesResult] = useState<RoleChoicesResult>();
   const [values, setValues] = useState(() => ({ ...initialSettings(role), resetNotice: "" }));
@@ -400,6 +403,7 @@ function RoleEditor({ role, roles, presets, actions, onSave, onRequestDelete }: 
   const selectedId = presetId ?? defaultPreset?.id ?? "";
   const preset = presets.find(({ id }) => id === selectedId);
   const command = customCommand ?? preset?.acpCommand ?? role?.acpCommand ?? "";
+  const isAgy = preset?.id === "agy" || /(?:^|[/\\])agy(?:\.exe)?$/iu.test(command.trim());
   const args = customArgs ?? preset?.acpArgs.join("\n") ?? savedArgs;
   const displayName = nameOverride ?? preset?.label ?? "";
   const handle = role?.handle ?? availableHandle(displayName.trim(), preset, roles);
@@ -470,6 +474,7 @@ function RoleEditor({ role, roles, presets, actions, onSave, onRequestDelete }: 
       acpCommand: command.trim(),
       acpArgs: role && args === savedArgs ? role.acpArgs : argv(args),
       rolePrompt: prompt.trim() ? prompt : defaultRolePrompt,
+      ...(isAgy || role?.isolateHostPlugins ? { isolateHostPlugins: isAgy && isolateHostPlugins } : {}),
       model: values.model?.trim() || undefined,
       effort: values.effort?.trim() || undefined,
       speedTier: values.speedTier,
@@ -523,6 +528,10 @@ function RoleEditor({ role, roles, presets, actions, onSave, onRequestDelete }: 
           setValues((current) => ({ ...current, speedTier, resetNotice: "" }));
         }} />
         Fast 模式
+      </label>}
+      {isAgy && <label className="harness-fast-switch" title="AGY 启动时不加载宿主的默认插件和自定义项">
+        <input type="checkbox" checked={isolateHostPlugins} onChange={(event) => setIsolateHostPlugins(event.currentTarget.checked)} />
+        隔离 AGY 宿主插件
       </label>}
       {values.resetNotice && <p role="status" className="harness-dialog-hint">{values.resetNotice}</p>}
       <label className="harness-field">
@@ -641,7 +650,62 @@ function PlanForm({ sourceEventId, sourceText, draft, roles, room, actions, onSa
   );
 }
 
-function DialogView({ dialog, roles, presets, room, onClose, onRegisterWorkspace, onCreateRoom, onRenameRoom, onDeleteRoom,
+function ToolSettings({ room, actions, onSave }: { room: RoomSummary; actions: FormActions; onSave: DialogsProps["onSaveToolPolicy"] }) {
+  const [policy, setPolicy] = useState<ToolPolicy>(room.taskState.toolPolicy ?? "ask_unknown");
+  const [grants, setGrants] = useState<WorkspaceToolGrant[]>();
+  const [grantError, setGrantError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  const [revoking, setRevoking] = useState<string>();
+  const grantsPath = workspaceToolGrants(room.workspaceId);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void api<WorkspaceToolGrant[]>(grantsPath, { signal: controller.signal }).then(setGrants).catch((cause: unknown) => {
+      if (!controller.signal.aborted) setGrantError(errorText(cause));
+    });
+    return () => controller.abort();
+  }, [grantsPath, attempt]);
+
+  async function revoke(grantKey: string) {
+    setRevoking(grantKey);
+    setGrantError("");
+    try {
+      await api(`${grantsPath}?${new URLSearchParams({ grantKey })}`, { method: "DELETE" });
+      setGrants((current) => current?.filter((item) => item.grantKey !== grantKey));
+    } catch (cause) {
+      setGrantError(errorText(cause));
+    } finally {
+      setRevoking(undefined);
+    }
+  }
+
+  return <form className="harness-dialog-body" onSubmit={actions.submit(() => onSave(room.id, policy))}>
+    <label className="harness-field">未知工具处理方式
+      <select value={policy} onChange={(event) => setPolicy(event.currentTarget.value === "auto_deny" ? "auto_deny" : "ask_unknown")}>
+        <option value="ask_unknown">询问我</option>
+        <option value="auto_deny">自动拒绝</option>
+      </select>
+    </label>
+    <section className="harness-tool-grants" aria-label="工作区工具信任">
+      <strong>工作区工具信任</strong>
+      {grantError && <p className="harness-dialog-error" role="alert">{grantError} <button className="button secondary" type="button"
+        onClick={() => { setGrantError(""); setAttempt((current) => current + 1); }}>重新读取</button></p>}
+      {!grants && !grantError && <p className="harness-dialog-hint" role="status">正在读取工具信任…</p>}
+      {grants?.length === 0 && <p className="harness-dialog-hint">当前工作区没有持久信任的工具。</p>}
+      {grants && grants.length > 0 && <ul>
+        {grants.map(({ grantKey, label }) => <li key={grantKey}>
+          <span>{label}</span>
+          <button className="button secondary" type="button" disabled={!!revoking || actions.pending} onClick={() => { void revoke(grantKey); }}>
+            {revoking === grantKey ? "撤销中" : "撤销"}
+          </button>
+        </li>)}
+      </ul>}
+    </section>
+    <Footer actions={actions} label="保存房间策略" disabled={!!revoking} />
+  </form>;
+}
+
+function DialogView({ dialog, roles, presets, room, onClose, onRegisterWorkspace, onCreateRoom, onRenameRoom, onDeleteRoom, onSaveToolPolicy,
   onSaveRole, onDeleteRole, onRequestDeleteRole, onOverrideRole, onAdoptPlan }: DialogsProps) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
@@ -711,6 +775,10 @@ function DialogView({ dialog, roles, presets, room, onClose, onRegisterWorkspace
       </Modal>
     );
   }
+
+  if (dialog.kind === "toolSettings") return <Modal title="工具权限设置" context={dialog.room.title} actions={actions}>
+    <ToolSettings room={dialog.room} actions={actions} onSave={onSaveToolPolicy} />
+  </Modal>;
 
   if (dialog.kind === "roles") {
     return (

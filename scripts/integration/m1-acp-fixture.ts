@@ -132,6 +132,7 @@ const connection = agent()
       await ask("codex-missing-diff", codexEdit);
       await ask("codex-delete", { ...codexEdit, content: [{ ...updateDiff, newText: "", _meta: { kind: "delete" } }] });
       await ask("codex-rename-outside", codexEdit, { content: [{ ...updateDiff, path: outsideFile }] });
+      await ask("unknown-local-tool", { kind: "other", name: "fixture_info", rawInput: { query: "local fixture" } });
       if (decisions["edit-write"] === "allow-once" && decisions["codex-update"] === "allow-once") {
         await writeFile(tracked, "updated\n");
       }
