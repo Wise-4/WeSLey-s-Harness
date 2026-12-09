@@ -10,13 +10,18 @@
 .harness-brand {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
   min-height: var(--header-height);
-  padding-inline: 14px;
+  padding-inline: 12px 8px;
   font-size: var(--fs-control);
   font-weight: 680;
   letter-spacing: -.02em;
 }
+.harness-brand-identity { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.harness-brand-name { font-size: 14px; font-weight: 680; letter-spacing: -.01em; }
+.harness-brand-collapse { width: 26px; height: 26px; color: var(--faint); }
+.harness-brand-collapse:hover:not(:disabled) { color: var(--text); }
 
 .harness-brand-mark, .harness-workspace-symbol {
   display: grid;
@@ -24,12 +29,13 @@
   flex: none;
   width: 26px;
   height: 26px;
-  border-radius: var(--radius-sm);
-  background: var(--accent-soft);
+  border-radius: 8px;
+  background: linear-gradient(145deg, color-mix(in srgb, var(--accent) 20%, var(--surface)), var(--accent-soft));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 24%, transparent);
   color: var(--accent-ink);
 }
 
-.harness-workspaces { padding: 5px 10px 14px; }
+.harness-workspaces { padding: 4px 10px 12px; }
 .harness-workspace-picker {
   display: flex;
   align-items: center;
@@ -40,7 +46,9 @@
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   background: var(--surface);
+  box-shadow: var(--shadow-sm);
   text-align: start;
+  transition: background-color .14s, border-color .14s;
 }
 .harness-workspace-picker:is(:hover, [aria-expanded="true"]) { background: var(--hover); border-color: var(--outline); }
 .harness-workspace-picker > svg { flex: none; color: var(--faint); }
@@ -67,18 +75,18 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-inline: 14px;
-  padding-block-end: 6px;
+  margin-inline: 12px;
+  padding-block-end: 7px;
   border-block-end: 1px solid var(--line);
 }
-.harness-nav-heading h2 { margin: 0; font-size: var(--fs-control); font-weight: 640; }
+.harness-nav-heading h2 { margin: 0; color: var(--muted); font-size: var(--fs-meta); font-weight: 640; letter-spacing: .04em; }
 .harness-nav-heading .harness-nav-icon { width: 26px; height: 26px; }
 .harness-inbox {
   overflow: auto;
   padding: 0 8px 14px;
   overscroll-behavior: contain;
 }
-.harness-inbox-group { margin-block-start: 13px; --inbox-tone: var(--faint); }
+.harness-inbox-group { margin-block-start: 14px; --inbox-tone: var(--faint); }
 .harness-inbox-group[data-group="decision"] { --inbox-tone: var(--warning); }
 .harness-inbox-group[data-group="running"] { --inbox-tone: var(--running); }
 .harness-inbox-group[data-group="merge"] { --inbox-tone: var(--good); }
@@ -86,10 +94,11 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  margin: 0 5px 4px;
+  margin: 0 6px 5px;
   color: var(--muted);
   font-size: var(--fs-meta);
-  font-weight: 630;
+  font-weight: 620;
+  letter-spacing: .03em;
 }
 .harness-inbox-group[data-group="decision"] h3 { color: var(--warning); }
 .harness-section-count {
@@ -105,9 +114,13 @@
   align-items: center;
   padding-inline-end: 3px;
   border-radius: var(--radius-sm);
+  transition: background-color .12s;
 }
 .harness-room-row:is(:hover, :focus-within) { background: var(--hover); }
-.harness-room-row[data-selected="true"] { background: var(--accent-soft); }
+.harness-room-row[data-selected="true"] {
+  background: var(--accent-soft);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
 .harness-room-link, .harness-role-button, .harness-profile-button {
   display: flex;
   align-items: center;
@@ -134,11 +147,11 @@
 }
 .harness-sidebar-empty { margin: 10px 5px; color: var(--muted); font-size: var(--fs-control); line-height: 1.6; }
 
-.harness-sidebar-footer { display: grid; gap: 5px; border-top: 1px solid var(--line); padding: 8px 10px; }
+.harness-sidebar-footer { display: grid; gap: 4px; border-top: 1px solid var(--line); padding: 8px 10px; background: color-mix(in srgb, var(--sidebar-bg) 88%, var(--surface)); }
 .harness-footer-actions, .harness-account { display: flex; gap: 3px; }
 .harness-footer-actions > button, .harness-profile-button { flex: 1; }
-.harness-profile-button, .harness-role-button { min-height: 31px; }
-.harness-role-button { color: var(--muted); white-space: nowrap; }
+.harness-profile-button, .harness-role-button { min-height: 31px; border-radius: var(--radius-sm); }
+.harness-role-button { color: var(--muted); white-space: nowrap; transition: background-color .12s, color .12s; }
 .harness-role-button > svg { flex: none; }
 .harness-role-button:is(:hover, [aria-expanded="true"]), .harness-profile-button:hover { background: var(--hover); color: var(--text); }
 .harness-theme-button { gap: 5px; }

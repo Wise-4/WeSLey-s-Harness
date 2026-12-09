@@ -1,9 +1,9 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import { AlertTriangle, Check, ChevronRight, CircleAlert, Command, Ellipsis, FolderGit2, FolderOpen, GitBranch, GitMerge, Menu, MessageSquare, Network, PanelLeftClose, PanelLeftOpen, PanelRight, Play, RefreshCw, RotateCcw, Search, Square, Terminal, X } from "lucide-react";
+import { AlertTriangle, Check, ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleAlert, Command, Ellipsis, FolderGit2, FolderOpen, GitBranch, GitMerge, Menu, MessageSquare, Network, PanelLeftOpen, PanelRight, Play, RefreshCw, RotateCcw, Search, Square, Terminal, X } from "lucide-react";
 import { roomActivityKinds, type DeleteResult, type DiffSourceKind, type GitSnapshot, type RoleProfile,
   type DeliveryPreview, type DeliveryResult, type RoomActivityUpdate, type RoomStatus, type StopTurnResult, type TeamConfig, type WorkspaceSettingsUpdate, type WsEnvelope } from "@myharness/shared";
 import { api, ApiError, errorText, roomPath, workspacePath, workspaceRooms } from "./api.js";
-import type { ChatDisplay, ComposerHandle } from "./Chat.js";
+import type { ChatDisplay, CollapseAllSignal, ComposerHandle } from "./Chat.js";
 import type { StageRequest } from "./Inspector.js";
 import type { DialogRequest } from "./Dialogs.js";
 import { readDefaultTeam, readOperatorProfile, readSidebarCollapsed, saveOperatorProfile, saveSidebarCollapsed, type OperatorProfile } from "./preferences.js";
@@ -15,6 +15,11 @@ import { statusLabels, type MemoryHit, type MessageDraft, type OverrideInput, ty
 import { useRoom } from "./use-room.js";
 
 const chatDisplayKey = "myharness.v8.chat-display";
+const chatDisplays: ReadonlyArray<{ id: ChatDisplay; label: string; title: string }> = [
+  { id: "briefing", label: "简报", title: "只显示结论与交付摘要" },
+  { id: "timeline", label: "时间线", title: "按发生顺序展开执行记录" },
+  { id: "full", label: "完整", title: "显示全部思考、工具与执行细节" },
+];
 function readChatDisplay(): ChatDisplay {
   try {
     const value = localStorage.getItem(chatDisplayKey);
@@ -100,8 +105,8 @@ function storeSelection(selection: Selection) {
   try { localStorage.setItem(selectionKey, JSON.stringify(selection)); } catch { /* URL remains usable. */ }
 }
 
-function Notices({ room, busy, onResume, onTeam, onModel }: {
-  room: RoomDetail; busy: boolean; onResume(): void; onTeam(): void; onModel(roleId: string): void;
+function Notices({ room, busy, onResume, onTeam, onModel, onDismiss }: {
+  room: RoomDetail; busy: boolean; onResume(): void; onTeam(): void; onModel(roleId: string): void; onDismiss(): void;
 }) {
   const { taskState, status } = room;
   if (taskState.organization?.decision) return null;
@@ -110,9 +115,10 @@ function Notices({ room, busy, onResume, onTeam, onModel }: {
     const restart = status === "interrupted_on_restart" ? room.events.findLast(({ kind }) => kind === "restart_detected")?.payload as {
       previousStatus?: RoomStatus; diff?: { files?: string[] }; testCommand?: string; testExitCode?: number;
     } | undefined : undefined;
-    return <section className="room-notices" aria-label="任务状态"><div className="notice">
-      <AlertTriangle size={18} aria-hidden="true" /><div className="notice-content">
-        <strong>{status === "awaiting_approval" ? "任务等待处理" : statusLabels[status]}</strong><p>{taskState.pauseReason}</p>
+    return <section className="room-notices" aria-label="任务状态"><div className="notice notice-compact">
+      <AlertTriangle size={16} aria-hidden="true" /><div className="notice-content">
+        <strong>{status === "awaiting_approval" ? "任务等待处理" : statusLabels[status]}</strong>
+        {taskState.pauseReason && <p>{taskState.pauseReason}</p>}
         {restart && <dl className="restart-summary">
           {restart.previousStatus && <div><dt>中断前阶段</dt><dd>{statusLabels[restart.previousStatus]}</dd></div>}
           {restart.diff?.files && <div><dt>已改文件</dt><dd>{restart.diff.files.length}</dd></div>}
@@ -122,6 +128,8 @@ function Notices({ room, busy, onResume, onTeam, onModel }: {
       {quotaRole && <button type="button" className="button secondary" onClick={() => onModel(quotaRole)}>本聊天切模</button>}
       {status !== "needs_check" && taskState.organization && taskState.organization.phase !== "done" && !room.hasActiveJob && <button type="button" className="button secondary"
         disabled={busy} onClick={onResume}><Play size={15} />继续任务</button>}
+      {!room.hasActiveJob && <button type="button" className="icon-button notice-dismiss" aria-label="忽略提示" title="忽略提示"
+        disabled={busy} onClick={onDismiss}><X size={14} aria-hidden="true" /></button>}
     </div></section>;
   }
   if (!taskState.team) return <section className="room-notices" aria-label="团队配置">
@@ -152,6 +160,7 @@ export function App() {
   const [wide, setWide] = useState(() => window.matchMedia("(min-width: 1051px)").matches);
   const inspector = stageOverride ?? wide;
   const [sidebarCollapsed, setSidebarCollapsed] = useState(readSidebarCollapsed);
+  const [collapseAll, setCollapseAll] = useState<CollapseAllSignal>({ collapsed: false, version: 0 });
   const [profile, setProfile] = useState<OperatorProfile>(readOperatorProfile);
   const [profileOpen, setProfileOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -178,6 +187,13 @@ export function App() {
   const visibleRoom = useRef(roomId);
 
   useEffect(() => { visibleRoom.current = roomId; }, [roomId]);
+  useEffect(() => {
+    setCollapseAll({ collapsed: false, version: 0 });
+  }, [roomId]);
+  const documentTitle = room?.title ?? selectedRoom?.title;
+  useEffect(() => {
+    document.title = documentTitle ? `${documentTitle} · Strata` : "Strata";
+  }, [documentTitle]);
   useEffect(() => {
     const query = window.matchMedia("(min-width: 1051px)");
     const update = () => setWide(query.matches);
@@ -311,7 +327,7 @@ export function App() {
         setPaletteOpen((open) => !open);
         return;
       }
-      if (mod && !event.altKey && key === "b") {
+      if (mod && !event.altKey && (key === "\\" || event.code === "Backslash" || key === "b")) {
         event.preventDefault();
         setSidebarCollapsed((current) => {
           saveSidebarCollapsed(!current);
@@ -547,6 +563,11 @@ export function App() {
       return !current;
     });
   };
+  const toggleCollapseAll = () => setCollapseAll((current) => ({ collapsed: !current.collapsed, version: current.version + 1 }));
+  const changeChatDisplay = (value: ChatDisplay) => {
+    setChatDisplay(value);
+    try { localStorage.setItem(chatDisplayKey, value); } catch { /* 仅保留当前页面的选择。 */ }
+  };
   const changeTheme = (value: Theme) => { applyTheme(value); setTheme(value); };
   const openStage = (request: Omit<StageRequest, "roomId"> = {}) => {
     if (!roomId) return;
@@ -559,6 +580,7 @@ export function App() {
     void roomAction(id === undefined ? "/queue" : "/queue/" + encodeURIComponent(id), undefined, undefined, "DELETE").catch(() => {});
   };
   const resume = () => { void roomAction("/resume", {}).catch(() => {}); };
+  const dismissNotice = () => { void roomAction("/dismiss-notice", {}, "已忽略提示。").catch(() => {}); };
   const retryTurn = (turnId: string) => { void roomAction(`/turns/${encodeURIComponent(turnId)}/retry`, {}).catch(() => {}); };
   const stop = () => { void roomAction("/stop", {}).catch(() => {}); };
   const revert = (expected: GitSnapshot) => { void roomAction("/revert-turn", { expected }, "已退回本轮修改前。").catch(() => {}); };
@@ -586,17 +608,18 @@ export function App() {
         onDeleteRoom={(room) => setDialog({ kind: "deleteRoom", room })}
         onConfigureTeam={openTeam}
         onOpenProfile={() => setProfileOpen(true)}
-        onManageRoles={() => setDialog({ kind: "roles" })} />
+        onManageRoles={() => setDialog({ kind: "roles" })}
+        onCollapseSidebar={toggleSidebar} />
 
       <header className="room-header">
         <button type="button" className="icon-button nav-toggle" aria-label="切换工作区导航" aria-expanded={nav} onClick={() => {
           if (!nav) setInspector(false);
           setNav(!nav);
         }}><Menu size={20} /></button>
-        <button type="button" className="icon-button sidebar-toggle" aria-label={sidebarCollapsed ? "展开侧栏" : "收起侧栏"}
-          aria-expanded={!sidebarCollapsed} title={sidebarCollapsed ? "展开侧栏" : "收起侧栏"} onClick={toggleSidebar}>
-          {sidebarCollapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
-        </button>
+        {sidebarCollapsed && <button type="button" className="icon-button sidebar-toggle" aria-label="展开侧栏"
+          title="展开侧栏 (⌘\)" onClick={toggleSidebar}>
+          <PanelLeftOpen size={18} />
+        </button>}
         <div className="room-heading">
           {workspace && <span className="room-path" title={workspace.repoRoot}>{workspace.name}</span>}
           {workspace && headerRoom && <ChevronRight size={11} aria-hidden="true" />}
@@ -611,15 +634,16 @@ export function App() {
           {running && <button className="button stop-button" type="button" aria-label="全部停止" title="全部停止" onClick={stop} disabled={busy || headerRoom?.status === "stopping"}>
             <Square size={12} fill="currentColor" /><span>全部停止</span>
           </button>}
-          {room && <select className="mh-chat-display" aria-label="消息展示模式" value={chatDisplay} onChange={(event) => {
-            const value = event.currentTarget.value as ChatDisplay;
-            setChatDisplay(value);
-            try { localStorage.setItem(chatDisplayKey, value); } catch { /* 仅保留当前页面的选择。 */ }
-          }}>
-            <option value="briefing">简报</option>
-            <option value="timeline">时间线</option>
-            <option value="full">完整</option>
-          </select>}
+          {room && <div className="mh-display-switch" role="group" aria-label="消息展示模式">
+            {chatDisplays.map(({ id, label, title }) => <button key={id} type="button" aria-pressed={chatDisplay === id}
+              title={title} onClick={() => changeChatDisplay(id)}>{label}</button>)}
+          </div>}
+          {room && <button type="button" className="mh-collapse-all" aria-pressed={collapseAll.collapsed}
+            aria-label={collapseAll.collapsed ? "展开全部 Agent 对话" : "收起全部 Agent 对话"}
+            title="一键收起/展开全部 Agent 对话" onClick={toggleCollapseAll}>
+            {collapseAll.collapsed ? <ChevronsUpDown size={15} aria-hidden="true" /> : <ChevronsDownUp size={15} aria-hidden="true" />}
+            <span>{collapseAll.collapsed ? "展开全部" : "收起全部"}</span>
+          </button>}
           <RoomNotificationButton controls={notifications} />
           {room && <HeaderMenu onTeam={openTeam} onPalette={() => setPaletteOpen(true)} />}
           {room && <button className="icon-button" type="button" aria-label={terminalOpen ? "收起终端" : "打开终端"}
@@ -653,11 +677,11 @@ export function App() {
           </div>
         </div>}
         {room ? <>
-          <Notices room={room} busy={busy} onResume={resume} onModel={openRoleModel} onTeam={openTeam} />
+          <Notices room={room} busy={busy} onResume={resume} onModel={openRoleModel} onTeam={openTeam} onDismiss={dismissNotice} />
           <Suspense fallback={<div className="workspace-empty" role="status"><p>正在加载房间消息…</p></div>}>
             <ChatTimeline key={"timeline-" + room.id} room={room} roles={roles} display={chatDisplay} operator={profile} focusedSource={source} onOpenSource={openMemoryBadge}
               stoppingTurnIds={stoppingTurns} onStopTurn={(turnId) => { void stopTurn(turnId); }} onRetry={retryTurn} retryBusy={busy}
-              onLoadHistory={loadHistory} onDecide={decide} onOpenStage={(nodeId) => openStage({ nodeId })} />
+              onLoadHistory={loadHistory} onDecide={decide} onOpenStage={(nodeId) => openStage({ nodeId })} collapseAllSignal={collapseAll} />
             <Composer ref={composer} key={"composer-" + room.id} room={room} roles={roles} sending={busy} onSend={send}
               onCancelQueued={cancelQueued} />
           </Suspense>

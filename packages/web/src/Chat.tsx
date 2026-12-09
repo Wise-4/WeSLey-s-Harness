@@ -1,6 +1,6 @@
 import type { AgentToolActivity, TurnActivity } from "@myharness/shared";
 import {
-  AtSign, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronUp, CircleAlert, FileCode2,
+  AtSign, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronUp, CircleAlert, Copy, FileCode2,
   GitCommitHorizontal, ListChecks, MessageSquare, PanelRight, RotateCcw, ShieldX, Square, Terminal, X,
 } from "lucide-react";
 import {
@@ -110,6 +110,50 @@ function CollapseToggle({ collapsed, onToggle }: { collapsed: boolean; onToggle:
   </button>;
 }
 
+export interface CollapseAllSignal { collapsed: boolean; version: number }
+
+async function writeClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch { /* Fall back to the selection based copy path. */ }
+  try {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.append(area);
+    area.select();
+    const copied = document.execCommand("copy");
+    area.remove();
+    return copied;
+  } catch {
+    return false;
+  }
+}
+
+function CopyMarkdown({ text }: { text?: string }) {
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+  return <button type="button" className="mh-copy-toggle" aria-label="复制 Markdown" title="复制 Markdown"
+    data-copied={copied || undefined} disabled={!text?.trim()} onClick={() => {
+      if (!text) return;
+      void writeClipboard(text).then((copied) => {
+        if (!copied) return;
+        setCopied(true);
+        window.clearTimeout(timer.current);
+        timer.current = window.setTimeout(() => setCopied(false), 1600);
+      });
+    }}>
+    {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+    <span>{copied ? "已复制" : "复制"}</span>
+  </button>;
+}
+
 function MessageHeading({ role, at, human, humanName, options, live, children }: {
   role?: RoleProfile;
   at: number;
@@ -164,15 +208,20 @@ function AgentBody({ text, activity, display, roles, live, startedAt, durationMs
   return <>{hasActivity || live ? <>{rail}{steps}</> : <>{steps}{rail}</>}</>;
 }
 
-function LiveMessage({ turn, role, rolesByHandle, display, stopping, onStop }: {
+function LiveMessage({ turn, role, rolesByHandle, display, stopping, onStop, collapseAllSignal }: {
   turn: LiveTurn; role?: RoleProfile; display: ChatDisplay; rolesByHandle: ReadonlyMap<string, RoleProfile>; stopping: boolean; onStop: () => void;
+  collapseAllSignal?: CollapseAllSignal;
 }) {
   const [collapsed, setCollapsed] = useState(false);
+  useEffect(() => {
+    if (collapseAllSignal) setCollapsed(collapseAllSignal.collapsed);
+  }, [collapseAllSignal?.version]);
   const author = role ?? { handle: turn.roleId, displayName: "角色" };
   return <article className="mh-message mh-message--agent" data-role-tone={roleTone(author)} data-turn-id={turn.turnId} data-collapsed={collapsed || undefined}>
     <RoleAvatar role={author} active />
     <div className="mh-message-content">
       <MessageHeading role={role} at={turn.startedAt} options={display === "briefing" ? undefined : turn.configOptions} live>
+        <CopyMarkdown text={turn.text} />
         <CollapseToggle collapsed={collapsed} onToggle={() => setCollapsed((value) => !value)} />
         <button className="mh-turn-stop" type="button" aria-label={role ? `停止 @${role.handle}` : "停止回合"}
           title="仅停止此回合" disabled={stopping} onClick={onStop}>
@@ -221,7 +270,7 @@ function FailedReply({ failure, turnId, onRetry, busy }: { failure: EmptyFailure
   </div>;
 }
 
-function ChatMessage({ event, role, rolesByHandle, display, operator, focused, onOpenSource, retryableTurnIds, onRetry, retryBusy }: {
+function ChatMessage({ event, role, rolesByHandle, display, operator, focused, onOpenSource, retryableTurnIds, onRetry, retryBusy, collapseAllSignal }: {
   event: RoomEvent;
   role?: RoleProfile;
   rolesByHandle: ReadonlyMap<string, RoleProfile>;
@@ -232,9 +281,14 @@ function ChatMessage({ event, role, rolesByHandle, display, operator, focused, o
   retryableTurnIds?: string[];
   onRetry: RetryTurn;
   retryBusy: boolean;
+  collapseAllSignal?: CollapseAllSignal;
 }) {
   const [collapsed, setCollapsed] = useState(false);
   const human = event.kind === "human_message";
+  useEffect(() => {
+    // Human bubbles stay readable so the conversation outline remains scannable.
+    if (!human && collapseAllSignal) setCollapsed(collapseAllSignal.collapsed);
+  }, [collapseAllSignal?.version, human]);
   const payload = event.payload as (MessageMedia & {
     configOptions?: ConfigOption[]; stopReason?: string; activity?: TurnActivity; emptyFailure?: EmptyFailure; turnId?: string; durationMs?: number;
   }) | undefined;
@@ -254,6 +308,7 @@ function ChatMessage({ event, role, rolesByHandle, display, operator, focused, o
     <RoleAvatar role={human ? operatorRole : author} />
     <div className="mh-message-content">
       <MessageHeading role={role} human={human} humanName={operator.name} at={event.createdAt} options={display === "briefing" ? undefined : payload?.configOptions}>
+        <CopyMarkdown text={body} />
         <CollapseToggle collapsed={folded} onToggle={() => setCollapsed((value) => !value)} />
       </MessageHeading>
       {folded ? <button type="button" className="mh-message-collapsed" onClick={() => setCollapsed(false)}>
@@ -289,7 +344,7 @@ function CommandEvidence({ event, focused }: { event: RoomEvent; focused: boolea
   </EvidenceCard>;
 }
 
-function EvidenceCard({ event, focused, Icon, title, result, tone, collapsible, preview, children }: {
+function EvidenceCard({ event, focused, Icon, title, result, tone, collapsible, preview, copyText, collapseAllSignal, children }: {
   event: RoomEvent;
   focused: boolean;
   Icon: typeof Terminal;
@@ -298,9 +353,14 @@ function EvidenceCard({ event, focused, Icon, title, result, tone, collapsible, 
   tone?: "good" | "warn";
   collapsible?: boolean;
   preview?: string;
+  copyText?: string;
+  collapseAllSignal?: CollapseAllSignal;
   children?: ReactNode;
 }) {
   const [collapsed, setCollapsed] = useState(false);
+  useEffect(() => {
+    if (collapseAllSignal) setCollapsed(collapseAllSignal.collapsed);
+  }, [collapseAllSignal?.version]);
   const folded = !!collapsible && collapsed && !focused;
   return <article id={`event-${event.id}`} tabIndex={-1} data-memory-target={focused || undefined}
     data-collapsed={folded || undefined}
@@ -310,6 +370,7 @@ function EvidenceCard({ event, focused, Icon, title, result, tone, collapsible, 
       <strong>{title}</strong>
       {result && <span className="mh-evidence-result">{result}</span>}
       <Timestamp at={event.createdAt} />
+      {copyText && <CopyMarkdown text={copyText} />}
       {collapsible && <CollapseToggle collapsed={folded} onToggle={() => setCollapsed((value) => !value)} />}
     </div>
     {folded
@@ -359,7 +420,7 @@ function ProcessCapsule({ label, live, nodeId, onOpenStage, children }: {
   </div>;
 }
 
-function TimelineEvent({ event, roles, rolesByHandle, display, operator, currentBranch, focused, onOpenSource, retryableTurnIds, onRetry, retryBusy, undoneMemory, decision, omitBriefingSummary }: {
+function TimelineEvent({ event, roles, rolesByHandle, display, operator, currentBranch, focused, onOpenSource, retryableTurnIds, onRetry, retryBusy, undoneMemory, decision, omitBriefingSummary, collapseAllSignal }: {
   event: RoomEvent;
   roles: Map<string, RoleProfile>;
   rolesByHandle: ReadonlyMap<string, RoleProfile>;
@@ -374,6 +435,7 @@ function TimelineEvent({ event, roles, rolesByHandle, display, operator, current
   undoneMemory: boolean;
   decision: Pick<Parameters<typeof DecisionNotice>[0], "active" | "selected" | "disabled" | "onDecide">;
   omitBriefingSummary?: boolean;
+  collapseAllSignal?: CollapseAllSignal;
 }) {
   const role = roles.get(event.actorId);
   switch (event.kind) {
@@ -383,7 +445,8 @@ function TimelineEvent({ event, roles, rolesByHandle, display, operator, current
     case "human_message":
     case "agent_message":
       return <ChatMessage event={event} role={role} rolesByHandle={rolesByHandle} display={display} operator={operator} focused={focused}
-        onOpenSource={onOpenSource} retryableTurnIds={retryableTurnIds} onRetry={onRetry} retryBusy={retryBusy} />;
+        onOpenSource={onOpenSource} retryableTurnIds={retryableTurnIds} onRetry={onRetry} retryBusy={retryBusy}
+        collapseAllSignal={collapseAllSignal} />;
     case "test_result":
       return <CommandEvidence event={event} focused={focused} />;
     case "commit_created": {
@@ -398,7 +461,8 @@ function TimelineEvent({ event, roles, rolesByHandle, display, operator, current
     case "briefing": {
       const brief = event.payload as NonNullable<OrganizationState["briefing"]>;
       return <EvidenceCard event={event} focused={focused} Icon={ListChecks} title={omitBriefingSummary ? "交付验证与改动" : "neon 简报"}
-        tone="good" collapsible preview={omitBriefingSummary ? `${brief.files.length} 个改动文件` : brief.summary}>
+        tone="good" collapsible preview={omitBriefingSummary ? `${brief.files.length} 个改动文件` : brief.summary}
+        copyText={brief.summary} collapseAllSignal={collapseAllSignal}>
         {!omitBriefingSummary && <MessageMarkdown text={brief.summary} roles={rolesByHandle} />}
         {(brief.verification || brief.files.length > 0) && <details className="mh-stream-detail mh-command-output" open={omitBriefingSummary || undefined}>
           <summary><ChevronDown size={13} aria-hidden="true" />{brief.verification ? "验证结果 · " : ""}{brief.files.length} 个改动文件</summary>
@@ -439,7 +503,7 @@ function TimelineEvent({ event, roles, rolesByHandle, display, operator, current
   }
 }
 
-export function ChatTimeline({ room, roles, display = "briefing", operator = defaultOperatorProfile, focusedSource, onOpenSource, onStopTurn, stoppingTurnIds, onRetry, retryBusy, onLoadHistory, onDecide, onOpenStage }: {
+export function ChatTimeline({ room, roles, display = "briefing", operator = defaultOperatorProfile, focusedSource, onOpenSource, onStopTurn, stoppingTurnIds, onRetry, retryBusy, onLoadHistory, onDecide, onOpenStage, collapseAllSignal }: {
   room: RoomDetail;
   roles: RoleProfile[];
   display?: ChatDisplay;
@@ -453,6 +517,7 @@ export function ChatTimeline({ room, roles, display = "briefing", operator = def
   onLoadHistory?(until?: number, signal?: AbortSignal): Promise<boolean>;
   onDecide?: Decide;
   onOpenStage?: OpenStage;
+  collapseAllSignal?: CollapseAllSignal;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
   const followTail = useRef(true);
@@ -661,7 +726,7 @@ export function ChatTimeline({ room, roles, display = "briefing", operator = def
             currentBranch={entry.kind === "commit_created" && entry.contentText === room.taskState.finalCommitSha ? room.taskState.taskBranch : undefined}
             onOpenSource={onOpenSource} retryableTurnIds={room.retryableTurnIds} onRetry={onRetry} retryBusy={retryBusy}
             undoneMemory={undoneMemory.has(entry.id)} decision={decisionProps(cardId)}
-            omitBriefingSummary={omitBriefingIds.has(entry.id)} />;
+            omitBriefingSummary={omitBriefingIds.has(entry.id)} collapseAllSignal={collapseAllSignal} />;
         })}
         {activeCard && !hasCardEvent && <DecisionNotice card={activeCard} {...decisionProps(activeCard.id)} />}
         {room.liveTurns.map((turn) => {
@@ -677,7 +742,7 @@ export function ChatTimeline({ room, roles, display = "briefing", operator = def
             </ProcessCapsule>;
           }
           return <LiveMessage key={turn.turnId} turn={turn} role={role} rolesByHandle={roleByHandle} display={display}
-            stopping={stopping} onStop={onStop} />;
+            stopping={stopping} onStop={onStop} collapseAllSignal={collapseAllSignal} />;
         })}
       </div>
     </div>

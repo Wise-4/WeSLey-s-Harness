@@ -1,5 +1,5 @@
 import {
-  Check, ChevronDown, Ellipsis, FolderGit2, GitBranch, Layers3, Network, Palette, Pencil, Plus, Settings2,
+  Check, ChevronDown, Ellipsis, FolderGit2, GitBranch, Network, Palette, PanelLeftClose, Pencil, Plus, Settings2,
   SlidersHorizontal, Trash2, type LucideIcon,
 } from "lucide-react";
 import { useCallback, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
@@ -30,6 +30,7 @@ interface SidebarProps {
   onDeleteRoom(room: RoomSummary): void;
   onOpenProfile(): void;
   onThemeChange(theme: Theme): void;
+  onCollapseSidebar?(): void;
 }
 
 const inboxGroups: ReadonlyArray<{ id: InboxGroup; label: string }> = [
@@ -124,10 +125,18 @@ function NavigationMenu({ menu, label, items, onDismiss }: { menu: OpenMenu; lab
   );
 }
 
+function StrataMark() {
+  return <svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+    <path d="M10 2.4 17 6.1 10 9.8 3 6.1 10 2.4Z" fill="currentColor" />
+    <path d="m3 9.4 7 3.7 7-3.7" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" opacity=".68" />
+    <path d="m3 12.8 7 3.7 7-3.7" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" opacity=".4" />
+  </svg>;
+}
+
 export function Sidebar({
   workspaces, rooms, readActivity, theme, profile, workspaceId, roomId,
   onWorkspaceChange, onRoomChange, onAddWorkspace, onWorkspaceSettings, onAddRoom, onManageRoles, onRenameRoom, onDeleteRoom,
-  onConfigureTeam, onOpenProfile, onThemeChange,
+  onConfigureTeam, onOpenProfile, onThemeChange, onCollapseSidebar,
 }: SidebarProps) {
   const [menu, setMenu] = useState<OpenMenu>();
   const closeMenu = useCallback(() => setMenu(undefined), []);
@@ -155,8 +164,14 @@ export function Sidebar({
   return (
     <aside className="harness-sidebar" aria-label="工作区与房间导航">
       <div className="harness-brand">
-        <span className="harness-brand-mark" aria-hidden="true"><Layers3 size={18} strokeWidth={1.8} /></span>
-        <span>myHarness</span>
+        <span className="harness-brand-identity">
+          <span className="harness-brand-mark" aria-hidden="true"><StrataMark /></span>
+          <span className="harness-brand-name">Strata</span>
+        </span>
+        {onCollapseSidebar && <button type="button" className="icon-button harness-brand-collapse"
+          aria-label="收起侧栏" title="收起侧栏 (⌘\)" onClick={onCollapseSidebar}>
+          <PanelLeftClose size={16} aria-hidden="true" />
+        </button>}
       </div>
 
       <div className="harness-workspaces">

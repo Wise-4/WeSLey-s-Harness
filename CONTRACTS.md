@@ -49,7 +49,7 @@ astra 的功能性问题先回到 neon。neon 可签发 `functional` 待决策�
 
 ### Web 客户端
 
-工作台使用 `taskState.inboxGroup` 分组，在 Diff & 交付按 `organization.nodes[].parentId` 投影执行树。节点详情渲染 Markdown 并折叠长文本。独立子任务 Diff 复用 `GET /rooms/:id/nodes/:nodeId/diff`。文件页复用目录、搜索和预览 API，支持主仓库与任务工作区切换及独立预览。当前拍板卡以快照为准，已选项从成功决策生成的 `human_message` 事件的 `cardId` 和 `optionId` 恢复。浏览器保存的新房间默认团队在创建成功后通过现有 `PATCH /rooms/:id` 应用。
+工作台使用 `taskState.inboxGroup` 分组，在 Diff & 交付按 `organization.nodes[].parentId` 投影执行树。执行树同时汇总 `room.liveTurns` 与历史 `agent_message` 中未出现在当前任务节点里的角色，标记为「参与对话 / 直聊」，可查看本房间参与摘要并快捷切模。节点详情渲染 Markdown 并折叠长文本。独立子任务 Diff 复用 `GET /rooms/:id/nodes/:nodeId/diff`。文件页复用目录、搜索和预览 API，支持主仓库与任务工作区切换及独立预览。当前拍板卡以快照为准，已选项从成功决策生成的 `human_message` 事件的 `cardId` 和 `optionId` 恢复。浏览器保存的新房间默认团队在创建成功后通过现有 `PATCH /rooms/:id` 应用。
 
 ## ACP 会话
 
@@ -62,7 +62,7 @@ astra 的功能性问题先回到 neon。neon 可签发 `functional` 待决策�
 - 主任务从已提交 HEAD 创建工作树。并行子任务对同一主任务快照独立修改，收回本地 Git 对象后合并。冲突版本及 Diff 交回 astra 处理。`GET /rooms/:id/nodes/:nodeId/diff` 按房间和执行节点读取子任务 Diff。
 - 工作树执行验证，前后快照必须匹配；终审提交再次核对受审的 HEAD、工作树及索引。自动提交仅更新本地任务分支。默认分支交付须经预检并提供预期两端 SHA。
 - ACP 工具请求按个人工作台直通策略执行：可写回合（`neon`、`astra`、`subagent` 与 `@直聊`）默认放行本地编辑与常规命令（含 `git push` / `gh` / `curl` / 包发布等，由提示词约束未获操作者要求前不主动远端推送）；硬性拦截仅保留三类结构保护：只读回合（`explore` / `review`）禁止写文件与非只读命令、禁止直接覆写 `.git/` 元数据、禁止绕过 `upsert_memory_entry` 直接写 `<dataDir>/memory/`。适配器自身工具和外部程序的操作系统权限由运行环境提供。
-- Stop 撤销当前轮次令牌、停止进程并保留可恢复状态。重启后保留待决策卡，中断任务等待显式恢复。Windows 通过 taskkill 回收进程树，POSIX 通过独立进程组回收。
+- Stop 撤销当前轮次令牌、停止进程并保留可恢复状态。重启后保留待决策卡，中断任务等待显式恢复；没有未完成 `organization`（或 `organization.phase === "done"`）的房间直接回到 `idle`，仅落盘 `restart_detected` 事件留痕。`POST /rooms/:id/dismiss-notice` 在无活跃任务且状态为 `interrupted_on_restart` / `paused` / `needs_check` 时清除 `pauseReason` 并恢复 `idle`，不销毁任务分支、工作树或聊天历史。`@直聊` 发送会从 `idle` / `interrupted_on_restart` / `paused` 自动进入 `discussing` 并清除旧 `pauseReason`。Windows 通过 taskkill 回收进程树，POSIX 通过独立进程组回收。
 
 ## 存储与知识
 

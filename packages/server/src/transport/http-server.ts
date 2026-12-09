@@ -407,6 +407,9 @@ async function handleApi(
       return respond(response, 200, await runtime.resetTask(id));
     }
     if (post && action === "resume" && parts.length === 4) return respond(response, 202, await runtime.resume(id));
+    if (post && action === "dismiss-notice" && parts.length === 4) {
+      return respond(response, 200, runtime.dismissNotice(id));
+    }
     if (post && action === "decision" && parts.length === 4) {
       const { cardId, optionId } = decisionInput(await readJsonBody(request));
       return respond(response, 202, await runtime.decide(id, cardId, optionId));

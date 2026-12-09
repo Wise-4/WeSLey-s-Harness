@@ -1,24 +1,25 @@
 /*
  * 表面层级：canvas（画布）< surface（面板）< elevated（浮起元素）。
- * 边框统一使用半透明 hairline，避免「框套框」的硬线感。
+ * 边框统一使用半透明 hairline，投影分为 sm（控件）/ md（浮层）两档，
+ * 避免「框套框」与生硬灰边。
  */
 :root {
   color-scheme: dark;
-  --canvas: #101112;
-  --sidebar-bg: #151617;
-  --surface: #141516;
-  --elevated: #1c1e1f;
-  --hover: #232526;
-  --hairline: rgb(255 255 255 / 7.5%);
-  --outline: rgb(255 255 255 / 16%);
-  --text: #ebedec;
-  --muted: #a4aaa7;
-  --faint: #888f8b;
-  --accent: #32f08c;
-  --accent-hover: #67f5a8;
-  --accent-text: #082217;
+  --canvas: #0d0e10;
+  --sidebar-bg: #111214;
+  --surface: #141518;
+  --elevated: #1a1c20;
+  --hover: #22252a;
+  --hairline: rgb(255 255 255 / 8%);
+  --outline: rgb(255 255 255 / 15%);
+  --text: #e9ecea;
+  --muted: #a3a9a5;
+  --faint: #858c88;
+  --accent: #3ee99b;
+  --accent-hover: #63f2b2;
+  --accent-text: #052015;
   --accent-ink: var(--accent);
-  --accent-soft: rgb(50 240 140 / 9%);
+  --accent-soft: rgb(62 233 155 / 10%);
   --running: #6fd3a6;
   --danger: #ef8f92;
   --warning: #e2b57c;
@@ -27,8 +28,10 @@
   --diff-add-bg: rgb(74 178 125 / 12%);
   --diff-remove: #f09a9d;
   --diff-remove-bg: rgb(220 96 100 / 12%);
-  --diff-hunk: rgb(50 240 140 / 7%);
-  --shadow: 0 18px 44px rgb(0 0 0 / 52%);
+  --diff-hunk: rgb(62 233 155 / 7%);
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 34%), 0 1px 1px rgb(0 0 0 / 18%);
+  --shadow-md: 0 14px 38px rgb(0 0 0 / 48%), 0 2px 8px rgb(0 0 0 / 26%);
+  --shadow: var(--shadow-md);
   --role-iris: #a9b8ff;
   --role-violet: #c6a8f0;
   --role-blue: #8ec2f5;
@@ -46,20 +49,20 @@
 :root[data-theme="light"] {
   color-scheme: light;
   --canvas: #fcfcfb;
-  --sidebar-bg: #f1f2f0;
+  --sidebar-bg: #f3f4f5;
   --surface: #ffffff;
-  --elevated: #f4f5f3;
-  --hover: #e8ebe8;
-  --hairline: rgb(23 41 30 / 8%);
-  --outline: rgb(23 41 30 / 18%);
-  --text: #1d2621;
-  --muted: #525c56;
-  --faint: #606c65;
-  --accent: #0fdc78;
-  --accent-hover: #0bc86b;
-  --accent-text: #062819;
-  --accent-ink: #05633a;
-  --accent-soft: #e1f5e9;
+  --elevated: #f6f7f8;
+  --hover: #eceef0;
+  --hairline: rgb(22 32 28 / 8%);
+  --outline: rgb(22 32 28 / 16%);
+  --text: #1b2420;
+  --muted: #55605a;
+  --faint: #6c766f;
+  --accent: #0b8a5b;
+  --accent-hover: #097a50;
+  --accent-text: #ffffff;
+  --accent-ink: #056b44;
+  --accent-soft: #e6f5ed;
   --running: #1f8a63;
   --danger: #c04a54;
   --warning: #94601f;
@@ -69,7 +72,9 @@
   --diff-remove: #b8434d;
   --diff-remove-bg: rgb(200 70 80 / 9%);
   --diff-hunk: rgb(15 130 74 / 8%);
-  --shadow: 0 18px 40px rgb(24 30 48 / 15%);
+  --shadow-sm: 0 1px 2px rgb(24 32 28 / 6%), 0 1px 1px rgb(24 32 28 / 4%);
+  --shadow-md: 0 12px 32px rgb(24 32 28 / 10%), 0 2px 6px rgb(24 32 28 / 5%);
+  --shadow: var(--shadow-md);
   --role-iris: #5240c0;
   --role-violet: #7a45a0;
   --role-blue: #2f6ba3;

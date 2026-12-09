@@ -584,7 +584,8 @@ export class RoomRuntime {
     const event = this.append(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: input.text, payload: media });
     onRecord?.();
     if (route.kind === "direct") {
-      const state = room.status === "idle" ? this.change(room, "discussing", {}) : room;
+      const state = ["idle", "interrupted_on_restart", "paused"].includes(room.status)
+        ? this.change(room, "discussing", { pauseReason: undefined }) : room;
       this.begin(state, async (job) => {
         await this.organization.direct(job, role, input.text);
       }, [role.id], event.id, true);
@@ -604,6 +605,14 @@ export class RoomRuntime {
     if (this.roomJobs(roomId).length || !org || org.phase === "done" || org.decision ||
       !["paused", "interrupted_on_restart", "awaiting_approval"].includes(room.status)) conflict("No interrupted task to resume");
     return this.restartOrganization(room, {});
+  }
+
+  dismissNotice(roomId: string): RoomRecord {
+    const room = this.getRoom(roomId);
+    if (this.roomJobs(roomId).length) conflict("Stop the active task before dismissing this notice");
+    if (!["interrupted_on_restart", "paused", "needs_check", "awaiting_approval"].includes(room.status)) conflict("There is no room notice to dismiss");
+    // Keep the task branch, worktree and chat history; only clear the blocking banner state.
+    return this.change(room, "idle", { pauseReason: undefined });
   }
 
   decide(roomId: string, cardId: string, optionId: string): RoomRecord {
@@ -780,13 +789,27 @@ export class RoomRuntime {
         continue;
       }
       const summary = await this.delivery.taskDiff(room);
+      const restartPayload = {
+        previousStatus: room.status, diff: summary, testCommand: state.lastTestCommand, testExitCode: state.lastTestExitCode,
+      };
+      if (!state.organization || state.organization.phase === "done") {
+        // A plain direct conversation has no resumable organization. Record the
+        // restart for the timeline, then return the room to idle instead of
+        // locking it behind a permanent "interrupted" banner.
+        this.change(room, "idle", {
+          mandateEpoch: state.mandateEpoch + 1, pauseReason: undefined,
+          ...(state.organization && { organization: this.stoppedOrganization(room) }),
+          ownedProcessIds: alive?.length ? alive : undefined,
+          ...(state.setup?.status === "running" && { setup: { status: "interrupted", detail: "Daemon restarted during workspace setup" } }),
+        }, system("restart_detected", "Daemon restarted; no unfinished task, room returned to idle", restartPayload),
+          () => { this.retireSessions(room.id); });
+        continue;
+      }
       this.change(room, "interrupted_on_restart", {
         mandateEpoch: state.mandateEpoch + 1, organization: this.stoppedOrganization(room),
         ownedProcessIds: alive?.length ? alive : undefined, pauseReason: "Daemon restarted; send Continue to resume",
         ...(state.setup?.status === "running" && { setup: { status: "interrupted", detail: "Daemon restarted during workspace setup" } }),
-      }, system("restart_detected", "Daemon restarted; no work was resumed", {
-        previousStatus: room.status, diff: summary, testCommand: state.lastTestCommand, testExitCode: state.lastTestExitCode,
-      }), () => { this.retireSessions(room.id); });
+      }, system("restart_detected", "Daemon restarted; no work was resumed", restartPayload), () => { this.retireSessions(room.id); });
     }
   }
 

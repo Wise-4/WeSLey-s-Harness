@@ -1,5 +1,5 @@
 export const themes = [
-  { id: "dark", label: "深色", swatch: "#101112" },
+  { id: "dark", label: "深色", swatch: "#0d0e10" },
   { id: "light", label: "浅色", swatch: "#fcfcfb" },
 ] as const;
 

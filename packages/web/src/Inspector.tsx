@@ -4,7 +4,7 @@ import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, use
 import { type DiffSourceKind, type DiffSourceResult, type ExecutionNode, type GitSnapshot, type LocalBranches, type RoleProfile, type TaskCheckpoint } from "@myharness/shared";
 import { api, errorText, roomPath, workspacePath } from "./api.js";
 import { DiffReviewActions, PatchView, readDiffView, saveDiffView, useDiffComments, type DiffView } from "./DiffReview.js";
-import { ExecutionTree, NodeDetails, Verification } from "./LiveStage.js";
+import { ExecutionTree, NodeDetails, ParticipantDetails, roomParticipants, Verification } from "./LiveStage.js";
 import { MemorySourceBadges, memorySources } from "./MemorySourceBadges.js";
 import { parsePatch, type PatchFile } from "./patch.js";
 import { type MemoryHit, type RoomDetail } from "./types.js";
@@ -357,12 +357,15 @@ function InspectorTabs({ room, onOpenSource, onOpenMemory, onModel, onClose, rol
   const id = useId();
   const scroller = useRef<HTMLDivElement>(null);
   const tabButtons = useRef<Array<HTMLButtonElement | null>>([]);
-  const [view, setView] = useState<Tab | { nodeId: string }>("diff");
+  const [view, setView] = useState<Tab | { nodeId: string } | { participantRoleId: string }>("diff");
   const { taskState: task } = room;
   const organization = task.organization;
   const nodes = organization?.nodes ?? noNodes;
-  const selectedNode = typeof view === "string" ? undefined : nodes.find((node) => node.id === view.nodeId);
-  const tab = typeof view === "string" ? view : selectedNode ? undefined : "diff";
+  const participants = useMemo(() => roomParticipants(room, roles), [room, roles]);
+  const selectedNode = typeof view === "string" ? undefined : "nodeId" in view ? nodes.find((node) => node.id === view.nodeId) : undefined;
+  const selectedParticipant = typeof view === "string" || "nodeId" in view
+    ? undefined : participants.find((participant) => participant.roleId === view.participantRoleId);
+  const tab = typeof view === "string" ? view : selectedNode || selectedParticipant ? undefined : "diff";
   const hasTask = !!(task.worktreePath && task.baseCommitSha);
   const [preferredSource, setSource] = useState<DiffSourceKind>();
   const source = preferredSource && (preferredSource !== "task" || hasTask) ? preferredSource : hasTask ? "task" : "working_tree";
@@ -443,7 +446,7 @@ function InspectorTabs({ room, onOpenSource, onOpenMemory, onModel, onClose, rol
 
   useLayoutEffect(() => {
     if (scroller.current) scroller.current.scrollTop = 0;
-  }, [tab, selectedNode?.id, source, branch]);
+  }, [tab, selectedNode?.id, selectedParticipant?.roleId, source, branch]);
 
   function navigateTabs(event: KeyboardEvent<HTMLButtonElement>, index: number) {
     const offset = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
@@ -477,8 +480,9 @@ function InspectorTabs({ room, onOpenSource, onOpenMemory, onModel, onClose, rol
         <PanelRightClose size={17} aria-hidden="true" />
       </button>
     </div>
-    {(tab === "diff" || selectedNode) && <ExecutionTree nodes={nodes} roles={roles} updatedAt={room.updatedAt} selectedId={selectedNode?.id}
-      onSelect={(nodeId) => setView({ nodeId })} />}
+    {(tab === "diff" || selectedNode || selectedParticipant) && <ExecutionTree nodes={nodes} roles={roles} updatedAt={room.updatedAt} selectedId={selectedNode?.id}
+      onSelect={(nodeId) => setView({ nodeId })} participants={participants} selectedParticipantId={selectedParticipant?.roleId}
+      onSelectParticipant={(roleId) => setView({ participantRoleId: roleId })} />}
     <div className="mh-inspector-scroll" data-tab={tab} ref={scroller}>
       {tabs.map(({ id: value }) => <div key={value} hidden={tab !== value} role="tabpanel"
         className="mh-inspector-content" data-panel={value} id={`${id}-panel-${value}`} aria-labelledby={`${id}-tab-${value}`}>
@@ -521,6 +525,9 @@ function InspectorTabs({ room, onOpenSource, onOpenMemory, onModel, onClose, rol
         <NodeDetails node={selectedNode} role={roles.find(({ id }) => id === selectedNode.roleId)}
           organization={organization} updatedAt={room.updatedAt} goal={room.subtaskGoals?.get(selectedNode.id)} onModel={onModel} />
         {selectedNode.tier === "subagent" && <ChildDiff roomId={room.id} node={selectedNode} scroller={scroller} />}
+      </div>}
+      {selectedParticipant && <div key={"participant:" + selectedParticipant.roleId} className="mh-inspector-content">
+        <ParticipantDetails participant={selectedParticipant} updatedAt={room.updatedAt} onModel={onModel} />
       </div>}
     </div>
   </>;

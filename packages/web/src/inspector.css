@@ -45,12 +45,17 @@
 
 .mh-inspector-tabs {
   display: flex;
-  flex: 1;
-  align-self: stretch;
+  flex: 0 1 auto;
+  align-self: center;
+  align-items: center;
   min-width: 0;
-  gap: 1px;
+  gap: 2px;
+  padding: 3px;
   overflow-x: auto;
   overflow-y: hidden;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--canvas);
 }
 
 .mh-inspector-tabs > button {
@@ -59,27 +64,22 @@
   align-items: center;
   justify-content: center;
   gap: 5px;
+  height: 27px;
   min-width: 0;
-  padding: 0 8px;
+  padding: 0 10px;
   white-space: nowrap;
   flex-shrink: 0;
   border: 0;
+  border-radius: 999px;
   background: transparent;
   color: var(--muted);
   font-size: var(--fs-control);
   font-weight: 560;
+  transition: background-color .14s, color .14s;
 }
 
 .mh-inspector-tabs > button:hover { color: var(--text); }
-.mh-inspector-tabs > button[aria-selected="true"] { color: var(--text); }
-.mh-inspector-tabs > button[aria-selected="true"]::after {
-  position: absolute;
-  inset: auto 7px 0;
-  height: 2px;
-  border-radius: 2px 2px 0 0;
-  content: "";
-  background: var(--accent);
-}
+.mh-inspector-tabs > button[aria-selected="true"] { color: var(--text); background: var(--elevated); box-shadow: var(--shadow-sm); }
 .mh-inspector-tabs > button:focus-visible { outline-offset: -3px; }
 
 .mh-inspector-close { margin-inline-start: auto; }
@@ -254,6 +254,7 @@
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
   background: var(--canvas);
+  box-shadow: var(--shadow-sm);
 }
 
 .mh-inspector-patch-heading {
@@ -563,7 +564,7 @@
 .mh-stage-tree {
   flex: none;
   min-width: 0;
-  background: color-mix(in srgb, var(--surface) 85%, var(--elevated));
+  background: color-mix(in srgb, var(--surface) 92%, var(--elevated));
   border-block-end: 1px solid var(--line);
 }
 .mh-stage-tree > header {
@@ -573,7 +574,7 @@
   color: var(--muted);
   padding: 9px 12px;
 }
-.mh-stage-tree > header h2 { margin: 0; font-size: var(--fs-meta); font-weight: 640; }
+.mh-stage-tree > header h2 { margin: 0; font-size: var(--fs-meta); font-weight: 640; letter-spacing: .03em; }
 .mh-stage-tree > header > span { color: var(--faint); font-size: var(--fs-meta); }
 .mh-stage-tree-scroll { overflow-x: auto; overscroll-behavior-x: contain; padding: 2px 12px 10px; }
 .mh-stage-lane { display: flex; gap: 5px; width: max-content; margin: 0; padding: 0; list-style: none; }
@@ -589,10 +590,12 @@
   overflow: hidden;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
-  background: var(--surface);
+  background: var(--elevated);
+  box-shadow: var(--shadow-sm);
   text-align: start;
+  transition: background-color .12s, border-color .12s;
 }
-.mh-stage-node:hover { background: var(--hover); }
+.mh-stage-node:hover { background: var(--hover); border-color: var(--outline); }
 .mh-stage-node[aria-pressed="true"] {
   border-color: color-mix(in srgb, var(--accent-ink) 45%, var(--line));
   background: var(--accent-soft);
@@ -607,6 +610,54 @@
 .mh-node-status[data-status="completed"] { color: var(--good); }
 .mh-node-status[data-status="waiting"], .mh-node-status[data-status="stopped"] { color: var(--warning); }
 .mh-node-status[data-status="failed"] { color: var(--danger); }
+
+/* 参与对话 / 直聊角色：与当前任务树同区展示，但使用独立样式与标识 */
+.mh-participant-lane {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  margin: 0 12px 10px;
+  padding-block-start: 8px;
+  border-block-start: 1px dashed var(--line);
+}
+.mh-participant-lane-label {
+  color: var(--faint);
+  font-size: var(--fs-meta);
+  font-weight: 620;
+  letter-spacing: .03em;
+}
+.mh-participant-node {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: clamp(132px, 11vw, 168px);
+  min-height: 46px;
+  padding: 6px 8px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+  text-align: start;
+  transition: background-color .12s, border-color .12s;
+}
+.mh-participant-node:hover:not(:disabled) { background: var(--hover); border-color: var(--outline); }
+.mh-participant-node[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--accent-ink) 40%, var(--line));
+  background: var(--accent-soft);
+}
+.mh-participant-node:disabled { cursor: default; }
+.mh-participant-copy { display: grid; gap: 2px; min-width: 0; }
+.mh-participant-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-control); font-weight: 600; }
+.mh-participant-meta { display: flex; align-items: center; gap: 4px; min-width: 0; color: var(--muted); font-size: var(--fs-meta); }
+.mh-participant-meta code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--faint); font-size: var(--fs-meta); }
+.mh-participant-meta > i { width: 5px; height: 5px; flex: none; border-radius: 50%; background: var(--faint); }
+.mh-participant-meta > i[data-live] { background: var(--running); box-shadow: 0 0 0 3px color-mix(in srgb, var(--running) 14%, transparent); }
+.mh-participant-status { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); }
+.mh-participant-status > i { width: 6px; height: 6px; border-radius: 50%; background: var(--faint); }
+.mh-participant-status[data-live] { color: var(--running); }
+.mh-participant-status[data-live] > i { background: var(--running); }
+.mh-participant-details dl { margin-block-start: 2px; }
 
 .mh-stage-delivery {
   display: grid;

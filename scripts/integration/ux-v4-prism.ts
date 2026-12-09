@@ -6,8 +6,10 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { DecisionCard, ExecutionNode, InboxGroup, OrganizationState, RoleProfile, TeamConfig } from "../../packages/shared/src/index.js";
 import { HttpError, roleInput } from "../../packages/server/src/runtime/inputs.js";
-import { composeRolePrompt } from "../../packages/server/src/runtime/room-runtime.js";
+import { composeRolePrompt, RoomRuntime } from "../../packages/server/src/runtime/room-runtime.js";
 import { startDaemon } from "../../packages/server/src/index.js";
+import { Store } from "../../packages/server/src/storage/store.js";
+import { McpBridge } from "../../packages/server/src/transport/mcp-bridge.js";
 import type { RoomEvent } from "../../packages/server/src/storage/store.js";
 
 interface TestStorage {
@@ -151,6 +153,7 @@ try {
   assert(timeline.includes("待我拍板") && timeline.includes("沿用接口") && timeline.includes("切换接口"));
   assert(timeline.includes("mh-process") && !timeline.includes("子任务内部输出"));
   assert(timeline.includes('aria-label="收起消息"'));
+  assert(timeline.includes('aria-label="复制 Markdown"'));
   assert(renderToStaticMarkup(createElement(ChatTimeline, { ...timelineProps, display: "full" })).includes("子任务内部输出"));
   const dupNeon = { ...agentEvent, id: 10, seq: 10, actorId: "neon", mandateEpoch: 7, contentText: "已完成直接答复" };
   const dupBrief = { id: 11, seq: 11, roomId: room.id, mandateEpoch: 7, kind: "briefing", actorType: "system", actorId: "system",
@@ -188,6 +191,22 @@ try {
   assert(renderToStaticMarkup(createElement(Verification, { evidence: { ...organization.evidence, exitCode: 7 } })).includes("回归验证失败"));
   assert.equal(renderToStaticMarkup(createElement(Verification, {})), "");
   assert.equal(renderToStaticMarkup(createElement(ExecutionTree, { nodes: [], roles, updatedAt: now, onSelect: () => {} })), "");
+  const { roomParticipants, ParticipantDetails } = await server.ssrLoadModule("/src/LiveStage.tsx");
+  const participants = roomParticipants({
+    events: [{ ...agentEvent, id: 6, seq: 6, actorId: "worker", contentText: "直聊回复" }],
+    liveTurns: [{ roleId: "neon", turnId: "live", startedAt: now, lastSeq: 0, text: "回复中", thought: "", tool: [], configOptions: [] }],
+    taskState: configuredRoom.taskState,
+  }, roles);
+  assert.deepEqual(participants.map(({ roleId }: { roleId: string }) => roleId).sort(), ["neon", "worker"]);
+  const participantTree = renderToStaticMarkup(createElement(ExecutionTree, {
+    nodes: [], roles, updatedAt: now, onSelect: () => {}, participants, onSelectParticipant: () => {},
+  }));
+  assert(participantTree.includes("参与对话 / 直聊") && participantTree.includes("mh-participant-node"));
+  assert(participantTree.includes("@worker") && participantTree.includes("直聊回复") === false);
+  const participantDetails = renderToStaticMarkup(createElement(ParticipantDetails, {
+    participant: participants.find(({ roleId }: { roleId: string }) => roleId === "worker"), updatedAt: now, onModel: () => {},
+  }));
+  assert(participantDetails.includes("本房间切模") && participantDetails.includes("本房间参与摘要") && participantDetails.includes("直聊回复"));
   const files = renderToStaticMarkup(createElement(FileBrowser, { room: timelineProps.room }));
   assert(files.includes("主仓库") && files.includes("任务工作区") && files.includes('aria-label="搜索文件名"'));
   assert(files.includes('aria-label="刷新文件树"') && !files.includes("<select"));
@@ -205,13 +224,14 @@ try {
     readActivity: {}, theme: "dark", profile: { name: "小林", avatar: "prism" }, workspaceId: "ws", roomId: "room",
     onWorkspaceChange: () => {}, onRoomChange: () => {}, onAddWorkspace: () => {}, onWorkspaceSettings: () => {},
     onAddRoom: () => {}, onManageRoles: () => {}, onRenameRoom: () => {}, onDeleteRoom: () => {},
-    onConfigureTeam: () => {}, onOpenProfile: () => {}, onThemeChange: () => {},
+    onConfigureTeam: () => {}, onOpenProfile: () => {}, onThemeChange: () => {}, onCollapseSidebar: () => {},
   }));
   assert.equal(sidebar.match(/class="harness-section-count"/gu)?.length, 3);
   assert(sidebar.indexOf("待我拍板") < sidebar.indexOf("执行中") && sidebar.indexOf("执行中") < sidebar.indexOf("待合入"));
   assert(!sidebar.includes('data-group="idle"') && !sidebar.includes("harness-team-list"));
   assert(sidebar.includes("演示房间") && sidebar.includes("个人资料") && sidebar.includes("小林"));
   assert(sidebar.includes("有未读消息") && sidebar.includes("团队配置"));
+  assert(sidebar.includes("Strata") && sidebar.includes('aria-label="收起侧栏"') && sidebar.includes("harness-brand-mark"));
 
   const profileDialog = renderToStaticMarkup(createElement(ProfileDialog, {
     profile: { name: "小林", avatar: "prism" }, onSave: () => {}, onClose: () => {},
@@ -248,6 +268,35 @@ try {
   assert.equal(created.body.rolePrompt, "");
   const rejected = await request("/roles", { handle: "坏提示", displayName: "坏提示", acpCommand: process.execPath, acpArgs: [], rolePrompt: "a\0b" });
   assert.equal(rejected.status, 400);
+  const dismissMissing = await request("/rooms/missing-room/dismiss-notice", {});
+  assert.equal(dismissMissing.status, 404);
+
+  // Direct conversations have no resumable organization: a daemon restart must
+  // return them to idle instead of pinning a permanent interrupted banner.
+  const recoveryDir = await mkdtemp(join(tmpdir(), "myharness-v4-recovery-"));
+  const recoveryStore = new Store(join(recoveryDir, "data.sqlite"));
+  const runtime = new RoomRuntime(recoveryStore, recoveryDir, new McpBridge());
+  const at = Date.now();
+  try {
+    recoveryStore.putWorkspace({ id: "recover-ws", name: "Recovery", repoRoot: recoveryDir, defaultBranch: "main", createdAt: at });
+    recoveryStore.createRoom({
+      id: "recover-room", workspaceId: "recover-ws", title: "直聊恢复", status: "discussing", createdAt: at, updatedAt: at,
+      taskState: { roomId: "recover-room", mandateEpoch: 1, inboxGroup: "running" },
+    });
+    await runtime.recover();
+    const recovered = recoveryStore.getRoom("recover-room")!;
+    assert.equal(recovered.status, "idle");
+    assert.equal(recovered.taskState.pauseReason, undefined);
+    assert.equal(recoveryStore.roomEventPage("recover-room", undefined, 10).events.filter(({ kind }) => kind === "restart_detected").length, 1);
+    recoveryStore.updateRoom({ ...recovered, status: "paused", taskState: { ...recovered.taskState, pauseReason: "boom" }, updatedAt: Date.now() });
+    const dismissed = runtime.dismissNotice("recover-room");
+    assert.equal(dismissed.status, "idle");
+    assert.equal(dismissed.taskState.pauseReason, undefined);
+  } finally {
+    await runtime.close();
+    recoveryStore.close();
+    await rm(recoveryDir, { recursive: true, force: true });
+  }
 
   console.log("V4 Prism (SSR + API): empty role prompt creation, prompt assembly without leading blank lines, operator profile and sidebar persistence passed.");
 } finally {

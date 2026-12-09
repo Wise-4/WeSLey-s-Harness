@@ -64,7 +64,7 @@ export default function CommandPalette({
         hint: inspector ? "隐藏右侧面板" : "显示右侧面板", keywords: "inspector diff panel 右侧 面板", shortcut: `${mod} I`,
         Icon: PanelRight, run: onToggleInspector },
       { id: "toggle-sidebar", group: "操作", label: sidebarCollapsed ? "展开侧栏" : "折叠侧栏", keywords: "sidebar nav 侧栏",
-        shortcut: `${mod} B`, Icon: PanelLeft, run: onToggleSidebar },
+        shortcut: `${mod} \\`, Icon: PanelLeft, run: onToggleSidebar },
       { id: "toggle-theme", group: "操作", label: theme === "dark" ? "切换到浅色主题" : "切换到深色主题",
         keywords: "theme dark light 外观 主题", Icon: Palette,
         run: () => onThemeChange(theme === "dark" ? "light" : "dark") },

@@ -21,11 +21,18 @@
 - [x] `LiveStage` 节点详情全量接入 Markdown 渲染与长文折叠；执行树仅在「Diff & 交付」显示；重写 `FileBrowser`（分段胶囊切换、实时搜索、完整路径复制与全高文件预览）。
 - [x] 整理全局文档为 3 层渐进式披露结构，归档旧版 `DESIGN.md` 与 M0–V7 历史验收记录。
 
+### Strata UI 打磨与重启提示修复（2026-12-09）
+- [x] 前端品牌更名 `Strata`（三层 SVG 徽标、`favicon.svg` 与动态标签页标题；npm 包名、`~/.myharness` 数据目录与 API 路径不变）。
+- [x] 守护进程重启后，无未完成 `organization` 的房间直接回到 `idle`，仅落盘 `restart_detected`；新增 `POST /rooms/:id/dismiss-notice` 与紧凑可关闭提示条，`@直聊` 可从 `interrupted_on_restart` / `paused` 自动恢复。
+- [x] 顶栏分段胶囊展示模式、一键收起/展开全部 Agent 对话、每条消息复制 Markdown、侧栏品牌栏收起与 `⌘\` / `Ctrl+\` 快捷键（状态持久化）。
+- [x] 执行树汇总历史/直聊参与角色，支持查看本房间参与摘要与快捷切模。
+- [x] 深/浅主题、三栏骨架、对话流、Composer 与工作舞台统一到现代桌面级表面层次与投影体系。
+
 ### 宿主机实测结果（2026-12-09）
 - **环境**：macOS arm64 · Node.js `v24.10.0`
 - **`pnpm typecheck`**：PASS（shared / server / web / scripts 全绿）
-- **`pnpm --filter @myharness/web build`**：PASS，主入口 **`295.56 kB`**（gzip `92.50 kB`，无大包警告）
-- **原生 `pnpm p2:accept`（真实回环 `127.0.0.1` + ACP 子进程 + Git + SQLite）**：**24/24 全绿**（4 并发 `76.59s`，含 `v8-organization` `44.45s`、`ux-v4-prism` `1.24s`、`v7-parallel-chat-queue`、`v7-workbench-tools`、`v6-auto-memory`）
+- **`pnpm --filter @myharness/web build`**：PASS，主入口 **`298.03 kB`**（gzip `93.23 kB`，无大包警告）
+- **原生 `pnpm p2:accept`（真实回环 `127.0.0.1` + ACP 子进程 + Git + SQLite）**：**24/24 全绿**（4 并发 `76.55s`，含 `v8-organization` `44.70s`、`ux-v4-prism` 重启恢复/忽略提示与参与角色断言）
 - **已知未覆盖边界**：
   - [ ] Windows 实机全量回归（ACP 进程启动、`taskkill /T /F`、Git 快照与中文 FTS5）
   - [ ] 真实远端 `git push` 端到端演练（当前测试仅验证 ACP 权限回调放行/拦截逻辑）
