@@ -13,7 +13,6 @@ import type { McpBridge } from "../transport/mcp-bridge.js";
 import { roomFileError, validateRoomFileReference } from "../transport/room-files.js";
 import { HttpError, type MessageInput, type OverrideInput, type RoleInput } from "./inputs.js";
 import { Organization } from "./organization.js";
-import { remoteAuthorization } from "./permission-policy.js";
 import { DeliveryService, taskLocation, WorkspaceProvisioningError } from "./delivery-service.js";
 import { acpConfig, acpConfigKeys, TurnCancelledError, TurnRunner, type Job, type LiveAgent } from "./turn-runner.js";
 import { conflict, errorMessage, system } from "./room-state.js";
@@ -593,7 +592,7 @@ export class RoomRuntime {
       const next = this.change(room, "discussing", { mandateEpoch: room.taskState.mandateEpoch + 1,
         organization: { request: input.text, phase: "neon", revisionCount: 0, nodes: [] }, test: input.test,
         taskSourceEventId: event.id, pauseReason: undefined, stoppedSnapshot: undefined });
-      this.begin(next, (job) => this.organization.run(job, remoteAuthorization(input.text)), [role.id], event.id);
+      this.begin(next, (job) => this.organization.run(job), [role.id], event.id);
     }
     return event;
   }

@@ -740,3 +740,52 @@ button.mh-process-link:hover { background: var(--hover); color: var(--text); }
 .mh-process-action { color: var(--faint); }
 .mh-process[data-live] .mh-process-link > i { background: var(--running); }
 .mh-process .icon-button { height: 24px; width: 24px; }
+
+.mh-collapse-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--faint);
+  font-size: var(--fs-meta);
+  line-height: 1.4;
+  white-space: nowrap;
+  opacity: .72;
+  transition: opacity .12s ease, background .12s ease, color .12s ease;
+}
+.mh-message:hover .mh-collapse-toggle,
+.mh-evidence:hover .mh-collapse-toggle,
+.mh-collapse-toggle:focus-visible,
+[data-collapsed="true"] .mh-collapse-toggle { opacity: 1; }
+.mh-collapse-toggle:hover {
+  border-color: var(--line);
+  background: var(--elevated);
+  color: var(--text);
+}
+[data-collapsed="true"] .mh-collapse-toggle {
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--line));
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.mh-message-collapsed {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  margin-top: 4px;
+  padding: 5px 9px;
+  overflow: hidden;
+  border: 1px dashed var(--line);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--elevated) 55%, transparent);
+  color: var(--muted);
+  font-size: var(--fs-meta);
+  line-height: 1.45;
+  text-align: start;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mh-message--human .mh-message-collapsed { width: fit-content; max-width: 100%; text-align: end; }
+.mh-message-collapsed:hover { border-style: solid; background: var(--elevated); color: var(--text); }

@@ -1,4 +1,4 @@
-import { BookOpen, ChevronRight, FileCode2, Files, GitCompareArrows, PanelRightClose, RefreshCw, Search, Undo2 } from "lucide-react";
+import { BookOpen, ChevronRight, FileCode2, Files, GitBranch, GitCompareArrows, ListTree, PanelRightClose, RefreshCw, Search, Undo2 } from "lucide-react";
 import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
   type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
 import { type DiffSourceKind, type DiffSourceResult, type ExecutionNode, type GitSnapshot, type LocalBranches, type RoleProfile, type TaskCheckpoint } from "@myharness/shared";
@@ -54,6 +54,12 @@ function DiffPath({ path }: { path: string }) {
   </code>;
 }
 
+const diffSources: Array<{ id: DiffSourceKind; label: string; title: string }> = [
+  { id: "task", label: "任务", title: "任务工作树改动（支持批注）" },
+  { id: "working_tree", label: "工作区", title: "主仓库未提交改动（只读）" },
+  { id: "branch", label: "分支", title: "本地分支三点对比（只读）" },
+];
+
 function DiffSourcePicker({ source, onSourceChange, hasTask, branches, branch, onBranchChange, branchesError, onRefresh, loading }: {
   source: DiffSourceKind;
   onSourceChange(source: DiffSourceKind): void;
@@ -65,29 +71,30 @@ function DiffSourcePicker({ source, onSourceChange, hasTask, branches, branch, o
   onRefresh(): void;
   loading: boolean;
 }) {
-  return <div className="mh-inspector-diff-source">
-    <label>对比源
-      <select className="field" value={source} onChange={(event) => onSourceChange(event.currentTarget.value as DiffSourceKind)}>
-        <option value="task" disabled={!hasTask}>任务工作树</option>
-        <option value="working_tree">主仓库未提交改动</option>
-        <option value="branch">本地分支对比</option>
-      </select>
-    </label>
-    {source === "branch" && <label>目标分支
+  return <>
+    <div className="mh-diff-source-controls">
+      <div className="mh-file-sources mh-diff-sources" role="group" aria-label="Diff 对比源">
+        {diffSources.map(({ id, label, title }) => (
+          <button key={id} type="button" aria-pressed={source === id} disabled={id === "task" && !hasTask}
+            title={id === "task" && !hasTask ? "当前房间还没有任务工作树" : title}
+            onClick={() => onSourceChange(id)}>{label}</button>
+        ))}
+      </div>
+      {source !== "task" && <button type="button" className="icon-button mh-diff-refresh-icon"
+        aria-label="刷新 Diff" title="刷新 Diff"
+        disabled={loading || (source === "branch" && !branch && !branchesError)} onClick={onRefresh}>
+        <RefreshCw size={14} aria-hidden="true" />
+      </button>}
+    </div>
+    {source === "branch" && <div className="mh-diff-branch-bar">
+      <GitBranch size={13} aria-hidden="true" />
       <select className="field" aria-label="目标分支" value={branch ?? ""} disabled={!branches?.branches.length}
         onChange={(event) => onBranchChange(event.currentTarget.value)}>
         {!branch && <option value="">{branchesError ? "读取失败" : branches ? "没有本地分支" : "读取分支中…"}</option>}
         {branches?.branches.map((name) => <option key={name} value={name}>{name}{name === branches.current ? "（当前）" : ""}</option>)}
       </select>
-    </label>}
-    {source !== "task" && <>
-      <button type="button" className="button secondary mh-inspector-diff-refresh"
-        disabled={loading || (source === "branch" && !branch && !branchesError)} onClick={onRefresh}>
-        <RefreshCw size={14} aria-hidden="true" />刷新
-      </button>
-      <span className="mh-inspector-readonly">只读</span>
-    </>}
-  </div>;
+    </div>}
+  </>;
 }
 
 function DiffPanel({ files, error, loading, empty, meta, scroller, onComposeReview, review, sourcePicker, children }: {
@@ -105,9 +112,14 @@ function DiffPanel({ files, error, loading, empty, meta, scroller, onComposeRevi
   const id = useId();
   const [view, setView] = useState<DiffView>(readDiffView);
   const [open, setOpen] = useState<Set<string>>();
+  const [jumpOpen, setJumpOpen] = useState(false);
   const [focusFile, setFocusFile] = useState<{ path: string }>();
   const sections = useRef(new Map<string, HTMLElement>());
   const isOpen = (path: string) => open?.has(path) ?? files[0]?.path === path;
+  const allExpanded = files.length > 0 && files.every((file) => isOpen(file.path));
+  const totals = useMemo(() => files.reduce((acc, file) => ({
+    add: acc.add + file.additions, del: acc.del + file.deletions,
+  }), { add: 0, del: 0 }), [files]);
 
   function changeView(next: DiffView) {
     setView(next);
@@ -121,6 +133,10 @@ function DiffPanel({ files, error, loading, empty, meta, scroller, onComposeRevi
       else next.delete(path);
       return next;
     });
+  }
+
+  function toggleAll() {
+    setOpen(allExpanded ? new Set() : new Set(files.map((file) => file.path)));
   }
 
   useLayoutEffect(() => {
@@ -146,27 +162,48 @@ function DiffPanel({ files, error, loading, empty, meta, scroller, onComposeRevi
         <button type="button" aria-pressed={view === "split"} title="Split · 双栏" onClick={() => changeView("split")}>Split</button>
       </div>
     </div>
-    {meta && <p className="mh-inspector-diff-meta">{meta}</p>}
     {children}
     {actions}
   </>;
   if (loading) return <>{header}<p className="mh-inspector-empty" role="status">正在读取 Diff…</p></>;
   if (error) return <>{header}<p className="mh-inspector-error" role="status">{error}</p></>;
-  if (!files.length) return <>{header}<p className="mh-inspector-empty">{empty}</p></>;
+  if (!files.length) return <>{header}<div className="mh-diff-empty-state">
+    {meta && <code className="mh-diff-ref-chip">{meta}</code>}
+    <p className="mh-inspector-empty">{empty}</p>
+  </div></>;
   return <>
     {header}
-    <ul className="mh-inspector-files" aria-label="Git diff 文件">
+    <div className="mh-diff-summary-bar">
+      <div className="mh-diff-summary-info">
+        {meta && <code className="mh-diff-ref-chip" title={meta}>{meta}</code>}
+        <span className="mh-diff-file-count">{files.length} 个文件</span>
+        <span className="mh-inspector-file-counts" aria-label={`共新增 ${totals.add} 行，删除 ${totals.del} 行`}>
+          <span data-tone="add">+{totals.add}</span>
+          <span data-tone="remove">−{totals.del}</span>
+        </span>
+      </div>
+      <div className="mh-diff-summary-tools">
+        {files.length > 3 && <button type="button" className="mh-diff-mini-btn" aria-expanded={jumpOpen}
+          onClick={() => setJumpOpen((value) => !value)}>
+          <ListTree size={12} aria-hidden="true" />文件目录
+        </button>}
+        {files.length > 1 && <button type="button" className="mh-diff-mini-btn" onClick={toggleAll}>
+          {allExpanded ? "全部收起" : "全部展开"}
+        </button>}
+      </div>
+    </div>
+    {files.length > 3 && jumpOpen && <ul className="mh-inspector-files" aria-label="Git diff 文件">
       {files.map((file, index) => <li key={file.path}>
         <button type="button" aria-controls={`${id}-file-${index}`} onClick={() => {
           showFile(file.path, true);
           setFocusFile({ path: file.path });
         }}>
-          <FileCode2 size={15} aria-hidden="true" />
+          <FileCode2 size={14} aria-hidden="true" />
           <DiffPath path={file.path} />
           <FileCounts file={file} />
         </button>
       </li>)}
-    </ul>
+    </ul>}
     <div className="mh-inspector-patches">
       {files.map((file, index) => {
         const expanded = isOpen(file.path);
@@ -179,7 +216,8 @@ function DiffPanel({ files, error, loading, empty, meta, scroller, onComposeRevi
           }}>
           <button type="button" className="mh-inspector-patch-heading" aria-expanded={expanded}
             aria-controls={patchId} onClick={() => showFile(file.path, !expanded)}>
-            <ChevronRight size={15} aria-hidden="true" />
+            <ChevronRight className="mh-patch-chevron" size={14} aria-hidden="true" />
+            <FileCode2 className="mh-patch-file-icon" size={14} aria-hidden="true" />
             <span>
               <DiffPath path={file.path} />
               {file.previousPath && <small title={file.previousPath}>原路径 {file.previousPath}</small>}
@@ -418,8 +456,8 @@ function InspectorTabs({ room, onOpenSource, onOpenMemory, onModel, onClose, rol
   }
 
   const sourceMeta = source === "task"
-    ? room.taskState.baseCommitSha ? `${room.taskState.baseCommitSha.slice(0, 12)} → 任务工作区` : undefined
-    : source === "working_tree" ? "HEAD → 主仓库工作区"
+    ? room.taskState.baseCommitSha ? `${room.taskState.baseCommitSha.slice(0, 8)} → 任务` : undefined
+    : source === "working_tree" ? "HEAD → 工作区"
     : branch ? `${branches?.defaultBranch ?? "HEAD"}...${branch}` : undefined;
   const empty = source === "task" ? (hasTask ? "任务工作区暂无改动" : "房间还没有任务工作树")
     : source === "working_tree" ? "主仓库没有未提交改动"

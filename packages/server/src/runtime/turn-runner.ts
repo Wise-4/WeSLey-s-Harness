@@ -14,7 +14,7 @@ import type { MemoryHit, RoomEvent, RoomRoleSessionRecord, Store } from "../stor
 import type { McpBridge, OrganizationAction } from "../transport/mcp-bridge.js";
 import { workspaceSetupCommand } from "./workspace-setup.js";
 import { HttpError, type OverrideInput } from "./inputs.js";
-import { inspectToolPermission, prohibitedCommand, type RemoteAuthorization } from "./permission-policy.js";
+import { inspectToolPermission, prohibitedCommand } from "./permission-policy.js";
 import { memoryProfileContext, memoryWritingInstructions } from "./memory-context.js";
 import { system, type RoomStateOperations } from "./room-state.js";
 
@@ -59,7 +59,6 @@ export interface TurnOptions {
   actions?: OrganizationAction["type"][];
   onAction?: (action: OrganizationAction) => void;
   conclusion?: boolean;
-  authorization?: RemoteAuthorization;
 }
 
 function permissionLabel(request: AcpPermissionRequest): string {
@@ -80,7 +79,7 @@ export function composeRolePrompt(rolePrompt: string, handle: string, mode: "rea
   const instructions = `You are @${handle} in a myHarness room. ${access} ` +
     "Use only this turn's advertised myHarness tools for delegation and memory. " +
     "Use list_knowledge_index, search_memory and read_memory_section to explore project knowledge. " +
-    memoryWritingInstructions + " Only push or publish when explicitly authorized by the operator for this turn. Do not directly modify Git metadata.";
+    memoryWritingInstructions + " Do not push to remotes or publish packages unless the operator asks. Do not directly modify Git metadata.";
   const custom = rolePrompt.trim();
   return custom ? custom + "\n\n" + instructions : instructions;
 }
@@ -362,7 +361,6 @@ export class TurnRunner {
       const history = delta.map(({ id, actorType, contentText }) => "[" + id + " " + actorType + "] " + contentText).join("\n").slice(-24000);
       const taskHeader = JSON.stringify({
         mandateEpoch: state.mandateEpoch, tier: options.tier ?? "direct",
-        remoteAuthorization: options.authorization ?? null,
         taskBranch: state.taskBranch, baseCommitSha: state.baseCommitSha, openingTree: state.lastShadowTreeSha,
         lastTestCommand: state.lastTestCommand, lastTestExitCode: state.lastTestExitCode, auditedTree: state.lastAuditedTreeSha,
       });
@@ -425,7 +423,7 @@ export class TurnRunner {
         onPermissionRequest: async (request) => {
           if (request.sessionId !== created.sessionId || !turnActive()) return "deny";
           const checked = await inspectToolPermission(request.toolCall, cwd, mode, mcpServer.name, options.actions,
-            join(this.dataDir, "memory"), options.authorization);
+            join(this.dataDir, "memory"));
           if (!turnActive()) return "deny";
           if (checked.decision === "allow") return "allow";
           const label = permissionLabel(request);

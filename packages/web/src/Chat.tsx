@@ -1,6 +1,6 @@
 import type { AgentToolActivity, TurnActivity } from "@myharness/shared";
 import {
-  AtSign, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, CircleAlert, FileCode2,
+  AtSign, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronUp, CircleAlert, FileCode2,
   GitCommitHorizontal, ListChecks, MessageSquare, PanelRight, RotateCcw, ShieldX, Square, Terminal, X,
 } from "lucide-react";
 import {
@@ -96,6 +96,20 @@ function ConfigBadges({ options }: { options?: ConfigOption[] }) {
     {(speed === true || speed === "fast") && <span className="mh-model-tag" title="本轮速度">快速</span>}</>;
 }
 
+function collapseSummary(text?: string, fallback = "已收起消息"): string {
+  const line = text?.split(/\r?\n/u).map((part) => part.replace(/^[#>*\-\s`]+/u, "").trim()).find(Boolean);
+  if (!line) return fallback;
+  return line.length > 96 ? `${line.slice(0, 96).trimEnd()}…` : line;
+}
+
+function CollapseToggle({ collapsed, onToggle }: { collapsed: boolean; onToggle: () => void }) {
+  return <button type="button" className="mh-collapse-toggle" aria-expanded={!collapsed}
+    aria-label={collapsed ? "展开消息" : "收起消息"} title={collapsed ? "展开消息" : "收起消息"} onClick={onToggle}>
+    {collapsed ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronUp size={13} aria-hidden="true" />}
+    <span>{collapsed ? "展开" : "收起"}</span>
+  </button>;
+}
+
 function MessageHeading({ role, at, human, humanName, options, live, children }: {
   role?: RoleProfile;
   at: number;
@@ -153,17 +167,23 @@ function AgentBody({ text, activity, display, roles, live, startedAt, durationMs
 function LiveMessage({ turn, role, rolesByHandle, display, stopping, onStop }: {
   turn: LiveTurn; role?: RoleProfile; display: ChatDisplay; rolesByHandle: ReadonlyMap<string, RoleProfile>; stopping: boolean; onStop: () => void;
 }) {
+  const [collapsed, setCollapsed] = useState(false);
   const author = role ?? { handle: turn.roleId, displayName: "角色" };
-  return <article className="mh-message mh-message--agent" data-role-tone={roleTone(author)} data-turn-id={turn.turnId}>
+  return <article className="mh-message mh-message--agent" data-role-tone={roleTone(author)} data-turn-id={turn.turnId} data-collapsed={collapsed || undefined}>
     <RoleAvatar role={author} active />
     <div className="mh-message-content">
       <MessageHeading role={role} at={turn.startedAt} options={display === "briefing" ? undefined : turn.configOptions} live>
+        <CollapseToggle collapsed={collapsed} onToggle={() => setCollapsed((value) => !value)} />
         <button className="mh-turn-stop" type="button" aria-label={role ? `停止 @${role.handle}` : "停止回合"}
           title="仅停止此回合" disabled={stopping} onClick={onStop}>
           <Square size={11} aria-hidden="true" /> {stopping ? "停止中" : "停止"}
         </button>
       </MessageHeading>
-      <AgentBody text={turn.text} activity={turn} display={display} roles={rolesByHandle} live startedAt={turn.startedAt} />
+      {collapsed
+        ? <button type="button" className="mh-message-collapsed" onClick={() => setCollapsed(false)}>
+          {collapseSummary(turn.text, "正在回复（点击展开）")}
+        </button>
+        : <AgentBody text={turn.text} activity={turn} display={display} roles={rolesByHandle} live startedAt={turn.startedAt} />}
     </div>
   </article>;
 }
@@ -213,6 +233,7 @@ function ChatMessage({ event, role, rolesByHandle, display, operator, focused, o
   onRetry: RetryTurn;
   retryBusy: boolean;
 }) {
+  const [collapsed, setCollapsed] = useState(false);
   const human = event.kind === "human_message";
   const payload = event.payload as (MessageMedia & {
     configOptions?: ConfigOption[]; stopReason?: string; activity?: TurnActivity; emptyFailure?: EmptyFailure; turnId?: string; durationMs?: number;
@@ -226,21 +247,28 @@ function ChatMessage({ event, role, rolesByHandle, display, operator, focused, o
   const author = human ? undefined : role ?? { handle: event.actorId, displayName: "角色" };
   const operatorRole = { handle: "operator", displayName: operator.name, avatar: operator.avatar };
   const turnId = payload?.turnId;
+  const folded = collapsed && !focused;
   return <article id={`event-${event.id}`} tabIndex={-1} data-memory-target={focused || undefined} data-kind={event.kind}
-    data-role-tone={author ? roleTone(author) : undefined} data-operator={human || undefined}
+    data-role-tone={author ? roleTone(author) : undefined} data-operator={human || undefined} data-collapsed={folded || undefined}
     className={`mh-message mh-message--${human ? "human" : "agent"}`}>
     <RoleAvatar role={human ? operatorRole : author} />
     <div className="mh-message-content">
-      <MessageHeading role={role} human={human} humanName={operator.name} at={event.createdAt} options={display === "briefing" ? undefined : payload?.configOptions} />
-      {human ? (body && <div className="mh-human-text"><MentionText text={body} roles={rolesByHandle} /></div>)
-        : <AgentBody text={body} activity={payload?.activity} display={display} roles={rolesByHandle} durationMs={payload?.durationMs} />}
-      {hasMedia && <StoredMessageMedia roomId={event.roomId} attachments={payload?.attachments ?? []} references={payload?.fileReferences ?? []} />}
-      {payload?.emptyFailure && <FailedReply failure={payload.emptyFailure} turnId={turnId} busy={retryBusy}
-        onRetry={turnId && retryableTurnIds?.includes(turnId) ? onRetry : undefined} />}
-      <MemorySourceBadges hits={sources} onOpen={onOpenSource} />
-      {!human && !payload?.emptyFailure && incomplete && <div className="mh-message-actions">
-        <span className="mh-message-note mh-incomplete" title={reason}><CircleAlert size={13} aria-hidden="true" /> {stopLabels[reason] ?? "回复未完成"}</span>
-      </div>}
+      <MessageHeading role={role} human={human} humanName={operator.name} at={event.createdAt} options={display === "briefing" ? undefined : payload?.configOptions}>
+        <CollapseToggle collapsed={folded} onToggle={() => setCollapsed((value) => !value)} />
+      </MessageHeading>
+      {folded ? <button type="button" className="mh-message-collapsed" onClick={() => setCollapsed(false)}>
+        {collapseSummary(body, hasMedia ? "包含附件或文件引用" : payload?.emptyFailure ? "回复失败（点击展开）" : "已收起消息")}
+      </button> : <>
+        {human ? (body && <div className="mh-human-text"><MentionText text={body} roles={rolesByHandle} /></div>)
+          : <AgentBody text={body} activity={payload?.activity} display={display} roles={rolesByHandle} durationMs={payload?.durationMs} />}
+        {hasMedia && <StoredMessageMedia roomId={event.roomId} attachments={payload?.attachments ?? []} references={payload?.fileReferences ?? []} />}
+        {payload?.emptyFailure && <FailedReply failure={payload.emptyFailure} turnId={turnId} busy={retryBusy}
+          onRetry={turnId && retryableTurnIds?.includes(turnId) ? onRetry : undefined} />}
+        <MemorySourceBadges hits={sources} onOpen={onOpenSource} />
+        {!human && !payload?.emptyFailure && incomplete && <div className="mh-message-actions">
+          <span className="mh-message-note mh-incomplete" title={reason}><CircleAlert size={13} aria-hidden="true" /> {stopLabels[reason] ?? "回复未完成"}</span>
+        </div>}
+      </>}
     </div>
   </article>;
 }
@@ -261,24 +289,34 @@ function CommandEvidence({ event, focused }: { event: RoomEvent; focused: boolea
   </EvidenceCard>;
 }
 
-function EvidenceCard({ event, focused, Icon, title, result, tone, children }: {
+function EvidenceCard({ event, focused, Icon, title, result, tone, collapsible, preview, children }: {
   event: RoomEvent;
   focused: boolean;
   Icon: typeof Terminal;
   title: string;
   result?: string;
   tone?: "good" | "warn";
+  collapsible?: boolean;
+  preview?: string;
   children?: ReactNode;
 }) {
+  const [collapsed, setCollapsed] = useState(false);
+  const folded = !!collapsible && collapsed && !focused;
   return <article id={`event-${event.id}`} tabIndex={-1} data-memory-target={focused || undefined}
+    data-collapsed={folded || undefined}
     className={`mh-evidence${tone ? ` mh-evidence--${tone}` : ""}`}>
     <div className="mh-evidence-header">
       <Icon size={15} aria-hidden="true" />
       <strong>{title}</strong>
       {result && <span className="mh-evidence-result">{result}</span>}
       <Timestamp at={event.createdAt} />
+      {collapsible && <CollapseToggle collapsed={folded} onToggle={() => setCollapsed((value) => !value)} />}
     </div>
-    {children}
+    {folded
+      ? <button type="button" className="mh-message-collapsed" onClick={() => setCollapsed(false)}>
+        {collapseSummary(preview, `${title}（点击展开）`)}
+      </button>
+      : children}
   </article>;
 }
 
@@ -321,7 +359,7 @@ function ProcessCapsule({ label, live, nodeId, onOpenStage, children }: {
   </div>;
 }
 
-function TimelineEvent({ event, roles, rolesByHandle, display, operator, currentBranch, focused, onOpenSource, retryableTurnIds, onRetry, retryBusy, undoneMemory, decision }: {
+function TimelineEvent({ event, roles, rolesByHandle, display, operator, currentBranch, focused, onOpenSource, retryableTurnIds, onRetry, retryBusy, undoneMemory, decision, omitBriefingSummary }: {
   event: RoomEvent;
   roles: Map<string, RoleProfile>;
   rolesByHandle: ReadonlyMap<string, RoleProfile>;
@@ -335,6 +373,7 @@ function TimelineEvent({ event, roles, rolesByHandle, display, operator, current
   retryBusy: boolean;
   undoneMemory: boolean;
   decision: Pick<Parameters<typeof DecisionNotice>[0], "active" | "selected" | "disabled" | "onDecide">;
+  omitBriefingSummary?: boolean;
 }) {
   const role = roles.get(event.actorId);
   switch (event.kind) {
@@ -358,9 +397,10 @@ function TimelineEvent({ event, roles, rolesByHandle, display, operator, current
       return <DecisionNotice card={event.payload as DecisionCard} event={event} focused={focused} {...decision} />;
     case "briefing": {
       const brief = event.payload as NonNullable<OrganizationState["briefing"]>;
-      return <EvidenceCard event={event} focused={focused} Icon={ListChecks} title="neon 简报" tone="good">
-        <MessageMarkdown text={brief.summary} roles={rolesByHandle} />
-        {(brief.verification || brief.files.length > 0) && <details className="mh-stream-detail mh-command-output">
+      return <EvidenceCard event={event} focused={focused} Icon={ListChecks} title={omitBriefingSummary ? "交付验证与改动" : "neon 简报"}
+        tone="good" collapsible preview={omitBriefingSummary ? `${brief.files.length} 个改动文件` : brief.summary}>
+        {!omitBriefingSummary && <MessageMarkdown text={brief.summary} roles={rolesByHandle} />}
+        {(brief.verification || brief.files.length > 0) && <details className="mh-stream-detail mh-command-output" open={omitBriefingSummary || undefined}>
           <summary><ChevronDown size={13} aria-hidden="true" />{brief.verification ? "验证结果 · " : ""}{brief.files.length} 个改动文件</summary>
           {brief.verification && <pre>{brief.verification}</pre>}
           {!!brief.files.length && <ul>{brief.files.map((file) => <li key={file}><code>{file}</code></li>)}</ul>}
@@ -532,13 +572,28 @@ export function ChatTimeline({ room, roles, display = "briefing", operator = def
     return { events: target ? list.sort((left, right) => left.seq - right.seq) : list, undoneMemory, choices };
   }, [room.events, target]);
 
-  const entries = useMemo(() => {
+  const { entries, omitBriefingIds } = useMemo(() => {
+    const omitBriefingIds = new Set<number>();
+    if (display !== "briefing") {
+      const agentTexts = new Set(events
+        .filter((event) => event.kind === "agent_message" && event.contentText?.trim())
+        .map(({ mandateEpoch, contentText }) => `${mandateEpoch}:${contentText!.trim()}`));
+      const filtered = events.filter((event) => {
+        if (event.kind !== "briefing" || event.id === target?.id) return true;
+        const brief = event.payload as OrganizationState["briefing"] | undefined;
+        const summary = brief?.summary?.trim() ?? "";
+        if (!summary || !agentTexts.has(`${event.mandateEpoch}:${summary}`)) return true;
+        if (!brief?.verification && !brief?.files?.length) return false;
+        omitBriefingIds.add(event.id);
+        return true;
+      });
+      return { entries: filtered as Array<RoomEvent | RoomEvent[]>, omitBriefingIds };
+    }
     const result: Array<RoomEvent | RoomEvent[]> = [];
-    if (display !== "briefing") return events;
     const directRequests = new Set(events.filter((event) => event.kind === "human_message" &&
       findRoleMentions(event.contentText?.trimStart() ?? "")[0]?.start === 0).map(({ id }) => id));
     const briefTexts = new Set(events.filter(({ kind }) => kind === "briefing")
-      .map(({ mandateEpoch, payload }) => `${mandateEpoch}:${(payload as OrganizationState["briefing"])?.summary}`));
+      .map(({ mandateEpoch, payload }) => `${mandateEpoch}:${((payload as OrganizationState["briefing"])?.summary ?? "").trim()}`));
     for (const event of events) {
       const payload = event.payload as { requestEventId?: number; instanceId?: string; cardId?: string; emptyFailure?: EmptyFailure } | undefined;
       const focused = target?.id === event.id;
@@ -546,7 +601,7 @@ export function ChatTimeline({ room, roles, display = "briefing", operator = def
       const role = roleById.get(event.actorId);
       if (!focused && (event.kind === "human_message" && payload?.cardId ||
         isAgent && event.actorId === room.taskState.team?.neonRoleId && !payload?.emptyFailure &&
-          briefTexts.has(`${event.mandateEpoch}:${event.contentText}`))) continue;
+          briefTexts.has(`${event.mandateEpoch}:${(event.contentText ?? "").trim()}`))) continue;
       const astra = event.actorId === room.taskState.team?.astraRoleId || role?.handle === "astra";
       const process = event.kind === "test_result" || event.kind === "commit_created" ||
         isAgent && !payload?.emptyFailure && (payload?.instanceId || astra && payload?.requestEventId !== undefined && !directRequests.has(payload.requestEventId));
@@ -556,7 +611,7 @@ export function ChatTimeline({ room, roles, display = "briefing", operator = def
         else result.push([event]);
       } else result.push(event);
     }
-    return result;
+    return { entries: result, omitBriefingIds };
   }, [display, events, roleById, room.taskState.team, target]);
 
   const hasCardEvent = events.some(({ kind, payload }) => kind === "decision_requested" && (payload as DecisionCard).id === activeCard?.id);
@@ -605,7 +660,8 @@ export function ChatTimeline({ room, roles, display = "briefing", operator = def
             display={display} operator={operator} focused={entry.id === target?.id}
             currentBranch={entry.kind === "commit_created" && entry.contentText === room.taskState.finalCommitSha ? room.taskState.taskBranch : undefined}
             onOpenSource={onOpenSource} retryableTurnIds={room.retryableTurnIds} onRetry={onRetry} retryBusy={retryBusy}
-            undoneMemory={undoneMemory.has(entry.id)} decision={decisionProps(cardId)} />;
+            undoneMemory={undoneMemory.has(entry.id)} decision={decisionProps(cardId)}
+            omitBriefingSummary={omitBriefingIds.has(entry.id)} />;
         })}
         {activeCard && !hasCardEvent && <DecisionNotice card={activeCard} {...decisionProps(activeCard.id)} />}
         {room.liveTurns.map((turn) => {

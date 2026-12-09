@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import { AlertTriangle, Check, ChevronRight, CircleAlert, Command, Ellipsis, FolderGit2, FolderOpen, GitMerge, Menu, MessageSquare, Network, PanelLeftClose, PanelLeftOpen, PanelRight, Play, RefreshCw, Search, Square, Terminal, X } from "lucide-react";
+import { AlertTriangle, Check, ChevronRight, CircleAlert, Command, Ellipsis, FolderGit2, FolderOpen, GitBranch, GitMerge, Menu, MessageSquare, Network, PanelLeftClose, PanelLeftOpen, PanelRight, Play, RefreshCw, RotateCcw, Search, Square, Terminal, X } from "lucide-react";
 import { roomActivityKinds, type DeleteResult, type DiffSourceKind, type GitSnapshot, type RoleProfile,
   type DeliveryPreview, type DeliveryResult, type RoomActivityUpdate, type RoomStatus, type StopTurnResult, type TeamConfig, type WorkspaceSettingsUpdate, type WsEnvelope } from "@myharness/shared";
 import { api, ApiError, errorText, roomPath, workspacePath, workspaceRooms } from "./api.js";
@@ -684,18 +684,19 @@ export function App() {
             composer.current?.insertReviewDraft(text, room.taskState.worktreePath ? room.taskState.finalCommitSha : undefined);
             if (!wide) setInspector(false);
           }}
-          deliveryActions={workspace && <div className="p2-inspector-actions">
-            <button type="button" className="button secondary" onClick={() => {
+          deliveryActions={workspace && <div className="mh-stage-toolbar-actions">
+            {room.taskState.inboxGroup === "merge" && <button type="button" className="button primary mh-stage-merge-btn" disabled={busy || room.hasActiveJob}
+              onClick={() => setDialog({ kind: "delivery", room })}><GitMerge size={14} aria-hidden="true" />合入默认分支</button>}
+            <button type="button" className="mh-stage-ghost-btn" title="在本地打开目录" onClick={() => {
               const id = room.taskState.worktreePath?.split(/[\\/]/u).at(-1);
               void openDirectory(workspace.id, id).catch((error: unknown) => setAlert({ tone: "error", text: errorText(error) }));
-            }}><FolderOpen size={15} aria-hidden="true" />在本地打开目录</button>
-            {room.taskState.inboxGroup === "merge" && <button type="button" className="button primary" disabled={busy || room.hasActiveJob}
-              onClick={() => setDialog({ kind: "delivery", room })}><GitMerge size={15} aria-hidden="true" />合入默认分支</button>}
+            }}><FolderOpen size={13} aria-hidden="true" />打开目录</button>
+            <button type="button" className="mh-stage-ghost-btn" title="管理任务 Worktree"
+              onClick={() => setDialog({ kind: "worktrees", workspace })}><GitBranch size={13} aria-hidden="true" />Worktree</button>
             {(room.taskState.taskBranch || room.taskState.organization) &&
-              <button type="button" className="button secondary" disabled={busy || room.hasActiveJob ||
+              <button type="button" className="mh-stage-ghost-btn" title="清空当前任务状态" disabled={busy || room.hasActiveJob ||
                 (room.status !== "idle" && room.status !== "paused" && room.status !== "awaiting_approval" && room.status !== "interrupted_on_restart")}
-                onClick={() => { void resetTask(room.id); }}>清空任务状态</button>}
-            <button type="button" className="button secondary" onClick={() => setDialog({ kind: "worktrees", workspace })}>Worktree 管理</button>
+                onClick={() => { void resetTask(room.id); }}><RotateCcw size={13} aria-hidden="true" />清空任务</button>}
           </div>} />
       </Suspense>}
       <Suspense fallback={null}>

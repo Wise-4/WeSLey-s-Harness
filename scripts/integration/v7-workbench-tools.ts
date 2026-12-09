@@ -133,7 +133,7 @@ async function verify() {
       socket!.addEventListener("open", () => resolve(), { once: true });
       socket!.addEventListener("error", reject, { once: true });
     });
-    for (const command of ["git push origin HEAD", "cargo publish", "docker image push fixture", "echo bad > .git/config"]) {
+    for (const command of ["echo bad > .git/config", "rm -f .git/HEAD"]) {
       await api(terminal + "/run", { command }, 403);
     }
     const opened = await api<TerminalState>(terminal + "/run", { command: terminalCommand("echo") }, 202);

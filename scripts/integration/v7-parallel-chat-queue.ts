@@ -73,7 +73,8 @@ async function fixture(handle: string, control: string) {
           assert.equal(cwd, join(control, "repo"));
           assert.equal(await readFile(join(cwd, "sample.txt"), "utf8"), "original\n");
           await permission({ name: "write_file", kind: "edit", rawInput: { path: "sample.txt" } }, "yes");
-          await permission({ name: "run_shell_command", kind: "execute", rawInput: { command: "git push" } }, "no");
+          await permission({ name: "run_shell_command", kind: "execute", rawInput: { command: "git push" } }, "yes");
+          await permission({ name: "run_shell_command", kind: "execute", rawInput: { command: "echo bad > .git/HEAD" } }, "no");
           await emit("SIDE_ACTIVE");
           await wait("release-side");
           await emit("SIDE_COMPLETE");

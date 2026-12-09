@@ -4,7 +4,6 @@ import type { CommandSpec, ExecutionNode, GitSnapshot, OrganizationState, RolePr
 import { commitAudited, compareDiff, copyProtectedWorkspaceFiles, createTaskWorktree, currentHead, diff, git, GitConflictError, protectWorkspacePaths, removeProtectedWorkspaceFiles, restore, roomTaskFileRoot, snapshot, temporaryDirectory, worktreeHasUnprotectedChanges } from "../git/git-guard.js";
 import type { OrganizationAction } from "../transport/mcp-bridge.js";
 import { HttpError } from "./inputs.js";
-import { remoteAuthorization, type RemoteAuthorization } from "./permission-policy.js";
 import type { DeliveryService } from "./delivery-service.js";
 import { errorMessage, system, type RoomStateOperations } from "./room-state.js";
 import type { Job, TurnOptions, TurnRunner } from "./turn-runner.js";
@@ -70,7 +69,7 @@ export class Organization {
   async direct(job: Job, role: RoleProfile, prompt: string) {
     await this.delivery.checkTaskWorktree(job);
     await this.turns.runRole(job, role, this.repoRoot(job), "edit", prompt, {
-      tier: "direct", conclusion: true, authorization: remoteAuthorization(prompt),
+      tier: "direct", conclusion: true,
     });
   }
 
@@ -78,13 +77,13 @@ export class Organization {
     return this.rooms.workspace(this.rooms.current(job).workspaceId).repoRoot;
   }
 
-  private async turn(job: Job, id: string, prompt: string, actions: ActionName[], cwd?: string, authorization?: RemoteAuthorization) {
+  private async turn(job: Job, id: string, prompt: string, actions: ActionName[], cwd?: string) {
     const node = this.org(job).nodes.find((node) => node.id === id)!;
     const role = this.role(node.roleId);
     const team = this.rooms.current(job).taskState.team!;
     let action: OrganizationAction | undefined;
     const options: TurnOptions = {
-      tier: node.tier, instanceId: node.tier === "subagent" ? node.id : undefined, actions, authorization,
+      tier: node.tier, instanceId: node.tier === "subagent" ? node.id : undefined, actions,
       onAction: (selected) => {
         this.rooms.current(job);
         const tasks = selected.type === "explore" || selected.type === "assign_workers" ? selected.tasks :
@@ -118,7 +117,7 @@ export class Organization {
     })) });
   }
 
-  async run(job: Job, authorization?: RemoteAuthorization) {
+  async run(job: Job) {
     const team = this.rooms.current(job).taskState.team!;
     if (this.org(job).phase === "neon") await this.delivery.checkTaskWorktree(job);
     const neon = this.node(job, "neon", team.neonRoleId, this.org(job).request);
@@ -128,7 +127,7 @@ export class Organization {
       if (org.phase === "neon") {
         const prompt = ["You are neon in the main repository. Answer the operator, handle direct local requests, investigate, assign a small task, or send astra background, goal, constraints and engineering preferences. Use roles marked eligibleForAssignment for small tasks.",
           this.roster(job), org.request, org.feedback].filter(Boolean).join("\n\n");
-        const { action, text } = await this.turn(job, neon, prompt, ["explore", "assign_small", "assign_astra", "escalate_functional"], this.repoRoot(job), authorization);
+        const { action, text } = await this.turn(job, neon, prompt, ["explore", "assign_small", "assign_astra", "escalate_functional"], this.repoRoot(job));
         if (!action) { this.finish(job, text); return; }
         if (action.type === "explore") {
           const reports = await bounded(action.tasks, team.maxConcurrency, async ({ roleId, task }) => {

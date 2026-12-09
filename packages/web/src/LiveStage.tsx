@@ -63,14 +63,15 @@ export function ExecutionTree({ nodes, roles, updatedAt, selectedId, onSelect }:
     </ul>;
   }
 
+  if (!nodes.length) return null;
   return <section className="mh-stage-tree" aria-label="活体执行树">
-    <header><GitBranch size={14} aria-hidden="true" /><h2>执行树</h2><span>{nodes.length || "尚无执行节点"}</span></header>
-    {!!nodes.length && <div className="mh-stage-tree-scroll">{renderNodes()}</div>}
+    <header><GitBranch size={14} aria-hidden="true" /><h2>执行树</h2><span>{nodes.length}</span></header>
+    <div className="mh-stage-tree-scroll">{renderNodes()}</div>
   </section>;
 }
 
 export function Verification({ evidence }: { evidence?: OrganizationState["evidence"] }) {
-  if (!evidence) return <p className="mh-stage-verification">暂无回归验证</p>;
+  if (!evidence) return null;
   const passed = evidence.exitCode === 0;
   const Icon = passed ? Check : X;
   return <details className="mh-stage-verification" data-result={passed ? "passed" : "failed"}>

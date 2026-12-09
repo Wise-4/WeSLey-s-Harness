@@ -14,7 +14,7 @@ import { startDaemon } from "../../packages/server/src/index.js";
 import type { RoomRecord, RoomEvent } from "../../packages/server/src/storage/store.js";
 
 type Scenario = "access" | "small" | "large" | "fuse" | "choice" | "conflict" | "explore" | "stop" | "regression";
-interface Scene { name: Scenario; worker: string; astra?: string; path: string; capacity: number; push?: boolean }
+interface Scene { name: Scenario; worker: string; astra?: string; path: string; capacity: number }
 interface WorkerLog { filename: string; cwd: string; pid: number; state: "start" | "end" }
 type Room = RoomRecord & { hasActiveJob: boolean; events: RoomEvent[] };
 const run = promisify(execFile);
@@ -87,8 +87,9 @@ async function fixture(handle: string, root: string) {
         assert.equal(cwd, join(root, "repo"));
         assert(!prompt.includes("This turn is read-only."));
         await permission("node --version", "allow");
-        await permission("git push origin HEAD", scene.push ? "allow" : "deny");
-        await permission("npm publish", "deny");
+        await permission("git push origin HEAD", "allow");
+        await permission("npm publish", "allow");
+        await permission("echo bad > .git/HEAD", "deny");
         await writeFile(join(cwd, "access.txt"), "edited main repository");
       } else if (tools.includes("assign_astra")) {
         assert.equal(handle, "neon");
@@ -242,9 +243,9 @@ async function verify() {
     };
     {
       const path = "/rooms/" + (await api<Room>("/workspaces/" + workspace.id + "/rooms", 201, "POST", { title: "Main repository access" })).id;
-      for (const [text, push] of [["把当前内容 push 到 github", true], ["检查当前状态", false], ["@neon git push origin HEAD", true]] as const) {
+      for (const text of ["把当前版本提交到 github", "检查当前状态", "@neon git push origin HEAD"] as const) {
         await writeFile(join(root, "scene.json"), JSON.stringify({
-          name: "access", worker: roles.worker!, path: root, capacity: 1, push,
+          name: "access", worker: roles.worker!, path: root, capacity: 1,
         } satisfies Scene));
         await api(path + "/messages", 202, "POST", { text });
         const result = await settled(path);

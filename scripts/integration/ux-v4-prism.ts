@@ -150,7 +150,14 @@ try {
   assert(timeline.includes("mh-human-text") && timeline.includes("小林") && timeline.includes("Astra"));
   assert(timeline.includes("待我拍板") && timeline.includes("沿用接口") && timeline.includes("切换接口"));
   assert(timeline.includes("mh-process") && !timeline.includes("子任务内部输出"));
+  assert(timeline.includes('aria-label="收起消息"'));
   assert(renderToStaticMarkup(createElement(ChatTimeline, { ...timelineProps, display: "full" })).includes("子任务内部输出"));
+  const dupNeon = { ...agentEvent, id: 10, seq: 10, actorId: "neon", mandateEpoch: 7, contentText: "已完成直接答复" };
+  const dupBrief = { id: 11, seq: 11, roomId: room.id, mandateEpoch: 7, kind: "briefing", actorType: "system", actorId: "system",
+    contentText: "已完成直接答复", payload: { summary: "已完成直接答复", files: [], verification: "" }, createdAt: now };
+  const timelineDedup = renderToStaticMarkup(createElement(ChatTimeline, { ...timelineProps, display: "timeline",
+    room: { ...timelineProps.room, events: [humanEvent, dupNeon, dupBrief] } }));
+  assert.equal(timelineDedup.match(/已完成直接答复/gu)?.length, 1);
 
   const resolved = renderToStaticMarkup(createElement(ChatTimeline, { ...timelineProps, room: { ...timelineProps.room,
     events: [...timelineProps.room.events, completedChoice], taskState: { ...configuredRoom.taskState, organization: { ...organization, decision: undefined } } } }));
@@ -179,6 +186,8 @@ try {
   assert(details.includes('<a href="https://example.com/report"') && details.includes("<strong>接口兼容</strong>"));
   assert(details.includes("展开全部") && !details.includes("第六行只在展开后可见"));
   assert(renderToStaticMarkup(createElement(Verification, { evidence: { ...organization.evidence, exitCode: 7 } })).includes("回归验证失败"));
+  assert.equal(renderToStaticMarkup(createElement(Verification, {})), "");
+  assert.equal(renderToStaticMarkup(createElement(ExecutionTree, { nodes: [], roles, updatedAt: now, onSelect: () => {} })), "");
   const files = renderToStaticMarkup(createElement(FileBrowser, { room: timelineProps.room }));
   assert(files.includes("主仓库") && files.includes("任务工作区") && files.includes('aria-label="搜索文件名"'));
   assert(files.includes('aria-label="刷新文件树"') && !files.includes("<select"));
