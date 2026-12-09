@@ -1,6 +1,6 @@
 import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { toolCategory } from "@myharness/shared";
+import { findRoleMentions, toolCategory } from "@myharness/shared";
 import type { AcpPermissionRequest } from "../acp/acp-client.js";
 import { builtInMcpTools } from "../transport/mcp-bridge.js";
 
@@ -36,9 +36,34 @@ function commandParts(command: string): string[] {
 
 const executable = String.raw`(?:^|[\s;&|("'\x60])(?:[^\s"';&|]*[\\/])?`;
 const suffix = String.raw`(?:\.(?:exe|cmd|bat))?["']?[ \t]+`;
+const gitOptions = String.raw`(?:(?:-C|-c|--git-dir|--work-tree|--namespace|--config-env|--super-prefix|--attr-source)\s+(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+|(?:-[pP]|--[^\s;&|]+)\s+)*`;
+const gitPush = new RegExp(executable + "git" + suffix + gitOptions + String.raw`push\b`, "iu");
+const packageCommand = executable + "(?:npm|pnpm|yarn|bun|cargo)" + suffix +
+  String.raw`(?:(?:-w|-C|--workspace|--filter|--dir|--prefix|--cwd)\s+(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+|(?:--[^\s;&|]+|npm)\s+)*`;
+const packagePublish = new RegExp(packageCommand + String.raw`publish\b`, "iu");
+export type RemoteAuthorization = "git push" | "package publish";
+
+export function remoteAuthorization(text: string): RemoteAuthorization | undefined {
+  let request = text.trim();
+  if (request.startsWith("@")) {
+    const [mention] = findRoleMentions(request);
+    if (mention?.start === 0) request = request.slice(mention.end).trimStart();
+  }
+  request = request.replace(/[。！!]+$/u, "").trimEnd().replace(/^`([^`]+)`$/u, "$1");
+  // Recognize standalone instructions. Questions, examples and multi-step requests
+  // can be followed by an explicit command from the operator.
+  if (/[`\r\n;&|<>?？，,]/u.test(request) || /(?:^|\s)(?:--dry-run|-n)(?:\s|$)/u.test(request) ||
+      /(?:不要|别|禁止|先不|暂不|不必|不用|无需|如果|是否|怎么|如何|能否|才|再|只|列出|示例|\b(?:not|never|don't|if|unless|whether|how|example|should|would|after|then|without|only)\b)/iu.test(request)) return;
+  if (/^(?:(?:请\s*)?(?:执行\s*)?|please\s+)(?:git\s+push)(?:[ \t]+[-\w./:@=]+)*$/iu.test(request) ||
+      /^(?:请\s*)?(?:帮我\s*)?(?:(?:把|将)\s*(?:当前|本次|这个|这些)?(?:内容|代码|改动|修改|提交|分支)\s*)?(?:推送|push)\s*(?:到|至|to)\s*[\w./:-]+$/iu.test(request) ||
+      /^(?:please\s+)?push\s+(?:(?:the\s+)?(?:current\s+)?(?:branch|changes|commits)\s+)?to\s+[\w./:-]+$/iu.test(request)) return "git push";
+  if (/^(?:请\s*(?:执行\s*)?|please\s+)?(?:npm|pnpm|yarn|bun|cargo)\s+(?:npm\s+)?publish(?:[ \t]+[-\w./:@=]+)*$/iu.test(request) ||
+      /^(?:请\s*)?(?:帮我\s*)?发布(?:当前|这个|该)?(?:npm\s*)?(?:包|软件包)$/iu.test(request)) return "package publish";
+}
+
 const prohibitedCommands = [
-  new RegExp(executable + "git" + suffix + String.raw`(?:(?:-C|-c|--git-dir|--work-tree|--namespace|--config-env|--super-prefix|--attr-source)\s+(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+|(?:-[pP]|--[^\s;&|]+)\s+)*(?:push|update-ref|pack-refs)\b`, "iu"),
-  new RegExp(executable + "(?:npm|pnpm|yarn|bun|cargo)" + suffix + String.raw`(?:(?:-w|-C|--workspace|--filter|--dir|--prefix|--cwd)\s+(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+|(?:--[^\s;&|]+|npm)\s+)*(?:publish|unpublish)\b`, "iu"),
+  new RegExp(executable + "git" + suffix + gitOptions + String.raw`(?:update-ref|pack-refs)\b`, "iu"),
+  new RegExp(packageCommand + String.raw`unpublish\b`, "iu"),
   new RegExp(executable + "(?:docker|podman)" + suffix + String.raw`(?:[^;&|\r\n]*\s)?push\b`, "iu"),
   new RegExp(executable + "curl" + suffix + String.raw`[^;&|\r\n]*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--request(?:=|\s+)(?:POST|PUT|PATCH|DELETE)|--(?:data(?:-\w+)?|upload-file|form|json)\b|(?:^|\s)-(?:d|F|T)\s)`, "iu"),
   new RegExp(executable + "(?:gh|glab)" + suffix +
@@ -53,11 +78,14 @@ function writesGitMetadata(command: string): boolean {
     /(?:^|[\s;&|])(?:cp|copy|copy-item)\s+[^;&|]+/iu.test(command) && metadata.test(commandParts(command).at(-1) ?? "");
 }
 
-export function prohibitedCommand(command: string, managedMemoryDir?: string): boolean {
+export function prohibitedCommand(command: string, managedMemoryDir?: string, authorization?: RemoteAuthorization): boolean {
   if (managedMemoryDir && !readCommand(command) &&
       command.replaceAll("\\", "/").toLowerCase().includes(managedMemoryDir.replaceAll("\\", "/").toLowerCase() + "/")) return true;
   const unquoted = commandParts(command).join(" ");
-  return prohibitedCommands.some(pattern => pattern.test(command) || pattern.test(unquoted)) || writesGitMetadata(command);
+  const matches = (pattern: RegExp) => pattern.test(command) || pattern.test(unquoted);
+  return prohibitedCommands.some(matches) || writesGitMetadata(command) ||
+    authorization !== "git push" && matches(gitPush) ||
+    authorization !== "package publish" && matches(packagePublish);
 }
 
 function readCommand(command: string): boolean {
@@ -83,7 +111,7 @@ async function canonicalTarget(path: string): Promise<string> {
 
 export async function inspectToolPermission(
   call: ToolCall, cwd: string, mode: "readonly" | "edit", mcpServer: string, actions: readonly string[] = [],
-  managedMemoryDir?: string,
+  managedMemoryDir?: string, authorization?: RemoteAuthorization,
 ) {
   const name = call.name ?? "";
   const raw = record(call.rawInput);
@@ -112,7 +140,7 @@ export async function inspectToolPermission(
   if (["POST", "PUT", "PATCH", "DELETE"].includes(method) && (raw.url || args.url)) return deny;
   if (server && /(?:github|gitlab|bitbucket)/iu.test(server) &&
       /(?:^|[_. -])(?:create|update|add|delete|merge|push|upload|edit|submit|fork)(?:$|[_. -])/iu.test(tool)) return deny;
-  if (commands.some(command => prohibitedCommand(command, managedMemoryDir)) || remoteTool.test(server ? server + "_" + tool : tool) ||
+  if (commands.some(command => prohibitedCommand(command, managedMemoryDir, authorization)) || remoteTool.test(server ? server + "_" + tool : tool) ||
       mutation && paths.some((path) => metadata.test(path) || metadata.test(resolve(cwd, path)))) return deny;
 
   if (mutation) {

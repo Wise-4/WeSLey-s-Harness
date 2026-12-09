@@ -13,6 +13,7 @@ import type { McpBridge } from "../transport/mcp-bridge.js";
 import { roomFileError, validateRoomFileReference } from "../transport/room-files.js";
 import { HttpError, type MessageInput, type OverrideInput, type RoleInput } from "./inputs.js";
 import { Organization } from "./organization.js";
+import { remoteAuthorization } from "./permission-policy.js";
 import { DeliveryService, taskLocation, WorkspaceProvisioningError } from "./delivery-service.js";
 import { acpConfig, acpConfigKeys, TurnCancelledError, TurnRunner, type Job, type LiveAgent } from "./turn-runner.js";
 import { conflict, errorMessage, system } from "./room-state.js";
@@ -184,8 +185,7 @@ export class RoomRuntime {
       if (this.roomJobs(roomId).length || room.taskState.organization && room.taskState.organization.phase !== "done") conflict("Finish the task before changing team slots");
       const team = input.team;
       const ids = [team.neonRoleId, team.astraRoleId, ...team.subagentRoleIds];
-      if (new Set(ids).size !== ids.length || !Number.isSafeInteger(team.maxConcurrency) || team.maxConcurrency < 1) throw new HttpError(400, "Team slots must be distinct and concurrency must be a positive integer");
-      ids.forEach((id) => this.role(id));
+      new Set(ids).forEach((id) => this.role(id));
     }
     const updated = { ...room, title: input.title ?? room.title, updatedAt: Date.now(),
       taskState: { ...room.taskState, team: input.team ?? room.taskState.team } };
@@ -502,7 +502,7 @@ export class RoomRuntime {
       const current = this.getRoom(job.roomId);
       if (job.side) {
         if (this.active(job) && !(error instanceof TurnCancelledError)) {
-          this.append(current, system("paused", "Read-only side discussion ended: " + errorMessage(error), { sideDiscussion: true }));
+          this.append(current, system("paused", "Direct conversation ended: " + errorMessage(error), { sideDiscussion: true }));
         }
         if (error instanceof ProcessExitUnconfirmedError) {
           this.backgroundFailure(job.roomId, error);
@@ -593,7 +593,7 @@ export class RoomRuntime {
       const next = this.change(room, "discussing", { mandateEpoch: room.taskState.mandateEpoch + 1,
         organization: { request: input.text, phase: "neon", revisionCount: 0, nodes: [] }, test: input.test,
         taskSourceEventId: event.id, pauseReason: undefined, stoppedSnapshot: undefined });
-      this.begin(next, (job) => this.organization.run(job), [role.id], event.id);
+      this.begin(next, (job) => this.organization.run(job, remoteAuthorization(input.text)), [role.id], event.id);
     }
     return event;
   }
@@ -683,7 +683,7 @@ export class RoomRuntime {
   }
 
   private async seal(roomId: string, job: Job | undefined, reason: string, target?: LiveAgent): Promise<RoomRecord> {
-    const writerWasActive = job && (target?.mode === "edit" || [...job.agents.values()].some((agent) => agent.mode === "edit"));
+    const writerWasActive = job && (target?.writesTask || [...job.agents.values()].some((agent) => agent.writesTask));
     const active = this.roomJobs(roomId);
     if (job && !active.includes(job)) active.push(job);
     await Promise.all(active.map((candidate) => this.drain(candidate)));
@@ -739,7 +739,7 @@ export class RoomRuntime {
     agent.stopped = (async () => {
       const reason = "Turn stopped by operator";
       try {
-        if (agent.mode === "edit") {
+        if (agent.writesTask) {
           this.revoke(room, reason);
           await this.seal(roomId, job, reason, agent);
         } else {
@@ -751,9 +751,9 @@ export class RoomRuntime {
         }
         return { turnId, stopReason: "cancelled" };
       } catch (error) {
-        if (!job.side && (agent.mode === "edit" || this.active(job))) {
+        if (!job.side && (agent.writesTask || this.active(job))) {
           this.backgroundFailure(roomId, error);
-          if (error instanceof ProcessExitUnconfirmedError && agent.mode === "readonly") {
+          if (error instanceof ProcessExitUnconfirmedError && !agent.writesTask) {
             agent.unverified = job.unverified = true;
             this.turns.signalRevocation(job);
             for (const live of job.agents.values()) void this.turns.cancelAgent(live).catch(() => undefined);

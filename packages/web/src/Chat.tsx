@@ -19,8 +19,6 @@ import { RoleAvatar, roleTone } from "./Avatar.js";
 import { CodeBlock } from "./CodeBlock.js";
 import { errorText } from "./api.js";
 
-// 兼容既有调用方：FileBrowser 以 CodeFrame 渲染文件预览。
-export { CodeBlock as CodeFrame };
 import { MarkdownLink } from "./MarkdownLink.js";
 import { MemorySourceBadges, memorySources } from "./MemorySourceBadges.js";
 import { MemoryWriteNotice } from "./MemoryWriteNotice.js";

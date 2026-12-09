@@ -277,8 +277,8 @@ export class Store {
     const roles = this.listRoles();
     const neon = roles.find(({ handle }) => handle === "neon");
     const astra = roles.find(({ handle }) => handle === "astra");
-    if (!neon || !astra || roles.length < 3) return;
-    return { neonRoleId: neon.id, astraRoleId: astra.id, subagentRoleIds: roles.filter(role => role !== neon && role !== astra).map(role => role.id), maxConcurrency: 10 };
+    if (!neon || !astra) return;
+    return { neonRoleId: neon.id, astraRoleId: astra.id, subagentRoleIds: [], maxConcurrency: 10 };
   }
 
   getRole(id: string): RoleProfile | undefined {

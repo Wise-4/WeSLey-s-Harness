@@ -699,8 +699,7 @@ function TeamForm({ saved, roles, actions, isDefault, locked, onSave }: {
   const [neon, setNeon] = useState(() => roles.some(({ id }) => id === saved.neonRoleId) ? saved.neonRoleId : "");
   const [astra, setAstra] = useState(() => roles.some(({ id }) => id === saved.astraRoleId) ? saved.astraRoleId : "");
   const [pool, setPool] = useState(saved.subagentRoleIds);
-  const available = roles.filter(({ id }) => id !== neon && id !== astra);
-  const subagentRoleIds = available.filter(({ id }) => pool.includes(id)).map(({ id }) => id);
+  const subagentRoleIds = roles.filter(({ id }) => pool.includes(id)).map(({ id }) => id);
   return <form className="harness-dialog-body" onSubmit={actions.submit((data) => onSave({
     neonRoleId: neon, astraRoleId: astra, subagentRoleIds, maxConcurrency: Number(field(data, "maxConcurrency")),
   }))}>
@@ -716,20 +715,20 @@ function TeamForm({ saved, roles, actions, isDefault, locked, onSave }: {
           </option>)}
         </select>
       </label>)}
-    <Section title="执行池 subagents">
-      {available.map(({ id, handle, displayName }) => <label key={id} className="harness-checkbox">
+    <label className="harness-field">并发实例上限
+      <input name="maxConcurrency" type="number" min={1} max={Number.MAX_SAFE_INTEGER} step={1}
+        defaultValue={saved.maxConcurrency} required disabled={actions.pending || locked} />
+    </label>
+    <Section title="执行池（可选）">
+      <p className="harness-dialog-hint">留空 = 由 astra 从全部角色中自主选择，可勾选角色限定范围。</p>
+      {roles.map(({ id, handle, displayName }) => <label key={id} className="harness-checkbox">
         <input type="checkbox" disabled={actions.pending || locked} checked={pool.includes(id)} onChange={(event) => {
           const checked = event.currentTarget.checked;
           setPool((ids) => checked ? [...ids, id] : ids.filter((item) => item !== id));
         }} /> @{handle} · {displayName}
       </label>)}
-      {!available.length && <p className="harness-dialog-hint">在角色管理中添加执行角色。</p>}
-      <label className="harness-field">并发实例上限
-        <input name="maxConcurrency" type="number" min={1} max={Number.MAX_SAFE_INTEGER} step={1}
-          defaultValue={saved.maxConcurrency} required disabled={actions.pending || locked} />
-      </label>
     </Section>
-    <Footer actions={actions} label={isDefault ? "保存默认团队" : "保存团队"} disabled={locked || !neon || !astra || !subagentRoleIds.length} />
+    <Footer actions={actions} label={isDefault ? "保存默认团队" : "保存团队"} disabled={locked || !neon || !astra || neon === astra} />
   </form>;
 }
 

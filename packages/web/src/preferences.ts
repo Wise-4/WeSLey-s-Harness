@@ -92,8 +92,5 @@ export function saveDefaultTeam(team: TeamConfig): void {
 export function suggestedTeam(roles: RoleProfile[]): TeamConfig {
   const neonRoleId = roles.find(({ handle }) => handle === "neon")?.id ?? "";
   const astraRoleId = roles.find(({ handle }) => handle === "astra")?.id ?? "";
-  return {
-    neonRoleId, astraRoleId, maxConcurrency: 10,
-    subagentRoleIds: roles.filter(({ id }) => id !== neonRoleId && id !== astraRoleId).map(({ id }) => id),
-  };
+  return { neonRoleId, astraRoleId, maxConcurrency: 10, subagentRoleIds: [] };
 }

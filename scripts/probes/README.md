@@ -1,6 +1,6 @@
 # M0 Probes
 
-本目录用于 [M0 底层探路](../../MILESTONES.md)。在 Node.js ≥ 22.13、pnpm 和 Git 环境中运行 `pnpm install`，然后执行 `pnpm typecheck && pnpm probe:all`。
+本目录用于 [M0 底层探路](../../docs/history/MILESTONES-v1-v7.md)。在 Node.js ≥ 22.13、pnpm 和 Git 环境中运行 `pnpm install`，然后执行 `pnpm typecheck && pnpm probe:all`。
 
 - `pnpm probe:memory` 验证 `node:sqlite` FTS5 的中文短词、英文函数名与工作区隔离。
 - `pnpm probe:git-proc` 在临时 Git 仓库验证干净的 `HEAD` worktree、临时索引快照回退和三代进程树强清。

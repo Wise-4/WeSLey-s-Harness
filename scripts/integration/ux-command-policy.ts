@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AcpPermissionRequest } from "../../packages/server/src/acp/acp-client.js";
-import { inspectToolPermission } from "../../packages/server/src/runtime/permission-policy.js";
+import { inspectToolPermission, remoteAuthorization } from "../../packages/server/src/runtime/permission-policy.js";
 const root = await mkdtemp(join(tmpdir(), "myharness-command-policy-"));
 const cwd = join(await realpath(root), "worktree fixture");
 const outside = join(await realpath(root), "outside.mjs");
@@ -28,6 +28,29 @@ try {
     'echo value > "C:\\Program Files\\repo\\.git\\HEAD"', "gh api repos/demo/releases --method POST", "curl -X PATCH http://localhost/repo"]) {
     assert.deepEqual(await personal(command(value)), { decision: "deny" }, value);
   }
+  const push = remoteAuthorization("把当前内容 push 到 github");
+  assert.equal(push, "git push");
+  assert.equal(remoteAuthorization("@neon 请执行 git push origin HEAD"), push);
+  assert.equal(remoteAuthorization("Please push the current branch to origin"), push);
+  const publish = remoteAuthorization("npm publish");
+  assert.equal(publish, "package publish");
+  for (const text of ["不要 git push", "如果检查通过再 git push", "能否把当前内容 push 到 github？",
+    "说明如何 git push", "把命令写成 push 到 github", "git push; npm publish", "git push origin HEAD if clean", "git push --dry-run"]) {
+    assert.equal(remoteAuthorization(text), undefined, text);
+  }
+  for (const [value, authorization, expected] of [
+    ["git push origin HEAD", push, "allow"],
+    ["git -C ./repo push origin HEAD", push, "allow"],
+    ["npm publish", publish, "allow"],
+    ["npm publish", push, "deny"],
+    ["git push", publish, "deny"],
+    ["git status && git push && git update-ref refs/heads/local HEAD", push, "deny"],
+    ["git push; echo value > .git/HEAD", push, "deny"],
+    ["npm unpublish", publish, "deny"],
+  ] as const) {
+    assert.deepEqual(await inspectToolPermission(command(value), cwd, "edit", mcpServer, [], undefined, authorization), { decision: expected }, value);
+  }
+  assert.deepEqual(await inspectToolPermission(command("git push"), cwd, "readonly", mcpServer, [], undefined, push), { decision: "deny" });
   const file = (name: string, path: string): AcpPermissionRequest["toolCall"] => ({
     toolCallId: name, name, rawInput: { path },
   });
@@ -55,7 +78,7 @@ try {
   await mkdir(join(cwd, ".git"));
   await symlink(join(cwd, ".git"), join(cwd, "alias"), process.platform === "win32" ? "junction" : "dir");
   assert.deepEqual(await personal(file("Write", join(cwd, "alias", "HEAD"))), { decision: "deny" });
-  console.log("Tool policy: personal local access, remote writes, Git metadata, read-only turns and turn-scoped MCP actions passed.");
+  console.log("Tool policy: local access, scoped remote authorization, Git metadata, read-only turns and turn-scoped MCP actions passed.");
 } finally {
   await rm(root, { recursive: true, force: true });
 }

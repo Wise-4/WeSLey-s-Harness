@@ -33,8 +33,9 @@ if (process.argv[2] === flag) {
       const server = params.mcpServers[0];
       assert(server && "url" in server);
       endpoint = server.url;
-      return { sessionId, modes: { currentModeId: "readonly", availableModes: [{ id: "readonly", name: "Read only" }] } };
+      return { sessionId, modes: { currentModeId: "readonly", availableModes: [{ id: "readonly", name: "Read only" }, { id: "edit", name: "Edit" }] } };
     })
+    .onRequest(methods.agent.session.setMode, () => ({}))
     .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
       const prompt = params.prompt.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
       // Tool discovery also checks the turn-specific capability binding.

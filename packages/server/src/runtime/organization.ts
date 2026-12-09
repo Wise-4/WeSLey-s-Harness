@@ -4,6 +4,7 @@ import type { CommandSpec, ExecutionNode, GitSnapshot, OrganizationState, RolePr
 import { commitAudited, compareDiff, copyProtectedWorkspaceFiles, createTaskWorktree, currentHead, diff, git, GitConflictError, protectWorkspacePaths, removeProtectedWorkspaceFiles, restore, roomTaskFileRoot, snapshot, temporaryDirectory, worktreeHasUnprotectedChanges } from "../git/git-guard.js";
 import type { OrganizationAction } from "../transport/mcp-bridge.js";
 import { HttpError } from "./inputs.js";
+import { remoteAuthorization, type RemoteAuthorization } from "./permission-policy.js";
 import type { DeliveryService } from "./delivery-service.js";
 import { errorMessage, system, type RoomStateOperations } from "./room-state.js";
 import type { Job, TurnOptions, TurnRunner } from "./turn-runner.js";
@@ -67,30 +68,39 @@ export class Organization {
   }
 
   async direct(job: Job, role: RoleProfile, prompt: string) {
-    await this.read(job, role, prompt, { tier: "direct", conclusion: true });
+    await this.delivery.checkTaskWorktree(job);
+    await this.turns.runRole(job, role, this.repoRoot(job), "edit", prompt, {
+      tier: "direct", conclusion: true, authorization: remoteAuthorization(prompt),
+    });
   }
 
-  private async turn(job: Job, id: string, prompt: string, actions: ActionName[], cwd?: string) {
+  private repoRoot(job: Job) {
+    return this.rooms.workspace(this.rooms.current(job).workspaceId).repoRoot;
+  }
+
+  private async turn(job: Job, id: string, prompt: string, actions: ActionName[], cwd?: string, authorization?: RemoteAuthorization) {
     const node = this.org(job).nodes.find((node) => node.id === id)!;
     const role = this.role(node.roleId);
     const team = this.rooms.current(job).taskState.team!;
     let action: OrganizationAction | undefined;
     const options: TurnOptions = {
-      tier: node.tier, instanceId: node.tier === "subagent" ? node.id : undefined, actions,
+      tier: node.tier, instanceId: node.tier === "subagent" ? node.id : undefined, actions, authorization,
       onAction: (selected) => {
         this.rooms.current(job);
         const tasks = selected.type === "explore" || selected.type === "assign_workers" ? selected.tasks :
           selected.type === "assign_small" ? [selected] : [];
         for (const { roleId } of tasks) {
           this.role(roleId);
-          if (selected.type !== "explore" && !team.subagentRoleIds.includes(roleId)) throw new Error("Choose a role in the execution pool");
+          if (selected.type !== "explore" && team.subagentRoleIds.length && !team.subagentRoleIds.includes(roleId)) {
+            throw new Error("Choose a role in the execution pool");
+          }
         }
         if (selected.type === "review" && selected.verdict === "approve" && this.org(job).evidence?.exitCode !== 0) throw new Error("Verification must pass before approval");
         action = selected;
       },
     };
     job.roleIds.add(role.id);
-    if (cwd) this.setNode(job, id, { worktree: cwd });
+    if (cwd && node.tier !== "neon") this.setNode(job, id, { worktree: cwd });
     try {
       const result = cwd ? await this.turns.runRole(job, role, cwd, "edit", prompt, options) : await this.read(job, role, prompt, options);
       return { text: result.text, action };
@@ -102,19 +112,23 @@ export class Organization {
 
   private roster(job: Job) {
     const team = this.rooms.current(job).taskState.team!;
-    return JSON.stringify({ ...team, roles: this.roles().map(({ id, handle, rolePrompt }) => ({ id, handle, expertise: rolePrompt.slice(0, 240) })) });
+    return JSON.stringify({ ...team, roles: this.roles().map(({ id, handle, displayName, model, effort, rolePrompt }) => ({
+      id, handle, displayName, model: model ?? null, effort: effort ?? null, rolePrompt,
+      eligibleForAssignment: !team.subagentRoleIds.length || team.subagentRoleIds.includes(id),
+    })) });
   }
 
-  async run(job: Job) {
+  async run(job: Job, authorization?: RemoteAuthorization) {
     const team = this.rooms.current(job).taskState.team!;
+    if (this.org(job).phase === "neon") await this.delivery.checkTaskWorktree(job);
     const neon = this.node(job, "neon", team.neonRoleId, this.org(job).request);
     for (;;) {
       const org = this.org(job);
       if (org.phase === "done" || org.phase === "decision") return;
       if (org.phase === "neon") {
-        const prompt = ["You are neon. Answer the operator, investigate, assign a small task, or send astra background, goal, constraints and engineering preferences.",
+        const prompt = ["You are neon in the main repository. Answer the operator, handle direct local requests, investigate, assign a small task, or send astra background, goal, constraints and engineering preferences. Use roles marked eligibleForAssignment for small tasks.",
           this.roster(job), org.request, org.feedback].filter(Boolean).join("\n\n");
-        const { action, text } = await this.turn(job, neon, prompt, ["explore", "assign_small", "assign_astra", "escalate_functional"]);
+        const { action, text } = await this.turn(job, neon, prompt, ["explore", "assign_small", "assign_astra", "escalate_functional"], this.repoRoot(job), authorization);
         if (!action) { this.finish(job, text); return; }
         if (action.type === "explore") {
           const reports = await bounded(action.tasks, team.maxConcurrency, async ({ roleId, task }) => {
@@ -139,7 +153,7 @@ export class Organization {
         await this.verify(job, this.rooms.current(job).taskState.test ?? small.test, text);
       } else if (org.phase === "astra") {
         const astra = this.node(job, "astra", team.astraRoleId, org.assignment?.goal ?? org.request, neon);
-        const prompt = ["You are astra. Implement the goal in this task worktree or delegate isolated editing tasks to workers. Resolve conflicts here. Report only with a full functional regression command.",
+        const prompt = ["You are astra. Implement the goal in this task worktree or delegate isolated editing tasks to roles marked eligibleForAssignment. Multiple tasks may use the same role, including your own. Resolve conflicts here. Report only with a full functional regression command.",
           this.roster(job), JSON.stringify(org.assignment), org.feedback].filter(Boolean).join("\n\n");
         const { action } = await this.edit(job, astra, prompt, ["assign_workers", "report", "escalate_functional"]);
         if (!action) throw new Error("Astra must report verification, assign workers, or escalate an ambiguity");

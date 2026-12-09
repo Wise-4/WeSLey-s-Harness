@@ -316,6 +316,7 @@ export interface RoomRenameInput {
 export interface TeamConfig {
   neonRoleId: string;
   astraRoleId: string;
+  /** An empty list allows assignments to any registered role. */
   subagentRoleIds: string[];
   maxConcurrency: number;
 }

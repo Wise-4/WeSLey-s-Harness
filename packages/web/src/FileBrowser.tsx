@@ -1,115 +1,239 @@
-import { ChevronRight, FileCode2, Folder, RefreshCw } from "lucide-react";
-import { useEffect, useState } from "react";
-import type { RoomFileContent, RoomFileDirectory, RoomFileSource } from "@myharness/shared";
+import { ArrowLeft, Braces, Check, ChevronRight, Copy, File, FileCode2, FileText, Folder, FolderOpen,
+  RefreshCw, Search, Settings2, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import type { RoomFileContent, RoomFileDirectory, RoomFileSearch, RoomFileSource } from "@myharness/shared";
 import { api, errorText, roomPath } from "./api.js";
-import { CodeFrame, MessageMarkdown } from "./Chat.js";
+import { MessageMarkdown } from "./Chat.js";
+import { CodeBlock } from "./CodeBlock.js";
 import type { RoomDetail } from "./types.js";
 
-function query(source: RoomFileSource, path: string, root?: string) {
-  return "?" + new URLSearchParams({ source, path, ...(root !== undefined && { root }) });
+type FileContext = { roomId: string; source: RoomFileSource; root?: string };
+type SelectedFile = { path: string; root: string };
+
+function fileUrl({ roomId, source, root }: FileContext, params: Record<string, string>, endpoint = "/files") {
+  return roomPath(roomId) + endpoint + "?" + new URLSearchParams({ source, ...params, ...(root !== undefined && { root }) });
 }
 
-function Directory({ roomId, source, path, root, onFile, depth = 0 }: {
-  roomId: string; source: RoomFileSource; path: string; root?: string; onFile(path: string, root: string): void; depth?: number;
-}) {
-  const [listing, setListing] = useState<RoomFileDirectory>();
-  const [error, setError] = useState("");
-  const [retry, setRetry] = useState(0);
-  const [expanded, setExpanded] = useState(new Set<string>());
+function useFileData<T>(url: string | undefined, revision: number, delay = 0) {
+  const [result, setResult] = useState<{ url: string; data?: T; error?: string }>();
   useEffect(() => {
+    if (!url) return;
     const controller = new AbortController();
-    setListing(undefined);
-    setError("");
-    void api<RoomFileDirectory>(roomPath(roomId) + "/files" + query(source, path, root), { signal: controller.signal })
-      .then((result) => { if (!controller.signal.aborted) setListing(result); })
-      .catch((cause: unknown) => { if (!controller.signal.aborted) setError(errorText(cause)); });
-    return () => controller.abort();
-  }, [roomId, source, path, root, retry]);
+    const read = () => void api<T>(url, { signal: controller.signal })
+      .then((data) => { if (!controller.signal.aborted) setResult({ url, data }); })
+      .catch((cause: unknown) => { if (!controller.signal.aborted) setResult({ url, error: errorText(cause) }); });
+    const timer = delay ? window.setTimeout(read, delay) : undefined;
+    if (!delay) read();
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [url, revision, delay]);
+  return result?.url === url ? result : undefined;
+}
 
-  if (error) return <div className="mh-file-error">
-    <p role="alert" className="mh-inspector-error">{error}</p>
-    <button type="button" className="button secondary" onClick={() => setRetry(retry + 1)}>重试目录</button>
-  </div>;
-  if (!listing) return <p role="status" className="mh-inspector-empty">读取目录中…</p>;
+function FileGlyph({ name }: { name: string }) {
+  const type = /\.[cm]?[jt]sx?$/iu.test(name) ? "script"
+    : /\.(?:css|scss|less)$/iu.test(name) ? "style"
+    : /\.(?:md|mdx|markdown)$/iu.test(name) ? "markdown"
+    : /\.jsonc?$/iu.test(name) ? "json"
+    : /(?:^\.|(?:^|\.)config\.|\.(?:ya?ml|toml|ini|conf|lock)$)/iu.test(name) ? "config"
+    : "file";
+  const Icon = { script: FileCode2, style: FileCode2, markdown: FileText, json: Braces, config: Settings2, file: File }[type];
+  return <Icon className="mh-file-glyph" data-kind={type} size={15} aria-hidden="true" />;
+}
+
+function CopyPath({ path }: { path: string }) {
+  const [status, setStatus] = useState("");
+  useEffect(() => {
+    if (!status) return;
+    const timer = window.setTimeout(() => setStatus(""), 2200);
+    return () => window.clearTimeout(timer);
+  }, [status]);
   return <>
-    {!depth && <p className="mh-file-root" title={listing.root}>{listing.root}</p>}
-    <ul className="mh-file-tree" data-flat={depth > 6 || undefined} aria-label={path || "根目录"}>
-      {listing.entries.map((entry) => <li key={entry.path}>
-        <button type="button" className="mh-file-entry" title={entry.path}
-          aria-expanded={entry.kind === "directory" ? expanded.has(entry.path) : undefined}
-          disabled={entry.kind === "file" && !entry.previewable}
-          onClick={() => {
-            if (entry.kind === "file") { onFile(entry.path, listing.root); return; }
-            setExpanded((previous) => {
-              const next = new Set(previous);
-              if (next.has(entry.path)) next.delete(entry.path);
-              else next.add(entry.path);
-              return next;
-            });
-          }}>
-          {entry.kind === "directory" ? <ChevronRight size={13} aria-hidden="true" /> : <span className="mh-file-spacer" />}
-          {entry.kind === "directory" ? <Folder size={15} aria-hidden="true" /> : <FileCode2 size={15} aria-hidden="true" />}
-          <span>{entry.name}</span>
-          {entry.kind === "file" && !entry.previewable && <small>不可预览</small>}
-        </button>
-        {entry.kind === "directory" && expanded.has(entry.path) &&
-          <Directory roomId={roomId} source={source} root={listing.root} path={entry.path} depth={depth + 1} onFile={onFile} />}
-      </li>)}
-    </ul>
-    {!listing.entries.length && <p className="mh-inspector-empty">没有可浏览的文件。</p>}
-    {listing.truncated && <p role="status" className="mh-inspector-empty">目录过大，仅展示部分条目。</p>}
+    <button type="button" className="icon-button" aria-label="复制路径" title={status || "复制路径"} onClick={async () => {
+      try {
+        await navigator.clipboard.writeText(path);
+        setStatus("已复制路径");
+      } catch {
+        setStatus("无法复制路径");
+      }
+    }}>
+      {status === "已复制路径" ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}
+    </button>
+    <span className="mh-file-copy-status" role="status">{status}</span>
   </>;
 }
 
-function FilePreview({ roomId, source, path, root }: { roomId: string; source: RoomFileSource; path: string; root: string }) {
-  const [content, setContent] = useState<RoomFileContent>();
-  const [error, setError] = useState("");
-  const [retry, setRetry] = useState(0);
-  useEffect(() => {
-    const controller = new AbortController();
-    setContent(undefined);
-    setError("");
-    void api<RoomFileContent>(roomPath(roomId) + "/files/content" + query(source, path, root), { signal: controller.signal })
-      .then((result) => { if (!controller.signal.aborted) setContent(result); })
-      .catch((cause: unknown) => { if (!controller.signal.aborted) setError(errorText(cause)); });
-    return () => controller.abort();
-  }, [roomId, source, path, root, retry]);
-  return <section className="mh-file-preview" aria-label={`文件预览 ${path}`}>
-    <header><strong title={path}>{path}</strong>
-      <button type="button" className="icon-button" aria-label="重新读取文件" onClick={() => setRetry(retry + 1)}>
-        <RefreshCw size={14} aria-hidden="true" />
-      </button>
+function RefreshButton({ label, onClick }: { label: string; onClick(): void }) {
+  return <button type="button" className="icon-button" aria-label={label} title={label} onClick={onClick}>
+    <RefreshCw size={15} aria-hidden="true" />
+  </button>;
+}
+
+function FileNotice({ error, children }: { error?: string; children: string }) {
+  return <p role={error ? "alert" : "status"} className={error ? "mh-inspector-error" : "mh-inspector-empty"}>{error || children}</p>;
+}
+
+function Tree({ context, listing, revision, onFile, depth = 0 }: {
+  context: FileContext; listing: RoomFileDirectory; revision: number;
+  onFile(file: SelectedFile): void; depth?: number;
+}) {
+  const [expanded, setExpanded] = useState(new Set<string>());
+  function toggle(path: string) {
+    setExpanded((previous) => {
+      const next = new Set(previous);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  }
+
+  return <>
+    <ul className="mh-file-tree" data-indent={depth > 0 && depth <= 8} aria-label={listing.path || "根目录"}>
+      {listing.entries.map((entry) => {
+        const directory = entry.kind === "directory";
+        const open = expanded.has(entry.path);
+        const FolderIcon = open ? FolderOpen : Folder;
+        return <li key={entry.path}>
+          <button type="button" className="mh-file-entry" title={entry.path} aria-expanded={directory ? open : undefined}
+            onClick={() => directory ? toggle(entry.path) : onFile({ path: entry.path, root: listing.root })}>
+            {directory ? <><ChevronRight className="mh-file-chevron" size={13} aria-hidden="true" />
+              <FolderIcon className="mh-file-glyph" data-kind="folder" size={15} aria-hidden="true" /></>
+              : <><span className="mh-file-spacer" /><FileGlyph name={entry.name} /></>}
+            <span className="mh-file-name">{entry.name}</span>
+            {!directory && !entry.previewable && <small>不可预览</small>}
+          </button>
+          {directory && open && <Directory context={{ ...context, root: listing.root }} path={entry.path}
+            revision={revision} onFile={onFile} depth={depth + 1} />}
+        </li>;
+      })}
+    </ul>
+    {!listing.entries.length && <FileNotice>没有可浏览的文件</FileNotice>}
+    {listing.truncated && <FileNotice>目录过大，仅展示部分条目</FileNotice>}
+  </>;
+}
+
+function Directory({ context, path, revision, onFile, depth }: {
+  context: FileContext; path: string; revision: number; onFile(file: SelectedFile): void; depth: number;
+}) {
+  const result = useFileData<RoomFileDirectory>(fileUrl(context, { path }), revision);
+  return result?.data ? <Tree context={context} listing={result.data} revision={revision} onFile={onFile} depth={depth} />
+    : <FileNotice error={result?.error}>读取目录中…</FileNotice>;
+}
+
+function FilePreview({ context, file, onBack }: { context: FileContext; file: SelectedFile; onBack(): void }) {
+  const [revision, setRevision] = useState(0);
+  const back = useRef<HTMLButtonElement>(null);
+  const result = useFileData<RoomFileContent>(fileUrl({ ...context, root: file.root }, { path: file.path }, "/files/content"), revision);
+  useEffect(() => { back.current?.focus(); }, []);
+  const separator = file.root.startsWith("/") ? "/" : "\\";
+  const absolute = (file.root.endsWith(separator) ? file.root : file.root + separator) + file.path.replaceAll("/", separator);
+  const parts = file.path.split("/");
+  const name = parts.pop()!;
+  const content = result?.data;
+  return <section className="mh-file-pane mh-file-preview" aria-label={`文件预览 ${file.path}`}>
+    <header className="mh-file-header">
+      <div className="mh-file-toolbar">
+        <button type="button" className="mh-file-back" ref={back} onClick={onBack}><ArrowLeft size={15} aria-hidden="true" />返回目录</button>
+        <div className="mh-file-actions">
+          <CopyPath path={absolute} />
+          <RefreshButton label="重新读取文件" onClick={() => setRevision((value) => value + 1)} />
+        </div>
+      </div>
+      <div className="mh-file-breadcrumb" title={absolute} aria-label={file.path}>
+        <FileGlyph name={name} />
+        {parts.length > 0 && <span>{parts.join(" / ")} / </span>}<strong>{name}</strong>
+      </div>
     </header>
-    {error ? <p role="alert" className="mh-inspector-error">{error}</p>
-      : content ? content.format === "markdown" ? <MessageMarkdown text={content.text} />
-        : <div className="mh-message-markdown"><CodeFrame><code className={`language-${content.language}`}>{content.text}</code></CodeFrame></div>
-        : <p role="status" className="mh-inspector-empty">读取文件中…</p>}
+    <div className="mh-file-scroll mh-file-preview-body" data-format={content?.format}>
+      {content ? content.format === "markdown" ? <MessageMarkdown text={content.text} />
+        : <div className="mh-message-markdown"><CodeBlock collapseLong={false}>
+          <code className={content.language && `language-${content.language}`}>{content.text}</code>
+        </CodeBlock></div>
+        : <FileNotice error={result?.error}>读取文件中…</FileNotice>}
+    </div>
   </section>;
 }
 
-function FileTree({ roomId, source, root }: { roomId: string; source: RoomFileSource; root?: string }) {
-  const [selected, setSelected] = useState<{ path: string; root: string }>();
-  return <>
-    <Directory roomId={roomId} source={source} path="" root={root} onFile={(path, fileRoot) => setSelected({ path, root: fileRoot })} />
-    {selected && <FilePreview key={`${selected.root}:${selected.path}`} roomId={roomId} source={source} {...selected} />}
-  </>;
+function BrowserPane({ context, hasTask, onSource }: {
+  context: FileContext; hasTask: boolean; onSource(source: RoomFileSource): void;
+}) {
+  const [input, setInput] = useState("");
+  const [selected, setSelected] = useState<SelectedFile>();
+  const [revision, setRevision] = useState(0);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const lastEntry = useRef<HTMLElement | null>(null);
+  const returning = useRef(false);
+  useEffect(() => {
+    if (!selected && returning.current) {
+      returning.current = false;
+      lastEntry.current?.focus({ preventScroll: true });
+    }
+  }, [selected]);
+  function openFile(file: SelectedFile) {
+    lastEntry.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setSelected(file);
+  }
+
+  const search = input.trim();
+  const directory = useFileData<RoomFileDirectory>(fileUrl(context, { path: "" }), revision);
+  const root = directory?.data?.root ?? context.root;
+  const matches = useFileData<RoomFileSearch>(search && root ? fileUrl({ ...context, root }, { query: search }) : undefined, revision, 120);
+  const searchResult = matches?.data;
+  return <div className="mh-file-browser">
+    <section className="mh-file-pane" hidden={!!selected} aria-label="文件目录">
+      <header className="mh-file-header">
+        <div className="mh-file-toolbar">
+          <div className="mh-file-sources" role="group" aria-label="文件来源">
+            <button type="button" aria-pressed={context.source === "repo"} onClick={() => onSource("repo")}>主仓库</button>
+            <button type="button" aria-pressed={context.source === "task"} onClick={() => onSource("task")} disabled={!hasTask}>任务工作区</button>
+          </div>
+          <RefreshButton label="刷新文件树" onClick={() => setRevision((value) => value + 1)} />
+        </div>
+        {root && <div className="mh-file-root">
+          <code title={root}>{root}</code><CopyPath path={root} />
+        </div>}
+        <div className="mh-file-search">
+          <Search size={15} aria-hidden="true" />
+          <input ref={searchInput} aria-label="搜索文件名" placeholder="搜索文件名…" value={input}
+            maxLength={170} onChange={(event) => setInput(event.currentTarget.value)} />
+          {input && <button type="button" className="icon-button" aria-label="清空搜索" title="清空搜索"
+            onClick={() => { setInput(""); searchInput.current?.focus(); }}><X size={14} aria-hidden="true" /></button>}
+        </div>
+      </header>
+      <div className="mh-file-scroll" hidden={!!search}>
+        {directory?.data ? <Tree context={context} listing={directory.data} revision={revision} onFile={openFile} />
+          : <FileNotice error={directory?.error}>读取目录中…</FileNotice>}
+      </div>
+      {search && <div className="mh-file-scroll">
+        {searchResult ? <>
+          <ul className="mh-file-tree" aria-label="搜索结果">{searchResult.paths.map((path) => {
+            const split = path.lastIndexOf("/");
+            const name = path.slice(split + 1);
+            return <li key={path}><button type="button" className="mh-file-entry" title={path}
+              onClick={() => openFile({ path, root: searchResult.root })}>
+              <FileGlyph name={name} /><span className="mh-file-name">{name}</span>
+              {split >= 0 && <small className="mh-file-location">{path.slice(0, split)}</small>}
+            </button></li>;
+          })}</ul>
+          {!searchResult.paths.length && <FileNotice>没有匹配的文件</FileNotice>}
+          {searchResult.truncated && <FileNotice>仅展示部分匹配项</FileNotice>}
+        </> : <FileNotice error={matches?.error ?? directory?.error}>搜索文件中…</FileNotice>}
+      </div>}
+    </section>
+    {selected && <FilePreview context={context} file={selected} onBack={() => {
+      returning.current = true;
+      setSelected(undefined);
+    }} />}
+  </div>;
 }
 
 export function FileBrowser({ room }: { room: RoomDetail }) {
-  const [requestedSource, setSource] = useState<RoomFileSource>(room.taskState.worktreePath ? "task" : "repo");
-  const [revision, setRevision] = useState(0);
-  const source = requestedSource === "task" && !room.taskState.worktreePath ? "repo" : requestedSource;
-  const root = source === "task" ? room.taskState.worktreePath : undefined;
-  return <div className="mh-file-browser">
-    <div className="mh-file-toolbar">
-      <label>文件来源 <select aria-label="文件来源" value={source} onChange={(event) => setSource(event.target.value as RoomFileSource)}>
-        <option value="repo">注册仓库</option>
-        <option value="task" disabled={!room.taskState.worktreePath}>任务工作区</option>
-      </select></label>
-      <button type="button" className="icon-button" aria-label="刷新文件树" onClick={() => setRevision(revision + 1)}>
-        <RefreshCw size={15} aria-hidden="true" />
-      </button>
-    </div>
-    <FileTree key={`${room.id}:${room.workspaceId}:${source}:${root ?? ""}:${revision}`} roomId={room.id} source={source} root={root} />
-  </div>;
+  const taskRoot = room.taskState.worktreePath;
+  const [requestedSource, setSource] = useState<RoomFileSource>(taskRoot ? "task" : "repo");
+  const source = requestedSource === "task" && taskRoot ? "task" : "repo";
+  const root = source === "task" ? taskRoot : undefined;
+  return <BrowserPane key={JSON.stringify([room.id, room.workspaceId, source, root])}
+    context={{ roomId: room.id, source, root }} hasTask={!!taskRoot} onSource={setSource} />;
 }

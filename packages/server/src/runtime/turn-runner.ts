@@ -14,14 +14,14 @@ import type { MemoryHit, RoomEvent, RoomRoleSessionRecord, Store } from "../stor
 import type { McpBridge, OrganizationAction } from "../transport/mcp-bridge.js";
 import { workspaceSetupCommand } from "./workspace-setup.js";
 import { HttpError, type OverrideInput } from "./inputs.js";
-import { inspectToolPermission, prohibitedCommand } from "./permission-policy.js";
+import { inspectToolPermission, prohibitedCommand, type RemoteAuthorization } from "./permission-policy.js";
 import { memoryProfileContext, memoryWritingInstructions } from "./memory-context.js";
 import { system, type RoomStateOperations } from "./room-state.js";
 
 export interface LiveAgent {
   client: AcpClient;
   lease: AcpLease;
-  mode: "readonly" | "edit";
+  writesTask: boolean;
   controller: AbortController;
   finished: Promise<void>;
   unverified?: boolean;
@@ -59,6 +59,7 @@ export interface TurnOptions {
   actions?: OrganizationAction["type"][];
   onAction?: (action: OrganizationAction) => void;
   conclusion?: boolean;
+  authorization?: RemoteAuthorization;
 }
 
 function permissionLabel(request: AcpPermissionRequest): string {
@@ -74,12 +75,12 @@ export function acpConfig(role: RoleProfile, override?: OverrideInput): Override
 
 export function composeRolePrompt(rolePrompt: string, handle: string, mode: "readonly" | "edit"): string {
   const access = mode === "edit"
-    ? "This turn is authorized to edit the assigned task worktree. Preserve unrelated changes and follow the operator's prohibitions."
+    ? "This turn is authorized to edit in the assigned working directory. Preserve unrelated changes and follow the operator's prohibitions."
     : "This turn is read-only. Do not modify files or execute mutating commands.";
   const instructions = `You are @${handle} in a myHarness room. ${access} ` +
     "Use only this turn's advertised myHarness tools for delegation and memory. " +
     "Use list_knowledge_index, search_memory and read_memory_section to explore project knowledge. " +
-    memoryWritingInstructions + " Do not publish, push or modify Git metadata.";
+    memoryWritingInstructions + " Only push or publish when explicitly authorized by the operator for this turn. Do not directly modify Git metadata.";
   const custom = rolePrompt.trim();
   return custom ? custom + "\n\n" + instructions : instructions;
 }
@@ -267,7 +268,10 @@ export class TurnRunner {
     const turnId = randomUUID();
     let finish!: () => void;
     const finished = new Promise<void>((resolve) => { finish = resolve; });
-    const active: LiveAgent = { client, lease, mode, controller: new AbortController(), finished };
+    const active: LiveAgent = {
+      client, lease, writesTask: mode === "edit" && (options.tier === "astra" || options.tier === "subagent"),
+      controller: new AbortController(), finished,
+    };
     job.agents.set(turnId, active);
     const signal = active.controller.signal;
     const turnActive = () => !signal.aborted && this.room.active(job);
@@ -328,7 +332,7 @@ export class TurnRunner {
         },
         upsertMemoryEntry: (entry) => {
           const current = currentToolTurn();
-          if (mode === "readonly" && options.tier !== "neon") throw new Error("Read-only investigations cannot change memory");
+          if (mode === "readonly") throw new Error("Read-only turns cannot change memory");
           if (entry.target === "preference" && (options.tier !== "neon" || current.taskState.team?.neonRoleId !== role.id)) {
             throw new Error("Only the neon turn may update global preferences");
           }
@@ -358,6 +362,7 @@ export class TurnRunner {
       const history = delta.map(({ id, actorType, contentText }) => "[" + id + " " + actorType + "] " + contentText).join("\n").slice(-24000);
       const taskHeader = JSON.stringify({
         mandateEpoch: state.mandateEpoch, tier: options.tier ?? "direct",
+        remoteAuthorization: options.authorization ?? null,
         taskBranch: state.taskBranch, baseCommitSha: state.baseCommitSha, openingTree: state.lastShadowTreeSha,
         lastTestCommand: state.lastTestCommand, lastTestExitCode: state.lastTestExitCode, auditedTree: state.lastAuditedTreeSha,
       });
@@ -420,7 +425,7 @@ export class TurnRunner {
         onPermissionRequest: async (request) => {
           if (request.sessionId !== created.sessionId || !turnActive()) return "deny";
           const checked = await inspectToolPermission(request.toolCall, cwd, mode, mcpServer.name, options.actions,
-            join(this.dataDir, "memory"));
+            join(this.dataDir, "memory"), options.authorization);
           if (!turnActive()) return "deny";
           if (checked.decision === "allow") return "allow";
           const label = permissionLabel(request);

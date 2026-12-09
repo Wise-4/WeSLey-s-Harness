@@ -169,7 +169,7 @@ function CodeBody({ raw, language, enhanced }: { raw: string; language?: string;
     : <span key={index} className={"mh-token-" + kind}>{text}</span>)}</>;
 }
 
-export function CodeBlock({ children }: { children?: ReactNode }) {
+export function CodeBlock({ children, collapseLong = true }: { children?: ReactNode; collapseLong?: boolean }) {
   const raw = plainText(children);
   const count = raw.replace(/\r?\n$/u, "").split("\n").length;
   const className = isValidElement<{ className?: string }>(children) ? children.props.className : undefined;
@@ -181,7 +181,7 @@ export function CodeBlock({ children }: { children?: ReactNode }) {
   const [enhanced, setEnhanced] = useState(false);
   useEffect(() => setEnhanced(true), []);
   const id = useId();
-  const collapsible = count >= 40;
+  const collapsible = collapseLong && count >= 40;
   const label = normalized ? languageLabels[normalized] ?? normalized : "代码";
   return <figure className="mh-code-frame" data-collapsed={collapsible && !expanded || undefined}>
     <div className="mh-code-toolbar">

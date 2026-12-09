@@ -60,7 +60,8 @@ async function fixture(handle: string, control: string) {
         while (!existsSync(join(control, key))) await delay(15, undefined, { signal: controller.signal });
       };
       try {
-        if (mode === "edit") {
+        assert.equal(mode, "edit");
+        if (handle === "writer" && cwd !== join(control, "repo")) {
           assert.equal(handle, "writer");
           const stop = request.includes("STOP_FIXTURE");
           await writeFile(join(cwd, "sample.txt"), stop ? "unsaved writer stopped\n" : "writer delivered\n");
@@ -69,17 +70,17 @@ async function fixture(handle: string, control: string) {
           await emit("WRITER_COMPLETE");
         } else if (request.includes("SIDE_REVIEW")) {
           assert.equal(handle, "side");
-          assert.equal(await readFile(join(cwd, "sample.txt"), "utf8"), "writer delivered\n");
-          await permission({ name: "write_file", kind: "edit", rawInput: { path: "sample.txt" } }, "no");
+          assert.equal(cwd, join(control, "repo"));
+          assert.equal(await readFile(join(cwd, "sample.txt"), "utf8"), "original\n");
+          await permission({ name: "write_file", kind: "edit", rawInput: { path: "sample.txt" } }, "yes");
+          await permission({ name: "run_shell_command", kind: "execute", rawInput: { command: "git push" } }, "no");
           await emit("SIDE_ACTIVE");
           await wait("release-side");
           await emit("SIDE_COMPLETE");
         } else if (request.includes("SIDE_CANCEL")) {
-          assert.equal(mode, "readonly");
           await emit("SIDE_TO_STOP");
           await wait("release-cancelled-side");
         } else {
-          assert.equal(mode, "readonly");
           const unique = /\b(?:FOLLOWUP_FIRST|FOLLOWUP_SECOND|WRITER_FOLLOWUP)\b/u.exec(request)?.[0];
           await emit(unique ?? "READ_COMPLETE");
         }
@@ -175,7 +176,7 @@ async function verify() {
     const epoch = coding.taskState.mandateEpoch;
     const writerTurn = coding.liveTurns.find(({ roleId }) => roleId === writer.id)!;
     await send("@side 这个做法太复杂吗？ SIDE_REVIEW");
-    const pending = await wait("parallel read-only direct chat", ({ liveTurns }) => liveTurns.some(({ text }) => text.includes("SIDE_ACTIVE")));
+    const pending = await wait("parallel direct chat", ({ liveTurns }) => liveTurns.some(({ text }) => text.includes("SIDE_ACTIVE")));
     assert.equal(pending.status, "coding");
     assert.equal(pending.taskState.mandateEpoch, epoch);
     assert(pending.liveTurns.some(({ turnId }) => turnId === writerTurn.turnId));
@@ -259,7 +260,7 @@ async function verify() {
     assert.deepEqual(allEvents.map(({ contentText }) => contentText), expectedHistory);
     assert.equal(new Set(allEvents.map(({ id }) => id)).size, expectedHistory.length);
     assert.equal(await readFile(join(repo, "sample.txt"), "utf8"), "original\n");
-    console.log("V7 parallel chat: writer isolation, independent stop, read-only permissions, FIFO/cancel, non-cancelling ACP silence, workspace activity and bounded history passed.");
+    console.log("V7 parallel chat: writer isolation, independent stop, direct-chat permissions, FIFO/cancel, non-cancelling ACP silence, workspace activity and bounded history passed.");
   } finally {
     for (const socket of sockets) socket.close();
     try { await daemon?.close(); } finally { await rm(scratch, { recursive: true, force: true }); }

@@ -1,106 +1,81 @@
 # WeSLey's Harness (myHarness)
 
-myHarness 是本地 ACP 编程工作台。在房间里向 neon 说明目标，它可以回答、找角色只读调查，或组织一次独立工作树上的代码交付。
+本地优先、跨平台（macOS & Windows）的多 Agent 协同编程工作台。基于标准 **ACP（Agent Client Protocol）** 直连本机订阅 CLI（Antigravity、Codex、Claude Code 等），以极简的三层组织模型（`你 ↔ neon → astra → subagents`）完成讨论、并行开发、独立 Worktree 验证与本地交付。
 
-## 从消息到交付
-
-1. 在侧栏的团队配置中选择交互主脑 neon、工程主脑 astra 和执行池。按房间设置并发上限，初始值为 10。也可为此浏览器创建的新房间保存默认团队。
-2. 直接发送消息给 neon，以 `@角色` 开头可单独只读交谈。小任务由 neon 派一个执行者修改并终审。复杂任务由 astra 接收背景、目标、约束与工程偏好，自行实现或派多个实例并行修改。
-3. astra 在主任务树整合子任务，运行验证命令。neon 根据真实 Diff 和退出码终审。非功能打回最多两轮，功能取舍生成带选项的决策卡。选择后沿原任务继续。
-4. 在工作舞台点击执行节点，查看背景、验证输出或独立子任务 Diff。在「Diff & 交付」切换对比源、回滚 Checkpoint 或预检合入。合入默认分支需要操作者确认，行级批注绑定到审阅时的提交。
-
-收件箱按待我拍板、执行中、待合入和空闲组织房间。默认简报流显示操作者消息、neon 回复、拍板卡与精简执行进度。房间保留图片附件、文件引用、历史分页、桌面通知和终端抽屉。neon 可根据操作者的明确偏好更新全局 `preference.md`，改动可在消息中撤销。项目事实保存在工作区对应的 `facts.md`，与知识文档一起支持中文 FTS5 检索。
+---
 
 ## 快速开始
 
-### 环境要求
-
-- **Node.js `>= 22.13`**（已验证 `v24.10.0`，使用内置 `node:sqlite`，无需编译原生 SQLite addon）
-- **pnpm**
-- **Git**（需支持 `git merge-tree --write-tree` 与 `git update-ref --stdin`）
-- 至少一个已认证的本机 ACP 适配器（如 `agy`、Codex 或 Claude Code）
-
-### 安装与启动
+- **环境要求**：Node.js `>= 22.13`（内置 `node:sqlite`，零 C++ 编译依赖）、`pnpm`、`Git`（支持 `merge-tree --write-tree` / `update-ref --stdin`），以及至少一个已登录的本机 ACP 适配器。
 
 ```bash
 pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-启动后在浏览器打开终端输出的地址（默认 `http://127.0.0.1:5173`）：
-- `pnpm dev` 同时启动本地守护进程（默认 `127.0.0.1:3210`）与 Vite 前端代理。
-- 单独启动守护进程：`pnpm dev:server`。
-- 关闭浏览器页面后，后台守护进程继续运行；服务异常重启后进入待确认恢复态，由操作者点击恢复后继续。
-
-### 环境变量
+打开终端输出的地址（默认 `http://127.0.0.1:5173`，守护进程监听 `127.0.0.1:3210`；单启后端用 `pnpm dev:server`）。关闭浏览器后守护进程继续在后台运行；服务重启后保留待拍板卡，运行中任务等待显式恢复。
 
 | 环境变量 | 默认值 | 用途 |
 | --- | --- | --- |
-| `MYHARNESS_DATA_DIR` | `~/.myharness` | SQLite 数据库、记忆档案、图片附件、任务 Worktree 与归档目录 |
-| `MYHARNESS_PORT` | `3210` | 守护进程回环监听端口（`0` 由系统分配） |
-| `MYHARNESS_WEB_PORT` | `5173` | Vite 开发服务端口 |
-| `MYHARNESS_ACP_POOL_MAX` | `6` | 显式设置时约束全局 ACP 活跃容量；缺省可按房间执行池并发数扩容 |
+| `MYHARNESS_DATA_DIR` | `~/.myharness` | SQLite、记忆档案、图片附件、Worktree 与归档 |
+| `MYHARNESS_PORT` | `3210` | 守护进程端口（`0` 由系统分配） |
+| `MYHARNESS_WEB_PORT` | `5173` | Vite 前端端口 |
+| `MYHARNESS_ACP_POOL_MAX` | `6` | 显式设置时限制全局 ACP 活跃数；缺省随房间并发上限扩容 |
 | `MYHARNESS_ACP_POOL_IDLE_MS` | `600000` | 空闲 ACP 进程回收时长（毫秒） |
-| `MYHARNESS_ACP_QUIET_NOTICE_MS` | `180000` | ACP 提示期间静默无输出提醒阈值（毫秒） |
-| `MYHARNESS_AGY_EXECUTABLE` | 按平台查找 `agy` / `agy.exe` | Antigravity ACP 可执行入口 |
-| `MYHARNESS_CLAUDE_EXECUTABLE` | 按平台查找 `claude` / `claude.exe` | Claude CLI 可执行入口（探针用） |
+| `MYHARNESS_ACP_QUIET_NOTICE_MS` | `180000` | ACP 静默无输出提醒阈值（毫秒） |
+| `MYHARNESS_AGY_EXECUTABLE` / `MYHARNESS_CLAUDE_EXECUTABLE` | 按平台查找 | 覆盖本机 CLI 启动入口 |
 
 ---
 
-## 常用交互与快捷键
+## 核心工作流（V8 三层组织 + 三栏工作台）
 
-| 快捷键 / 入口 | 功能 |
+1. **团队零负担配置**：在侧栏配置交互主脑 `neon`、工程主脑 `astra` 与并发上限（默认 `10`）。执行池留空时自动向 `astra`（与 `neon` 小任务）开放全量已注册角色及各自模型/专长花名册；也可勾选子集限定范围，并为本浏览器新房间保存默认团队。
+2. **自然入口与授权边界**：直接发消息默认找 `neon`，以 `@角色` 开头进入单角色直聊；两者均在主仓库拥有完整本地命令与编辑能力。当本轮消息明确要求推送/发布（如「把当前内容 push 到 GitHub」）时，仅向该回合开放对应外发操作；未获授权仍拦截擅自推送与直接篡改 `.git` 元数据。
+3. **三层执行与双关质量治理**：
+   - **小任务短路**：`neon` 可直接派单给单个执行者并终审；
+   - **复杂工程任务**：`neon` 只给 `astra` 传递背景、目标、约束与工程偏好；`astra` 自主决定亲自实现或派多个实例（支持同角色并发）在独立子 Worktree 并行修改，负责合并冲突与真实回归验证；
+   - **分歧裁决**：`neon` 依据真实 Diff 与验证退出码终审——非功能问题（Clean Code / 性能 / 最小修复）直接打回 `astra`（最多 2 轮熔断），功能性取舍生成带选项的拍板卡交由你决策。
+4. **三栏工作台**：
+   - **左栏**：Linear 风格状态收件箱（`待我拍板` / `执行中` / `待合入` / `空闲`）与未读水位；
+   - **中栏**：默认极简简报流（突出你的消息、`neon` 回复、拍板卡与偏好撤销），顶栏可切 **简报 / 时间线 / 完整**；
+   - **右栏**：活体工作舞台——在「Diff & 交付」点击 3 层执行树查看 Markdown 详情、验证输出、独立子任务 Diff、多源 Diff、Checkpoint 回滚与安全本地合入；「文件」支持主仓库/任务工作区切换、实时搜索、复制路径与全高预览；「记忆」内置全局 `preference.md`（由 `neon` 沉淀、可撤销）与项目 `facts.md`（SQLite FTS5 中文检索）。
+
+| 快捷键 | 功能 |
 | --- | --- |
-| `Cmd+K` / `Ctrl+K` | 打开全局命令面板（切房间/工作区、新建房间、开关检视台、切主题等） |
-| `Cmd+J` / `Ctrl+J` | 打开/收起当前 Worktree 底部终端抽屉 |
+| `Cmd+K` / `Ctrl+K` | 全局命令面板 |
+| `Cmd+J` / `Ctrl+J` | 当前 Worktree 底部终端抽屉 |
 | `Cmd+B` / `Ctrl+B` | 展开/收起左侧栏 |
-| `Cmd+.` / `Cmd+I` | 展开/收起右侧工作舞台（执行树、Diff 与交付、文件、记忆） |
-| `@`（输入框） | 自动补全团队角色、仓库文件或任务 Worktree 文件路径 |
-| `ArrowUp`（空输入框） | 回填上一条人类消息草稿 |
-| 顶栏三档切换 | 切换聊天消息显示格式：**简报** / **时间线** / **完整** |
+| `Cmd+.` / `Cmd+I` | 展开/收起右侧工作舞台 |
+| `@` / `ArrowUp` | 补全角色或文件路径 / 空输入框回填上一条草稿 |
 
 ---
 
-## 仓库结构
+## 仓库结构与验证
 
 ```text
-.
-├── packages/
-│   ├── shared/   # 跨端纯 TypeScript 契约、共享路由解析器、补丁解析与 @ 识别（零 Node 依赖）
-│   ├── server/   # 本地守护进程：ACP 客户端与进程池、房间状态机、SQLite/FTS5 记忆、Git Guard、内置 MCP、终端服务
-│   └── web/      # React + Vite 本地 Web UI（HTTP + WebSocket）
-├── scripts/
-│   ├── probes/       # M0 底层探针（ACP、Git Worktree + 进程树、中文 FTS5）
-│   ├── integration/  # 独立集成回归测试（临时 Git 仓库 + 独立 SQLite + 本地 ACP 子进程）
-│   └── run-integration.ts  # 跨平台并发集成测试运行器
-└── docs/
-    └── ARCHITECTURE.md     # 系统分层与核心数据流说明
+packages/shared   # 跨端纯 TypeScript 类型、路由、点名与补丁解析（零 Node 依赖）
+packages/server   # 本地守护进程：ACP 进程池、三层组织状态机、Git Guard、SQLite/FTS5、内置 MCP、终端
+packages/web      # React + Vite 三栏工作台（HTTP + WebSocket）
+scripts/          # M0 底层探针（probes/）与 24 套 4 并发集成测试（integration/ + run-integration.ts）
+docs/             # 系统架构说明（ARCHITECTURE.md）与历史归档（history/）
 ```
-
----
-
-## 验证与回归
 
 ```bash
 pnpm typecheck
 pnpm --filter @myharness/web build
-pnpm p2:accept
+pnpm p2:accept        # 默认 4 并发运行 24 套全量回归；支持 --serial / --concurrency=N
+pnpm v8:accept        # 定向运行 V8 三层组织全场景闭环
 ```
-
-- `pnpm p2:accept` 默认四并发运行完整回归，可传 `--serial` 或 `--concurrency=N`。
-- `pnpm v8:accept` 定向运行三层组织闭环，`pnpm probe:acp` 对本机已认证的适配器运行探针。验收条件和环境边界见 [集成指南](scripts/integration/README.md)。
 
 ---
 
-## 文档导航
+## 文档导航（渐进式阅读）
 
-| 文档 | 内容说明 |
-| --- | --- |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 架构分层、消息到交付数据流、记忆与运行时隔离设计 |
-| [CONTRACTS.md](CONTRACTS.md) | 领域类型、SQLite 表结构、REST/WebSocket/MCP 协议硬契约 |
-| [DESIGN.md](DESIGN.md) | 产品初始定位与 v1.0 核心架构设计蓝图 |
-| [MILESTONES.md](MILESTONES.md) | M0–M4、P0–P2、UX V1–V4 与 V5–V7 完整里程碑与实测记录 |
-| [CHANGELOG.md](CHANGELOG.md) | 按版本整理的功能演进与变更摘要 |
-| [AGENTS.md](AGENTS.md) | 进入本仓库开发的工程纪律、技术栈与跨平台红线 |
-| [scripts/integration/README.md](scripts/integration/README.md) | 集成测试体系、定向回归命令与真机验收指南 |
-| [scripts/probes/README.md](scripts/probes/README.md) | M0 底层探针使用说明 |
+| 层级 | 文档 | 什么时候读 |
+| --- | --- | --- |
+| **L0 入口** | [AGENTS.md](AGENTS.md) | 进仓开发前必读：技术栈、跨平台红线与开发纪律 |
+| **L0 契约** | [CONTRACTS.md](CONTRACTS.md) | 改动接口、MCP 动作、状态机或表结构时必读（唯一事实契约） |
+| **L1 专题** | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 理解分层架构、模块所有权与进程/数据生命周期时读 |
+| **L1 验收** | [scripts/integration/README.md](scripts/integration/README.md) · [scripts/probes/README.md](scripts/probes/README.md) | 跑定向回归、真机 ACP 探针或排查环境边界时读 |
+| **L2 演进** | [MILESTONES.md](MILESTONES.md) · [CHANGELOG.md](CHANGELOG.md) | 查看当前 V8 验收状态与版本变更摘要时读 |
+| **L2 归档** | [docs/history/DESIGN-v1.md](docs/history/DESIGN-v1.md) · [docs/history/MILESTONES-v1-v7.md](docs/history/MILESTONES-v1-v7.md) | 仅追溯 v1.0 初始蓝图与 M0–V7 历史验收记录时翻阅 |

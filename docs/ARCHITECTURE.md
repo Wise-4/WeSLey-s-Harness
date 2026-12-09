@@ -1,31 +1,49 @@
 # myHarness 本地架构
 
-Web 通过 HTTP 发送命令，订阅房间和工作区的 WebSocket。daemon 拥有任务状态、Git 引用与 ACP 进程。浏览器刷新时从 SQLite 房间快照和事件游标恢复视图。
+Web 通过同源 HTTP 发送命令，订阅房间与工作区 WebSocket；本地守护进程（daemon）持有房间状态、Git 引用与 ACP 进程。浏览器刷新时先读 SQLite 快照，再按事件游标续接实时推送。
 
-## 一次任务
+```mermaid
+flowchart LR
+    Web[React 三栏工作台] -->|HTTP / WS| HTTP[回环守护进程]
+    HTTP --> Runtime[RoomRuntime]
+    Runtime --> Org[Organization 三层引擎]
+    Runtime --> Delivery[DeliveryService / Git Guard]
+    Runtime --> Terminal[TerminalService]
+    Runtime --> Store[SQLite WAL + FTS5 + 附件]
+    Runtime --> Profiles[MemoryProfiles: preference.md / facts.md]
+    Org --> Turns[TurnRunner / ACP 进程池]
+    Turns --> ACP[本机 ACP 适配器 stdio]
+    ACP -->|回合独立令牌| MCP[McpBridge]
+    MCP --> Runtime
+```
 
-1. 共享路由解析器识别开头的单角色点名。RoomRuntime 为直接交谈分配只读场景，普通消息交给房间配置的 neon。角色句柄仅用于寻址，组织权限按当轮身份分配。
-2. Organization 在每个阶段向 ACP 会话挂载允许的 MCP 动作。动作由当前轮次令牌和房间授权纪元校验。角色提交结构化动作后结束本轮，控制面持久化阶段并派下一轮。
-3. 小任务只需一个池内执行者和 neon。工程派单进入 astra 的主任务工作树。并行编辑从同一份冻结的主任务树创建子工作树；节点、进程和产出按实例区分。子任务完成后收集 Diff，合并结果与原主树校验，相冲突的版本交回 astra 处理。
-4. 验证命令在主任务树上运行，记录命令、退出码、输出和树身份。neon 读取真实 Diff 和结果，在审核快照仍匹配时生成本地提交。功能取舍通过一次性决策卡等待操作者回答。默认分支合入另走交付预检和双端 SHA 复核。
+## 一次任务的生命周期
+
+1. **入口路由**：共享路由解析器（`shared/message-route.ts`）识别开头的单角色 `@handle` 直聊，其余消息交给房间配置的 `neon`。两者默认在主仓库工作，拥有本地命令与编辑能力；仅当操作者在本轮消息明确要求推送或包发布时，向该回合开放对应远端命令。
+2. **三层编排与当轮 MCP**：`Organization` 按节点身份与阶段向 ACP 会话挂载允许的 MCP 动作，校验当轮令牌与授权纪元；向主脑注入完整角色花名册（含模型、effort 与专长），执行池留空时开放全量已注册角色。
+3. **隔离执行与冲突回收**：
+   - 小任务由 `neon` 派单个执行者在主任务 Worktree 完成并验证；
+   - 复杂工程任务进入 `astra` 的主任务 Worktree；`astra` 可亲自实现或并发派出多个子任务实例（支持同角色并发），每个并行子任务从冻结的主任务树拉出独立子 Worktree，结束后收回子分支 Diff 并自动合并，存在冲突的版本交回 `astra` 解决。
+4. **验证、终审与交付**：回归命令在主任务树运行，记录命令、退出码、输出与树快照。`neon` 读取真实 Diff 与验证结果终审——非功能问题最多打回 2 轮，功能性取舍生成一次性拍板卡等待操作者选择；审核通过且树快照一致时写入本地提交，合入默认分支另走 `git merge-tree` 预检与双端 SHA 复核。
 
 ## 模块与所有权
 
 | 模块 | 职责 |
 | --- | --- |
-| shared | 房间状态、执行节点、收件箱分组、决策卡、消息时间线、点名及补丁解析 |
-| runtime/room-runtime.ts | 房间入口、队列、旁聊、Stop、恢复、HTTP 快照和事件 |
-| runtime/organization.ts | 三层派单、并发限制、子任务产物回收、功能验证、终审和打回 |
-| runtime/turn-runner.ts、acp | 统一 ACP SDK、权限回调、会话复用、流式增量、stderr 与子进程退出核查 |
-| transport/mcp-bridge.ts | 当轮绑定和动作输入校验，支持 HTTP 和 stdio MCP |
-| git、runtime/delivery-service.ts | 工作树初始化、受保护文件、Git 快照、Diff、Checkpoint、安全本地合入与清理 |
-| storage | Node 内置 SQLite、事件游标、分层知识库、全局偏好、项目事实和附件 |
-| web | 状态收件箱、简报和拍板、执行树与工作舞台，复用房间快照和 WS 推送 |
+| `packages/shared` | 房间状态、执行节点、收件箱分组、拍板卡、时序消息块、点名与补丁解析 |
+| `runtime/room-runtime.ts` | 房间入口、队列、旁聊、Stop、重启恢复、HTTP 快照与 WS 广播 |
+| `runtime/organization.ts` | 三层派单、并发上限控制、子 Worktree 合并/冲突回收、验证、终审与打回 |
+| `runtime/turn-runner.ts` · `acp/` | 统一 ACP SDK、权限回调、会话池复用、流式增量、`stderr` 与进程退出核查 |
+| `transport/mcp-bridge.ts` | 当轮令牌绑定、动作 Zod 校验（HTTP / stdio MCP） |
+| `git/` · `runtime/delivery-service.ts` | Worktree 初始化、受保护环境副本、快照、多源 Diff、Checkpoint、安全本地合入与批量清理 |
+| `runtime/terminal-service.ts` | 绑定当前工作目录的单命令终端与 200 KiB 输出缓冲（零 `node-pty`） |
+| `storage/` | Node 内置 SQLite WAL、事件分页、三层知识库、`preference.md` / `facts.md` 与图片附件 |
+| `packages/web` | 状态收件箱、简报与拍板卡、3 层执行树与工作舞台、全高文件浏览器、记忆与终端抽屉 |
 
-## 数据和进程生命周期
+## 数据与进程隔离边界
 
-角色配置全局共享；角色实例与任务状态属于房间。受控只读副本和任务树独立于工作区未提交文件。打开终端、还原工作树、合入和清理均复用房间维护门禁。ProcessSupervisor 在 POSIX 上回收进程组，在 Windows 上回收整棵进程树。
+- 角色配置全局共享；角色实例与任务状态归属房间。探索（`explore`）与终审（`review`）运行在受控只读副本；工程编辑运行在隔离任务树；直聊使用主仓库且与任务树并发互不阻塞，单轮 Stop 只停该直聊。
+- 终端、Checkpoint 恢复、本地合入与 Worktree 清理均复用房间维护门禁；`ProcessSupervisor` 在 POSIX 清理进程组、在 Windows 经 `taskkill /T /F` 清理进程树。
+- Markdown 文件是 `preference.md` 与 `facts.md` 的内容真源，SQLite FTS5（CJK 1-gram/2-gram + ASCII 词元）提供增量检索；关闭网页后 daemon 持续运行，异常重启后待拍板卡保留、执行中任务等待显式恢复。
 
-SQLite WAL 保存任务快照、事件与记忆索引。Markdown 是偏好与项目事实的内容真源。neon 获取个人偏好，astra 从工程派单获取本次适用摘要。fts 索引使用 CJK 一元/二元词与英文标识符，保留旧事件和来源 ID。关闭网页后 daemon 继续运行；daemon 重启后，待拍板卡保留，执行中任务等待显式恢复。
-
-具体字段和客户端操作见 [共享契约](../CONTRACTS.md)。
+协议字段、REST/WS 路由与 MCP 入参详见 [CONTRACTS.md](../CONTRACTS.md)。

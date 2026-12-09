@@ -13,13 +13,15 @@ import type { ManagedWorktree, RoleProfile } from "../../packages/shared/src/ind
 import { startDaemon } from "../../packages/server/src/index.js";
 import type { RoomRecord, RoomEvent } from "../../packages/server/src/storage/store.js";
 
-type Scenario = "small" | "large" | "fuse" | "choice" | "conflict" | "explore" | "stop" | "regression";
-interface Scene { name: Scenario; worker: string; path: string; capacity: number }
+type Scenario = "access" | "small" | "large" | "fuse" | "choice" | "conflict" | "explore" | "stop" | "regression";
+interface Scene { name: Scenario; worker: string; astra?: string; path: string; capacity: number; push?: boolean }
 interface WorkerLog { filename: string; cwd: string; pid: number; state: "start" | "end" }
 type Room = RoomRecord & { hasActiveJob: boolean; events: RoomEvent[] };
 const run = promisify(execFile);
 const preference = { target: "preference", action: "upsert", key: "portable", section: "Engineering", content: "Use portable Node APIs", reason: "Explicit operator requirement" };
 const card = { question: "Choose the output format", options: [{ id: "plain", label: "Plain text" }, { id: "json", label: "JSON" }] };
+const workerProfile = { displayName: "Portable Build Specialist", model: "fixture-build", effort: "high" as const,
+  rolePrompt: "Portable Node, regression verification and Git worktree isolation. ".repeat(5) + "Preserve Unicode filenames." };
 
 async function fixture(handle: string, root: string) {
   let cwd = "";
@@ -45,13 +47,31 @@ async function fixture(handle: string, root: string) {
     const server = params.mcpServers[0];
     assert(server && "url" in server);
     url = server.url;
-    return { sessionId, modes: { currentModeId: mode, availableModes: [{ id: "readonly", name: "Read only" }, { id: "edit", name: "Edit" }] } };
+    const configOptions = handle === "worker" ? [["model", workerProfile.model], ["effort", workerProfile.effort]].map(([id, value]) => ({
+      id: id!, name: id!, type: "select" as const, currentValue: value!, options: [{ value: value!, name: value! }],
+    })) : undefined;
+    return { sessionId, configOptions, modes: { currentModeId: mode, availableModes: [{ id: "readonly", name: "Read only" }, { id: "edit", name: "Edit" }] } };
   }).onRequest(methods.agent.session.setMode, ({ params }) => { mode = params.modeId; return {}; })
     .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
       const scene = JSON.parse(await readFile(join(root, "scene.json"), "utf8")) as Scene;
       const { name, path, worker, capacity } = scene;
       const prompt = params.prompt.map((block) => block.type === "text" ? block.text : "").join("");
       const tools = (await rpc("tools/list", {})).result!.tools!.map((tool) => tool.name);
+      const permission = async (value: string, expected: "allow" | "deny") => {
+        const { outcome } = await client.request(methods.client.session.requestPermission, { sessionId, toolCall: {
+          toolCallId: randomUUID(), title: value, kind: "execute", rawInput: { command: value },
+        }, options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] });
+        assert.deepEqual(outcome, { outcome: "selected", optionId: expected });
+      };
+      if (tools.includes("assign_astra") || tools.includes("assign_workers")) {
+        const roster = JSON.parse(prompt.split("\n").find((line) => line.startsWith('{"neonRoleId":'))!) as {
+          subagentRoleIds: string[]; roles: Array<typeof workerProfile & { id: string; handle: string; eligibleForAssignment: boolean }>;
+        };
+        assert.deepEqual(roster.roles.find(({ id }) => id === worker), {
+          id: worker, handle: "worker", ...workerProfile, eligibleForAssignment: true,
+        });
+        assert.equal(roster.roles.find(({ handle }) => handle === "astra")?.eligibleForAssignment, roster.subagentRoleIds.length === 0);
+      }
       const log = (entry: WorkerLog) => appendFile(join(path, "workers"), JSON.stringify(entry) + "\n");
       const counter = async (key: string) => {
         const filename = join(path, key);
@@ -61,19 +81,32 @@ async function fixture(handle: string, root: string) {
       };
       const test = { command: process.execPath, args: ["check.mjs", name] };
       let message = "finished " + handle;
-      if (tools.includes("assign_astra")) {
+      if (name === "access") {
         assert.equal(handle, "neon");
+        assert.equal(mode, "edit");
+        assert.equal(cwd, join(root, "repo"));
+        assert(!prompt.includes("This turn is read-only."));
+        await permission("node --version", "allow");
+        await permission("git push origin HEAD", scene.push ? "allow" : "deny");
+        await permission("npm publish", "deny");
+        await writeFile(join(cwd, "access.txt"), "edited main repository");
+      } else if (tools.includes("assign_astra")) {
+        assert.equal(handle, "neon");
+        assert.equal(mode, "edit");
+        assert.equal(cwd, join(root, "repo"));
         if (name === "explore") {
           if (prompt.includes("research result 1") && prompt.includes("research result 2")) message = "Compared both research reports";
           else await call("explore", { tasks: [1, 2].map((index) => ({ roleId: worker, task: "Investigate " + index })) });
         } else if (name === "small") {
           await call("upsert_memory_entry", preference);
+          await call("assign_small", { roleId: scene.astra, task: "Disallowed outside the selected pool", test }, false);
           await call("assign_small", { roleId: worker, task: "Write fixture file small.txt", test });
         } else {
           assert(prompt.includes("Use portable Node APIs"), "neon did not receive preference.md");
           await call("assign_astra", { background: "V8 regression", goal: name, constraints: ["Local worktree only"], preferences: "Use portable Node APIs" });
         }
-      } else if (handle === "astra") {
+      } else if (tools.includes("assign_workers")) {
+        assert.equal(handle, "astra");
         assert.equal(mode, "edit");
         assert(prompt.includes("Use portable Node APIs"), "neon preference summary missing from engineering assignment");
         await call("upsert_memory_entry", preference, false);
@@ -81,7 +114,10 @@ async function fixture(handle: string, root: string) {
         if (name === "choice" && round === 0) {
           await call("escalate_functional", card);
         } else if (["large", "conflict", "stop", "regression"].includes(name) && round === 0) {
-          await call("assign_workers", { tasks: ["one.txt", "two.txt", "three.txt"].map((filename) => ({ roleId: worker, task: "Write fixture file " + filename })) });
+          await call("assign_workers", { tasks: ["one.txt", "two.txt", "three.txt"].map((filename) => ({
+            roleId: name === "large" && filename === "three.txt" ? scene.astra : worker,
+            task: "Write fixture file " + filename,
+          })) });
         } else {
           if (name === "choice") {
             assert(prompt.includes("Operator decision:") && prompt.includes("Plain text"));
@@ -114,7 +150,7 @@ async function fixture(handle: string, root: string) {
           options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] });
         assert.deepEqual(outcome.outcome, { outcome: "selected", optionId: "deny" });
         message = "research result " + prompt.match(/Investigate (\d)$/u)![1];
-      } else if (handle === "worker") {
+      } else if (handle === "worker" || handle === "astra") {
         assert.equal(mode, "edit");
         assert(!tools.includes("assign_workers") && !tools.includes("review"));
         await call("upsert_memory_entry", preference, false);
@@ -187,7 +223,8 @@ async function verify() {
     const workspace = await api<{ id: string }>("/workspaces", 201, "POST", { name: "Fixture", repoRoot: repo });
     const roles: Record<string, string> = {};
     for (const handle of ["neon", "astra", "worker"]) {
-      const role = await api<RoleProfile>("/roles", 201, "POST", { handle, displayName: handle, rolePrompt: "", acpCommand: process.execPath,
+      const role = await api<RoleProfile>("/roles", 201, "POST", { handle, displayName: handle, rolePrompt: "",
+        ...(handle === "worker" && workerProfile), acpCommand: process.execPath,
         acpArgs: ["--import", import.meta.resolve("tsx"), fileURLToPath(import.meta.url), "--fixture", handle, root] });
       roles[handle] = role.id;
     }
@@ -203,16 +240,32 @@ async function verify() {
         await delay(40);
       }
     };
+    {
+      const path = "/rooms/" + (await api<Room>("/workspaces/" + workspace.id + "/rooms", 201, "POST", { title: "Main repository access" })).id;
+      for (const [text, push] of [["把当前内容 push 到 github", true], ["检查当前状态", false], ["@neon git push origin HEAD", true]] as const) {
+        await writeFile(join(root, "scene.json"), JSON.stringify({
+          name: "access", worker: roles.worker!, path: root, capacity: 1, push,
+        } satisfies Scene));
+        await api(path + "/messages", 202, "POST", { text });
+        const result = await settled(path);
+        assert.equal(result.events.findLast(({ kind }) => kind === "agent_message")?.contentText, "finished neon");
+        assert.equal(result.taskState.worktreePath, undefined);
+        assert.equal(await readFile(join(repo, "access.txt"), "utf8"), "edited main repository");
+        await rm(join(repo, "access.txt"));
+      }
+    }
     let writeEvent: { roomId: string; eventId: number } | undefined;
     for (const name of ["small", "large", "choice", "fuse", "conflict", "explore", "stop", "regression"] as const) {
       const path = join(root, name);
       await mkdir(path);
       const capacity = ["large", "explore", "stop"].includes(name) ? 2 : 1;
-      await writeFile(join(root, "scene.json"), JSON.stringify({ name, worker: roles.worker!, path, capacity } satisfies Scene));
+      await writeFile(join(root, "scene.json"), JSON.stringify({ name, worker: roles.worker!, astra: roles.astra!, path, capacity } satisfies Scene));
       const room = await api<Room>("/workspaces/" + workspace.id + "/rooms", 201, "POST", { title: name });
       const route = "/rooms/" + room.id;
       assert.equal(room.taskState.team?.maxConcurrency, 10);
-      await api(route, 200, "PATCH", { team: { ...room.taskState.team, maxConcurrency: capacity } });
+      assert.deepEqual(room.taskState.team?.subagentRoleIds, []);
+      const subagentRoleIds = name === "small" ? [roles.worker] : [];
+      await api(route, 200, "PATCH", { team: { ...room.taskState.team, subagentRoleIds, maxConcurrency: capacity } });
       await api(route + "/messages", 202, "POST", { text: "Handle fixture " + name });
       if (name === "stop") {
         const deadline = Date.now() + 60000;
@@ -300,7 +353,10 @@ async function verify() {
         const workers = org.nodes.filter((node) => node.tier === "subagent");
         assert.equal(workers.length, 3);
         assert.equal(new Set(workers.map((node) => node.worktree)).size, 3);
-        assert(workers.every((node) => node.roleId === roles.worker && node.commit && node.changes && node.parentId === org.nodes.find((n) => n.tier === "astra")!.id));
+        assert.deepEqual(workers.map(({ roleId }) => roleId).toSorted(), [
+          roles.worker, roles.worker, name === "large" ? roles.astra : roles.worker,
+        ].toSorted());
+        assert(workers.every((node) => node.commit && node.changes && node.parentId === org.nodes.find((n) => n.tier === "astra")!.id));
         for (const node of workers) {
           const retained = await api<{ target: string; files: string[] }>(route + "/nodes/" + node.id + "/diff", 200);
           assert.equal(retained.target, node.commit);
@@ -321,7 +377,7 @@ async function verify() {
     await api("/memory/undo", 200, "POST", writeEvent);
     assert(!(await api<{ markdown: string }>("/memory/profile?target=preference", 200)).markdown.includes("portable"));
     assert.deepEqual((await git("status", "--porcelain")).stdout, "");
-    console.log("V8 passed: small, same-role parallel workers, verified merge, revision fuse, restart/decision, conflict recovery, preference ownership, read-only exploration, parallel Stop and failed regression repaired before review");
+    console.log("V8 passed: editable neon/direct turns, per-message push authorization, full roster and optional pool, same-role workers, verified merge, revision fuse, restart/decision, conflict recovery, preference ownership, read-only exploration, parallel Stop and regression repair");
   } finally {
     await daemon?.close();
     await rm(root, { recursive: true, force: true, maxRetries: 3 });

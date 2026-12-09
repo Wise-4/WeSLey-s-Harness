@@ -25,7 +25,7 @@ async function fixture(supportsImages: boolean) {
     .onRequest(methods.agent.initialize, ({ params }) => ({ protocolVersion: params.protocolVersion,
       agentCapabilities: { promptCapabilities: { image: supportsImages } } }))
     .onRequest(methods.agent.session.new, () => ({ sessionId,
-      modes: { currentModeId: "readonly", availableModes: [{ id: "readonly", name: "Read only" }] } }))
+      modes: { currentModeId: "edit", availableModes: [{ id: "edit", name: "Edit" }] } }))
     .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
       assert.equal(params.sessionId, sessionId);
       const images = params.prompt.flatMap((part) => part.type === "image"

@@ -2,6 +2,7 @@ import { Check, ChevronRight, GitBranch, X } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import type { ExecutionNode, OrganizationState, RoleProfile } from "@myharness/shared";
 import { compactDuration } from "./ActivityRail.js";
+import { MessageMarkdown } from "./Chat.js";
 
 const tierLabels = { neon: "neon", astra: "astra", subagent: "subagent" };
 const nodeStatuses: Record<ExecutionNode["status"], string> = {
@@ -48,7 +49,7 @@ export function ExecutionTree({ nodes, roles, updatedAt, selectedId, onSelect }:
       {children.get(parent)?.map((node) => {
         const title = `${tierLabels[node.tier]} · @${handles.get(node.roleId) ?? node.roleId}`;
         const change = node.changes?.trim().split("\n").find((line) => /files? changed/u.test(line))?.trim();
-        const detail = change || node.summary;
+        const detail = change || node.summary.split("\n").find((line) => line.trim())?.trim().slice(0, 120);
         return <li key={node.id}>
           <button type="button" className="mh-stage-node" aria-pressed={selectedId === node.id}
             title={[title, nodeStatuses[node.status], detail].filter(Boolean).join(" · ")} onClick={() => onSelect(node.id)}>
@@ -82,6 +83,21 @@ export function Verification({ evidence }: { evidence?: OrganizationState["evide
   </details>;
 }
 
+function DetailMarkdown({ label, text }: { label: string; text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const preview = text.split("\n", 6).slice(0, 5).join("\n").slice(0, 360);
+  const long = preview !== text;
+  return <div>
+    <dt>{label}</dt>
+    <dd>
+      <MessageMarkdown text={long && !expanded ? preview.trimEnd() : text} />
+      {long && <button type="button" className="mh-stage-expand" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        {expanded ? "收起" : "展开全部"}
+      </button>}
+    </dd>
+  </div>;
+}
+
 export function NodeDetails({ node, role, organization, updatedAt, goal, onModel }: {
   node: ExecutionNode; role?: RoleProfile; organization: OrganizationState; updatedAt: number; goal?: string; onModel(roleId: string): void;
 }) {
@@ -93,7 +109,8 @@ export function NodeDetails({ node, role, organization, updatedAt, goal, onModel
   const smallGoal = parent?.tier === "neon" && small?.roleId === node.roleId && node.worktree ? small.task : undefined;
   const inProgress = node.status === "running" || node.status === "waiting";
   const subtaskGoal = worker ? goal || smallGoal || (inProgress ? node.summary : undefined) : undefined;
-  const summary = node.summary === subtaskGoal ? undefined : node.summary;
+  const background = assignment?.background || organization.request;
+  const summary = [subtaskGoal, background, assignment?.goal].includes(node.summary) ? undefined : node.summary;
   return <section className="mh-node-details" aria-label="执行节点详情">
     <header>
       <div><h2>{role?.displayName ?? node.roleId}</h2><small>{tierLabels[node.tier]} · @{role?.handle ?? node.roleId}</small></div>
@@ -104,20 +121,20 @@ export function NodeDetails({ node, role, organization, updatedAt, goal, onModel
       {!worker && <span>返工 {organization.revisionCount} 轮</span>}
       {node.commit && <code title={node.commit}>{node.commit.slice(0, 12)}</code>}
     </div>
+    {!worker && <Verification evidence={organization.evidence} />}
+    {node.changes && <dl><div><dt>改动统计</dt><dd><pre>{node.changes.trim()}</pre></dd></div></dl>}
     <dl>
       {worker ? <>
-        {subtaskGoal && <div><dt>子任务目标</dt><dd>{subtaskGoal}</dd></div>}
-        {!subtaskGoal && parent?.tier === "astra" && assignment?.goal && <div><dt>工程目标</dt><dd>{assignment.goal}</dd></div>}
+        {subtaskGoal && <DetailMarkdown label="子任务目标" text={subtaskGoal} />}
+        {!subtaskGoal && parent?.tier === "astra" && assignment?.goal && <DetailMarkdown label="工程目标" text={assignment.goal} />}
       </> : <>
-        <div><dt>背景</dt><dd>{assignment?.background || organization.request}</dd></div>
-        {assignment?.goal && <div><dt>目标</dt><dd>{assignment.goal}</dd></div>}
+        <DetailMarkdown label="背景" text={background} />
+        {assignment?.goal && <DetailMarkdown label="目标" text={assignment.goal} />}
         {!!assignment?.constraints.length && <div><dt>约束</dt><dd><ul>{assignment.constraints.map((item, index) =>
           <li key={index}>{item}</li>)}</ul></dd></div>}
         {assignment?.preferences && <div><dt>工程偏好</dt><dd>{assignment.preferences}</dd></div>}
       </>}
-      {summary && <div><dt>摘要</dt><dd>{summary}</dd></div>}
-      {node.changes && <div><dt>改动统计</dt><dd><pre>{node.changes.trim()}</pre></dd></div>}
+      {summary && <DetailMarkdown label="摘要" text={summary} />}
     </dl>
-    {!worker && <Verification evidence={organization.evidence} />}
   </section>;
 }

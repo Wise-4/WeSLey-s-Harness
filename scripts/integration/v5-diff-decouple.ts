@@ -35,7 +35,7 @@ async function peer(role: string) {
         const target = join(cwd, "answer.ts");
         await writeFile(target, await readFile(target, "utf8") + `// v5 ${randomUUID()}\n`);
       } else {
-        assert.equal(mode, "readonly");
+        assert.equal(mode, "edit");
       }
       await client.notify(methods.client.session.update, { sessionId,
         update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: role === "writer" ? "Applied the requested change" : "AUDIT_PASS" } } });

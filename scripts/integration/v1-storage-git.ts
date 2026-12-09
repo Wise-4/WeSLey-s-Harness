@@ -163,7 +163,7 @@ function verifyV8Migration(root: string) {
       assert.deepEqual(room.taskState, {
         roomId: "old", mandateEpoch: 12, inboxGroup: "decision", taskBranch: "feat/old", worktreePath: root,
         pauseReason: "历史任务已暂停，请核对团队配置后向主脑发送任务。",
-        team: { neonRoleId: "id-neon", astraRoleId: "id-astra", subagentRoleIds: ["id-worker"], maxConcurrency: 10 },
+        team: { neonRoleId: "id-neon", astraRoleId: "id-astra", subagentRoleIds: [], maxConcurrency: 10 },
       });
       assert.equal(store.getEvent("ws", sourceId)?.contentText, "空表兼容");
       assert.equal(store.searchMemory("ws", "空表")[0]?.sourceEventId, sourceId);

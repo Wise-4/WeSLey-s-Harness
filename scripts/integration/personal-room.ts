@@ -24,7 +24,7 @@ async function fixture() {
   await agent()
     .onRequest(methods.agent.initialize, ({ params }) => ({ protocolVersion: params.protocolVersion }))
     .onRequest(methods.agent.session.new, () => ({ sessionId,
-      modes: { currentModeId: "readonly", availableModes: [{ id: "readonly", name: "Read only" }] } }))
+      modes: { currentModeId: "edit", availableModes: [{ id: "edit", name: "Edit" }] } }))
     .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
       const prompt = params.prompt.flatMap((part) => part.type === "text" ? [part.text] : []).join("");
       if (prompt.endsWith("CRASH")) {

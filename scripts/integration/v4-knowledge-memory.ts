@@ -48,7 +48,7 @@ async function fixture(expected: FixtureChecks) {
         });
       await client.connect(transport);
       mcpClient = client;
-      return { sessionId, modes: { currentModeId: "readonly", availableModes: [{ id: "readonly", name: "Read only" }] } };
+      return { sessionId, modes: { currentModeId: "edit", availableModes: [{ id: "edit", name: "Edit" }] } };
     })
     .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
       assert.equal(params.sessionId, sessionId);

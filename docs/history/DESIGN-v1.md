@@ -1,6 +1,6 @@
 # myHarness 产品与架构设计方案（v1.0 初始蓝图）
 
-> **说明**：本文档保留 v1.0 初始产品愿景与核心架构原则；当前 V8 三层组织、权限和工作台契约请以 [README.md](README.md)、[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [CONTRACTS.md](CONTRACTS.md) 为准。
+> **归档说明**：本文档为 v1.0 初始设计蓝图的历史存档，其中旧版 Plan 采纳、自然牵头与实验沙箱设计已在 V8 移除。当前有效设计与规范请直接查阅 [README.md](../../README.md)、[ARCHITECTURE.md](../ARCHITECTURE.md) 与 [CONTRACTS.md](../../CONTRACTS.md)。
 
 > **一句话定位**：基于本地订阅 CLI 与标准 **ACP（Agent Client Protocol）** 的跨平台多 Agent 协作工作台。核心目标是**干掉你在多个终端窗口间当“人肉剪贴板”（搬运方案、贴 Diff、传审计意见）的负担**——在同一个聊天房间（Room）里自由 `@点名` 拥有独立人设的多个 Agent，随时插话、拍板、接管，也能一句话授权指挥官牵头完成开发与审计闭环。
 

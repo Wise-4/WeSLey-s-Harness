@@ -59,6 +59,7 @@ try {
   const { ProfileDialog } = await server.ssrLoadModule("/src/Profile.tsx");
   const { RoleAvatar } = await server.ssrLoadModule("/src/Avatar.tsx");
   const { ExecutionTree, NodeDetails, Verification } = await server.ssrLoadModule("/src/LiveStage.tsx");
+  const { FileBrowser } = await server.ssrLoadModule("/src/FileBrowser.tsx");
   const { readTheme, themes } = await server.ssrLoadModule("/src/themes.ts");
   const preferences = await server.ssrLoadModule("/src/preferences.ts") as ProfileModule;
 
@@ -101,8 +102,11 @@ try {
   }));
   assert(settings.includes("交互主脑 neon") && settings.includes("工程主脑 astra") && settings.includes("执行池"));
   assert(settings.includes('value="20"') && settings.includes("保存团队") && settings.includes("新房间默认"));
+  assert(settings.includes("留空 = 由 astra 从全部角色中自主选择"));
   const renderDefaults = () => renderToStaticMarkup(createElement(Dialogs, { dialog: { kind: "team" }, roles, onClose: () => {} }));
   assert(renderDefaults().includes('value="10"'));
+  assert(!renderDefaults().includes('type="checkbox" checked'));
+  assert.match(renderDefaults(), /<button class="button primary" type="submit">保存默认团队<\/button>/u);
   preferences.saveDefaultTeam(team);
   assert.deepEqual(preferences.readDefaultTeam(), team);
   assert(renderDefaults().includes('value="20"'));
@@ -120,12 +124,14 @@ try {
   const now = Date.now();
   const nodes: ExecutionNode[] = [
     { id: "n", tier: "neon", roleId: "neon", status: "waiting", summary: "等待拍板", startedAt: now - 4000 },
-    { id: "a", tier: "astra", parentId: "n", roleId: "astra", status: "completed", summary: "验证通过", startedAt: now - 3500, endedAt: now - 1000 },
+    { id: "a", tier: "astra", parentId: "n", roleId: "astra", status: "completed",
+      summary: "### 验证通过\n\n- [验证报告](https://example.com/report)\n- **接口兼容**\n\n第五行\n第六行只在展开后可见",
+      startedAt: now - 3500, endedAt: now - 1000 },
     ...["child-a", "child-b"].map((id): ExecutionNode => ({ id, tier: "subagent", parentId: "a", roleId: "worker", status: "completed",
       summary: id, startedAt: now - 2000, endedAt: now - 1000, changes: " 1 file changed, 2 insertions(+)" })),
   ];
   const organization: OrganizationState = { phase: "decision", request: "修复导出", revisionCount: 2, nodes, decision,
-    assignment: { background: "旧接口仍在使用", goal: "修复任务", constraints: ["保留旧接口"], preferences: "" },
+    assignment: { background: "### 旧接口仍在使用", goal: "```ts\nconst result = true;\n```", constraints: ["保留旧接口"], preferences: "" },
     evidence: { head: "head", tree: "tree", indexTree: "tree", files: [], stat: "", verification: "pnpm test exit=0\npassed",
       exitCode: 0, test: { command: "pnpm", args: ["test"] } } };
   const decisionEvent: RoomEvent = { ...agentEvent, kind: "decision_requested", id: 4, seq: 4, actorType: "system", payload: decision };
@@ -157,7 +163,7 @@ try {
   assert.equal(tree.match(/class="mh-stage-node"/gu)?.length, 4);
   assert(tree.includes('aria-pressed="true"') && tree.includes("1 file changed"));
   const { retainHistory, roomUpdate } = await server.ssrLoadModule("/src/use-room.ts");
-  const runningWorker = { ...nodes[2], status: "running", summary: "迁移导出字段" };
+  const runningWorker = { ...nodes[2], status: "running", summary: "**迁移导出字段**" };
   const observed = retainHistory(undefined, { ...timelineProps.room,
     taskState: { ...configuredRoom.taskState, organization: { ...organization, nodes: [runningWorker] } } });
   const completed = roomUpdate(observed, { type: "room.state_changed", seq: 5, ts: now,
@@ -165,11 +171,23 @@ try {
   assert.equal(completed.subtaskGoals.get("child-a"), runningWorker.summary);
   const child = renderToStaticMarkup(createElement(NodeDetails, { node: nodes[2], role: roles[2], organization, updatedAt: now,
     goal: completed.subtaskGoals.get("child-a"), onModel: () => {} }));
-  assert(child.includes("子任务目标") && child.includes(runningWorker.summary));
+  assert(child.includes("子任务目标") && child.includes("<strong>迁移导出字段</strong>"));
 
   const details = renderToStaticMarkup(createElement(NodeDetails, { node: nodes[1], role, organization, updatedAt: now, onModel: () => {} }));
   assert(details.includes("返工 2 轮") && details.includes("保留旧接口") && details.includes("回归验证通过") && details.includes("pnpm test exit=0"));
+  assert(details.includes("<h3>旧接口仍在使用</h3>") && details.includes("<h3>验证通过</h3>") && details.includes("language-ts"));
+  assert(details.includes('<a href="https://example.com/report"') && details.includes("<strong>接口兼容</strong>"));
+  assert(details.includes("展开全部") && !details.includes("第六行只在展开后可见"));
   assert(renderToStaticMarkup(createElement(Verification, { evidence: { ...organization.evidence, exitCode: 7 } })).includes("回归验证失败"));
+  const files = renderToStaticMarkup(createElement(FileBrowser, { room: timelineProps.room }));
+  assert(files.includes("主仓库") && files.includes("任务工作区") && files.includes('aria-label="搜索文件名"'));
+  assert(files.includes('aria-label="刷新文件树"') && !files.includes("<select"));
+  assert.match(files, /<button type="button" aria-pressed="true">主仓库<\/button>/u);
+  const taskFiles = renderToStaticMarkup(createElement(FileBrowser, { room: {
+    ...timelineProps.room, taskState: { ...timelineProps.room.taskState, worktreePath: "/tmp/fixture worktree" },
+  } }));
+  assert(taskFiles.includes("/tmp/fixture worktree") && taskFiles.includes('aria-label="复制路径"'));
+  assert.match(taskFiles, /<button type="button" aria-pressed="true">任务工作区<\/button>/u);
 
   const sidebar = renderToStaticMarkup(createElement(Sidebar, {
     workspaces: [workspace], rooms: [{ ...room, taskState: { ...room.taskState, inboxGroup: "merge" } },
@@ -206,7 +224,7 @@ try {
   assert(composeRolePrompt("Custom", "astra", "edit").startsWith("Custom\n\nYou are @astra"));
   assert(composeRolePrompt("Custom", "astra", "edit").includes("authorized to edit"));
 
-  console.log("V8 Stage 2 UI (SSR): themes, inbox, default team, composer, briefing, decisions, execution tree and verification passed.");
+  console.log("V8 Stage 2 UI (SSR): themes, inbox, optional team pool, composer, briefing, decisions, execution tree, Markdown and file panel passed.");
 
   data = await mkdtemp(join(tmpdir(), "myharness-v4-prism-"));
   daemon = await startDaemon(data, 0);

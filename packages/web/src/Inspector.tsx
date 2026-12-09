@@ -439,11 +439,11 @@ function InspectorTabs({ room, onOpenSource, onOpenMemory, onModel, onClose, rol
         <PanelRightClose size={17} aria-hidden="true" />
       </button>
     </div>
-    <ExecutionTree nodes={nodes} roles={roles} updatedAt={room.updatedAt} selectedId={selectedNode?.id}
-      onSelect={(nodeId) => setView({ nodeId })} />
-    <div className="mh-inspector-scroll" ref={scroller}>
+    {(tab === "diff" || selectedNode) && <ExecutionTree nodes={nodes} roles={roles} updatedAt={room.updatedAt} selectedId={selectedNode?.id}
+      onSelect={(nodeId) => setView({ nodeId })} />}
+    <div className="mh-inspector-scroll" data-tab={tab} ref={scroller}>
       {tabs.map(({ id: value }) => <div key={value} hidden={tab !== value} role="tabpanel"
-        className="mh-inspector-content" id={`${id}-panel-${value}`} aria-labelledby={`${id}-tab-${value}`}>
+        className="mh-inspector-content" data-panel={value} id={`${id}-panel-${value}`} aria-labelledby={`${id}-tab-${value}`}>
         {value === "diff" && <DiffPanel key={source === "branch" ? "branch:" + (branch ?? "") : source}
           files={files} error={activeError} loading={source !== "task" && remoteLoading}
           empty={empty} meta={sourceMeta} scroller={scroller} onComposeReview={onComposeReview}

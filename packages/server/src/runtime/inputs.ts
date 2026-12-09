@@ -171,8 +171,8 @@ export function roomUpdateInput(value: unknown): RoomUpdateInput {
   const neonRoleId = required(team.neonRoleId, "neonRoleId");
   const astraRoleId = required(team.astraRoleId, "astraRoleId");
   const subagentRoleIds = strings(team.subagentRoleIds, "subagentRoleIds");
-  if (!subagentRoleIds.length || new Set([neonRoleId, astraRoleId, ...subagentRoleIds]).size !== subagentRoleIds.length + 2) {
-    throw new HttpError(400, "Choose distinct team slots and at least one execution role");
+  if (neonRoleId === astraRoleId || new Set(subagentRoleIds).size !== subagentRoleIds.length) {
+    throw new HttpError(400, "Choose distinct leads and avoid duplicate execution roles");
   }
   return { title, team: { neonRoleId, astraRoleId, subagentRoleIds,
     maxConcurrency: team.maxConcurrency === undefined ? 10 : number(team.maxConcurrency, "maxConcurrency") } };

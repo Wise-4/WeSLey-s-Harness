@@ -553,15 +553,24 @@ export class DeliveryService {
     return room;
   }
 
+  private reportMissingWorktree(room: RoomRecord, worktreePath: string) {
+    if (!this.store.listEvents(room.id).some(({ kind, payload }) =>
+      kind === "worktree_missing" && (payload as { worktreePath?: string } | undefined)?.worktreePath === worktreePath)) {
+      this.room.append(room, system("worktree_missing", "任务工作树已不存在。可解绑工作树并开始新任务。", { worktreePath }));
+    }
+  }
+
+  async checkTaskWorktree(job: Job) {
+    const { worktreePath } = this.room.current(job).taskState;
+    if (worktreePath && !await worktreeExists(worktreePath)) this.reportMissingWorktree(this.room.current(job), worktreePath);
+  }
+
   async scene(room: RoomRecord): Promise<ExperimentScene> {
     const { worktreePath } = room.taskState;
     const { repoRoot } = this.room.workspace(room.workspaceId);
     const current = await this.taskSnapshot(worktreePath);
     if (current) return { repoRoot, head: current.head, tree: current.worktreeTree };
-    if (worktreePath && !this.store.listEvents(room.id).some(({ kind, payload }) =>
-      kind === "worktree_missing" && (payload as { worktreePath?: string } | undefined)?.worktreePath === worktreePath)) {
-      this.room.append(room, system("worktree_missing", "任务工作树已不存在，本轮只读对话将使用主仓库 HEAD。", { worktreePath }));
-    }
+    if (worktreePath) this.reportMissingWorktree(room, worktreePath);
     return { repoRoot, head: await currentHead(repoRoot) };
   }
 }

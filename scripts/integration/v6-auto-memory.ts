@@ -53,7 +53,7 @@ async function fixture(scratch: string) {
   let sessionId: string = randomUUID();
   let mcpUrl: string;
   let loaded = false;
-  const modes = { currentModeId: "readonly", availableModes: [{ id: "readonly", name: "Read only" }] };
+  const modes = { currentModeId: "edit", availableModes: [{ id: "edit", name: "Edit" }] };
   function attach(servers: McpServer[]) {
     const server = servers.find(({ name }) => name === "myharness-mcp");
     assert(server && "url" in server);
@@ -300,7 +300,7 @@ async function verify() {
 
     const beforeRemove = await get("facts", repositoryA.id);
     const removed = await turn(sibling, "remove fact", [{ args: remove("parallel"), changed: true }]);
-    assert(removed.loaded, "The second turn in the same readonly snapshot should resume its ACP session");
+    assert(removed.loaded, "The second turn in the same repository should resume its ACP session");
     for (const current of [preference, initialFact, parallelFact, manualFact]) assert(removed.prompt.includes(current));
     assert(!removed.prompt.includes(replacementFact));
     const deleteEvent = findChanges(removed.view).at(-1)!;

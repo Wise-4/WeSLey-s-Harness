@@ -23,7 +23,7 @@ async function fixture(): Promise<void> {
   const connection = agent()
     .onRequest(methods.agent.initialize, ({ params }) => ({ protocolVersion: params.protocolVersion, agentCapabilities: { mcpCapabilities: { http: true } } }))
     .onRequest(methods.agent.session.new, () => ({
-      sessionId, modes: { currentModeId: "readonly", availableModes: [{ id: "readonly", name: "Read-only" }] },
+      sessionId, modes: { currentModeId: "edit", availableModes: [{ id: "edit", name: "Edit" }] },
     }))
     .onRequest(methods.agent.session.prompt, async ({ client }) => {
       await client.notify(methods.client.session.update, {

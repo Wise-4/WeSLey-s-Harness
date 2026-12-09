@@ -10,9 +10,9 @@
 {"team":{"neonRoleId":"role-n","astraRoleId":"role-a","subagentRoleIds":["role-w"],"maxConcurrency":20}}
 ```
 
-ID 对应已注册角色。三个槽位互斥，执行池可多次实例化同一角色。并发上限须为正安全整数，省略为 10。显式设置的进程级 `MYHARNESS_ACP_POOL_MAX` 仍约束所有房间。新房间可按现有 neon、astra 句柄及其他池角色初始化配置。未配团队时仍支持单角色直聊。
+ID 对应已注册角色，neon 与 astra 两个主脑须为不同角色。`subagentRoleIds: []` 表示向 neon 的小任务和 astra 的工程派单开放全部已注册角色。非空数组限定池内角色，允许包含主脑，ID 不重复。花名册随主脑提示词提供每个角色的 `id, handle, displayName, model, effort, rolePrompt` 和派单资格，未配置的模型或 effort 为 `null`。astra 可亲自实现，也可多次实例化同一角色。并发上限须为正安全整数，省略为 10。显式设置的进程级 `MYHARNESS_ACP_POOL_MAX` 仍约束所有房间。新房间按现有 neon、astra 句柄初始化开放执行池。未配团队时仍支持单角色直聊。
 
-`POST /rooms/:id/messages` 接受 `{text, attachments?, fileReferences?, test?, reviewTaskHead?}`，返回 202 和已记录的事件或排队项。开头的单个 `@handle` 进入只读直聊，正文提及、自然语言指令和模型回复均不触发隐式转派。其余请求交给 neon。Diff 批注通过 `reviewTaskHead` 核对原审阅提交。用户提供的 `test` 优先于角色提出的回归命令，命令形状为 `{command,args,timeoutMs?}`。
+`POST /rooms/:id/messages` 接受 `{text, attachments?, fileReferences?, test?, reviewTaskHead?}`，返回 202 和已记录的事件或排队项。开头的单个 `@handle` 进入直聊，正文提及、自然语言指令和模型回复均不触发隐式转派。其余请求交给 neon。neon 主对话和直聊以注册仓库为工作目录，可执行本地编辑与命令。Diff 批注通过 `reviewTaskHead` 核对原审阅提交。用户提供的 `test` 优先于角色提出的回归命令，命令形状为 `{command,args,timeoutMs?}`。
 
 ## 当轮 MCP
 
@@ -49,7 +49,7 @@ astra 的功能性问题先回到 neon。neon 可签发 `functional` 待决策�
 
 ### Web 客户端
 
-工作台使用 `taskState.inboxGroup` 分组，按 `organization.nodes[].parentId` 投影执行树。独立子任务 Diff 复用 `GET /rooms/:id/nodes/:nodeId/diff`。当前拍板卡以快照为准，已选项从成功决策生成的 `human_message` 事件的 `cardId` 和 `optionId` 恢复。浏览器保存的新房间默认团队在创建成功后通过现有 `PATCH /rooms/:id` 应用。
+工作台使用 `taskState.inboxGroup` 分组，在 Diff & 交付按 `organization.nodes[].parentId` 投影执行树。节点详情渲染 Markdown 并折叠长文本。独立子任务 Diff 复用 `GET /rooms/:id/nodes/:nodeId/diff`。文件页复用目录、搜索和预览 API，支持主仓库与任务工作区切换及独立预览。当前拍板卡以快照为准，已选项从成功决策生成的 `human_message` 事件的 `cardId` 和 `optionId` 恢复。浏览器保存的新房间默认团队在创建成功后通过现有 `PATCH /rooms/:id` 应用。
 
 ## ACP 会话
 
@@ -61,7 +61,7 @@ astra 的功能性问题先回到 neon。neon 可签发 `functional` 待决策�
 
 - 主任务从已提交 HEAD 创建工作树。并行子任务对同一主任务快照独立修改，收回本地 Git 对象后合并。冲突版本及 Diff 交回 astra 处理。`GET /rooms/:id/nodes/:nodeId/diff` 按房间和执行节点读取子任务 Diff。
 - 工作树执行验证，前后快照必须匹配；终审提交再次核对受审的 HEAD、工作树及索引。自动提交仅更新本地任务分支。默认分支交付须经预检并提供预期两端 SHA。
-- ACP 工具请求按个人直通策略执行。控制面拦截可识别的远端写、推送、发布与直接修改 Git 元数据。只读探索在独立副本上运行，权限回调拒绝文件写入。适配器自身工具和外部程序的操作系统权限由运行环境提供。
+- ACP 工具请求按个人直通策略执行。操作者在当前消息明确要求 Git 推送（例如「把当前内容 push 到 GitHub」）或包发布（例如 `npm publish`）时，仅向该消息发起的 neon 主对话或直聊开放对应的命令类型。授权不从历史消息、模型输出、委派或恢复继承。其他受控远端写和直接修改 Git 元数据继续拦截。探索和终审在独立只读副本上运行，权限回调拒绝文件写入。适配器自身工具和外部程序的操作系统权限由运行环境提供。
 - Stop 撤销当前轮次令牌、停止进程并保留可恢复状态。重启后保留待决策卡，中断任务等待显式恢复。Windows 通过 taskkill 回收进程树，POSIX 通过独立进程组回收。
 
 ## 存储与知识

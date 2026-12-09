@@ -37,7 +37,7 @@ async function fixture() {
   let oldServerName: string | undefined;
   let model = "fixture-small";
   let loaded = false;
-  const modes = { currentModeId: "readonly", availableModes: [{ id: "readonly", name: "Read-only" }] };
+  const modes = { currentModeId: "edit", availableModes: [{ id: "edit", name: "Edit" }] };
   const options = (): SessionConfigOption[] => [{
     id: "model", category: "model", name: "Model", type: "select", currentValue: model,
     options: [{ value: "fixture-small", name: "Small" }, { value: "fixture-large", name: "Large" }],
@@ -227,14 +227,14 @@ async function verifyRuntime(root: string) {
     const globalReset = await prompt();
     assert.equal(globalReset.model, "fixture-small");
     assert.notEqual(globalReset.sessionId, globalModel.sessionId);
-    await save("changed cwd");
-    const different = await prompt();
-    assert.equal(processTreeIsAlive(globalReset.wrapper), false);
-    assert.notEqual(different.sessionId, globalReset.sessionId);
+    await save("new main repository commit");
+    const sameDirectory = await prompt();
+    assert.equal(sameDirectory.wrapper, globalReset.wrapper);
+    assert.equal(sameDirectory.sessionId, globalReset.sessionId);
     await request(`/api/roles/${roleId}`, { ...role, rolePrompt: "New profile" }, 200, "PUT");
-    assert.equal(processTreeIsAlive(different.wrapper), false);
+    assert.equal(processTreeIsAlive(sameDirectory.wrapper), false);
     const profile = await prompt();
-    assert.notEqual(profile.sessionId, different.sessionId);
+    assert.notEqual(profile.sessionId, sameDirectory.sessionId);
     process.kill(profile.pid, "SIGTERM");
     await waitFor(() => request<View>(room), (view) => !view.taskState.ownedProcessIds?.length);
     assert.equal(processTreeIsAlive(profile.wrapper), false);
