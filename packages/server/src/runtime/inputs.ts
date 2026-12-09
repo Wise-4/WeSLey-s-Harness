@@ -1,4 +1,4 @@
-import { imageMimeTypes, isRoleHandle, messageMediaLimits, normalizeRoleHandle, type AdoptPlanInput, type ApprovalDecisionInput, type CommandSpec,
+import { imageMimeTypes, isRoleHandle, messageMediaLimits, normalizeRoleHandle, type CommandSpec,
   type GitSnapshot, type ImageMimeType, type MemoryProfileTarget, type MessageImageInput, type MessageRouteInput, type RoleProfile, type RoomFileReference,
   type RoomRenameInput, type RoomRoleOverride, type RoomUpdateInput, type SpeedTier, type WorkspaceSettingsUpdate } from "@myharness/shared";
 import { mappedPathKey, validMappedPath } from "../git/worktree-environment.js";
@@ -32,19 +32,12 @@ export type RoleInput = Omit<RoleProfile, "id" | "profileVersion" | "defaultAcce
   Partial<Pick<RoleProfile, "defaultAccess">> & { avatar?: string | null };
 export type OverrideInput = Pick<RoomRoleOverride, "model" | "effort" | "speedTier">;
 
-interface TaskInput {
-  roleHandle?: string;
-  auditHandle?: string;
-  test?: CommandSpec;
-  experiment?: CommandSpec;
-}
-
-export interface MessageInput extends TaskInput, MessageRouteInput {
+export interface MessageInput extends MessageRouteInput {
   attachments?: MessageImageInput[];
   fileReferences?: RoomFileReference[];
+  test?: CommandSpec;
+  reviewTaskHead?: string;
 }
-
-export type PlanInput = AdoptPlanInput;
 
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new HttpError(400, "Expected a JSON object");
@@ -111,15 +104,6 @@ function command(value: unknown): CommandSpec | undefined {
   };
 }
 
-function task(data: Record<string, unknown>): TaskInput {
-  return {
-    roleHandle: optional(data.roleHandle, "roleHandle"),
-    auditHandle: optional(data.auditHandle, "auditHandle"),
-    test: command(data.test),
-    experiment: command(data.experiment),
-  };
-}
-
 export function workspaceInput(value: unknown) {
   const data = object(value);
   return { name: required(data.name, "name"), repoRoot: required(data.repoRoot, "repoRoot") };
@@ -179,27 +163,30 @@ export function roomInput(value: unknown): RoomRenameInput {
 export function roomUpdateInput(value: unknown): RoomUpdateInput {
   const data = object(value);
   const title = optional(data.title, "title");
-  const { toolPolicy, leaderAutoApprove } = data;
-  const leaderRoleId = data.leaderRoleId === null ? null : optional(data.leaderRoleId, "leaderRoleId");
-  if (toolPolicy !== undefined && toolPolicy !== "full_auto" && toolPolicy !== "ask_unknown" && toolPolicy !== "auto_deny") throw new HttpError(400, "Invalid tool policy");
-  if (leaderAutoApprove !== undefined && typeof leaderAutoApprove !== "boolean") throw new HttpError(400, "leaderAutoApprove must be a boolean");
-  if (title === undefined && toolPolicy === undefined && leaderRoleId === undefined && leaderAutoApprove === undefined) {
-    throw new HttpError(400, "No room settings to update");
+  if (data.team === undefined) {
+    if (!title) throw new HttpError(400, "Expected title or team");
+    return { title };
   }
-  return { title, toolPolicy, ...(leaderRoleId !== undefined && { leaderRoleId }), ...(leaderAutoApprove !== undefined && { leaderAutoApprove }) };
+  const team = object(data.team);
+  const neonRoleId = required(team.neonRoleId, "neonRoleId");
+  const astraRoleId = required(team.astraRoleId, "astraRoleId");
+  const subagentRoleIds = strings(team.subagentRoleIds, "subagentRoleIds");
+  if (!subagentRoleIds.length || new Set([neonRoleId, astraRoleId, ...subagentRoleIds]).size !== subagentRoleIds.length + 2) {
+    throw new HttpError(400, "Choose distinct team slots and at least one execution role");
+  }
+  return { title, team: { neonRoleId, astraRoleId, subagentRoleIds,
+    maxConcurrency: team.maxConcurrency === undefined ? 10 : number(team.maxConcurrency, "maxConcurrency") } };
+}
+
+export function decisionInput(value: unknown) {
+  const data = object(value);
+  return { cardId: required(data.cardId, "cardId"), optionId: required(data.optionId, "optionId") };
 }
 
 export function messageInput(value: unknown): MessageInput {
   const data = object(value);
-  const { intent, planApproval, continueAction } = data;
-  if (intent !== undefined && intent !== "start" && intent !== "discuss" && intent !== "interrupt" && intent !== "continue" && intent !== "coordinate") {
-    throw new HttpError(400, "Invalid message intent");
-  }
-  if (planApproval !== undefined && planApproval !== "confirm" && planApproval !== "delegated") {
-    throw new HttpError(400, "Invalid planApproval");
-  }
-  if (continueAction !== undefined && continueAction !== "code" && continueAction !== "discuss") {
-    throw new HttpError(400, "Invalid continueAction");
+  if (Object.keys(data).some((key) => !["text", "attachments", "fileReferences", "test", "reviewTaskHead"].includes(key))) {
+    throw new HttpError(400, "Unsupported message field");
   }
   const attachments = mediaInputs(data.attachments, messageMediaLimits.images, "attachments", (item): MessageImageInput => {
     const name = required(item.name, "attachment name");
@@ -217,15 +204,7 @@ export function messageInput(value: unknown): MessageInput {
   if (Buffer.byteLength(text) > 1024 * 1024) throw new HttpError(413, "Message text exceeds 1 MiB");
   const reviewTaskHead = optional(data.reviewTaskHead, "review task commit");
   if (reviewTaskHead && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(reviewTaskHead)) throw new HttpError(400, "Invalid review task commit");
-  const message: MessageInput = { ...task(data), text, intent, planApproval, continueAction, attachments, fileReferences, reviewTaskHead };
-  if (continueAction && (intent !== "continue" || !message.roleHandle)) throw new HttpError(400, "Choose a role for the requested continue action");
-  if (intent !== "coordinate") return message;
-  const coordinatorHandle = checkedHandle(data.coordinatorHandle, "coordinatorHandle");
-  const targetHandles = strings(data.targetHandles, "targetHandles").map((handle) => checkedHandle(handle, "target handle"));
-  if (!targetHandles.length || targetHandles.includes(coordinatorHandle) || new Set(targetHandles).size !== targetHandles.length) {
-    throw new HttpError(400, "Choose distinct coordination targets other than the coordinator");
-  }
-  return { ...message, coordinatorHandle, targetHandles };
+  return { text, attachments, fileReferences, reviewTaskHead, test: command(data.test) };
 }
 
 function mediaInputs<T>(value: unknown, limit: number, field: string, read: (item: Record<string, unknown>) => T): T[] | undefined {
@@ -233,16 +212,6 @@ function mediaInputs<T>(value: unknown, limit: number, field: string, read: (ite
   if (!Array.isArray(value)) throw new HttpError(400, `Invalid ${field}`);
   if (value.length > limit) throw new HttpError(413, `Too many ${field}`);
   return value.length ? value.map((item) => read(object(item))) : undefined;
-}
-
-export function planInput(value: unknown): PlanInput {
-  const data = object(value);
-  return {
-    ...task(data),
-    sourceEventId: number(data.sourceEventId, "sourceEventId"),
-    summary: optional(data.summary, "summary")?.trim(),
-    constraints: data.constraints === undefined ? [] : strings(data.constraints, "constraints"),
-  };
 }
 
 export function overrideInput(value: unknown): OverrideInput {
@@ -279,18 +248,7 @@ export function revertInput(value: unknown): { expected: GitSnapshot } {
     indexTree: gitOid(expected.indexTree, "indexTree") } };
 }
 
-export function approvalInput(value: unknown): ApprovalDecisionInput {
-  const { decision, scope } = object(value);
-  if (decision !== "allow" && decision !== "deny") throw new HttpError(400, "Invalid approval decision");
-  if (scope !== undefined && scope !== "once" && scope !== "workspace") throw new HttpError(400, "Invalid approval scope");
-  return { decision, scope };
-}
-
 export function memoryInput(value: unknown) {
   const data = object(value);
   return { title: required(data.title, "title"), text: required(data.text, "text") };
-}
-
-export function retryTurnInput(value: unknown) {
-  return { trustGrantKey: optional(object(value).trustGrantKey, "trustGrantKey") };
 }

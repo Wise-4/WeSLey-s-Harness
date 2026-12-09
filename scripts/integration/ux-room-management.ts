@@ -108,8 +108,6 @@ async function verify(): Promise<void> {
       store.putRoomRoleSession({ roomId: clean.id, roleId: role.id, profileVersion: 1, lastSeenEventId: source.id,
         sessionStatus: "idle", updatedAt: 1 });
       store.indexMemory({ workspaceId: workspace.id, sourceEventId: source.id, sourceKind: "conclusion", title: "导出空表", rawText: "空表处理已验证" });
-      store.adoptPlan({ id: randomUUID(), roomId: clean.id, sourceEventId: source.id, version: 1,
-        summaryMd: "Empty-table handling", constraints: [], status: "active", createdAt: 1 });
     } finally {
       store.close();
     }
@@ -137,7 +135,7 @@ async function verify(): Promise<void> {
       ...roleInput, handle: "active", acpArgs: ["--import", import.meta.resolve("tsx"), fileURLToPath(import.meta.url), fixtureFlag],
     });
     const activePath = roomPath(active.id);
-    await request(activePath + "/messages", "POST", 202, { text: "@active 请检查 fixture。", intent: "discuss" });
+    await request(activePath + "/messages", "POST", 202, { text: "@active 请检查 fixture。" });
     const deadline = Date.now() + 12_000;
     let live: RoomView;
     do {

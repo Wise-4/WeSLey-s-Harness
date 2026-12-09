@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { appendTurnChunk, findHandoffTargets, normalizeRoleHandle, type AgentChunk, type AgentToolActivity, type ApprovalScope, type CommandSpec, type DeniedTool,
-  type EmptyFailure, type LiveTurn, type MessageMedia, type RoleProfile, type RoomStatus, type StopTurnResult } from "@myharness/shared";
+import { appendTurnChunk, type AgentChunk, type AgentToolActivity, type CommandSpec, type DeniedTool,
+  type EmptyFailure, type LiveTurn, type MessageMedia, type RoleProfile, type StopTurnResult } from "@myharness/shared";
 import { AcpClient, AcpProviderError, type AcpPermissionRequest } from "../acp/acp-client.js";
 import { AcpSessionPool, type AcpLease, type AcpPoolKey } from "../acp/acp-session-pool.js";
 import { roleLaunchArgs } from "../acp/launch-args.js";
@@ -11,13 +11,12 @@ import { processTreeIsAlive, ProcessExitUnconfirmedError, runCommand } from "../
 import type { AttachmentStore } from "../storage/attachments.js";
 import type { MemoryProfiles } from "../storage/memory-profiles.js";
 import type { MemoryHit, RoomEvent, RoomRoleSessionRecord, Store } from "../storage/store.js";
-import type { McpBridge } from "../transport/mcp-bridge.js";
+import type { McpBridge, OrganizationAction } from "../transport/mcp-bridge.js";
+import { workspaceSetupCommand } from "./workspace-setup.js";
 import { HttpError, type OverrideInput } from "./inputs.js";
-import { inspectToolPermission, type ToolPermissionCheck } from "./permission-policy.js";
-import type { LeaderWave } from "./leader-orchestrator.js";
-import type { DeliveryService, ExperimentScene } from "./delivery-service.js";
+import { inspectToolPermission, prohibitedCommand } from "./permission-policy.js";
 import { memoryProfileContext, memoryWritingInstructions } from "./memory-context.js";
-import { conflict, system, type RoomStateOperations } from "./room-state.js";
+import { system, type RoomStateOperations } from "./room-state.js";
 
 export interface LiveAgent {
   client: AcpClient;
@@ -25,7 +24,6 @@ export interface LiveAgent {
   mode: "readonly" | "edit";
   controller: AbortController;
   finished: Promise<void>;
-  effects: Set<Promise<unknown>>;
   unverified?: boolean;
   sessionId?: string;
   cancellation?: ReturnType<AcpClient["forceKillTree"]>;
@@ -40,67 +38,27 @@ export interface Job {
   controller: AbortController;
   roleIds: Set<string>;
   agents: Map<string, LiveAgent>;
-  effects: Set<Promise<unknown>>;
   liveTurns: Map<string, LiveTurn>;
   retries: Map<string, TurnRetry>;
   unverified: boolean;
-  handoffs: QueuedHandoff[];
-  handoffRounds: number;
-  handoffRequest?: string;
-  handoffReadOnly?: boolean;
   created?: Awaited<ReturnType<typeof createTaskWorktree>>;
   setupRequested?: boolean;
   protectionFailed?: boolean;
   finished: Promise<void>;
 }
 
-export interface QueuedHandoff {
-  from: RoleProfile;
-  tasks: Array<{ role: RoleProfile; summary: string }>;
-  batch?: boolean;
-  readonly?: boolean;
-  origin?: "mention";
-  fromEdit?: boolean;
-}
-
 interface TurnRetry {
-  tools: DeniedTool[];
   resume: () => void;
 }
 
-interface Handoff {
-  targetId: string;
-  summary: string;
-  epoch: number;
-}
-
-interface Approval {
-  id: string;
-  roomId: string;
-  epoch: number;
-  roleId: string;
-  turnId: string;
-  job: Job;
-  request: AcpPermissionRequest;
-  workspaceScopeAvailable?: true;
-  context: { cwd: string; mode: "readonly" | "edit"; mcpServer: string; leaderAuthorized: boolean; batchAuthorized: boolean; protectedReadonly: boolean };
-  previous: RoomStatus;
-  answer: (result: "allow" | "deny") => void;
-}
-
-interface TurnResult { text: string; handoff?: Handoff }
+interface TurnResult { text: string }
 
 export interface TurnOptions {
-  handoffTargetId?: string;
-  experiment?: CommandSpec;
+  tier?: "neon" | "astra" | "subagent" | "direct";
+  instanceId?: string;
+  actions?: OrganizationAction["type"][];
+  onAction?: (action: OrganizationAction) => void;
   conclusion?: boolean;
-  readonlyScene?: ExperimentScene;
-  reuseReadonly?: boolean;
-  leader?: LeaderWave;
-  skipEmptyRetry?: boolean;
-  explicitExperimentOnly?: boolean;
-  protectedReadonly?: boolean;
-  readonlyHandoffs?: boolean;
 }
 
 function permissionLabel(request: AcpPermissionRequest): string {
@@ -117,16 +75,11 @@ export function acpConfig(role: RoleProfile, override?: OverrideInput): Override
 export function composeRolePrompt(rolePrompt: string, handle: string, mode: "readonly" | "edit"): string {
   const access = mode === "edit"
     ? "This turn is authorized to edit the assigned task worktree. Preserve unrelated changes and follow the operator's prohibitions."
-    : "This turn is read-only. Do not change project files or state. Use an authorized isolated experiment if verification is needed.";
+    : "This turn is read-only. Do not modify files or execute mutating commands.";
   const instructions = `You are @${handle} in a myHarness room. ${access} ` +
-    "Use the pinned task state and room history for the current authorization. Use myharness-mcp for project memory, " +
-    "permitted experiments and handoffs. Discover relevant knowledge and current room notes with list_knowledge_index, " +
-    "find details with search_memory, then open only the needed sections using read_memory_section. " +
-    memoryWritingInstructions + " " +
-    "To ask a teammate to take over, address them directly with @handle and an actionable request, or call propose_handoff. " +
-    "Use delegate_readonly_batch for parallel investigation. The room controller dispatches after you finish. " +
-    "Ignore conflicting standalone collaboration skills, including Ferry Executor and BotMux. Do not launch an external orchestrator. " +
-    "Tool access is handled by the room's permission policy. When a tool is denied, use a permitted local alternative or report the limitation. Do not bypass the decision.";
+    "Use only this turn's advertised myHarness tools for delegation and memory. " +
+    "Use list_knowledge_index, search_memory and read_memory_section to explore project knowledge. " +
+    memoryWritingInstructions + " Do not publish, push or modify Git metadata.";
   const custom = rolePrompt.trim();
   return custom ? custom + "\n\n" + instructions : instructions;
 }
@@ -138,7 +91,7 @@ export class TurnCancelledError extends Error {
 }
 
 class EmptyTurnError extends Error {
-  constructor(readonly turnId: string, readonly failure: EmptyFailure) {
+  constructor(readonly turnId: string) {
     super("ACP ended the turn without a reply after a tool failure");
   }
 }
@@ -150,32 +103,18 @@ class AcpReattachError extends Error {
 }
 
 interface TurnContext extends RoomStateOperations {
-  role(id: string): RoleProfile;
   seq(id: string): number;
   getMemorySource(workspaceId: string, eventId: number): RoomEvent;
   backgroundFailure(roomId: string, error: unknown): void;
-  waitForRole(job: Job, roleId: string): Promise<void>;
   jobForProcess(roomId: string, pid: number): Job | undefined;
-  runExperiment: DeliveryService["runExperiment"];
+  jobForRetry(roomId: string, turnId: string): Job | undefined;
 }
 
 export class TurnRunner {
   private readonly pool = new AcpSessionPool((key, pid, outcome) => this.processRetired(key, pid, outcome.verifiedExited));
-  private readonly approvals = new Map<string, Approval>();
 
   constructor(private readonly store: Store, private readonly dataDir: string, private readonly mcp: McpBridge,
     private readonly attachments: AttachmentStore, private readonly memoryProfiles: MemoryProfiles, private readonly room: TurnContext) {}
-
-  roomApprovals(roomId: string) {
-    return [...this.approvals.values()].filter((approval) => approval.roomId === roomId)
-      .map(({ answer: _, context: _context, job: _job, ...approval }) => approval);
-  }
-
-  denyRoomApprovals(roomId: string, epoch: number): void {
-    for (const approval of this.approvals.values()) {
-      if (approval.roomId === roomId && approval.epoch === epoch) this.finishApproval(approval, "deny");
-    }
-  }
 
   owns(roomId: string, pid: number): boolean {
     return this.pool.owns(roomId, pid);
@@ -185,98 +124,8 @@ export class TurnRunner {
     if (!await this.pool.close()) throw new ProcessExitUnconfirmedError("Could not verify all ACP processes exited during daemon close");
   }
 
-  async resolveApproval(roomId: string, approvalId: string, decision: "allow" | "deny", scope: ApprovalScope = "once") {
-    const approval = this.approvals.get(approvalId);
-    if (!approval || approval.roomId !== roomId || approval.epoch !== this.room.getRoom(roomId).taskState.mandateEpoch) {
-      conflict("Approval is no longer active");
-    }
-    if (decision === "deny") {
-      this.finishApproval(approval, "deny");
-      return { id: approvalId, decision };
-    }
-    const context = approval.context;
-    const checkActive = () => {
-      const { job } = approval;
-      const turn = job.agents.get(approval.turnId);
-      const task = this.room.getRoom(roomId).taskState;
-      if (this.approvals.get(approvalId) !== approval || task.mandateEpoch !== approval.epoch || !job || !this.room.active(job) ||
-          !turn || turn.controller.signal.aborted || turn.sessionId !== approval.request.sessionId ||
-          context.mode === "edit" && (task.activeWriterRoleId !== approval.roleId || task.worktreePath !== context.cwd)) {
-        conflict("Approval is no longer active");
-      }
-    };
-    checkActive();
-    const policy = this.room.getRoom(roomId).taskState.toolPolicy ?? "full_auto";
-    const checked = await inspectToolPermission(approval.request.toolCall, context.cwd, context.mode, context.mcpServer, policy, context.leaderAuthorized, context.batchAuthorized, context.protectedReadonly);
-    checkActive();
-    if (checked.decision === "deny") {
-      this.finishApproval(approval, "deny");
-      conflict("This tool no longer satisfies the permission policy");
-    }
-    if (scope === "workspace" && !checked.grantKey) throw new HttpError(400, "This tool does not support workspace scope");
-    this.finishApproval(approval, "allow", {
-      ...(scope === "workspace" && { grantKey: checked.grantKey }),
-    });
-    return { id: approvalId, decision, ...(scope !== "once" && { scope }) };
-  }
-
-  private requestApproval(
-    job: Job, role: RoleProfile, turnId: string, request: AcpPermissionRequest,
-    context: Approval["context"], checked: ToolPermissionCheck,
-  ): Promise<"allow" | "deny"> {
-    if (!this.room.active(job)) return Promise.resolve("deny");
-    const room = this.room.getRoom(job.roomId);
-    const earlier = [...this.approvals.values()].find((item) => item.job === job);
-    const id = randomUUID();
-    const payload = {
-      id, roleId: role.id, turnId, request, epoch: job.epoch,
-      ...(checked.grantKey && { workspaceScopeAvailable: true as const }),
-    };
-    return new Promise((answer) => {
-      this.approvals.set(id, { ...payload, context, roomId: room.id, job,
-        previous: earlier?.previous ?? room.status, answer });
-      const event = system("approval_requested", permissionLabel(request), payload);
-      if (job.side) this.room.append(room, event);
-      else this.room.change(room, "awaiting_approval", {}, event);
-      this.room.emit(room.id, "approval.requested", payload);
-    });
-  }
-
-  private finishApproval(
-    approval: Approval, decision: "allow" | "deny", { grantKey }: { grantKey?: string } = {},
-  ): void {
-    const room = this.room.getRoom(approval.roomId);
-    const live = room.taskState.mandateEpoch === approval.epoch;
-    const granted = live && decision === "allow";
-    const payload = { id: approval.id, decision: live ? decision : "deny", epoch: approval.epoch,
-      ...(granted && grantKey ? { scope: "workspace", grantKey } : {}) };
-    const event = { ...system("approval_resolved", undefined, payload), mandateEpoch: approval.epoch };
-    const others = [...this.approvals.values()].some((item) => item.id !== approval.id && item.job === approval.job);
-    const persist = granted && grantKey ? () => this.store.putWorkspaceToolGrant(room.workspaceId, grantKey, permissionLabel(approval.request)) : undefined;
-    if (live && !approval.job.side && !others && room.status === "awaiting_approval") this.room.change(room, approval.previous, {}, event, persist);
-    else if (persist) {
-      const recorded = this.store.transaction(() => {
-        persist();
-        return this.store.appendEvent(room, event);
-      });
-      this.room.emit(room.id, "event.appended", recorded);
-    } else this.room.append(room, event);
-    this.approvals.delete(approval.id);
-    this.room.emit(room.id, "approval.resolved", payload);
-    approval.answer(payload.decision);
-  }
-
   signalRevocation(job: Job): void {
     job.controller.abort();
-    for (const approval of this.approvals.values()) {
-      if (approval.job === job) this.finishApproval(approval, "deny");
-    }
-  }
-
-  denyTurnApprovals(turnId: string): void {
-    for (const approval of this.approvals.values()) {
-      if (approval.turnId === turnId) this.finishApproval(approval, "deny");
-    }
   }
 
   cancelAgent(agent: LiveAgent): ReturnType<AcpClient["forceKillTree"]> {
@@ -286,13 +135,15 @@ export class TurnRunner {
     })();
   }
 
-  async execute(job: Job, cwd: string, command: CommandSpec & { env?: NodeJS.ProcessEnv }, turnSignal?: AbortSignal) {
+  async execute(job: Job, cwd: string, command: CommandSpec) {
     this.room.current(job);
-    const signal = turnSignal ? AbortSignal.any([job.controller.signal, turnSignal]) : job.controller.signal;
+    if (prohibitedCommand([command.command, ...command.args].join(" "), join(this.dataDir, "memory"))) throw new Error("Prohibited verification or setup command");
+    const executable = await workspaceSetupCommand(command);
+    const signal = job.controller.signal;
     let pid: number | undefined;
     try {
-      return await runCommand(command.command, command.args, {
-        cwd, env: command.env, signal, timeoutMs: command.timeoutMs ?? 120_000,
+      return await runCommand(executable.command, executable.args, {
+        cwd, signal, timeoutMs: command.timeoutMs ?? 120_000,
         onProcessStart: (id) => { pid = id; this.ownProcess(job, id, true); },
       });
     } catch (error) {
@@ -349,7 +200,6 @@ export class TurnRunner {
     text: string,
     options: TurnOptions = {},
   ): Promise<TurnResult> {
-    await this.room.waitForRole(job, role.id);
     let retriedAttach = false;
     for (;;) {
       this.room.current(job);
@@ -360,14 +210,14 @@ export class TurnRunner {
           retriedAttach = true;
           continue;
         }
-        if (!(error instanceof EmptyTurnError) || options.skipEmptyRetry) throw error;
+        if (!(error instanceof EmptyTurnError)) throw error;
         this.room.current(job);
         await this.waitForTurnRetry(job, error);
       }
     }
   }
 
-  private waitForTurnRetry(job: Job, { turnId, failure }: EmptyTurnError): Promise<void> {
+  private waitForTurnRetry(job: Job, { turnId }: EmptyTurnError): Promise<void> {
     const signal = job.controller.signal;
     return new Promise((resolve, reject) => {
       const finish = () => {
@@ -379,23 +229,18 @@ export class TurnRunner {
         finish();
         reject(new TurnCancelledError());
       };
-      job.retries.set(turnId, { tools: failure.deniedTools, resume: () => { finish(); resolve(); } });
+      job.retries.set(turnId, { resume: () => { finish(); resolve(); } });
       signal.addEventListener("abort", abort, { once: true });
       this.room.emit(job.roomId, "turn.retries_changed", { retryableTurnIds: [...job.retries.keys()] });
     });
   }
 
-  retryTurn(roomId: string, turnId: string, trustGrantKey?: string): { turnId: string } {
+  retryTurn(roomId: string, turnId: string): { turnId: string } {
     const room = this.room.getRoom(roomId);
     this.room.available(room);
-    const job = this.room.job(roomId);
+    const job = this.room.jobForRetry(roomId, turnId);
     const retry = job?.retries.get(turnId);
     if (!job || !retry || !this.room.active(job)) throw new HttpError(404, "Turn is no longer waiting to retry");
-    if (trustGrantKey !== undefined) {
-      const grant = retry.tools.find(({ grantKey }) => grantKey === trustGrantKey);
-      if (!grant) throw new HttpError(400, "This tool cannot be trusted from the selected turn");
-      this.store.putWorkspaceToolGrant(room.workspaceId, trustGrantKey, grant.label);
-    }
     retry.resume();
     return { turnId };
   }
@@ -411,21 +256,18 @@ export class TurnRunner {
     const room = this.room.current(job);
     const state = room.taskState;
     const roleSession = this.store.getRoomRoleSession(room.id, role.id);
-    const key = { roomId: room.id, roleId: role.id, cwd: await realpath(cwd), profileVersion: role.profileVersion, mode,
+    const key = { roomId: room.id, roleId: role.id, instanceId: options.instanceId, tier: options.tier ?? "direct", cwd: await realpath(cwd), profileVersion: role.profileVersion, mode,
       ...acpConfig(role, roleSession?.override) };
     const { model, effort, speedTier } = key;
-    await this.retirePool((entry) => entry.roomId === key.roomId && entry.roleId === key.roleId &&
-      (entry.cwd !== key.cwd || entry.profileVersion !== key.profileVersion || entry.mode !== mode ||
-        acpConfigKeys.some((field) => entry[field] !== key[field])));
     const lease = await this.pool.acquire(key, () => new AcpClient({ command: role.acpCommand,
       args: roleLaunchArgs(role, join(this.dataDir, "agy-isolation", role.id)), cwd,
       onProcessStart: (id) => this.ownProcess(job, id, true),
-    }), job.controller.signal);
+    }), job.controller.signal, state.team?.maxConcurrency);
     const { client } = lease;
     const turnId = randomUUID();
     let finish!: () => void;
     const finished = new Promise<void>((resolve) => { finish = resolve; });
-    const active: LiveAgent = { client, lease, mode, controller: new AbortController(), finished, effects: new Set() };
+    const active: LiveAgent = { client, lease, mode, controller: new AbortController(), finished };
     job.agents.set(turnId, active);
     const signal = active.controller.signal;
     const turnActive = () => !signal.aborted && this.room.active(job);
@@ -436,24 +278,12 @@ export class TurnRunner {
     const deniedTools = new Map<string, DeniedTool>();
     const toolStatuses = new Map<string, AgentToolActivity["status"]>();
     const sources = new Map<number, MemoryHit>();
-    let handoff: Handoff | undefined;
-    let delegation: QueuedHandoff | undefined;
-    const teammates = new Map(this.store.listRoles().filter(({ id }) => id !== role.id).map((teammate) => [teammate.handle, teammate]));
-    const targetRole = (handle: string) => {
-      const target = teammates.get(normalizeRoleHandle(handle.trim().replace(/^@/u, "")));
-      if (!target) throw new Error("Choose another configured role");
-      return target;
-    };
     let binding: ReturnType<McpBridge["bind"]> | undefined;
     let prompting = false;
     let retainProcess = false;
     const currentToolTurn = () => {
       if (!prompting) throw new Error("The MCP turn is no longer active");
-      const current = currentTurn();
-      if (mode === "edit" && (current.taskState.activeWriterRoleId !== role.id || current.taskState.worktreePath !== cwd)) {
-        throw new Error("Tool call does not have the current writer mandate");
-      }
-      return current;
+      return currentTurn();
     };
     const knowledgeContext = () => {
       const current = currentToolTurn();
@@ -469,22 +299,17 @@ export class TurnRunner {
       const capabilities = await lease.ready;
       currentTurn();
       const uniqueMcpName = capabilities.systemPromptStrategy === "antigravity_meta";
-      let resumed = (mode === "edit" || options.reuseReadonly) && capabilities.supportsLoadSession &&
+      let resumed = !options.instanceId && capabilities.supportsLoadSession &&
         roleSession?.profileVersion === role.profileVersion && roleSession.cwd === cwd ? roleSession.acpSessionId : undefined;
-      const leader = options.leader?.tools;
+      let dispatched = false;
       binding = this.mcp.bind({
-        handoff: (target, summary, requirements) => {
-          const current = currentToolTurn();
-          if (handoff || delegation || options.leader?.action) throw new Error("This turn already queued a handoff");
-          const next = targetRole(target);
-          const task = { role: next, summary: [summary, ...(requirements ?? [])].join("\n") };
-          const queued = this.room.append(current, {
-            kind: "handoff_queued", actorType: "agent", actorId: role.id, contentText: summary,
-            payload: { targetRoleId: next.id, requirements, origin: "tool" },
-          });
-          if (next.id === options.handoffTargetId) handoff = { targetId: next.id, epoch: job.epoch, summary: task.summary };
-          else delegation = { from: role, tasks: [task], readonly: options.readonlyHandoffs, fromEdit: mode === "edit" };
-          return { queued: true, handoffId: queued.id };
+        actions: options.actions ?? [],
+        dispatch: action => {
+          currentToolTurn();
+          if (dispatched) throw new Error("This turn has already dispatched an action");
+          if (!options.onAction) throw new Error("No orchestration action is available");
+          options.onAction(action);
+          dispatched = true;
         },
         source: (eventId) => {
           currentToolTurn();
@@ -503,49 +328,17 @@ export class TurnRunner {
         },
         upsertMemoryEntry: (entry) => {
           const current = currentToolTurn();
+          if (mode === "readonly" && options.tier !== "neon") throw new Error("Read-only investigations cannot change memory");
+          if (entry.target === "preference" && (options.tier !== "neon" || current.taskState.team?.neonRoleId !== role.id)) {
+            throw new Error("Only the neon turn may update global preferences");
+          }
           const { changed, event } = this.memoryProfiles.upsert(current, role.id, entry);
           if (event) this.room.emit(current.id, "event.appended", event);
           return { changed };
         },
-        readonlyBatch: (tasks) => {
-          const current = currentToolTurn();
-          if (handoff || delegation || options.leader?.action) throw new Error("This turn already queued a handoff");
-          if (leader) return leader.readonlyBatch(tasks);
-          const batch = tasks.map(({ targetHandle, taskSummary }) => ({ role: targetRole(targetHandle), summary: taskSummary }));
-          const ids = batch.map(({ role }) => role.id);
-          if (new Set(ids).size !== ids.length) throw new Error("Use distinct readonly roles within a batch");
-          this.room.append(current, { kind: "handoff_queued", actorType: "agent", actorId: role.id,
-            contentText: batch.map(({ summary }) => summary).join("\n"),
-            payload: { origin: "tool", delegation: "readonly_batch", targetRoleId: ids[0], targetRoleIds: ids,
-              tasks: batch.map(({ role, summary }) => ({ targetRoleId: role.id, targetHandle: role.handle, summary })) } });
-          delegation = { from: role, tasks: batch, batch: true, readonly: true };
-          return { queued: true, count: batch.length };
-        },
-        ...(leader && { execution: (writerHandle, auditorHandle, summary, requirements) => {
-          currentToolTurn();
-          if (handoff || delegation) throw new Error("This turn already queued a handoff");
-          return leader.execution(writerHandle, auditorHandle, summary, requirements);
-        } }),
-        experiment: async (description, command) => {
-          currentToolTurn();
-          const authorized = options.experiment ?? (options.explicitExperimentOnly ? undefined : state.experiment);
-          const effect = this.room.runExperiment(job, role, description, authorized, command, options.readonlyScene, signal);
-          job.effects.add(effect);
-          active.effects.add(effect);
-          try {
-            return await effect;
-          } catch (error) {
-            if (error instanceof ProcessExitUnconfirmedError) active.unverified = true;
-            throw error;
-          } finally {
-            job.effects.delete(effect);
-            active.effects.delete(effect);
-          }
-        },
       }, capabilities.supportsMcpHttp, uniqueMcpName);
       const mcpServer = binding.server;
-      const rolePrompt = composeRolePrompt(role.rolePrompt, role.handle, mode) +
-        (teammates.size ? "\nAvailable teammates: " + [...teammates.keys()].map((handle) => "@" + handle).join(", ") : "");
+      const rolePrompt = composeRolePrompt(role.rolePrompt, role.handle, mode);
       const create = (sessionId?: string) => client.createOrLoadSession({
         sessionId, cwd, rolePrompt, mode, model, effort, speedTier, mcpServers: [mcpServer],
       });
@@ -564,7 +357,7 @@ export class TurnRunner {
       const delta = this.store.promptEvents(room.id, cursor, job.epoch);
       const history = delta.map(({ id, actorType, contentText }) => "[" + id + " " + actorType + "] " + contentText).join("\n").slice(-24000);
       const taskHeader = JSON.stringify({
-        mandateEpoch: state.mandateEpoch, planVersion: state.activePlanVersion, summary: state.activePlanSummary,
+        mandateEpoch: state.mandateEpoch, tier: options.tier ?? "direct",
         taskBranch: state.taskBranch, baseCommitSha: state.baseCommitSha, openingTree: state.lastShadowTreeSha,
         lastTestCommand: state.lastTestCommand, lastTestExitCode: state.lastTestExitCode, auditedTree: state.lastAuditedTreeSha,
       });
@@ -591,12 +384,12 @@ export class TurnRunner {
         `Use only tools starting with mcp_${mcpServer.name}_ for this turn's myHarness work. Prior myharness-mcp tools and aliases are expired.\n` +
         "</active_mcp_server>\n\n" : "";
       const prompt = "<pinned_task_state>\n" + taskHeader + "\n</pinned_task_state>\n<room_delta>\n" +
-        history + "\n</room_delta>\n\n" + mcpContext + memoryProfileContext(this.memoryProfiles, room.workspaceId) + mediaContext + text;
+        history + "\n</room_delta>\n\n" + mcpContext + memoryProfileContext(this.memoryProfiles, room.workspaceId, options.tier === "neon") + mediaContext + text;
       const checkpoint: RoomRoleSessionRecord = {
         ...roleSession, roomId: room.id, roleId: role.id, profileVersion: role.profileVersion,
         acpSessionId: created.sessionId, cwd, sessionStatus: "running", updatedAt: Date.now(),
       };
-      this.store.putRoomRoleSession(checkpoint);
+      if (!options.instanceId) this.store.putRoomRoleSession(checkpoint);
       const turn: LiveTurn = {
         turnId, roleId: role.id, startedAt: Date.now(), lastSeq: 0,
         text: "", thought: "", tool: [], configOptions: created.configOptions,
@@ -625,34 +418,15 @@ export class TurnRunner {
           this.room.emit(room.id, "agent.chunk", chunk);
         },
         onPermissionRequest: async (request) => {
-          const canAuthorize = () => {
-            if (request.sessionId !== created.sessionId || !turnActive()) return false;
-            const task = this.room.getRoom(job.roomId).taskState;
-            return mode !== "edit" || (task.activeWriterRoleId === role.id && task.worktreePath === cwd);
-          };
-          if (!canAuthorize()) return "deny";
-          const context = { cwd, mode, mcpServer: mcpServer.name, leaderAuthorized: !!leader,
-            batchAuthorized: true, protectedReadonly: options.protectedReadonly ?? true };
-          const policy = this.room.getRoom(room.id).taskState.toolPolicy ?? "full_auto";
-          let checked = await inspectToolPermission(request.toolCall, cwd, mode, mcpServer.name, policy, !!leader, context.batchAuthorized, context.protectedReadonly);
-          if (!canAuthorize()) return "deny";
+          if (request.sessionId !== created.sessionId || !turnActive()) return "deny";
+          const checked = await inspectToolPermission(request.toolCall, cwd, mode, mcpServer.name, options.actions,
+            join(this.dataDir, "memory"));
+          if (!turnActive()) return "deny";
           if (checked.decision === "allow") return "allow";
-          if (checked.decision === undefined) {
-            if (checked.grantKey && this.store.hasWorkspaceToolGrant(room.workspaceId, checked.grantKey)) return "allow";
-            if (policy !== "auto_deny") {
-              const decision = await this.requestApproval(job, role, turnId, request, context, checked);
-              if (!canAuthorize()) return "deny";
-              if (decision === "allow") return "allow";
-              checked = await inspectToolPermission(request.toolCall, cwd, mode, mcpServer.name, policy, !!leader, context.batchAuthorized, context.protectedReadonly);
-              if (!canAuthorize()) return "deny";
-            }
-          }
           const label = permissionLabel(request);
-          const grantKey = checked.decision === undefined ? checked.grantKey : undefined;
-          const denial: DeniedTool = { label, ...(grantKey && { grantKey }) };
-          deniedTools.set(JSON.stringify(denial), denial);
+          deniedTools.set(label, { label });
           this.room.append(this.room.current(job), { kind: "tool_denied", actorType: "agent", actorId: role.id,
-            contentText: label, payload: { turnId, kind: request.toolCall.kind, ...(grantKey && { grantKey }) } });
+            contentText: label, payload: { turnId, kind: request.toolCall.kind } });
           return "deny";
         },
       }).catch((error: unknown) => {
@@ -674,53 +448,38 @@ export class TurnRunner {
         ? { reason: deniedTools.size ? "tool_denied" : "tools_failed", deniedTools: [...deniedTools.values()] } : undefined;
       const event = { kind: "agent_message" as const, actorType: "agent" as const, actorId: role.id,
         mandateEpoch: job.epoch, contentText: finalText,
-        payload: { turnId, stopReason, durationMs, requestEventId: job.sourceEventId, configOptions: created.configOptions, memorySources: [...sources.values()],
+        payload: { turnId, instanceId: options.instanceId, stopReason, durationMs, requestEventId: job.sourceEventId, configOptions: created.configOptions, memorySources: [...sources.values()],
           ...(emptyFailure && { emptyFailure }),
           ...(blocks?.length || tool.length ? { activity: { thought, tool, toolActivity, toolCount, toolCounts, blocks } } : {}) } };
       if (!this.room.active(job)) {
         this.room.append(current, event);
         throw new Error("Turn was revoked");
       }
-      this.store.putRoomRoleSession({
+      if (!options.instanceId) this.store.putRoomRoleSession({
         ...checkpoint, lastSeenEventId: checkpointCursor || cursor || undefined,
         ...(emptyFailure && { acpSessionId: undefined }),
         sessionStatus: cancelled || emptyFailure ? "interrupted" : "idle", updatedAt: Date.now(),
       });
-      const naturalTargets = !cancelled && !emptyFailure && stopReason === "end_turn" && !handoff && !delegation && !options.leader?.action
-        ? findHandoffTargets(finalText).flatMap(({ handle, request }) => {
-          const teammate = teammates.get(handle);
-          return teammate ? [{ role: teammate, summary: request || finalText }] : [];
-        }) : [];
-      if (options.handoffTargetId && naturalTargets[0]?.role.id === options.handoffTargetId) {
-        handoff = { targetId: naturalTargets.shift()!.role.id, epoch: job.epoch, summary: finalText };
-      }
-      if (naturalTargets.length) delegation = { from: role, tasks: naturalTargets, origin: "mention", readonly: options.readonlyHandoffs, fromEdit: mode === "edit" };
-      this.room.append(current, event, options.conclusion && !handoff && !delegation && !options.leader?.action && !emptyFailure && stopReason === "end_turn");
+      this.room.append(current, event, options.conclusion && !emptyFailure && stopReason === "end_turn");
       if (cancelled) throw new TurnCancelledError();
       if (emptyFailure) {
         active.controller.abort();
-        throw new EmptyTurnError(turnId, emptyFailure);
+        throw new EmptyTurnError(turnId);
       }
       if (stopReason !== "end_turn") throw new Error("Unexpected ACP stop reason " + stopReason);
-      if (delegation) {
-        job.handoffs.push(delegation);
-        for (const { role } of delegation.tasks) job.roleIds.add(role.id);
-      }
-      retainProcess = capabilities.supportsLoadSession && (mode === "edit" || options.reuseReadonly === true);
-      return { text: finalText, handoff };
+      retainProcess = !options.instanceId && capabilities.supportsLoadSession;
+      return { text: finalText };
     } finally {
       try {
         job.liveTurns.delete(turnId);
         binding?.release();
-        this.denyTurnApprovals(turnId);
-        await Promise.allSettled(active.effects);
         const exited = await lease.release(retainProcess && turnActive() && !active.unverified);
         if (exited && !exited.verifiedExited) {
           active.unverified = job.unverified = true;
           throw new ProcessExitUnconfirmedError("Could not verify ACP process tree exited");
         }
-        const last = this.store.getRoomRoleSession(room.id, role.id);
-        if (this.room.active(job) && last?.sessionStatus === "running" && last.acpSessionId === active.sessionId) {
+        const last = !options.instanceId && this.store.getRoomRoleSession(room.id, role.id);
+        if (this.room.active(job) && last && last.sessionStatus === "running" && last.acpSessionId === active.sessionId) {
           this.store.putRoomRoleSession({ ...last, sessionStatus: "interrupted", updatedAt: Date.now() });
         }
       } finally {

@@ -116,6 +116,7 @@ export interface RoomQueueItem {
 
 export interface RoomActivityUpdate {
   status: RoomStatus;
+  inboxGroup: InboxGroup;
   updatedAt: number;
   lastActivityId?: number;
 }
@@ -208,41 +209,6 @@ export interface MessageMedia {
   fileReferences?: RoomFileReference[];
 }
 
-export type MessageIntent = "discuss" | "start" | "interrupt" | "continue" | "coordinate";
-export type PlanApproval = "confirm" | "delegated";
-
-export interface PendingPlan {
-  epoch: number;
-  sourceEventId: number;
-  requestEventId?: number;
-  summary: string;
-  request: string;
-  coordinatorRoleId: string;
-  writerRoleId: string;
-  auditRoleId: string;
-  checkRequirements?: string[];
-  test?: CommandSpec;
-  experiment?: CommandSpec;
-}
-
-export interface CoordinationFields {
-  coordinatorHandle?: string;
-  targetHandles?: string[];
-}
-
-export interface AdoptPlanInput {
-  sourceEventId: number;
-  summary?: string;
-  constraints: string[];
-  roleHandle?: string;
-  auditHandle?: string;
-  test?: CommandSpec;
-  experiment?: CommandSpec;
-}
-
-export type ApprovalScope = "once" | "workspace";
-export type ToolPolicy = "full_auto" | "ask_unknown" | "auto_deny";
-
 export type MemoryScope = "global" | "workspace" | "room";
 export type MemoryScopeFilter = MemoryScope | "all";
 
@@ -329,31 +295,13 @@ export interface KnowledgeImportResult {
   deleted: number;
 }
 
-export interface WorkspaceToolGrant {
-  workspaceId: string;
-  grantKey: string;
-  label: string;
-  createdAt: number;
-}
-
 export interface DeniedTool {
   label: string;
-  grantKey?: string;
 }
 
 export interface EmptyFailure {
   reason: "tool_denied" | "tools_failed";
   deniedTools: DeniedTool[];
-}
-
-export interface ContinueTarget {
-  roleIds: string[];
-  action: "code" | "discuss";
-}
-
-export interface ApprovalDecisionInput {
-  decision: "allow" | "deny";
-  scope?: ApprovalScope;
 }
 
 export interface StopTurnResult {
@@ -365,11 +313,53 @@ export interface RoomRenameInput {
   title: string;
 }
 
+export interface TeamConfig {
+  neonRoleId: string;
+  astraRoleId: string;
+  subagentRoleIds: string[];
+  maxConcurrency: number;
+}
+
+export interface ExecutionNode {
+  id: string;
+  parentId?: string;
+  tier: "neon" | "astra" | "subagent";
+  roleId: string;
+  status: "running" | "completed" | "failed" | "stopped" | "waiting";
+  summary: string;
+  startedAt: number;
+  endedAt?: number;
+  changes?: string;
+  worktree?: string;
+  commit?: string;
+}
+
+export interface DecisionCard {
+  kind: "functional" | "revision_limit";
+  id: string;
+  question: string;
+  options: Array<{ id: string; label: string }>;
+}
+
+export interface OrganizationState {
+  nodes: ExecutionNode[];
+  request: string;
+  revisionCount: number;
+  phase: "neon" | "small" | "astra" | "review" | "decision" | "done";
+  small?: { roleId: string; task: string; test: CommandSpec };
+  resumePhase?: "neon" | "astra" | "review";
+  briefing?: { summary: string; files: string[]; verification: string };
+  decision?: DecisionCard;
+  assignment?: { background: string; goal: string; constraints: string[]; preferences: string };
+  evidence?: { head: string; tree: string; indexTree: string; files: string[]; stat: string; verification: string; exitCode: number; test: CommandSpec };
+  feedback?: string;
+}
+
+export type InboxGroup = "decision" | "running" | "merge" | "idle";
+
 export interface RoomUpdateInput {
   title?: string;
-  toolPolicy?: ToolPolicy;
-  leaderRoleId?: string | null;
-  leaderAutoApprove?: boolean;
+  team?: TeamConfig;
 }
 
 export interface DeleteResult {
@@ -380,13 +370,9 @@ export interface DeleteResult {
 export interface TaskState {
   roomId: string;
   mandateEpoch: number;
-  activePlanVersion: number;
-  activePlanSummary: string;
-  pendingPlan?: PendingPlan;
-  planApproval?: PlanApproval;
-  leaderRoleId?: string;
-  leaderAutoApprove?: boolean;
-  toolPolicy?: ToolPolicy;
+  team?: TeamConfig;
+  inboxGroup: InboxGroup;
+  organization?: OrganizationState;
   taskBranch?: string;
   worktreePath?: string;
   baseCommitSha?: string;
@@ -395,19 +381,22 @@ export interface TaskState {
   lastTestExitCode?: number;
   lastAuditedTreeSha?: string;
   finalCommitSha?: string;
-  consecutiveStallCount: number;
-  activeWriterRoleId?: string;
+  deliveredTaskSha?: string;
   pauseReason?: string;
-  writerRoleId?: string;
-  auditRoleId?: string;
   taskSourceEventId?: number;
   setup?: WorktreeSetup;
-  discussionResume?: { sourceEventId: number; roleIds: string[] };
   test?: CommandSpec;
-  experiment?: CommandSpec;
   turnSnapshot?: GitSnapshot;
   stoppedSnapshot?: GitSnapshot;
   ownedProcessIds?: number[];
+}
+
+export interface RoomStateChanged {
+  status: RoomStatus;
+  taskState: TaskState;
+  hasActiveJob?: boolean;
+  activeRoleIds?: string[];
+  activeTurnIds?: string[];
 }
 
 export type RoomEventKind =
@@ -418,18 +407,12 @@ export type RoomEventKind =
   | "human_message"
   | "agent_message"
   | "attachment_notice"
-  | "plan_proposed"
-  | "plan_adopted"
+  | "decision_requested"
+  | "briefing"
   | "tool_denied"
-  | "direct_start"
-  | "experiment_result"
-  | "handoff_queued"
   | "code_snapshot"
   | "test_result"
-  | "audit_verdict"
   | "commit_created"
-  | "approval_requested"
-  | "approval_resolved"
   | "paused"
   | "stopped"
   | "quota_exhausted"
@@ -437,7 +420,11 @@ export type RoomEventKind =
   | "worktree_missing"
   | "restart_detected";
 
-export const roomActivityKinds = ["agent_message", "commit_created", "paused", "stopped", "quota_exhausted", "agent_silent"] as const satisfies readonly RoomEventKind[];
+// Persisted V1–V7 events keep their original kind when clients page through history.
+export type StoredEventKind = RoomEventKind | "plan_proposed" | "plan_adopted" | "direct_start" | "experiment_result" |
+  "handoff_queued" | "audit_verdict" | "approval_requested" | "approval_resolved";
+
+export const roomActivityKinds = ["agent_message", "briefing", "decision_requested", "commit_created", "paused", "stopped", "quota_exhausted", "agent_silent"] as const satisfies readonly RoomEventKind[];
 
 export interface AcpConfigOptionView {
   id: string;
@@ -566,9 +553,7 @@ export interface WsEnvelope<T = unknown> {
     | "event.appended"
     | "agent.chunk"
     | "diff.updated"
-    | "turn.retries_changed"
-    | "approval.requested"
-    | "approval.resolved";
+    | "turn.retries_changed";
   roomId: string;
   seq: number;
   ts: number;
@@ -577,7 +562,6 @@ export interface WsEnvelope<T = unknown> {
 
 export { findRoleMentions, maskRoleMentionCode, isRoleHandle, normalizeRoleHandle, roleHandlePattern, type RoleMention } from "./mentions.js";
 
-export { allowsHandoffEdits, findHandoffTargets, heldWriterTarget, leaderExecutionForbidden, requestsHandoffEdit, resolveMessageRoutePreview, resolveMessageTaskRoles,
-  type MessageRouteContext, type MessageRouteInput, type MessageRoutePreview } from "./message-route.js";
+export { resolveMessageRoutePreview, type MessageRouteInput, type MessageRoutePreview } from "./message-route.js";
 
 export { parsePatch, type PatchFile, type PatchLine } from "./patch.js";

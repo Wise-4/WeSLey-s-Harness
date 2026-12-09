@@ -1,3 +1,4 @@
+import { configureTestRoom, installShortTaskTeam } from "./short-task-peer.js";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -151,8 +152,11 @@ async function verify() {
         acpArgs: ["--import", import.meta.resolve("tsx"), fileURLToPath(import.meta.url), fixture, role] }, 201);
     }
 
+    const roles = await api<{ id: string; handle: string }[]>("/api/roles");
+    const team = await installShortTaskTeam(daemon.url, roles.find(role => role.handle === "writer")!.id);
+    await configureTestRoom(daemon.url, room.id, team);
     const opening = await api<RoomView>(roomPath);
-    await api(roomPath + "/messages", { text: "@writer 修改 answer.ts", auditHandle: "audit" }, 202);
+    await api(roomPath + "/messages", { text: "修改 answer.ts" }, 202);
     const first = await complete(roomPath);
     assert(first.events.length > opening.events.length);
     const firstBranch = first.taskState.taskBranch;
@@ -181,15 +185,15 @@ async function verify() {
     for (const field of ["taskBranch", "worktreePath", "baseCommitSha", "finalCommitSha", "lastAuditedTreeSha", "setup"] as const) {
       assert.equal(reset.taskState[field], undefined, field);
     }
-    assert.equal(reset.taskState.activePlanVersion, 0);
-    assert.equal(reset.taskState.activePlanSummary, "");
+    assert.deepEqual(reset.taskState.team, team);
+    assert.equal(reset.taskState.inboxGroup, "idle");
     assert(reset.taskState.mandateEpoch > beforeReset.taskState.mandateEpoch);
     assert.equal(await readFile(join(first.taskState.worktreePath!, "local-build.txt"), "utf8"), "ignored build artifact");
     const afterReset = await api<RoomView>(roomPath);
     assert.deepEqual(afterReset.events.map(({ id }) => id), beforeReset.events.map(({ id }) => id));
     assert.equal(await status(roomPath + "/task/reset", "POST"), 200);
 
-    await api(roomPath + "/messages", { text: "@writer 修改 answer.ts 第二轮", auditHandle: "audit" }, 202);
+    await api(roomPath + "/messages", { text: "修改 answer.ts 第二轮" }, 202);
     const second = await complete(roomPath, firstCommit);
     const secondBranch = second.taskState.taskBranch;
     const secondCommit = second.taskState.finalCommitSha;
@@ -210,13 +214,13 @@ async function verify() {
     assert.match(await blockedReset.text(), /undelivered changes/u);
     await rm(missingPath, { recursive: true });
     for (const question of ["What is in the repository?", "Can you still read it?"]) {
-      const message = await api<RoomEvent>(roomPath + "/messages", { text: "@audit " + question, intent: "discuss" }, 202);
+      const message = await api<RoomEvent>(roomPath + "/messages", { text: "@audit " + question }, 202);
       const deadline = Date.now() + 10_000;
       for (;;) {
         const view = await api<RoomView>(roomPath);
         if (!view.hasActiveJob && view.events.some(({ kind, id, contentText }) =>
           kind === "agent_message" && id > message.id && contentText === "AUDIT_PASS")) break;
-        assert(Date.now() < deadline && view.status !== "needs_check" && view.status !== "paused", JSON.stringify(view));
+        assert(Date.now() < deadline && view.status !== "needs_check", JSON.stringify(view));
         await delay(30);
       }
     }

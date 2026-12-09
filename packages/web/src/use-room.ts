@@ -1,31 +1,28 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { appendTurnChunk, roomActivityKinds, type AgentChunk, type ContinueTarget, type DiffSourceResult, type LiveTurn, type RoomQueueItem, type RoomStatus, type TaskState, type TerminalState, type WsEnvelope } from "@myharness/shared";
+import { appendTurnChunk, roomActivityKinds, type AgentChunk, type DiffSourceResult, type LiveTurn, type RoomQueueItem, type RoomStateChanged, type TerminalState, type WsEnvelope } from "@myharness/shared";
 import { api, errorText, roomEventsPath, roomPath } from "./api.js";
-import type { Approval, GitDiff, RoomDetail, RoomEvent, RoomHistoryPage } from "./types.js";
+import type { GitDiff, RoomDetail, RoomEvent, RoomHistoryPage } from "./types.js";
 
 type Connection = "connecting" | "online" | "reconnecting";
 export type RoomObservation = { room: RoomDetail } | { envelope: WsEnvelope };
 export type TerminalUpdate = { roomId: string; seq: number; state: TerminalState };
 
-function retainHistory(previous: RoomDetail | undefined, snapshot: RoomDetail): RoomDetail {
+export function retainHistory(previous: RoomDetail | undefined, snapshot: RoomDetail): RoomDetail {
   const first = snapshot.events[0]?.id;
   if (!previous || first === undefined || !previous.events.some((event) => event.id >= first)) return snapshot;
   const earlier = previous.events.filter((event) => event.id < first);
   return earlier.length ? { ...snapshot, events: [...earlier, ...snapshot.events], hasMoreEvents: previous.hasMoreEvents } : snapshot;
 }
 
-function roomUpdate(view: RoomDetail, envelope: WsEnvelope): RoomDetail {
+export function roomUpdate(view: RoomDetail, envelope: WsEnvelope): RoomDetail {
   if (envelope.seq <= view.streamSeq) return view;
   const next = { ...view, streamSeq: envelope.seq };
   switch (envelope.type) {
     case "room.state_changed": {
-      const { status, taskState, continueTarget, hasActiveJob, activeRoleIds } = envelope.payload as {
-        status: RoomStatus; taskState: TaskState; continueTarget?: ContinueTarget; hasActiveJob?: boolean; activeRoleIds?: string[];
-      };
+      const { status, taskState, hasActiveJob, activeRoleIds, activeTurnIds } = envelope.payload as RoomStateChanged;
       const clear = taskState.mandateEpoch !== view.taskState.mandateEpoch;
-      const routing = hasActiveJob === undefined ? {} : { continueTarget, hasActiveJob };
-      const liveTurns = clear ? [] : activeRoleIds ? view.liveTurns.filter(({ roleId }) => activeRoleIds.includes(roleId))
-        : view.liveTurns;
+      const routing = hasActiveJob === undefined ? {} : { hasActiveJob };
+      const liveTurns = clear ? [] : activeTurnIds ? view.liveTurns.filter(({ turnId }) => activeTurnIds.includes(turnId)) : view.liveTurns;
       return { ...next, status, taskState, ...routing, ...(activeRoleIds && { activeRoleIds }), liveTurns };
     }
     case "event.appended": {
@@ -55,14 +52,6 @@ function roomUpdate(view: RoomDetail, envelope: WsEnvelope): RoomDetail {
     case "turn.retries_changed": {
       const { retryableTurnIds } = envelope.payload as { retryableTurnIds: string[] };
       return { ...next, retryableTurnIds };
-    }
-    case "approval.requested": {
-      const approval = envelope.payload as Approval;
-      return { ...next, pendingApprovals: [...view.pendingApprovals.filter(({ id }) => id !== approval.id), approval] };
-    }
-    case "approval.resolved": {
-      const { id } = envelope.payload as { id: string };
-      return { ...next, pendingApprovals: view.pendingApprovals.filter((item) => item.id !== id) };
     }
     default: return next;
   }
@@ -222,7 +211,7 @@ export function useRoom(id: string | undefined, watchDiff: boolean, observe?: (o
         }
         if (envelope.type === "event.appended") {
           const kind = (envelope.payload as RoomEvent).kind;
-          if (kind === "plan_adopted" || kind === "model_switched" || kind === "direct_start" || kind === "commit_created") refreshSoon();
+          if (kind === "model_switched" || kind === "commit_created") refreshSoon();
         }
       };
       client.onclose = () => {

@@ -55,7 +55,8 @@ async function fixture(expected: FixtureChecks) {
       const tools = ["list_knowledge_index", "search_memory", "read_memory_section"];
       try {
         const available = (await mcpClient!.listTools()).tools.map(({ name }) => name);
-        for (const name of [...tools, "search_project_memory", "get_memory_source"]) assert(available.includes(name), name);
+        assert(!available.includes("search_project_memory"));
+        for (const name of [...tools, "get_memory_source"]) assert(available.includes(name), name);
         for (const name of tools) {
           const { outcome } = await client.request(methods.client.session.requestPermission, {
             sessionId, toolCall: { toolCallId: randomUUID(), name: "mcp_myharness-mcp_" + name, kind: "other" },
@@ -93,10 +94,8 @@ async function fixture(expected: FixtureChecks) {
         const byHeading = await call<MemorySectionResult>("read_memory_section", { doc_id: expected.projectDoc, section_path: sectionPath });
         assert.deepEqual(byHeading, selected);
 
-        const legacy = await call<MemoryHit[]>("search_project_memory", { query: "空表" });
-        assert.equal(legacy[0]?.id, legacyId);
         const workspaceHits = await call<ScopedMemoryHit[]>("search_memory", { query: "空表", scope: "workspace", limit: 10 });
-        assert.deepEqual(legacy, workspaceHits.map(({ scope, docId, sectionId, sectionPath, ...hit }) => hit));
+        assert.equal(workspaceHits[0]?.id, legacyId);
         assert.equal((await call<RoomEvent>("get_memory_source", { event_id: expected.sourceEvent })).contentText, oldText);
         const unavailable = await mcpClient!.callTool({ name: "read_memory_section", arguments: { doc_id: randomUUID() } });
         assert.equal(unavailable.isError, true);
@@ -127,7 +126,7 @@ function legacyDatabase(dbPath: string, repoRoot: string) {
   const roomId = "room-a";
   const now = Date.now();
   const room: RoomRecord = { id: roomId, workspaceId, title: "旧房间", status: "idle", createdAt: now, updatedAt: now,
-    taskState: { roomId, mandateEpoch: 0, activePlanVersion: 0, activePlanSummary: "", consecutiveStallCount: 0 } };
+    taskState: { roomId, mandateEpoch: 0, inboxGroup: "idle" } };
   let eventId: number;
   try {
     seed.putWorkspace({ id: workspaceId, name: "旧工作区", repoRoot, defaultBranch: "main", createdAt: now });

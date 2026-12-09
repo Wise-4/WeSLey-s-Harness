@@ -182,3 +182,14 @@ macOS arm64 上 `pnpm typecheck`、Web 构建、两条 V7 集成脚本和 `pnpm 
 - [x] 全局文档（`README.md`、`CHANGELOG.md`、`docs/ARCHITECTURE.md`、`CONTRACTS.md`、`scripts/integration/README.md`、`AGENTS.md`）完成对齐整理。
 
 macOS arm64、Node.js v24.10.0 上 `pnpm typecheck`、`pnpm --filter @myharness/web build`（主入口 313.60 kB）与 31 套并发集成测试通过（修复竞态后复测 `coordination-routing.ts` 与 `git-process.ts` 全绿）。Windows 实机与原生系统通知横幅待验证。
+
+## V8 Stage 1 · 三层组织与后端交付
+
+- [x] 按房间保存 neon、astra、执行池和并发上限。共享入口支持默认主脑和单角色直聊。
+- [x] 小任务短路和三层工程派单。并行子树、冲突回收、真实命令验证、终审、两轮返工熔断、功能卡与重启恢复均有 ACP 集成断言。
+- [x] 快照、WS、简报、决策卡和现有 Web 工作台适配。保留个人偏好撤销、工程偏好透传、终端、Checkpoint、Diff、分页/未读与本地交付。
+- [ ] 在允许 TCP 回环监听的环境运行完整原生 `pnpm p2:accept`。
+
+2026-12-09，macOS / Node.js v24.10.0。`pnpm typecheck` 和 Web 构建退出 0，主入口 298.15 kB（gzip 93.07 kB）。原生 `pnpm p2:accept` 为 10/24；14 套均因宿主拒绝监听 127.0.0.1（EPERM）停止。相同的 24 套脚本以进程内 HTTP/WS 流和跨子进程测试信箱替换 TCP 传输后，24/24 通过，用时 105.46 秒。Git、SQLite、验证命令、受监管 ACP 子进程和生产 HTTP/MCP/WS 处理器均实际运行。V8 八个场景包括同角色实例重叠、合并冲突、回归退出 7 后修复至退出 0、卡片重启与重复选择拒绝，以及 Stop 时保全子工作树。尚待 Windows 实机验证。
+
+本机 headless Chromium 与 Chrome 均在加载空白页时因宿主沙箱启动失败。Web 已通过构建、SSR 与状态更新回归；真实浏览器点击仍待验收。

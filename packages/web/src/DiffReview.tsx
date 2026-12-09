@@ -1,6 +1,5 @@
 import { Fragment, useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { MessageSquarePlus, Pencil, Trash2 } from "lucide-react";
-import type { RoleProfile } from "@myharness/shared";
 import { diffAnchor, diffAnchorKey, diffSideLabel, formatDiffReview, type DiffAnchor, type DiffComment } from "./diff-review.js";
 import type { PatchFile, PatchLine } from "./patch.js";
 import "./diff-review.css";
@@ -231,14 +230,11 @@ function hasAnchor(file: PatchFile, { path, side, line, code }: DiffAnchor): boo
   return path === rowPath && file.lines.some((row) => row[side] === line && row.text.slice(1) === code);
 }
 
-export function DiffReviewActions({ files, review, roles, onCompose }: {
+export function DiffReviewActions({ files, review, onCompose }: {
   files: PatchFile[];
   review: ReviewDraft;
-  roles: RoleProfile[];
   onCompose(text: string): void;
 }) {
-  const [roleId, setRoleId] = useState("");
-  const role = roles.find(({ id }) => id === roleId);
   const moved = useMemo(() => review.comments.filter(({ anchor }) => !files.some((file) => hasAnchor(file, anchor))), [review.comments, files]);
   if (!review.comments.length) return null;
   return <section className="mh-diff-review" aria-label="Diff 批注草稿">
@@ -252,12 +248,8 @@ export function DiffReviewActions({ files, review, roles, onCompose }: {
       {moved.map((comment) => <CommentRow key={diffAnchorKey(comment.anchor)} id={diffAnchorKey(comment.anchor)} comment={comment} review={review} moved />)}
     </details>}
     <div className="mh-diff-review-controls">
-      <select className="field" aria-label="选择批注接收角色" value={role?.id ?? ""} onChange={(event) => setRoleId(event.currentTarget.value)}>
-        <option value="">选择角色</option>
-        {roles.map(({ id, handle }) => <option key={id} value={id}>@{handle}</option>)}
-      </select>
-      <button type="button" className="button secondary" disabled={!role} onClick={() => {
-        if (role) onCompose(formatDiffReview(role.handle, review.comments));
+      <button type="button" className="button secondary" onClick={() => {
+        onCompose(formatDiffReview(review.comments));
       }}><MessageSquarePlus size={14} aria-hidden="true" />填入消息</button>
     </div>
   </section>;

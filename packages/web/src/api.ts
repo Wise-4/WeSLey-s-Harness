@@ -36,7 +36,6 @@ export const roomTerminalPath = (roomId: string, action: "state" | "run" | "stop
 export const roomAttachmentUrl = (roomId: string, imageId: string) => "/api" + roomPath(roomId) + "/attachments/" + encodeURIComponent(imageId);
 export const workspacePath = (workspaceId: string) => "/workspaces/" + encodeURIComponent(workspaceId);
 export const workspaceRooms = (workspaceId: string) => workspacePath(workspaceId) + "/rooms";
-export const workspaceToolGrants = (workspaceId: string) => workspacePath(workspaceId) + "/tool-grants";
 export const memoryProfilePath = (target: MemoryProfileTarget, workspaceId: string) => "/memory/profile?" +
   new URLSearchParams(target === "facts" ? { target, workspaceId } : { target });
 export const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);

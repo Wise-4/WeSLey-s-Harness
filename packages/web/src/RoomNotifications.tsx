@@ -5,7 +5,7 @@ import type { RoomEvent } from "./types.js";
 import type { RoomObservation } from "./use-room.js";
 
 const muteKey = "myharness.notifications.muted";
-const manualPauses = new Set(["Stopped by operator", "Turn stopped by operator", "Writer interrupted by operator", "Turn restored"]);
+const manualPauses = new Set(["Stopped by operator", "Turn stopped by operator", "Turn restored"]);
 
 function permission() {
   return typeof Notification === "undefined" ? undefined : Notification.permission;
@@ -25,10 +25,10 @@ interface NoticeCursor {
 }
 
 function transitionNotice(status: RoomStatus, reason?: string): string | undefined {
-  if (status === "awaiting_approval") return "房间等待确认或处理";
+  if (status === "awaiting_approval") return "房间等待你处理";
   if (status === "interrupted_on_restart") return "服务已重启，房间等待继续";
   if (status === "needs_check") return "房间需要检查后台进程或工作区";
-  if (status === "paused" && reason && !manualPauses.has(reason) && !reason.startsWith("复核已结束，")) return "房间异常暂停";
+  if (status === "paused" && reason && !manualPauses.has(reason)) return "房间异常暂停";
 }
 
 export function useRoomNotifications(roomId?: string) {

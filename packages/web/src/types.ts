@@ -1,5 +1,5 @@
-import type { AcpConfigOptionView, AdoptPlanInput, CommandSpec, ContinueTarget, CoordinationFields, MessageImageInput, MessageIntent, PlanApproval,
-  RoleProfile, RoomQueueItem, RoomEventKind, RoomFileReference, RoomRoleOverride, RoomStatus, TaskState, WorkspaceSettings } from "@myharness/shared";
+import type { AcpConfigOptionView, MessageImageInput,
+  RoleProfile, RoomQueueItem, StoredEventKind, RoomFileReference, RoomRoleOverride, RoomStatus, TaskState, WorkspaceSettings } from "@myharness/shared";
 import type { LiveTurn } from "@myharness/shared";
 
 export type { LiveTurn };
@@ -48,7 +48,7 @@ export interface RoomEvent {
   roomId: string;
   workspaceId: string;
   seq: number;
-  kind: RoomEventKind;
+  kind: StoredEventKind;
   actorType: "human" | "agent" | "system";
   actorId: string;
   mandateEpoch: number;
@@ -66,38 +66,11 @@ export interface MemoryHit {
   createdAt: number;
 }
 
-export interface Plan {
-  id: string;
-  roomId: string;
-  version: number;
-  sourceEventId: number;
-  summaryMd: string;
-  constraints: string[];
-  status: "draft" | "active" | "superseded";
-  createdAt: number;
-}
-
 export interface RoleSession {
   roleId: string;
   roomId: string;
   override?: OverrideInput;
   sessionStatus: string;
-}
-
-export interface Approval {
-  id: string;
-  roleId: string;
-  workspaceScopeAvailable?: boolean;
-  request: {
-    toolCall: {
-      name?: string | null;
-      title?: string | null;
-      kind?: string | null;
-      rawInput?: unknown;
-      locations?: Array<{ path: string }> | null;
-    };
-    options: Array<{ kind: string }>;
-  };
 }
 
 export interface GitDiff {
@@ -112,12 +85,9 @@ export interface RoomHistoryPage {
 }
 
 export interface RoomDetail extends RoomSummary {
-  plan?: Plan;
   events: RoomEvent[];
   sessions: RoleSession[];
   diff?: GitDiff | { error: string };
-  pendingApprovals: Approval[];
-  continueTarget?: ContinueTarget;
   hasActiveJob?: boolean;
   retryableTurnIds?: string[];
   streamSeq: number;
@@ -127,25 +97,11 @@ export interface RoomDetail extends RoomSummary {
   hasMoreEvents?: boolean;
 }
 
-export interface MessageDraft extends CoordinationFields {
+export interface MessageDraft {
   text: string;
   reviewTaskHead?: string;
   attachments?: MessageImageInput[];
   fileReferences?: RoomFileReference[];
-  intent?: MessageIntent;
-  planApproval?: PlanApproval;
-  roleHandle?: string;
-  auditHandle?: string;
-  test?: CommandSpec;
-  experiment?: CommandSpec;
-}
-
-export type PlanInput = AdoptPlanInput;
-
-export function currentPendingPlan(room?: Pick<RoomSummary, "status" | "taskState">) {
-  if (room?.status !== "awaiting_approval") return;
-  const { pendingPlan, mandateEpoch } = room.taskState;
-  return pendingPlan?.epoch === mandateEpoch ? pendingPlan : undefined;
 }
 
 export function roleOptions(room: RoomDetail | undefined, roleId: string): ConfigOption[] {
@@ -159,9 +115,9 @@ export const statusLabels: Record<RoomStatus, string> = {
   idle: "空闲",
   discussing: "讨论中",
   coding: "编码中",
-  auditing: "审计中",
+  auditing: "终审中",
   paused: "已暂停",
-  awaiting_approval: "待确认",
+  awaiting_approval: "待处理",
   interrupted_on_restart: "重启中断",
   stopping: "停止中",
   needs_check: "待核对",

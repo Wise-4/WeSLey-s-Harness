@@ -1,15 +1,12 @@
-import { Activity, CheckCircle2, ChevronRight, ClipboardCheck, FileCode2, GitBranch, GitCommitHorizontal, PanelRightClose, RefreshCw, Terminal, Undo2 } from "lucide-react";
+import { Activity, ChevronRight, FileCode2, GitBranch, GitCommitHorizontal, PanelRightClose, RefreshCw, Terminal, Undo2 } from "lucide-react";
 import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
   type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
-import { heldWriterTarget, type DiffSourceKind, type DiffSourceResult, type GitSnapshot, type LocalBranches, type RoleProfile, type TaskCheckpoint } from "@myharness/shared";
+import { type DiffSourceKind, type DiffSourceResult, type GitSnapshot, type LocalBranches, type RoleProfile, type TaskCheckpoint } from "@myharness/shared";
 import { api, errorText, roomPath, workspacePath } from "./api.js";
 import { DiffReviewActions, PatchView, readDiffView, saveDiffView, useDiffComments, type DiffView } from "./DiffReview.js";
-import { MarkdownLink } from "./MarkdownLink.js";
 import { MemorySourceBadges, memorySources } from "./MemorySourceBadges.js";
 import { parsePatch, type PatchFile } from "./patch.js";
-import { currentPendingPlan, statusLabels, type MemoryHit, type RoomDetail } from "./types.js";
+import { statusLabels, type MemoryHit, type RoomDetail } from "./types.js";
 import "./inspector.css";
 
 const FileBrowser = lazy(() => import("./FileBrowser.js").then(({ FileBrowser }) => ({ default: FileBrowser })));
@@ -20,7 +17,7 @@ const minimumWidth = 320;
 const tabs = [
   { id: "diff", label: "改动 Diff" },
   { id: "files", label: "文件 Files" },
-  { id: "status", label: "状态与方案" },
+  { id: "status", label: "执行状态" },
 ] as const;
 type Tab = typeof tabs[number]["id"];
 
@@ -97,7 +94,7 @@ function DiffSourcePicker({ source, onSourceChange, hasTask, branches, branch, o
   </div>;
 }
 
-function DiffPanel({ roomId, files, error, loading, empty, meta, scroller, roles, onComposeReview, readOnly, sourcePicker }: {
+function DiffPanel({ roomId, files, error, loading, empty, meta, scroller, onComposeReview, readOnly, sourcePicker }: {
   roomId: string;
   files: PatchFile[];
   error?: string;
@@ -105,7 +102,6 @@ function DiffPanel({ roomId, files, error, loading, empty, meta, scroller, roles
   empty: string;
   meta?: string;
   scroller: RefObject<HTMLDivElement | null>;
-  roles: RoleProfile[];
   onComposeReview(text: string): void;
   readOnly: boolean;
   sourcePicker: ReactNode;
@@ -146,7 +142,7 @@ function DiffPanel({ roomId, files, error, loading, empty, meta, scroller, roles
     }
   }, [focusFile, scroller]);
 
-  const actions = readOnly ? null : <DiffReviewActions files={files} review={review} roles={roles} onCompose={onComposeReview} />;
+  const actions = readOnly ? null : <DiffReviewActions files={files} review={review} onCompose={onComposeReview} />;
   const header = <>
     <div className="mh-inspector-diff-toolbar">
       {sourcePicker}
@@ -205,37 +201,12 @@ function DiffPanel({ roomId, files, error, loading, empty, meta, scroller, roles
   </>;
 }
 
-function PlanCard({ room }: { room: RoomDetail }) {
-  const { plan, taskState: task } = room;
-  const draft = currentPendingPlan(room);
-  const summary = draft?.summary ?? plan?.summaryMd ?? task.activePlanSummary;
-  if (!draft && !plan && !summary) return null;
-  return <details className="mh-inspector-plan" open={draft ? true : undefined}>
-    <summary><ChevronRight size={14} aria-hidden="true" /><strong>{draft ? "待采纳方案" : plan ? `Plan v${plan.version}` : "当前方案"}</strong></summary>
-    {summary ? <div className="mh-inspector-plan-copy">
-      <ReactMarkdown skipHtml remarkPlugins={[remarkGfm]} components={{ a: MarkdownLink, img: ({ alt }) => alt ?? null }}>{summary}</ReactMarkdown>
-    </div> : <p className="mh-inspector-empty">方案暂无摘要。</p>}
-    {!draft && plan && plan.constraints.length > 0 && <div className="mh-inspector-constraints">
-      <b>补充约束</b>
-      <ul>{plan.constraints.map((constraint, index) => <li key={index}>{constraint}</li>)}</ul>
-    </div>}
-  </details>;
-}
-
-function RuntimePanel({ room, onOpenSource, deliveryActions }: { room: RoomDetail; onOpenSource(hit: MemoryHit): void; deliveryActions?: ReactNode }) {
+function RuntimePanel({ room, roles, onOpenSource, deliveryActions }: { room: RoomDetail; roles: RoleProfile[]; onOpenSource(hit: MemoryHit): void; deliveryActions?: ReactNode }) {
   const { taskState: task } = room;
-  const draft = currentPendingPlan(room);
-  const lastAudit = room.events.findLast((event) => event.kind === "audit_verdict");
-  const lastOpen = room.events.findLast((event) => event.kind === "code_snapshot");
-  const audit = room.status === "auditing" ? "审计中" : task.lastAuditedTreeSha ? "已通过" :
-    lastAudit && lastAudit.seq > (lastOpen?.seq ?? 0) ? "待复审" : "待审计";
   const sources = room.events.flatMap(memorySources);
   return <>
     <dl className="mh-inspector-task">
-      <div><dt><Activity size={14} aria-hidden="true" /> 状态</dt><dd>{draft ? "待采纳方案" : statusLabels[room.status]}</dd></div>
-      {(draft || task.planApproval) && <div><dt><ClipboardCheck size={14} aria-hidden="true" /> 方案确认</dt>
-        <dd>{draft ? "等待人工采纳" : task.planApproval === "delegated" ? "本轮已放权" : "人工确认"}</dd>
-      </div>}
+      <div><dt><Activity size={14} aria-hidden="true" /> 状态</dt><dd>{statusLabels[room.status]}</dd></div>
       <div><dt><GitBranch size={14} aria-hidden="true" /> 分支</dt><dd title={task.taskBranch}>{task.taskBranch ?? "—"}</dd></div>
       {task.setup && <div><dt><Terminal size={14} aria-hidden="true" /> 环境初始化</dt>
         <dd title={task.setup.detail} data-tone={task.setup.status === "passed" ? "good" : task.setup.status === "failed" ? "danger" : undefined}>
@@ -248,10 +219,18 @@ function RuntimePanel({ room, onOpenSource, deliveryActions }: { room: RoomDetai
           {task.lastTestExitCode === undefined ? "尚无结果" : `退出 ${task.lastTestExitCode}`}
         </dd>
       </div>
-      <div><dt><CheckCircle2 size={14} aria-hidden="true" /> 审计</dt><dd data-tone={audit === "已通过" ? "good" : undefined}>{audit}</dd></div>
       <div><dt><GitCommitHorizontal size={14} aria-hidden="true" /> 提交</dt><dd title={task.finalCommitSha}>{task.finalCommitSha?.slice(0, 12) ?? "—"}</dd></div>
     </dl>
-    <PlanCard room={room} />
+    {!!task.organization?.nodes.length && <section className="mh-inspector-nodes">
+      <h3>执行记录</h3>
+      <ul>{task.organization.nodes.map((node) => <li key={node.id}>
+        <strong>{node.tier} · @{roles.find(({ id }) => id === node.roleId)?.handle ?? node.roleId}</strong>
+        <small>{{ running: "运行中", waiting: "等待中", completed: "完成", stopped: "已停止", failed: "失败"}[node.status]}
+          {node.endedAt !== undefined && ` · ${((node.endedAt - node.startedAt) / 1000).toFixed(1)} 秒`}</small>
+        {node.summary && <p>{node.summary}</p>}
+        {node.changes && <pre>{node.changes}</pre>}
+      </li>)}</ul>
+    </section>}
     {deliveryActions}
     {task.lastTestCommand && <code className="mh-inspector-test-command">{testSummary(task.lastTestCommand)}</code>}
     {sources.some(({ sourceEventId }) => sourceEventId !== undefined) && <section className="mh-inspector-sources">
@@ -472,12 +451,12 @@ function InspectorTabs({ room, onOpenSource, onClose, roles, onComposeReview, de
         className="mh-inspector-content" id={`${id}-panel-${value}`} aria-labelledby={`${id}-tab-${value}`}>
         {value === "diff" && <DiffPanel key={source === "branch" ? "branch:" + (branch ?? "") : source}
           roomId={room.id} files={files} error={activeError} loading={source !== "task" && remoteLoading}
-          empty={empty} meta={sourceMeta} scroller={scroller} roles={roles} onComposeReview={onComposeReview}
+          empty={empty} meta={sourceMeta} scroller={scroller} onComposeReview={onComposeReview}
           readOnly={source !== "task"} sourcePicker={sourcePicker} />}
         {value === "files" && index === current && <Suspense fallback={<p className="mh-inspector-empty" role="status">正在打开文件浏览器…</p>}>
           <FileBrowser room={room} />
         </Suspense>}
-        {value === "status" && index === current && <RuntimePanel room={room} onOpenSource={onOpenSource} deliveryActions={deliveryActions} />}
+        {value === "status" && index === current && <RuntimePanel room={room} roles={roles} onOpenSource={onOpenSource} deliveryActions={deliveryActions} />}
       </div>)}
     </div>
   </>;
@@ -502,7 +481,7 @@ export function Inspector({ room, onClose, onRevert, onOpenSource, busy, roles, 
   const maximumWidth = Math.max(minimumWidth, Math.floor(viewport * 0.65));
   const clamp = (value: number) => Math.max(minimumWidth, Math.min(maximumWidth, Math.round(value)));
   const width = clamp(requestedWidth);
-  const stopped = !room.hasActiveJob && (room.status === "paused" || room.status === "idle" && heldWriterTarget(room))
+  const stopped = !room.hasActiveJob && (room.status === "paused" || room.status === "idle")
     ? room.taskState.stoppedSnapshot : undefined;
 
   useEffect(() => {

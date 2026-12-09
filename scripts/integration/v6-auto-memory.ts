@@ -32,7 +32,7 @@ type ExpectedChange = { args: MemoryEntryInput & { workspaceId?: string }; chang
 type SearchProbe = { query: string; docId: string; visible: boolean };
 type Scenario = { operation: string; changes: ExpectedChange[]; search?: SearchProbe };
 type FixtureOutput = { prompt: string; mcpUrl: string; loaded: boolean };
-type RoomView = RoomRecord & { events: RoomEvent[]; hasActiveJob: boolean; pendingApprovals: unknown[] };
+type RoomView = RoomRecord & { events: RoomEvent[]; hasActiveJob: boolean };
 
 const update = (target: MemoryProfileTarget, key: string, content: string): MemoryEntryInput =>
   ({ target, key, content, section: "Pinned", action: "upsert", reason: "Verified against the fixture or an explicit preference." });
@@ -192,22 +192,22 @@ async function verify() {
     daemon = await startDaemon(state, 0);
     const [repositoryA, repositoryB] = await Promise.all([repo("workspace-a"), repo("workspace-b")]);
     const [a, b] = await Promise.all([createRoom(repositoryA.id, "Research"), createRoom(repositoryB.id, "Other project")]);
-    const role = await request<RoleProfile>("/roles", 201, "POST", {
-      handle: "fixture", displayName: "Memory Fixture", rolePrompt: "V6 acceptance test", acpCommand: process.execPath,
+    const register = (handle: string) => request<RoleProfile>("/roles", 201, "POST", {
+      handle, displayName: handle, rolePrompt: "Memory acceptance test", acpCommand: process.execPath,
       acpArgs: ["--import", import.meta.resolve("tsx"), fileURLToPath(import.meta.url), fixtureFlag, scratch],
     });
-    await request(roomPath(a.id), 200, "PATCH", { toolPolicy: "auto_deny" });
-    assert.equal(b.taskState.toolPolicy, "full_auto");
+    const [role, astra, worker] = await Promise.all([register("neon"), register("astra"), register("worker")]);
+    const team = { neonRoleId: role.id, astraRoleId: astra.id, subagentRoleIds: [worker.id], maxConcurrency: 10 };
+    for (const room of [a, b]) await request(roomPath(room.id), 200, "PATCH", { team });
     const pushedA = await listen(a);
 
     async function turn(room: RoomRecord, operation: string, changes: ExpectedChange[] = [], search?: SearchProbe) {
       await writeFile(join(scratch, "scenario.json"), JSON.stringify({ operation, changes, search } satisfies Scenario));
       const message = await request<RoomEvent>(roomPath(room.id) + "/messages", 202, "POST", {
-        text: "@fixture Check the current project and reply", intent: "discuss", roleHandle: role.handle,
+        text: "Check the current project and reply",
       });
       const view = await waitFor(operation, async () => {
         const current = await roomView(room.id);
-        assert(!current.pendingApprovals.length, "Memory tool may not ask for manual approval");
         if (current.hasActiveJob) return;
         const answer = current.events.find(({ id, kind }) => kind === "agent_message" && id > message.id);
         if (!answer) return;
@@ -256,13 +256,17 @@ async function verify() {
       assert(payload.entryId && payload.reason);
       assert.deepEqual(await waitFor("memory.updated push", async () => pushedA.find(({ id }) => id === event.id)), event);
     }
+    const preferenceEdit = seedEvents[0]!;
+    await undo(a.id, preferenceEdit.id);
+    assert(!(await get("preference")).markdown.includes(preference));
+    await turn(a, "record preference again", [{ args: update("preference", "response-format", preference), changed: true }]);
     const profileA = await get("facts", repositoryA.id);
     assert(profileA.docId && profileA.markdown.includes(entry("build-mode", initialFact)));
     assert((await get("preference")).markdown.includes(entry("response-format", preference)));
     const factsPath = join(state, "memory", "workspaces", repositoryA.id, "facts.md");
     assert.equal(await readFile(factsPath, "utf8"), profileA.markdown);
     const sibling = await createRoom(repositoryA.id, "Followup");
-    await request(roomPath(sibling.id), 200, "PATCH", { toolPolicy: "ask_unknown" });
+    await request(roomPath(sibling.id), 200, "PATCH", { team });
     const pushedSibling = await listen(sibling);
     assert((await search(sibling, initialFact)).some(({ docId }) => docId === profileA.docId));
     assert((await search(b, initialFact)).every(({ docId }) => docId !== profileA.docId));
@@ -321,7 +325,11 @@ async function verify() {
     assert((await search(sibling, initialFact)).some(({ docId }) => docId === profileA.docId));
 
     const preferences = await get("preference");
-    const edited = await put(preferences, preferences.markdown.trimEnd() + "\n" + entry("long", "x".repeat(2600) + outsideBudget) + "\n");
+    await put(preferences, "Only neon may write preferences", 403);
+    assert.deepEqual(await get("preference"), preferences);
+    // Existing files may predate neon's 2 KiB write budget.
+    await writeFile(join(state, "memory", "preference.md"), preferences.markdown.trimEnd() + "\n" + entry("long", "x".repeat(2600) + outsideBudget) + "\n");
+    const edited = await get("preference");
     assert(edited.markdown.includes(outsideBudget));
     const verifiedB = await turn(b, "other workspace", [], { query: initialFact, docId: profileA.docId, visible: false });
     assert(verifiedB.prompt.includes(preference) && verifiedB.prompt.includes(heading));

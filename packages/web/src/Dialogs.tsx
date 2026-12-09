@@ -1,11 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ArrowUp, ChevronRight, Folder, FolderGit2, Plus, Type, X } from "lucide-react";
-import type { DeliveryPreview, ManagedWorktree, PendingPlan, RoleProfile, SpeedTier, ToolPolicy,
-  WorkspaceSettingsUpdate, WorkspaceToolGrant, WorktreePruneResult } from "@myharness/shared";
-import { api, errorText, roomPath, workspacePath, workspaceToolGrants } from "./api.js";
+import type { DeliveryPreview, ManagedWorktree, RoleProfile, SpeedTier, TeamConfig,
+  WorkspaceSettingsUpdate, WorktreePruneResult } from "@myharness/shared";
+import { api, errorText, roomPath, workspacePath } from "./api.js";
 import { avatarGlyph, avatarPresets, RoleAvatar } from "./Avatar.js";
-import { currentPendingPlan, roleOptions, statusLabels, type ConfigOption, type DirectoryListing, type OverrideInput, type PlanInput,
-  type RoleInput, type RolePreset, type RoomDetail, type RoomEvent, type RoomSummary, type Workspace } from "./types.js";
+import { roleOptions, statusLabels, type ConfigOption, type DirectoryListing, type OverrideInput,
+  type RoleInput, type RolePreset, type RoomDetail, type RoomSummary, type Workspace } from "./types.js";
 import "./navigation.css";
 import "./delivery.css";
 
@@ -14,11 +14,8 @@ export type DialogRequest =
   | { kind: "workspaceSettings" | "worktrees"; workspace: Workspace }
   | { kind: "delivery"; room: RoomSummary }
   | { kind: "roles"; roleId?: string }
-  | { kind: "renameRoom" | "deleteRoom"; room: RoomSummary }
-  | { kind: "toolSettings"; room: RoomSummary }
-  | { kind: "override" | "deleteRole"; roleId: string }
-  | { kind: "plan"; event: RoomEvent }
-  | { kind: "pendingPlan"; draft: PendingPlan };
+  | { kind: "renameRoom" | "deleteRoom" | "team"; room: RoomSummary }
+  | { kind: "override" | "deleteRole"; roleId: string };
 
 interface DialogsProps {
   dialog: DialogRequest;
@@ -31,7 +28,7 @@ interface DialogsProps {
   onCreateRoom(title: string): Promise<void>;
   onRenameRoom(roomId: string, title: string): Promise<void>;
   onDeleteRoom(roomId: string): Promise<void>;
-  onSaveToolPolicy(roomId: string, toolPolicy: ToolPolicy): Promise<void>;
+  onSaveTeam(roomId: string, team: TeamConfig): Promise<void>;
   onSaveWorkspace(workspaceId: string, input: WorkspaceSettingsUpdate): Promise<void>;
   onOpenDirectory(workspaceId: string, worktreeId?: string): Promise<void>;
   onWorktreeRemoved(): void;
@@ -41,7 +38,6 @@ interface DialogsProps {
   onDeleteRole(roleId: string): Promise<void>;
   onRequestDeleteRole(roleId: string): void;
   onOverrideRole(roleId: string, input: OverrideInput): Promise<void>;
-  onAdoptPlan(input: PlanInput): Promise<void>;
 }
 
 interface FormActions {
@@ -617,7 +613,7 @@ function RoleEditor({ role, roles, presets, actions, onSave, onRequestDelete }: 
         <label className="harness-field">
           角色 Prompt
           <textarea name="rolePrompt" rows={4} value={prompt} onChange={(event) => setPrompt(event.currentTarget.value)}
-            placeholder="可选。讨论/审计类角色建议留空或仅写 1-2 句风格偏好；编码角色可写执行红线" />
+            placeholder="可选，填写角色的工作方式或表达偏好。" />
         </label>
       </Section>
       {!preset && <details className="harness-command-panel" open={advancedOpen} onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}>
@@ -672,124 +668,42 @@ function RoleManager({ roles, presets, roleId, actions, onSave, onRequestDelete 
   );
 }
 
-function PlanForm({ sourceEventId, sourceText, draft, roles, room, actions, onSave }: {
-  sourceEventId: number; sourceText?: string; draft?: PendingPlan; roles: RoleProfile[]; room?: RoomDetail;
-  actions: FormActions; onSave: DialogsProps["onAdoptPlan"];
+function TeamForm({ room, roles, actions, onSave }: {
+  room: RoomSummary; roles: RoleProfile[]; actions: FormActions; onSave: DialogsProps["onSaveTeam"];
 }) {
-  const test = draft ? draft.test : room?.taskState.test;
-  const [selectedWriter, setWriter] = useState(() => roles.find(({ id }) => id === room?.taskState.writerRoleId)?.handle ?? roles[0]?.handle ?? "");
-  const [selectedAuditor, setAuditor] = useState(() => (
-    roles.find(({ id, handle }) => id === room?.taskState.auditRoleId && handle !== selectedWriter) ?? roles.find(({ handle }) => handle !== selectedWriter)
-  )?.handle ?? "");
-  const writer = draft ? roles.find(({ id }) => id === draft.writerRoleId)?.handle ?? "" : selectedWriter;
-  const auditor = draft ? roles.find(({ id }) => id === draft.auditRoleId)?.handle ?? "" : selectedAuditor;
-  const ready = !!writer && !!auditor && writer !== auditor;
-  return (
-    <form className="harness-dialog-body" onSubmit={actions.submit((data) => {
-      const command = field(data, "testCommand").trim();
-      const timeoutMs = Number(field(data, "testTimeout"));
-      const summary = field(data, "summary").trim();
-      if (!summary) throw new Error("请输入方案内容。");
-      return onSave({
-        sourceEventId,
-        summary,
-        constraints: field(data, "constraints").split(/\r?\n/u).map((line) => line.trim()).filter(Boolean),
-        roleHandle: writer,
-        auditHandle: auditor,
-        test: command ? { command, args: argv(field(data, "testArgs")), timeoutMs: timeoutMs || undefined } : undefined,
-        ...(draft?.experiment && { experiment: draft.experiment }),
-      });
-    })}>
-      <label className="harness-field">方案内容<textarea name="summary" rows={5} defaultValue={draft?.summary ?? sourceText} required data-dialog-focus /></label>
-      {sourceText && <details className="harness-command-panel harness-plan-origin">
-        <summary>{draft ? "查看原始要求" : "查看来源消息"}</summary>
-        <blockquote className="harness-plan-source" aria-label={draft ? "原始要求" : "来源消息"}>{sourceText}</blockquote>
-      </details>}
-      <label className="harness-field">补充约束<textarea name="constraints" rows={3} placeholder="每行一条，可留空" /></label>
-      <div className="harness-dialog-grid">
-        {[{ label: "执行角色", value: writer, setValue: setWriter }, { label: "审计角色", value: auditor, setValue: setAuditor }].map(({ label, value, setValue }) => (
-          <label className="harness-field" key={label}>
-            {label}
-            <select aria-label={label} value={value} onChange={(event) => setValue(event.currentTarget.value)} disabled={!!draft} required>
-              <option value="" disabled>选择角色</option>
-              {roles.map(({ id, handle, displayName }) => <option key={id} value={handle}>{displayName}（@{handle}）</option>)}
-            </select>
-          </label>
-        ))}
-      </div>
-      <details className="harness-command-panel" open={!!test}>
-        <summary>测试命令（选填）</summary>
-        <div>
-          <label className="harness-field">命令<input name="testCommand" defaultValue={test?.command} placeholder="例如 node" className="harness-mono" /></label>
-          <label className="harness-field">参数（每行一个）<textarea name="testArgs" rows={2} defaultValue={test?.args.join("\n")} placeholder={"--test\ntest.mjs"} className="harness-mono" /></label>
-          <label className="harness-field">超时（毫秒）<input name="testTimeout" type="number" min="1" step="1" defaultValue={test?.timeoutMs} /></label>
-        </div>
-      </details>
-      {!ready && <p role="status" className="harness-dialog-hint">{draft ? "草稿中的执行角色或审计角色已不可用。"
-        : roles.length < 2 ? "先添加至少两个角色，以分别指派执行和审计。" : "请选择不同的角色执行和审计。"}</p>}
-      <Footer actions={actions} label="采纳并开工" disabled={!ready} />
-    </form>
-  );
-}
-
-function ToolSettings({ room, actions, onSave }: { room: RoomSummary; actions: FormActions; onSave: DialogsProps["onSaveToolPolicy"] }) {
-  const [policy, setPolicy] = useState<ToolPolicy>(room.taskState.toolPolicy ?? "full_auto");
-  const [grants, setGrants] = useState<WorkspaceToolGrant[]>();
-  const [grantError, setGrantError] = useState("");
-  const [attempt, setAttempt] = useState(0);
-  const [revoking, setRevoking] = useState<string>();
-  const grantsPath = workspaceToolGrants(room.workspaceId);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    void api<WorkspaceToolGrant[]>(grantsPath, { signal: controller.signal }).then(setGrants).catch((cause: unknown) => {
-      if (!controller.signal.aborted) setGrantError(errorText(cause));
-    });
-    return () => controller.abort();
-  }, [grantsPath, attempt]);
-
-  async function revoke(grantKey: string) {
-    setRevoking(grantKey);
-    setGrantError("");
-    try {
-      await api(`${grantsPath}?${new URLSearchParams({ grantKey })}`, { method: "DELETE" });
-      setGrants((current) => current?.filter((item) => item.grantKey !== grantKey));
-    } catch (cause) {
-      setGrantError(errorText(cause));
-    } finally {
-      setRevoking(undefined);
-    }
-  }
-
-  return <form className="harness-dialog-body" onSubmit={actions.submit(() => onSave(room.id, policy))}>
-    <Section title="审批策略">
-      <label className="harness-field">工具权限策略
-        <select value={policy} onChange={(event) => {
-          const value = event.currentTarget.value;
-          setPolicy(value === "auto_deny" || value === "ask_unknown" ? value : "full_auto");
-        }}>
-          <option value="full_auto">个人全自主（拦截远端发布和 Git 元数据覆盖）</option>
-          <option value="ask_unknown">未知工具询问我</option>
-          <option value="auto_deny">未知工具自动拒绝</option>
+  const saved = room.taskState.team;
+  const [neon, setNeon] = useState(saved?.neonRoleId ?? "");
+  const [astra, setAstra] = useState(saved?.astraRoleId ?? "");
+  const [pool, setPool] = useState<string[]>(saved?.subagentRoleIds ?? []);
+  const available = roles.filter(({ id }) => id !== neon && id !== astra);
+  const subagentRoleIds = available.filter(({ id }) => pool.includes(id)).map(({ id }) => id);
+  return <form className="harness-dialog-body" onSubmit={actions.submit((data) => onSave(room.id, {
+    neonRoleId: neon, astraRoleId: astra, subagentRoleIds, maxConcurrency: Number(field(data, "maxConcurrency")),
+  }))}>
+    {([{ label: "交互主脑 neon", value: neon, set: setNeon, other: astra },
+      { label: "工程主脑 astra", value: astra, set: setAstra, other: neon }] as const).map(({ label, value, set, other }) =>
+      <label className="harness-field" key={label}>{label}
+        <select required value={value} onChange={(event) => set(event.currentTarget.value)} disabled={actions.pending}>
+          <option value="">选择角色</option>
+          {roles.map(({ id, handle, displayName }) => <option key={id} value={id} disabled={id === other}>
+            @{handle} · {displayName}
+          </option>)}
         </select>
+      </label>)}
+    <Section title="执行池">
+      {available.map(({ id, handle, displayName }) => <label key={id} className="harness-checkbox">
+        <input type="checkbox" disabled={actions.pending} checked={pool.includes(id)} onChange={(event) => {
+          const checked = event.currentTarget.checked;
+          setPool((ids) => checked ? [...ids, id] : ids.filter((item) => item !== id));
+        }} /> @{handle} · {displayName}
+      </label>)}
+      {!available.length && <p className="harness-dialog-hint">在角色管理中添加执行角色。</p>}
+      <label className="harness-field">并发实例上限
+        <input name="maxConcurrency" type="number" min={1} max={Number.MAX_SAFE_INTEGER} step={1}
+          defaultValue={saved?.maxConcurrency ?? 10} required disabled={actions.pending} />
       </label>
-      <section className="harness-tool-grants" aria-label="工作区工具信任">
-        <strong>工作区工具信任</strong>
-        {grantError && <p className="harness-dialog-error" role="alert">{grantError} <button className="button secondary" type="button"
-          onClick={() => { setGrantError(""); setAttempt((current) => current + 1); }}>重新读取</button></p>}
-        {!grants && !grantError && <p className="harness-dialog-hint" role="status">正在读取工具信任…</p>}
-        {grants?.length === 0 && <p className="harness-dialog-hint">当前工作区没有持久信任的工具。</p>}
-        {grants && grants.length > 0 && <ul>
-          {grants.map(({ grantKey, label }) => <li key={grantKey}>
-            <span>{label}</span>
-            <button className="button secondary" type="button" disabled={!!revoking || actions.pending} onClick={() => { void revoke(grantKey); }}>
-              {revoking === grantKey ? "撤销中" : "撤销"}
-            </button>
-          </li>)}
-        </ul>}
-      </section>
     </Section>
-    <Footer actions={actions} label="保存房间策略" disabled={!!revoking} />
+    <Footer actions={actions} label="保存团队" disabled={!neon || !astra || !subagentRoleIds.length} />
   </form>;
 }
 
@@ -977,7 +891,7 @@ function DeliveryForm({ roomId, actions, onConfirm }: {
     {preview ? <>
       <dl className="p2-merge-summary">
         <div><dt>默认分支</dt><dd><code>{preview.defaultBranch} · {preview.defaultHead.slice(0, 12)}</code></dd></div>
-        <div><dt>审计提交</dt><dd><code>{preview.taskBranch} · {preview.taskHead.slice(0, 12)}</code></dd></div>
+        <div><dt>已终审的提交</dt><dd><code>{preview.taskBranch} · {preview.taskHead.slice(0, 12)}</code></dd></div>
         <div><dt>预检结果</dt><dd>{mergeLabels[preview.mode]}</dd></div>
       </dl>
       {preview.conflicts.length > 0 && <ul className="p2-conflict-list" aria-label="冲突文件">
@@ -992,9 +906,9 @@ function DeliveryForm({ roomId, actions, onConfirm }: {
   </form>;
 }
 
-function DialogView({ dialog, roles, presets, workspaces, room, onClose, onRegisterWorkspace, onCreateRoom, onRenameRoom, onDeleteRoom, onSaveToolPolicy,
+function DialogView({ dialog, roles, presets, workspaces, room, onClose, onRegisterWorkspace, onCreateRoom, onRenameRoom, onDeleteRoom, onSaveTeam,
   onSaveWorkspace, onOpenDirectory, onWorktreeRemoved, onManageWorktrees, onConfirmDelivery,
-  onSaveRole, onDeleteRole, onRequestDeleteRole, onOverrideRole, onAdoptPlan }: DialogsProps) {
+  onSaveRole, onDeleteRole, onRequestDeleteRole, onOverrideRole }: DialogsProps) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
 
@@ -1077,8 +991,8 @@ function DialogView({ dialog, roles, presets, workspaces, room, onClose, onRegis
     );
   }
 
-  if (dialog.kind === "toolSettings") return <Modal title="工具权限设置" context={dialog.room.title} actions={actions}>
-    <ToolSettings room={dialog.room} actions={actions} onSave={onSaveToolPolicy} />
+  if (dialog.kind === "team") return <Modal title="房间团队" context={dialog.room.title} actions={actions}>
+    <TeamForm room={dialog.room} roles={roles} actions={actions} onSave={onSaveTeam} />
   </Modal>;
 
   if (dialog.kind === "roles") {
@@ -1117,27 +1031,10 @@ function DialogView({ dialog, roles, presets, workspaces, room, onClose, onRegis
     );
   }
 
-  if (dialog.kind === "plan") {
-    return (
-      <Modal title="采纳为当前方案" actions={actions}>
-        <PlanForm sourceEventId={dialog.event.id} sourceText={dialog.event.contentText} roles={roles} room={room} actions={actions} onSave={onAdoptPlan} />
-      </Modal>
-    );
-  }
-
-  if (dialog.kind === "pendingPlan") {
-    const draft = currentPendingPlan(room);
-    const current = draft?.epoch === dialog.draft.epoch && draft.sourceEventId === dialog.draft.sourceEventId;
-    return <Modal title="审阅方案" actions={actions}>
-      {current ? <PlanForm sourceEventId={draft.sourceEventId} sourceText={draft.request} draft={draft} roles={roles} room={room}
-        actions={actions} onSave={onAdoptPlan} /> : <p className="harness-dialog-body harness-dialog-hint">该草稿已处理，请查看房间状态。</p>}
-    </Modal>;
-  }
 }
 
 export function Dialogs(props: DialogsProps) {
   const { dialog } = props;
-  const key = "roleId" in dialog ? dialog.roleId : "room" in dialog ? dialog.room.id : "workspace" in dialog ? dialog.workspace.id : dialog.kind === "plan" ? dialog.event.id
-    : dialog.kind === "pendingPlan" ? `${dialog.draft.sourceEventId}:${dialog.draft.epoch}` : undefined;
+  const key = "roleId" in dialog ? dialog.roleId : "room" in dialog ? dialog.room.id : "workspace" in dialog ? dialog.workspace.id : undefined;
   return <DialogView key={`${dialog.kind}:${key ?? ""}`} {...props} />;
 }

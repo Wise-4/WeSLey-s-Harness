@@ -12,7 +12,7 @@ const server = await createServer({
   server: { middlewareMode: true, hmr: false, ws: false, watch: null, preTransformRequests: false },
 });
 try {
-  const { MessageMarkdown, Composer } = await server.ssrLoadModule("/src/Chat.tsx");
+  const { MessageMarkdown, Composer, ChatTimeline } = await server.ssrLoadModule("/src/Chat.tsx");
   const { RoleAvatar } = await server.ssrLoadModule("/src/Avatar.tsx");
   const role: RoleProfile = { id: "astra", handle: "astra", displayName: "Astra", avatar: "prism",
     acpCommand: "fixture", acpArgs: [], rolePrompt: "Fixture", profileVersion: 1, defaultAccess: "discuss" };
@@ -37,12 +37,41 @@ try {
   const changedAvatar = renderToStaticMarkup(createElement(RoleAvatar, { role: { ...role, avatar: "🧪" } }));
   assert.notEqual(avatar, changedAvatar);
   assert(changedAvatar.includes("🧪"));
+  const room = { id: "fixture", sessions: [], events: [], liveTurns: [], taskState: { roomId: "fixture", mandateEpoch: 1, inboxGroup: "idle" } };
+  const briefing = { summary: "已修复空表导出", verification: "node --test exit=0", files: ["src/export.ts"] };
+  const feed = renderToStaticMarkup(createElement(ChatTimeline, {
+    room: { ...room, events: [{ id: 1, kind: "briefing", actorId: "daemon", createdAt: 0, payload: briefing }] },
+    roles: [role], onOpenSource: () => {}, onStopTurn: () => {}, onRetry: () => {}, retryBusy: false,
+  }));
+  for (const value of [briefing.summary, briefing.verification, briefing.files[0]]) assert(feed.includes(value));
+  const { roomUpdate, retainHistory } = await server.ssrLoadModule("/src/use-room.ts");
+  const chunk = (seq: number, turnId: string, delta: string) => ({
+    type: "agent.chunk", roomId: room.id, ts: seq, seq, payload: { turnId, roleId: role.id, channel: "text", delta },
+  });
+  const first = roomUpdate({ ...room, streamSeq: 10 }, chunk(11, "instance-a", "A"));
+  const parallel = roomUpdate(first, chunk(12, "instance-b", "B"));
+  assert.deepEqual(parallel.liveTurns.map((turn: { text: string }) => turn.text), ["A", "B"]);
+  assert.equal(roomUpdate(parallel, chunk(11, "instance-a", "duplicate")), parallel);
+  const oneActive = roomUpdate(parallel, { type: "room.state_changed", seq: 13, payload: {
+    status: "coding", taskState: room.taskState, activeRoleIds: [role.id], activeTurnIds: ["instance-b"],
+  } });
+  assert.deepEqual(oneActive.liveTurns.map((turn: { turnId: string }) => turn.turnId), ["instance-b"]);
+  const final = roomUpdate(oneActive, { type: "event.appended", seq: 14, payload: {
+    id: 50, kind: "agent_message", payload: { turnId: "instance-b" }, contentText: "B",
+  } });
+  assert.equal(final.liveTurns.length, 0);
+  assert.equal(final.lastActivityId, 50);
+  assert.equal(roomUpdate(final, chunk(12, "instance-b", "B")), final);
+  const retained = retainHistory({ ...final, events: [{ id: 49 }, ...final.events], hasMoreEvents: true },
+    { ...final, events: [...final.events, { id: 51 }] });
+  assert.deepEqual(retained.events.map((event: { id: number }) => event.id), [49, 50, 51]);
+  assert.equal(retained.hasMoreEvents, true);
   const composer = renderToStaticMarkup(createElement(Composer, {
-    room: { id: "fixture", sessions: [], events: [], liveTurns: [], taskState: {} },
-    roles: [role], sending: false, onSend: async () => {}, onOverride: () => {},
+    room,
+    roles: [role], sending: false, onSend: async () => {},
   }));
   assert(composer.includes("Markdown 预览") && composer.includes('aria-label="发消息"'));
-  console.log("V3 Markdown (SSR): streaming/history code, GFM table, code keyboard focus/collapse, literal mentions, image/HTML/unsafe-link suppression, avatar prop refresh and composer preview entry passed. Browser interactions still require live UI validation.");
+  console.log("V3 Markdown (SSR): streaming/history code, GFM table, code keyboard focus/collapse, literal mentions, image/HTML/unsafe-link suppression, avatar prop refresh, structured delivery briefing, same-role turn streams, stale frame suppression, paged history and composer preview entry passed. Browser interactions still require live UI validation.");
 } finally {
   await server.close();
 }

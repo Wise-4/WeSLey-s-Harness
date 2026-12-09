@@ -17,7 +17,6 @@ interface SidebarProps {
   roles: RoleProfile[];
   readActivity?: Readonly<Record<string, number>>;
   activeRoleIds: string[];
-  approvalCount: number;
   theme: Theme;
   profile: OperatorProfile;
   room?: RoomDetail;
@@ -143,7 +142,7 @@ function SectionHeading({ id, title, count, collapsed, onToggle, children }: {
 }
 
 export function Sidebar({
-  workspaces, rooms, roles, readActivity, activeRoleIds, approvalCount, theme, profile, room, workspaceId, roomId,
+  workspaces, rooms, roles, readActivity, activeRoleIds, theme, profile, room, workspaceId, roomId,
   onWorkspaceChange, onRoomChange, onAddWorkspace, onWorkspaceSettings, onAddRoom, onManageRoles, onRenameRoom, onDeleteRoom,
   onMention, onConfigureRole, onOverrideRole, onOpenProfile, onThemeChange,
 }: SidebarProps) {
@@ -213,12 +212,11 @@ export function Sidebar({
         {!sections.rooms && (rooms.length ? (
           <ul className="harness-room-list">
             {rooms.map((roomItem) => {
-              const status = statusLabels[roomItem.status];
+              const status = roomItem.taskState.inboxGroup === "merge" ? "待合入" : statusLabels[roomItem.status];
               const branch = roomItem.taskState.taskBranch;
               const selected = roomItem.id === roomId;
-              const pending = selected ? approvalCount : 0;
               const unread = !selected && readActivity !== undefined && (roomItem.lastActivityId ?? 0) > (readActivity[roomItem.id] ?? 0);
-              const activity = !selected && roomItem.status !== "idle" ? status : undefined;
+              const activity = !selected && roomItem.taskState.inboxGroup !== "idle" ? status : undefined;
               return (
                 <li key={roomItem.id} className="harness-room-row" data-selected={roomItem.id === roomId || undefined}>
                   <button className="harness-room-link" type="button" aria-current={roomItem.id === roomId ? "page" : undefined}
@@ -230,7 +228,6 @@ export function Sidebar({
                       {!activity && branch && <small title={branch}><GitBranch size={11} aria-hidden="true" /> <span>{branch}</span></small>}
                     </span>
                     {unread && <i className="harness-room-unread" aria-hidden="true" />}
-                    {pending > 0 && <span className="harness-room-approvals" title={`${pending} 项待审批`}>{pending}</span>}
                   </button>
                   <button className="icon-button harness-room-menu" type="button" aria-label={`房间操作 ${roomItem.title}`} aria-haspopup="menu"
                     aria-expanded={menu?.kind === "room" && menu.roomId === roomItem.id}

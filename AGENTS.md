@@ -27,7 +27,7 @@
 
 ## 4. 回归与文档同步
 
-- 收口验收运行 `pnpm typecheck`、`pnpm --filter @myharness/web build` 与 `pnpm p2:accept`。`p2:accept` 默认 4 并发执行全部 31 套集成回归（覆盖 P0–P2、V3–V7 与个人模式）。
+- 收口验收运行 `pnpm typecheck`、`pnpm --filter @myharness/web build` 与 `pnpm p2:accept`。`p2:accept` 默认 4 并发运行 `scripts/run-integration.ts` 中的全部保留能力和 V8 三层组织回归。
 - 日常开发用独立数据目录和本地 ACP 测试进程。真实适配器验收尽量复用符合用例的会话或使用独立的测试配置目录，减少日常 Codex Recents 中的测试会话。
 - 复用现有权限门禁与共享消息解析器。Git 交付须经操作者确认。保持 MCP 轮次令牌、进程退出核查、环境文件隔离、默认分支 SHA 复核和脏工作树归档边界。
 - 改动功能或契约时同步维护 `README.md`、`CHANGELOG.md`、`CONTRACTS.md`、`docs/ARCHITECTURE.md` 与 `scripts/integration/README.md`。更新 `MILESTONES.md` 时保留已有验收记录并追加结果。

@@ -24,7 +24,7 @@ export function diffAnchorKey({ path, side, line, code }: DiffAnchor): string {
   return JSON.stringify([path, side, line, code]);
 }
 
-export function formatDiffReview(handle: string, comments: readonly DiffComment[]): string {
+export function formatDiffReview(comments: readonly DiffComment[]): string {
   const notes = comments.map(({ anchor, body }, index) => {
     const details = `文件 ${JSON.stringify(anchor.path)}\n代码\n${anchor.code}\n批注\n${body.trim()}`;
     let width = 3;
@@ -32,5 +32,5 @@ export function formatDiffReview(handle: string, comments: readonly DiffComment[
     const fence = "~".repeat(width);
     return `${index + 1}. ${diffSideLabel(anchor.side)}第 ${anchor.line} 行\n${fence}text\n${details}\n${fence}`;
   });
-  return `@${handle} 修复以下 Diff 批注指出的问题。\n\n${notes.join("\n\n")}`;
+  return `修复以下 Diff 批注指出的问题。\n\n${notes.join("\n\n")}`;
 }

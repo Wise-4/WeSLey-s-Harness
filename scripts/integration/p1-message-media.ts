@@ -39,7 +39,7 @@ async function fixture(supportsImages: boolean) {
   await peer.closed;
 }
 
-type View = RoomRecord & { events: RoomEvent[] };
+type View = RoomRecord & { events: RoomEvent[]; hasActiveJob: boolean };
 type Receipt = { images: Array<{ mimeType: string; digest: string }>; text: string };
 
 async function verify() {
@@ -54,12 +54,12 @@ async function verify() {
     assert.equal(response.status, status, `${path}: ${result.slice(0, 600)}`);
     return JSON.parse(result) as T;
   }
-  async function finish(path: string) {
+  async function finish(path: string, afterId = 0) {
     const deadline = Date.now() + 12_000;
     for (;;) {
       const room = await api<View>(path);
-      const reply = room.events.findLast(({ kind }) => kind === "agent_message");
-      if (room.status === "idle" && reply?.contentText) return { events: room.events, receipt: JSON.parse(reply.contentText) as Receipt };
+      const reply = room.events.findLast(({ id, kind }) => id > afterId && kind === "agent_message");
+      if (!room.hasActiveJob && room.status === "idle" && reply?.contentText) return { events: room.events, receipt: JSON.parse(reply.contentText) as Receipt };
       assert(!["paused", "needs_check"].includes(room.status) && Date.now() < deadline, JSON.stringify(room.events.slice(-3)));
       await delay(30);
     }
@@ -84,8 +84,10 @@ async function verify() {
       handle, rolePrompt: "Real ACP media fixture", displayName: handle, acpCommand: process.execPath,
       acpArgs: ["--import", import.meta.resolve("tsx"), fileURLToPath(import.meta.url), flag, String(enabled)],
     }, 201);
-    await register("image", true);
-    await register("text", false);
+    const neon = await register("image", true);
+    const astra = await register("text", false);
+    const worker = await register("worker", true);
+    await api(path, { team: { neonRoleId: neon.id, astraRoleId: astra.id, subagentRoleIds: [worker.id] } }, 200, "PATCH");
 
     await api(path + "/messages", { text: "@image 检查截图", attachments: [{ ...image, mimeType: "image/svg+xml" }] }, 415);
     await api(path + "/messages", { text: "@image 检查截图", attachments: [{ ...image, mimeType: "image/jpeg" }] }, 415);
@@ -99,7 +101,8 @@ async function verify() {
     assert.equal((await api<View>(path)).events.length, 0);
 
     const note = await api<RoomEvent>(path + "/messages", { text: "", attachments: [image] }, 202);
-    assert.equal((await api<View>(path)).status, "idle");
+    const onlyImage = await finish(path, note.id);
+    assert.deepEqual(onlyImage.receipt.images, [{ mimeType: image.mimeType, digest: digest(bytes) }]);
     assert.equal((note.payload as MessageMedia).attachments?.length, 1);
     await api(path + "/messages", { text: "@missing 拒绝后清理", attachments: [image] }, 400);
     assert.equal((await readdir(join(state, "attachments", room.id))).length, 1);
@@ -120,7 +123,7 @@ async function verify() {
     await api(`${secondPath}/attachments/${attachment.id}`, undefined, 404);
     await api(`${path}/attachments/${randomUUID()}`, undefined, 404);
 
-    const multimodal = await finish(path);
+    const multimodal = await finish(path, event.id);
     assert.deepEqual(multimodal.receipt.images, [{ mimeType: image.mimeType, digest: digest(bytes) }]);
     assert.match(multimodal.receipt.text, /<message_context>[\s\S]+"path":"源码\.ts"/u);
     assert(!multimodal.events.some(({ kind }) => kind === "attachment_notice"));

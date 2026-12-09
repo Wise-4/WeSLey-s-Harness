@@ -84,9 +84,10 @@ function MemoryProfileCard({ target, workspaceId, onSaved }: {
   return <section className="mh-memory-profile" data-editing={draft !== undefined || undefined} aria-labelledby={heading}>
     <header className="mh-memory-result-heading">
       <h3 id={heading}>{title} <code>{target}.md</code></h3>
-      {profile && draft === undefined && <button type="button" className="button secondary"
+      {target === "facts" && profile && draft === undefined && <button type="button" className="button secondary"
         onClick={() => { setDraft(profile.markdown); setNotice(undefined); }} aria-label={`编辑${title}`}>编辑</button>}
     </header>
+    {target === "preference" && <p className="mh-memory-status">在房间中告诉 neon 要记住的偏好。每次写入都可从消息记录撤销。</p>}
     {!profile && (notice
       ? <button type="button" className="button secondary"
         onClick={() => { setNotice(undefined); setReload((value) => value + 1); }}>重试</button>

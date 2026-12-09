@@ -3,7 +3,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import type { KnowledgeDoc, KnowledgeDocIndex, MemoryContext, MemoryScopeFilter, MemorySectionResult, MemorySectionSelector,
-  MessageImage, RoleProfile, RoomEventKind, RoomRoleOverride, RoomStatus, ScopedMemoryHit, TaskState, WorkspaceSettings, WorkspaceToolGrant } from "@myharness/shared";
+  MessageImage, RoleProfile, RoomEventKind, RoomRoleOverride, RoomStatus, ScopedMemoryHit, StoredEventKind, TaskState, TeamConfig, WorkspaceSettings } from "@myharness/shared";
 import { decodeKnowledgeDoc, decodeKnowledgeIndex, decodeKnowledgeSource, decodeScopedMemory, globalMemoryWorkspace, indexResult,
   memoryOwner, memoryProfileDocPrefix, sectionResult, visibleMemory, type KnowledgeDocInput, type KnowledgeDocRow, type KnowledgeDocSource,
   type ScopedMemoryRow, type SectionIndexItem } from "./knowledge.js";
@@ -37,7 +37,7 @@ export interface RoomEvent {
   roomId: string;
   workspaceId: string;
   seq: number;
-  kind: RoomEventKind;
+  kind: StoredEventKind;
   actorType: "human" | "agent" | "system";
   actorId: string;
   mandateEpoch: number;
@@ -46,20 +46,10 @@ export interface RoomEvent {
   createdAt: number;
 }
 
-export type RoomEventInput = Pick<RoomEvent, "kind" | "actorType" | "actorId" | "contentText" | "payload"> & {
+export type RoomEventInput = Pick<RoomEvent, "actorType" | "actorId" | "contentText" | "payload"> & {
+  kind: RoomEventKind;
   mandateEpoch?: number;
 };
-
-export interface PlanRecord {
-  id: string;
-  roomId: string;
-  version: number;
-  sourceEventId: number;
-  summaryMd: string;
-  constraints: string[];
-  status: "draft" | "active" | "superseded";
-  createdAt: number;
-}
 
 export interface RoomRoleSessionRecord {
   roomId: string;
@@ -105,8 +95,6 @@ const roomColumns = `id, workspace_id AS workspaceId, title, status, task_state_
 const eventColumns = `id, room_id AS roomId, workspace_id AS workspaceId, seq, kind, actor_type AS actorType,
   actor_id AS actorId, mandate_epoch AS mandateEpoch, content_text AS contentText, payload_json AS payloadJson,
   created_at AS createdAt`;
-const planColumns = `id, room_id AS roomId, version, source_event_id AS sourceEventId, summary_md AS summaryMd,
-  constraints_json AS constraintsJson, status, created_at AS createdAt`;
 const sessionColumns = `room_id AS roomId, role_id AS roleId, acp_session_id AS acpSessionId, cwd,
   profile_version AS profileVersion, override_json AS overrideJson, last_seen_event_id AS lastSeenEventId,
   session_status AS sessionStatus, updated_at AS updatedAt`;
@@ -131,7 +119,6 @@ type RoleRow = Omit<RoleProfile, "avatar" | "isolateHostPlugins" | "acpArgs" | "
 };
 type RoomRow = Omit<RoomRecord, "taskState"> & { taskStateJson: string };
 type EventRow = Omit<RoomEvent, "contentText" | "payload"> & { contentText: string | null; payloadJson: string | null };
-type PlanRow = Omit<PlanRecord, "constraints"> & { constraintsJson: string };
 type SessionRow = Omit<RoomRoleSessionRecord, "acpSessionId" | "cwd" | "override" | "lastSeenEventId"> & {
   acpSessionId: string | null;
   cwd: string | null;
@@ -193,6 +180,24 @@ export class Store {
         }
         if (!roleFields.has("isolate_host_plugins")) {
           this.db.exec("ALTER TABLE roles ADD COLUMN isolate_host_plugins INTEGER");
+        }
+        if (this.db.prepare("PRAGMA table_info(rooms)").all().some(({ name }) => name === "active_plan_version")) {
+          // Keep event history, FTS sources, checkpoints and delivered Git refs when retiring V7 mandates.
+          this.db.exec(`
+            DROP TABLE IF EXISTS workspace_tool_grants;
+            DROP TABLE IF EXISTS plans;
+            ALTER TABLE rooms DROP COLUMN active_plan_version;
+            UPDATE rooms SET task_state_json = json_set(
+              json_remove(task_state_json, '$.activePlanVersion', '$.activePlanSummary', '$.pendingPlan', '$.planApproval',
+                '$.leaderRoleId', '$.leaderAutoApprove', '$.toolPolicy', '$.activeWriterRoleId', '$.writerRoleId',
+                '$.auditRoleId', '$.consecutiveStallCount', '$.discussionResume', '$.experiment'),
+               '$.inboxGroup', CASE WHEN status IN ('awaiting_approval','paused','needs_check','interrupted_on_restart') THEN 'decision'
+                WHEN status <> 'idle' THEN 'running' WHEN json_extract(task_state_json, '$.finalCommitSha') IS NOT NULL THEN 'merge' ELSE 'idle' END);
+            UPDATE rooms SET status = 'paused', task_state_json = json_set(task_state_json,
+              '$.pauseReason', '历史任务已暂停，请核对团队配置后向主脑发送任务。') WHERE status = 'awaiting_approval';
+          `);
+          const team = this.defaultTeam();
+          if (team) this.db.prepare("UPDATE rooms SET task_state_json = json_set(task_state_json, '$.team', json(?))").run(JSON.stringify(team));
         }
         const fields = new Set(this.db.prepare("PRAGMA table_info(memory_items)").all().map(({ name }) => name));
         for (const [name, definition] of Object.entries(memoryItemColumns)) {
@@ -268,6 +273,14 @@ export class Store {
     return this.all<RoleRow>(`SELECT ${roleColumns} FROM roles ORDER BY handle`).map(decodeRole);
   }
 
+  defaultTeam(): TeamConfig | undefined {
+    const roles = this.listRoles();
+    const neon = roles.find(({ handle }) => handle === "neon");
+    const astra = roles.find(({ handle }) => handle === "astra");
+    if (!neon || !astra || roles.length < 3) return;
+    return { neonRoleId: neon.id, astraRoleId: astra.id, subagentRoleIds: roles.filter(role => role !== neon && role !== astra).map(role => role.id), maxConcurrency: 10 };
+  }
+
   getRole(id: string): RoleProfile | undefined {
     const row = this.get<RoleRow>(`SELECT ${roleColumns} FROM roles WHERE id = ?`, id);
     return row && decodeRole(row);
@@ -314,24 +327,23 @@ export class Store {
 
   createRoom({ id, workspaceId, title, status, taskState, createdAt, updatedAt }: RoomRecord): void {
     if (workspaceId === globalMemoryWorkspace) throw new Error("Reserved workspace ID");
-    this.statement(`INSERT INTO rooms (id, workspace_id, title, status, mandate_epoch, active_plan_version, task_branch,
-      worktree_path, base_commit_sha, task_state_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(id, workspaceId, title, status, taskState.mandateEpoch, taskState.activePlanVersion,
+    this.statement(`INSERT INTO rooms (id, workspace_id, title, status, mandate_epoch, task_branch,
+      worktree_path, base_commit_sha, task_state_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(id, workspaceId, title, status, taskState.mandateEpoch,
         taskState.taskBranch ?? null, taskState.worktreePath ?? null, taskState.baseCommitSha ?? null,
         JSON.stringify(taskState), createdAt, updatedAt);
   }
 
   updateRoom({ id, title, status, taskState, updatedAt }: RoomRecord): void {
-    this.statement(`UPDATE rooms SET title = ?, status = ?, mandate_epoch = ?, active_plan_version = ?, task_branch = ?,
+    this.statement(`UPDATE rooms SET title = ?, status = ?, mandate_epoch = ?, task_branch = ?,
       worktree_path = ?, base_commit_sha = ?, task_state_json = ?, updated_at = ? WHERE id = ?`)
-      .run(title, status, taskState.mandateEpoch, taskState.activePlanVersion, taskState.taskBranch ?? null,
+      .run(title, status, taskState.mandateEpoch, taskState.taskBranch ?? null,
         taskState.worktreePath ?? null, taskState.baseCommitSha ?? null, JSON.stringify(taskState), updatedAt, id);
   }
 
   deleteRoom(roomId: string): void {
     this.transaction(() => {
       this.statement("DELETE FROM memory_items WHERE room_id = ?").run(roomId);
-      this.statement("DELETE FROM plans WHERE room_id = ?").run(roomId);
       this.statement("DELETE FROM room_role_sessions WHERE room_id = ?").run(roomId);
       this.statement("DELETE FROM events WHERE room_id = ?").run(roomId);
       this.statement("DELETE FROM rooms WHERE id = ?").run(roomId);
@@ -374,13 +386,6 @@ export class Store {
       AND content_text <> '' ORDER BY id DESC LIMIT 20`, roomId, afterId, throughEpoch).reverse().map(decodeEvent);
   }
 
-  readonlyResumeSource(roomId: string): RoomEvent | undefined {
-    const row = this.get<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND
-      (kind IN ('direct_start', 'plan_adopted', 'commit_created') OR kind = 'human_message' AND
-      json_extract(payload_json, '$.intent') IN ('discuss', 'coordinate', 'interrupt', 'leader')) ORDER BY id DESC LIMIT 1`, roomId);
-    return row && decodeEvent(row);
-  }
-
   latestRestart(roomId: string): RoomEvent | undefined {
     const row = this.get<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND kind = 'restart_detected'
       ORDER BY id DESC LIMIT 1`, roomId);
@@ -412,53 +417,6 @@ export class Store {
     const row = this.get<{ value: string }>(`SELECT image.value FROM events, json_each(events.payload_json, '$.attachments') AS image
       WHERE events.room_id = ? AND events.kind = 'human_message' AND json_extract(image.value, '$.id') = ? LIMIT 1`, roomId, id);
     return row && JSON.parse(row.value) as MessageImage;
-  }
-
-  putWorkspaceToolGrant(workspaceId: string, grantKey: string, label: string): void {
-    this.statement(`INSERT INTO workspace_tool_grants (workspace_id, grant_key, label, created_at)
-      VALUES (?, ?, ?, ?) ON CONFLICT (workspace_id, grant_key) DO NOTHING`).run(workspaceId, grantKey, label, Date.now());
-  }
-
-  hasWorkspaceToolGrant(workspaceId: string, grantKey: string): boolean {
-    return this.statement("SELECT 1 FROM workspace_tool_grants WHERE workspace_id = ? AND grant_key = ?")
-      .get(workspaceId, grantKey) !== undefined;
-  }
-
-  listWorkspaceToolGrants(workspaceId: string): WorkspaceToolGrant[] {
-    return this.all<WorkspaceToolGrant>(`SELECT workspace_id AS workspaceId, grant_key AS grantKey, label, created_at AS createdAt
-      FROM workspace_tool_grants WHERE workspace_id = ? ORDER BY created_at DESC, grant_key`, workspaceId);
-  }
-
-  deleteWorkspaceToolGrant(workspaceId: string, grantKey: string): boolean {
-    return !!this.statement("DELETE FROM workspace_tool_grants WHERE workspace_id = ? AND grant_key = ?")
-      .run(workspaceId, grantKey).changes;
-  }
-
-  getPlan(roomId: string): PlanRecord | undefined {
-    const row = this.get<PlanRow>(`SELECT ${planColumns} FROM plans WHERE room_id = ? AND status = 'active'`, roomId);
-    if (row) {
-      const { constraintsJson, ...fields } = row;
-      return { ...fields, constraints: JSON.parse(constraintsJson) as string[] };
-    }
-  }
-
-  latestPlanVersion(roomId: string): number {
-    const row = this.statement("SELECT COALESCE(MAX(version), 0) AS version FROM plans WHERE room_id = ?")
-      .get(roomId) as { version: number };
-    return row.version;
-  }
-
-  supersedePlan(roomId: string): void {
-    this.statement("UPDATE plans SET status = 'superseded' WHERE room_id = ? AND status = 'active'").run(roomId);
-  }
-
-  adoptPlan(plan: PlanRecord): void {
-    this.transaction(() => {
-      this.supersedePlan(plan.roomId);
-      this.statement(`INSERT INTO plans (id, room_id, version, source_event_id, summary_md, constraints_json, status, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, 'active', ?)`).run(plan.id, plan.roomId, plan.version, plan.sourceEventId, plan.summaryMd,
-        JSON.stringify(plan.constraints), plan.createdAt);
-    });
   }
 
   getRoomRoleSession(roomId: string, roleId: string): RoomRoleSessionRecord | undefined {

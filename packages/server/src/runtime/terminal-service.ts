@@ -6,11 +6,11 @@ import type { RoomFileSource, TerminalState } from "@myharness/shared";
 import { inspectRepository } from "../git/git-guard.js";
 import { ProcessExitUnconfirmedError, ProcessSupervisor } from "../process/process-supervisor.js";
 import { HttpError } from "./inputs.js";
+import { prohibitedCommand } from "./permission-policy.js";
 import { conflict, errorMessage, type RoomStateOperations } from "./room-state.js";
 
 const outputLimit = 200 * 1024;
 const chunkLimit = 512;
-const remoteCommand = /\bgit(?:\.exe)?\b[^;&|]*\bpush\b|\b(?:npm|pnpm|yarn|bun|cargo)\b[^;&|]*\b(?:publish|unpublish)\b|\b(?:docker|podman)\b[^;&|]*\bpush\b|\b(?:gh|glab)\b[^;&|]*\b(?:create|merge|upload|publish)\b/iu;
 
 type TerminalContext = Pick<RoomStateOperations, "getRoom" | "job" | "available" | "emit"> & {
   fileRoot(roomId: string, source: RoomFileSource): Promise<string>;
@@ -40,7 +40,7 @@ export class TerminalService {
   private readonly active = new Map<string, Activity>();
   private readonly states = new Map<string, TerminalState>();
 
-  constructor(private readonly room: TerminalContext, private readonly maintenance: Set<string>) {}
+  constructor(private readonly room: TerminalContext, private readonly maintenance: Set<string>, private readonly dataDir: string) {}
 
   state(roomId: string): TerminalState | undefined {
     this.room.getRoom(roomId);
@@ -54,7 +54,7 @@ export class TerminalService {
     if (!command.trim() || /[\0\r\n]/u.test(command) || Buffer.byteLength(command) > 8 * 1024) {
       throw new HttpError(400, "Provide a terminal command of at most 8 KiB on a single line");
     }
-    if (remoteCommand.test(command)) throw new HttpError(403, "Push and remote publishing commands are not permitted");
+    if (prohibitedCommand(command, join(this.dataDir, "memory"))) throw new HttpError(403, "Command would modify a protected local resource or remote state");
     this.maintenance.add(roomId);
     const activity: Activity = { cancelled: false };
     this.active.set(roomId, activity);

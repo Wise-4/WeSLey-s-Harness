@@ -303,41 +303,11 @@
 }
 .mh-inspector-diff-meta { margin: -2px 0 8px; color: var(--faint); font: var(--fs-meta) var(--mono); overflow-wrap: anywhere; }
 
-.mh-inspector-plan {
-  margin-block: 12px 0;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: color-mix(in srgb, var(--elevated) 50%, transparent);
-}
-.mh-inspector-plan > summary {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 10px;
-  list-style: none;
-  cursor: pointer;
-}
-.mh-inspector-plan > summary::-webkit-details-marker { display: none; }
-.mh-inspector-plan > summary > svg { flex: none; color: var(--faint); transition: transform .15s; }
-.mh-inspector-plan[open] > summary > svg { transform: rotate(90deg); }
-.mh-inspector-plan > summary strong { color: var(--accent); font: 620 var(--fs-control) var(--mono); }
-.mh-inspector-plan .mh-inspector-plan-copy { padding: 0 10px 10px; font-size: var(--fs-body); line-height: 1.6; overflow-wrap: anywhere; }
-.mh-inspector-plan .mh-inspector-empty { padding: 0 10px 10px; }
-.mh-inspector-plan .mh-inspector-constraints { margin: 0 10px 10px; }
-.mh-inspector-plan-copy > :first-child { margin-block-start: 6px; }
-.mh-inspector-plan-copy > :last-child { margin-block-end: 0; }
-.mh-inspector-plan-copy pre { white-space: pre-wrap; }
-.mh-inspector-plan-copy :is(ol, ul) { padding-inline-start: 22px; }
-.mh-inspector-plan-copy :is(h1, h2, h3) { font-size: var(--fs-title); }
-.mh-inspector-plan-copy table { display: block; max-width: 100%; overflow: auto; }
-.mh-inspector-constraints {
-  margin-top: 10px;
-  padding-top: 8px;
-  border-block-start: 1px solid var(--line);
-  color: var(--muted);
-  font-size: var(--fs-control);
-}
-.mh-inspector-constraints ul { margin: 3px 0 0; padding-inline-start: 18px; overflow-wrap: anywhere; }
+.mh-inspector-nodes ul { list-style: none; margin: 0; padding: 0; }
+.mh-inspector-nodes li { padding: 8px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.mh-inspector-nodes small { display: block; color: var(--muted); }
+.mh-inspector-nodes p, .mh-inspector-nodes pre { margin: 4px 0 0; white-space: pre-wrap; }
+
 
 .mh-inspector-task { display: grid; gap: 7px; margin: 0; }
 .mh-inspector-task > div { display: flex; justify-content: space-between; align-items: baseline; min-width: 0; gap: 10px; }

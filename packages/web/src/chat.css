@@ -322,7 +322,6 @@
 
 .mh-message-actions { display: flex; align-items: center; min-height: 24px; margin-top: 4px; }
 
-.mh-adopt,
 .mh-message-note {
   display: inline-flex;
   align-items: center;
@@ -335,9 +334,8 @@
   font-size: var(--fs-meta);
 }
 
-.mh-adopt { cursor: pointer; }
-.mh-adopt:hover { border-color: var(--line); color: var(--text); background: var(--elevated); }
-.mh-adopted { color: var(--accent); }
+
+
 .mh-incomplete { color: var(--warning); }
 
 /* 执行轨道：同一轮思考、文件读写、命令与工具调用聚合成一条紧凑摘要 */
@@ -567,53 +565,7 @@
 .mh-composer-bar .mh-send { margin-left: auto; min-height: 28px; padding: 4px 11px; border-radius: var(--radius-sm); }
 .mh-composer-bar .icon-button { width: 28px; height: 28px; }
 
-.mh-mode-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  min-width: 0;
-  height: 28px;
-  padding: 0 4px 0 7px;
-  border: 1px solid transparent;
-  border-radius: 999px;
-  color: var(--muted);
-  background: color-mix(in srgb, var(--canvas) 55%, transparent);
-}
-
-.mh-mode-pill:hover { border-color: var(--line); color: var(--text); }
-.mh-mode-pill > svg { flex: none; }
-.mh-mode-pill select {
-  min-width: 0;
-  max-width: 86px;
-  padding: 0 1px;
-  border: 0;
-  outline: none;
-  appearance: none;
-  background: transparent;
-  color: inherit;
-  font-size: var(--fs-meta);
-  cursor: pointer;
-}
-
 .mh-preview-toggle[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
-
-.mh-delivery-settings { position: static; }
-.mh-delivery-settings > summary { list-style: none; }
-.mh-delivery-settings > summary::-webkit-details-marker { display: none; }
-.mh-delivery-settings[open] > summary { background: var(--accent-soft); color: var(--accent); }
-
-.mh-delivery-popover {
-  position: absolute;
-  right: 8px;
-  bottom: calc(100% + 8px);
-  z-index: 4;
-  width: min(calc(100% - 16px), 22rem);
-  padding: 9px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-  background: var(--elevated);
-  box-shadow: var(--shadow);
-}
 
 .mh-mode-hint { display: flex; align-items: center; gap: 5px; margin: 0; color: var(--muted); font-size: var(--fs-meta); line-height: 1.6; }
 .mh-mode-hint > svg { flex: none; color: var(--accent); }
@@ -626,20 +578,6 @@
 .mh-failed-reply ul { display: grid; gap: 4px; list-style: none; margin: 0; padding: 0; }
 .mh-failed-reply li { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 8px; overflow-wrap: anywhere; }
 .mh-failed-reply .button { min-height: 26px; padding: 3px 7px; }
-.mh-coordinate-autonomy { display: flex; align-items: center; gap: 6px; }
-.mh-coordinate-autonomy input { margin: 0; accent-color: var(--accent); }
-
-.mh-command-settings-fields {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(12rem, 100%), 1fr));
-  gap: 9px;
-  max-height: min(48vh, 19rem);
-  overflow: auto;
-}
-
-.mh-command-settings-fields label { display: grid; gap: 4px; min-width: 0; color: var(--muted); font-size: var(--fs-control); }
-.mh-command-settings-fields .mh-coordinate-autonomy { display: flex; align-items: center; gap: 6px; }
-
 .mh-mentions {
   position: absolute;
   box-sizing: border-box;
@@ -688,9 +626,9 @@
 }
 @media (max-width: 490px) {
   .mh-composer-bar { gap: 2px; }
-  .mh-mode-pill { padding-inline: 5px; }
-  .mh-mode-pill > svg { display: none; }
-  .mh-mode-pill select { max-width: 68px; }
+
+
+
   .mh-message--human .mh-message-content { max-width: 88%; }
 }
 

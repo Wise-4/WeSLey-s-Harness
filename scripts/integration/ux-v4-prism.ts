@@ -52,6 +52,7 @@ let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
 let data = "";
 try {
   const { Composer, ChatTimeline } = await server.ssrLoadModule("/src/Chat.tsx");
+  const { Dialogs } = await server.ssrLoadModule("/src/Dialogs.tsx");
   const { Sidebar } = await server.ssrLoadModule("/src/Sidebar.tsx");
   const { ProfileDialog } = await server.ssrLoadModule("/src/Profile.tsx");
   const { RoleAvatar } = await server.ssrLoadModule("/src/Avatar.tsx");
@@ -70,7 +71,7 @@ try {
   assert.deepEqual(preferences.readSidebarSections(), { workspaces: false, rooms: true, team: false });
 
   const composer = renderToStaticMarkup(createElement(Composer, {
-    room: { ...room, sessions: [], events: [], liveTurns: [], pendingApprovals: [], streamSeq: 0 },
+    room: { ...room, sessions: [], events: [], liveTurns: [], streamSeq: 0 },
     roles: [role], sending: false, onSend: async () => {},
   }));
   assert(!composer.includes("mh-composer-highlight"));
@@ -84,7 +85,16 @@ try {
   assert(composer.includes('aria-label="Markdown 预览"'));
   assert(composer.includes('aria-label="添加图片"'));
   assert(composer.includes('aria-label="点名角色"'));
-  assert(composer.includes("只读讨论") && composer.includes("牵头交付") && composer.includes("直接开工"));
+  assert(!composer.includes('aria-label="消息模式"'));
+
+  const team = { neonRoleId: "neon", astraRoleId: "astra", subagentRoleIds: ["worker"], maxConcurrency: 20 };
+  const configuredRoom = { ...room, taskState: { team } };
+  const settings = renderToStaticMarkup(createElement(Dialogs, {
+    dialog: { kind: "team", room: configuredRoom }, roles: [role, ...["neon", "worker"].map((id) => ({ ...role, id, handle: id }))],
+    room: configuredRoom, onClose: () => {},
+  }));
+  assert(settings.includes("交互主脑 neon") && settings.includes("工程主脑 astra") && settings.includes("执行池"));
+  assert(settings.includes('value="20"') && settings.includes("保存团队"));
 
   const humanEvent: RoomEvent = {
     id: 1, roomId: "room", workspaceId: "ws", seq: 1, kind: "human_message", actorType: "human",
@@ -95,16 +105,16 @@ try {
     actorId: role.id, mandateEpoch: 1, contentText: "好的", createdAt: Date.now(),
   };
   const timeline = renderToStaticMarkup(createElement(ChatTimeline, {
-    room: { ...room, events: [humanEvent, agentEvent], sessions: [], pendingApprovals: [], streamSeq: 2, liveTurns: [] },
+    room: { ...room, events: [humanEvent, agentEvent], sessions: [], streamSeq: 2, liveTurns: [] },
     roles: [role], operator: { name: "小林", avatar: "prism" },
-    onOpenSource: () => {}, onAdopt: () => {}, onStopTurn: () => {}, onRetry: () => {}, retryBusy: false,
+    onOpenSource: () => {}, onStopTurn: () => {}, onRetry: () => {}, retryBusy: false,
   }));
   assert(timeline.includes("mh-message--human") && timeline.includes("mh-message--agent"));
   assert(timeline.includes("mh-human-text") && timeline.includes("小林") && timeline.includes("Astra"));
 
   const sidebar = renderToStaticMarkup(createElement(Sidebar, {
-    workspaces: [workspace], rooms: [room], roles: [role], activeRoleIds: [], approvalCount: 0, theme: "obsidian",
-    profile: { name: "小林", avatar: "prism" }, room: { ...room, sessions: [], events: [], liveTurns: [], pendingApprovals: [], streamSeq: 0 },
+    workspaces: [workspace], rooms: [room], roles: [role], activeRoleIds: [], theme: "obsidian",
+    profile: { name: "小林", avatar: "prism" }, room: { ...room, sessions: [], events: [], liveTurns: [], streamSeq: 0 },
     workspaceId: "ws", roomId: "room",
     onWorkspaceChange: () => {}, onRoomChange: () => {}, onAddWorkspace: () => {}, onWorkspaceSettings: () => {},
     onAddRoom: () => {}, onManageRoles: () => {}, onRenameRoom: () => {}, onDeleteRoom: () => {}, onMention: () => {},

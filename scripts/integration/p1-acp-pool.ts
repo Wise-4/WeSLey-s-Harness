@@ -24,7 +24,7 @@ function search(url: string) {
   return fetch(url, { method: "POST", signal: AbortSignal.timeout(3_000),
     headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
-      params: { name: "search_project_memory", arguments: { query: "空表" } } }),
+      params: { name: "search_memory", arguments: { query: "空表" } } }),
   });
 }
 
@@ -87,9 +87,9 @@ async function fixture() {
         });
         return outcome.outcome === "selected" ? outcome.optionId : outcome.outcome;
       };
-      assert.equal(await request(`mcp_${serverName}_search_project_memory`), "yes");
-      assert.equal(await request(`mcp_${serverName}_399945cc_search_project_memory`), "no");
-      if (oldServerName) assert.equal(await request(`mcp_${oldServerName}_search_project_memory`), "no");
+      assert.equal(await request(`mcp_${serverName}_search_memory`), "yes");
+      assert.equal(await request(`mcp_${serverName}_399945cc_search_memory`), "no");
+      if (oldServerName) assert.equal(await request(`mcp_${oldServerName}_search_memory`), "no");
     }
     const priorTokenStatus = oldUrl && (await search(oldUrl)).status;
     const result = await search(url);
@@ -271,6 +271,7 @@ else {
   const root = await realpath(await mkdtemp(join(tmpdir(), "myharness-p1-pool-")));
   try {
     await verifyCapacity(root);
+    console.log("Real ACP pool: six distinct PIDs, queued cancellation, eviction, idle TTL and verified process exits passed.");
     await verifyRuntime(root);
     console.log("ACP pool: real stdio PIDs, 6-slot wait/abort/eviction, idle TTL, MCP token rotation, override/profile/cwd/Stop/delete/close and abnormal exit passed");
   } finally {

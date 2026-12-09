@@ -69,7 +69,7 @@ function verifyStorage(root: string): void {
     function create(id: string, workspaceId: string): RoomRecord {
       const room = {
         id, workspaceId, title: id, status: "idle" as const, createdAt: 1, updatedAt: 1,
-        taskState: { roomId: id, mandateEpoch: 1, activePlanVersion: 0, activePlanSummary: "", consecutiveStallCount: 0 },
+        taskState: { roomId: id, mandateEpoch: 1, inboxGroup: "idle" as const },
       };
       store.createRoom(room);
       return room;
@@ -82,8 +82,6 @@ function verifyStorage(root: string): void {
       for (const roleId of ["prior-role", "other-role"]) {
         store.putRoomRoleSession({ roomId: room.id, roleId, profileVersion: 1, lastSeenEventId: event.id, sessionStatus: "idle", updatedAt: 1 });
       }
-      store.adoptPlan({ id: room.id + "-plan", roomId: room.id, sourceEventId: event.id, version: 1,
-        summaryMd: event.contentText!, constraints: [], status: "active", createdAt: 1 });
       store.indexMemory({ workspaceId: room.workspaceId, sourceEventId: event.id, title: "空表", rawText: "空表结论", sourceKind: "plan" });
       return event;
     });
@@ -92,8 +90,8 @@ function verifyStorage(root: string): void {
     const ftsRows = () => database.prepare("SELECT rowid FROM memory_fts WHERE memory_fts MATCH ?").all('"抹除"').map(({ rowid }) => rowid);
     assert.deepEqual(ftsRows(), [erased]);
 
-    const legacyApproval = store.appendEvent(removed, { kind: "approval_resolved", actorType: "human", actorId: "operator",
-      payload: { decision: "allow", scope: "room", commandPrefix: "node --test" } });
+    const decision = store.appendEvent(removed, { kind: "decision_requested", actorType: "system", actorId: "daemon",
+      contentText: "请选择兼容范围" });
 
     store.deleteRole("prior-role");
     store.deleteRole("prior-role");
@@ -108,19 +106,17 @@ function verifyStorage(root: string): void {
     assert.throws(() => store.deleteRoom(removed.id), /test rollback/u);
     assert.deepEqual(store.getRoom(removed.id), removed);
     assert.deepEqual(ftsRows(), [erased]);
-    assert.deepEqual(store.listEvents(removed.id).at(-1), legacyApproval);
+    assert.deepEqual(store.listEvents(removed.id).at(-1), decision);
     database.exec("DROP TRIGGER reject_room_delete");
 
     store.deleteRoom(removed.id);
     store.deleteRoom(removed.id);
     assert.equal(store.getRoom(removed.id), undefined);
-    assert.equal(store.getPlan(removed.id), undefined);
     assert.deepEqual(store.listRoomRoleSessions(removed.id), []);
     assert.deepEqual(store.listEvents(removed.id), []);
     assert.deepEqual(ftsRows(), []);
     assert.deepEqual(store.listWorkspaces().map(({ id }) => id), ["alpha", "beta"]);
     assert.equal(store.getEvent("alpha", events[1]!.id)?.actorId, "prior-role");
-    assert.equal(store.getPlan(retained.id)?.sourceEventId, events[1]!.id);
     assert.deepEqual(store.searchMemory("alpha", "空表").map(({ sourceEventId }) => sourceEventId).sort(), [events[1]!.id, undefined]);
     assert.deepEqual(store.searchMemory("beta", "空表").map(({ sourceEventId }) => sourceEventId), [events[2]!.id]);
     assert.equal(store.searchMemory("alpha", "空表").find(({ roomId }) => roomId === undefined)?.id, workspaceOnly);
@@ -129,6 +125,55 @@ function verifyStorage(root: string): void {
     database.close();
     store.close();
   }
+}
+
+function verifyV8Migration(root: string) {
+  const path = join(root, "v7.sqlite");
+  const seed = new Store(path);
+  let sourceId: number;
+  try {
+    seed.putWorkspace({ id: "ws", name: "Workspace", repoRoot: root, defaultBranch: "main", createdAt: 1 });
+    for (const handle of ["neon", "astra", "worker"]) {
+      seed.putRole({ id: "id-" + handle, handle, displayName: handle, acpCommand: "node", acpArgs: [],
+        rolePrompt: "", profileVersion: 1, defaultAccess: "discuss" });
+    }
+    const room: RoomRecord = { id: "old", workspaceId: "ws", title: "旧任务", status: "awaiting_approval", createdAt: 1, updatedAt: 2,
+      taskState: { roomId: "old", mandateEpoch: 12, inboxGroup: "idle", taskBranch: "feat/old", worktreePath: root } };
+    seed.createRoom(room);
+    sourceId = seed.appendEvent(room, { kind: "agent_message", actorType: "agent", actorId: "id-neon", contentText: "空表兼容" }).id;
+    seed.indexMemory({ workspaceId: "ws", roomId: "old", sourceEventId: sourceId, sourceKind: "plan", title: "旧结论", rawText: "空表兼容" });
+  } finally { seed.close(); }
+
+  const old = new DatabaseSync(path);
+  try {
+    old.exec(`ALTER TABLE rooms ADD COLUMN active_plan_version INTEGER NOT NULL DEFAULT 1;
+      CREATE TABLE plans (room_id TEXT REFERENCES rooms(id));
+      INSERT INTO plans VALUES ('old');
+      CREATE TABLE workspace_tool_grants (workspace_id TEXT REFERENCES workspaces(id));
+      INSERT INTO workspace_tool_grants VALUES ('ws');
+      UPDATE rooms SET task_state_json = json_set(json_remove(task_state_json, '$.inboxGroup'), '$.toolPolicy', 'ask_unknown',
+        '$.activePlanVersion', 1, '$.activePlanSummary', '空表兼容', '$.pendingPlan', json('{}'));`);
+  } finally { old.close(); }
+
+  for (let open = 0; open < 2; open++) {
+    const store = new Store(path);
+    try {
+      const room = store.getRoom("old")!;
+      assert.equal(room.status, "paused");
+      assert.deepEqual(room.taskState, {
+        roomId: "old", mandateEpoch: 12, inboxGroup: "decision", taskBranch: "feat/old", worktreePath: root,
+        pauseReason: "历史任务已暂停，请核对团队配置后向主脑发送任务。",
+        team: { neonRoleId: "id-neon", astraRoleId: "id-astra", subagentRoleIds: ["id-worker"], maxConcurrency: 10 },
+      });
+      assert.equal(store.getEvent("ws", sourceId)?.contentText, "空表兼容");
+      assert.equal(store.searchMemory("ws", "空表")[0]?.sourceEventId, sourceId);
+    } finally { store.close(); }
+  }
+  const db = new DatabaseSync(path);
+  try {
+    assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE name IN ('plans','workspace_tool_grants')").all(), []);
+    assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+  } finally { db.close(); }
 }
 
 async function verifyGit(root: string): Promise<void> {
@@ -219,6 +264,7 @@ async function verifyGit(root: string): Promise<void> {
 const root = await mkdtemp(join(tmpdir(), "myharness-v1-regression-"));
 try {
   verifyStorage(root);
+  verifyV8Migration(root);
   console.log("V1 storage OK: legacy avatar migration, transactional dependency cleanup, FTS removal, preserved history");
   await verifyGit(root);
   console.log("V1 Git OK: safe multi-worktree removal, preserved refs and unrelated paths, refused hidden and uncommitted data");

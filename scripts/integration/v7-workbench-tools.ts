@@ -12,16 +12,17 @@ import { agent, methods, ndJsonStream } from "@agentclientprotocol/sdk/unstable"
 import type { ManagedWorktree, TaskCheckpoint, TerminalState, WorktreePruneResult, WsEnvelope } from "../../packages/shared/src/index.js";
 import { createTaskWorktree } from "../../packages/server/src/git/git-guard.js";
 import { startDaemon } from "../../packages/server/src/index.js";
+import { configureTestRoom, installShortTaskTeam } from "./short-task-peer.js";
 import type { RoomRecord } from "../../packages/server/src/storage/store.js";
 
 const run = promisify(execFile);
 const git = async (cwd: string, ...args: string[]) => (await run("git", args, { cwd, windowsHide: true })).stdout;
 const fixture = "--v7-workbench-agent";
 
-async function peer(role: "writer" | "audit", gate: string) {
+async function peer(gate: string) {
   const sessionId = randomUUID();
   let cwd = "";
-  let mode = role === "writer" ? "edit" : "readonly";
+  let mode = "edit";
   await agent()
     .onRequest(methods.agent.initialize, ({ params }) => ({ protocolVersion: params.protocolVersion }))
     .onRequest(methods.agent.session.new, ({ params }) => {
@@ -32,37 +33,30 @@ async function peer(role: "writer" | "audit", gate: string) {
     })
     .onRequest(methods.agent.session.setMode, ({ params }) => { mode = params.modeId; return {}; })
     .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
-      let text: string;
       const sample = join(cwd, "sample.txt");
-      if (role === "writer") {
-        assert.equal(mode, "edit");
-        const cancelled = params.prompt.some((block) => block.type === "text" && block.text.includes("cancelled-checkpoint"));
-        if (cancelled) {
-          await writeFile(sample, "cancelled staged\n");
-          await git(cwd, "add", "--", "sample.txt");
-          await writeFile(sample, "cancelled unstaged\n");
-          // Keep the edit turn open while the real Stop path seals the worktree.
-          await new Promise(() => setInterval(() => undefined, 1000));
-        }
-        const second = params.prompt.some((block) => block.type === "text" && block.text.includes("AUDIT_MISSING: two-rounds"));
-        await writeFile(sample, second ? "staged two\n" : "staged one\n");
+      assert.equal(mode, "edit");
+      const cancelled = params.prompt.some((block) => block.type === "text" && block.text.includes("cancelled-checkpoint"));
+      if (cancelled) {
+        await writeFile(sample, "cancelled staged\n");
         await git(cwd, "add", "--", "sample.txt");
-        await writeFile(sample, second ? "unstaged two\n" : "unstaged one\n");
-        if (second) {
-          await rm(join(cwd, "only-in-first.txt"));
-          const deadline = Date.now() + 12_000;
-          while (!(await access(gate).then(() => true, () => false))) {
-            assert(Date.now() < deadline, "Operator never released the second writer turn");
-            await delay(20);
-          }
-        } else await writeFile(join(cwd, "only-in-first.txt"), "untracked one\n");
-        text = second ? "Completed the second revision" : "Completed the first revision";
-      } else {
-        assert.equal(mode, "readonly");
-        text = (await readFile(sample, "utf8")).includes("one")
-          ? "AUDIT_MISSING: two-rounds | Make the second revision"
-          : "AUDIT_PASS";
+        await writeFile(sample, "cancelled unstaged\n");
+        // Keep the edit turn open while the real Stop path seals the worktree.
+        await new Promise(() => setInterval(() => undefined, 1000));
       }
+      const second = params.prompt.some((block) => block.type === "text" && block.text.includes("second-revision"));
+      await writeFile(sample, second ? "staged two\n" : "staged one\n");
+      await git(cwd, "add", "--", "sample.txt");
+      await writeFile(sample, second ? "unstaged two\n" : "unstaged one\n");
+      if (second) {
+        await rm(join(cwd, "only-in-first.txt"));
+        await writeFile(gate + ".ready", "");
+        const deadline = Date.now() + 12_000;
+        while (!(await access(gate).then(() => true, () => false))) {
+          assert(Date.now() < deadline, "Operator never released the second writer turn");
+          await delay(20);
+        }
+      } else await writeFile(join(cwd, "only-in-first.txt"), "untracked one\n");
+      const text = second ? "Completed the second revision" : "Completed the first revision";
       await client.notify(methods.client.session.update, {
         sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
       });
@@ -139,7 +133,9 @@ async function verify() {
       socket!.addEventListener("open", () => resolve(), { once: true });
       socket!.addEventListener("error", reject, { once: true });
     });
-    await api(terminal + "/run", { command: "git push origin HEAD" }, 403);
+    for (const command of ["git push origin HEAD", "cargo publish", "docker image push fixture", "echo bad > .git/config"]) {
+      await api(terminal + "/run", { command }, 403);
+    }
     const opened = await api<TerminalState>(terminal + "/run", { command: terminalCommand("echo") }, 202);
     assert.equal(opened.source, "repo");
     assert.equal(opened.cwd, repo);
@@ -150,19 +146,23 @@ async function verify() {
     assert(exited.chunks.some((chunk) => chunk.stream === "stderr" && chunk.text.includes("stderr-token")));
     assert(frames.some((frame) => frame.type === "terminal.updated" && (frame.payload as TerminalState).status === "running"));
 
-    for (const role of ["writer", "audit"]) {
-      await api("/roles", { handle: role, displayName: role, rolePrompt: "V7 workbench fixture", acpCommand: process.execPath,
-        acpArgs: ["--import", import.meta.resolve("tsx"), fileURLToPath(import.meta.url), fixture, role, operatorGate] }, 201);
-    }
-    await api(roomPath + "/messages", { text: "@writer 修改 sample.txt", auditHandle: "audit" }, 202);
+    const writer = await api<{ id: string }>("/roles", { handle: "writer", displayName: "writer", rolePrompt: "V7 workbench fixture",
+      acpCommand: process.execPath, acpArgs: ["--import", import.meta.resolve("tsx"), fileURLToPath(import.meta.url), fixture, operatorGate] }, 201);
+    const team = await installShortTaskTeam(daemon.url, writer.id);
+    await configureTestRoom(daemon.url, room.id, team);
+    const delivery = () => until(() => api<RoomRecord & { hasActiveJob: boolean }>(roomPath),
+      (value) => value.status === "idle" && !value.hasActiveJob && !!value.taskState.finalCommitSha);
+    await api(roomPath + "/messages", { text: "Modify sample.txt first-revision" }, 202);
+    const firstDelivery = await delivery();
     const checkpoints = () => api<TaskCheckpoint[]>(roomPath + "/checkpoints");
     const [first] = await until(checkpoints, (value) => value.length === 1);
     assert(first && first.id === first.eventId && first.summary.includes("first"));
+    await api(roomPath + "/messages", { text: "Modify sample.txt second-revision", reviewTaskHead: firstDelivery.taskState.finalCommitSha }, 202);
+    await until(() => access(operatorGate + ".ready").then(() => true, () => false), Boolean);
     await api(roomPath + `/checkpoints/${first.id}/restore`, {}, 409);
     await api(terminal + "/run", { command: terminalCommand("echo") }, 409);
     await writeFile(operatorGate, "");
-    const delivered = await until(() => api<RoomRecord & { hasActiveJob: boolean }>(roomPath),
-      (value) => value.status === "idle" && !value.hasActiveJob && !!value.taskState.finalCommitSha);
+    const delivered = await delivery();
     const cwd = delivered.taskState.worktreePath!;
     const deliveredHead = delivered.taskState.finalCommitSha!;
     assert.equal((await checkpoints()).length, 2);
@@ -223,7 +223,8 @@ async function verify() {
     assert.equal(await readFile(join(trees[2]!.worktreePath, "unique.txt"), "utf8"), "keep this commit\n");
     const cancelled = await api<RoomRecord>(`/workspaces/${workspace.id}/rooms`, { title: "Cancelled writer checkpoint" }, 201);
     const cancelledPath = `/rooms/${cancelled.id}`;
-    await api(cancelledPath + "/messages", { text: "@writer 修改 sample.txt cancelled-checkpoint", auditHandle: "audit" }, 202);
+    await configureTestRoom(daemon.url, cancelled.id, team);
+    await api(cancelledPath + "/messages", { text: "Modify sample.txt cancelled-checkpoint" }, 202);
     const running = await until(() => api<RoomRecord & { liveTurns: unknown[] }>(cancelledPath), (value) =>
       value.status === "coding" && !!value.taskState.worktreePath && value.liveTurns.length === 1);
     const cancelledCwd = running.taskState.worktreePath!;
@@ -244,5 +245,5 @@ async function verify() {
   }
 }
 
-if (process.argv[2] === fixture) await peer(process.argv[3] as "writer" | "audit", process.argv[4]!);
+if (process.argv[2] === fixture) await peer(process.argv[3]!);
 else await verify();

@@ -11,9 +11,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { agent, methods, ndJsonStream, type RequestPermissionRequest } from "@agentclientprotocol/sdk/unstable";
-import type { LiveTurn, RoleProfile, RoomActivityUpdate, RoomQueueItem, WsEnvelope } from "../../packages/shared/src/index.js";
+import { roomActivityKinds, type LiveTurn, type RoleProfile, type RoomActivityUpdate, type RoomQueueItem, type WsEnvelope } from "../../packages/shared/src/index.js";
 import { startDaemon } from "../../packages/server/src/index.js";
-import type { RoomEvent, RoomRecord, WorkspaceRecord } from "../../packages/server/src/storage/store.js";
+import { configureTestRoom, installShortTaskTeam } from "./short-task-peer.js";
+import { Store, type RoomEvent, type RoomRecord, type WorkspaceRecord } from "../../packages/server/src/storage/store.js";
 
 const run = promisify(execFile);
 const fixtureFlag = "--v7-chat-acp";
@@ -24,7 +25,6 @@ type View = RoomRecord & Page & {
   hasActiveJob: boolean;
   activeRoleIds: string[];
   queue: RoomQueueItem[];
-  pendingApprovals: Array<{ id: string; roleId: string }>;
 };
 
 async function fixture(handle: string, control: string) {
@@ -43,7 +43,7 @@ async function fixture(handle: string, control: string) {
     .onNotification(methods.agent.session.cancel, ({ params }) => { if (params.sessionId === sessionId) active?.abort(); })
     .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
       const prompt = params.prompt.flatMap((block) => block.type === "text" ? [block.text] : []).join("\n");
-      const request = prompt.slice(prompt.lastIndexOf("</room_delta>") + "</room_delta>".length);
+      const request = prompt.split("</room_delta>").at(-1)!;
       const controller = new AbortController();
       active = controller;
       const emit = (text: string) => client.notify(methods.client.session.update, { sessionId,
@@ -67,16 +67,11 @@ async function fixture(handle: string, control: string) {
           await emit(stop ? "WRITER_STOP_ACTIVE" : "WRITER_ACTIVE");
           await wait(stop ? "release-stopped-writer" : "release-writer");
           await emit("WRITER_COMPLETE");
-        } else if (handle === "auditor") {
-          assert.equal(await readFile(join(cwd, "sample.txt"), "utf8"), "writer delivered\n");
-          await emit("AUDIT_PASS");
         } else if (request.includes("SIDE_REVIEW")) {
           assert.equal(handle, "side");
-          assert(request.includes("Read-only side discussion"));
           assert.equal(await readFile(join(cwd, "sample.txt"), "utf8"), "writer delivered\n");
           await permission({ name: "write_file", kind: "edit", rawInput: { path: "sample.txt" } }, "no");
           await emit("SIDE_ACTIVE");
-          await permission({ name: "fixture_unknown", kind: "other" }, "yes");
           await wait("release-side");
           await emit("SIDE_COMPLETE");
         } else if (request.includes("SIDE_CANCEL")) {
@@ -141,7 +136,9 @@ async function verify() {
     await git("init", "--initial-branch=main", "--template=");
     await writeFile(join(repo, "sample.txt"), "original\n");
     await git("add", "--", "sample.txt");
-    await git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "fixture");
+    await git("config", "user.name", "Fixture");
+    await git("config", "user.email", "fixture@example.invalid");
+    await git("-c", "commit.gpgsign=false", "commit", "-m", "fixture");
     daemon = await startDaemon(join(scratch, "state"), 0);
     const workspace = await request<WorkspaceRecord>("/workspaces", 201, "POST", { name: "V7 fixture", repoRoot: repo });
     const rooms = `/workspaces/${workspace.id}/rooms`;
@@ -153,9 +150,9 @@ async function verify() {
       handle, displayName: handle, rolePrompt: "Deterministic V7 test adapter", acpCommand: process.execPath,
       acpArgs: ["--import", import.meta.resolve("tsx"), fileURLToPath(import.meta.url), fixtureFlag, handle, scratch],
     });
-    const [writer, auditor, side] = await Promise.all([register("writer"), register("auditor"), register("side")]);
-    assert(writer && auditor && side);
-    await request(roomPath, 200, "PATCH", { toolPolicy: "ask_unknown" });
+    const [writer, side] = await Promise.all([register("writer"), register("side")]);
+    const team = await installShortTaskTeam(daemon.url, writer.id);
+    await configureTestRoom(daemon.url, room.id, team);
     const roomEvents = await subscribe("roomId=" + room.id);
     const activity = await subscribe("workspaceId=" + workspace.id);
     const get = () => request<View>(roomPath + "?diff=0");
@@ -173,16 +170,14 @@ async function verify() {
       return queued.item;
     };
 
-    await send("@writer fix the fixture", { intent: "start", roleHandle: writer.handle, auditHandle: auditor.handle });
+    await send("Fix the fixture");
     const coding = await wait("writer starts", ({ liveTurns }) => liveTurns.some(({ text }) => text.includes("WRITER_ACTIVE")));
     const epoch = coding.taskState.mandateEpoch;
     const writerTurn = coding.liveTurns.find(({ roleId }) => roleId === writer.id)!;
-    const conversation = await send<RoomEvent>("@side 这个做法太复杂吗？ SIDE_REVIEW");
-    assert.equal((conversation.payload as { intent: string }).intent, "side_discuss");
-    const pending = await wait("parallel side chat approval", ({ pendingApprovals }) => pendingApprovals.some(({ roleId }) => roleId === side.id));
+    await send("@side 这个做法太复杂吗？ SIDE_REVIEW");
+    const pending = await wait("parallel read-only direct chat", ({ liveTurns }) => liveTurns.some(({ text }) => text.includes("SIDE_ACTIVE")));
     assert.equal(pending.status, "coding");
     assert.equal(pending.taskState.mandateEpoch, epoch);
-    assert.equal(pending.taskState.activeWriterRoleId, writer.id);
     assert(pending.liveTurns.some(({ turnId }) => turnId === writerTurn.turnId));
     assert(pending.activeRoleIds.includes(writer.id) && pending.activeRoleIds.includes(side.id));
     assert(pending.events.some(({ kind, actorId }) => kind === "tool_denied" && actorId === side.id));
@@ -192,7 +187,6 @@ async function verify() {
     const dropped = await enqueue("@side FOLLOWUP_CANCELLED", side.id);
     const afterCancel = await request<{ queue: RoomQueueItem[] }>(roomPath + "/queue/" + dropped.id, 200, "DELETE");
     assert.deepEqual(afterCancel.queue.map(({ id }) => id), [first.id, second.id]);
-    await request(roomPath + "/approvals/" + pending.pendingApprovals[0]!.id, 200, "POST", { decision: "allow" });
     await writeFile(join(scratch, "release-side"), "");
     const sidelines = await wait("queued side followups in FIFO order", (view) =>
       !view.queue.length && view.events.some(({ kind, contentText }) => kind === "agent_message" && contentText === "FOLLOWUP_SECOND"));
@@ -223,15 +217,16 @@ async function verify() {
     assert(sideStopped.liveTurns.some(({ turnId }) => turnId === writerTurn.turnId));
     await enqueue("@writer WRITER_FOLLOWUP", writer.id);
     await writeFile(join(scratch, "release-writer"), "");
-    const finished = await wait("writer completes audit and queued answer after finishing", (view) => view.status === "idle" && !view.hasActiveJob &&
+    const finished = await wait("neon completes review and writer answers queued followup", (view) => view.status === "idle" && !view.hasActiveJob &&
       !!view.taskState.finalCommitSha && view.events.some(({ kind, contentText }) => kind === "agent_message" && contentText === "WRITER_FOLLOWUP"));
     const listed = (await request<Array<RoomRecord & { lastActivityId: number }>>(rooms)).find(({ id }) => id === room.id);
-    assert.equal(listed?.lastActivityId, finished.events.findLast(({ kind }) => kind === "agent_message")?.id);
+    assert.equal(listed?.lastActivityId, finished.events.findLast(({ kind }) => roomActivityKinds.some((event) => event === kind))?.id);
 
-    await send("@writer fix STOP_FIXTURE", { intent: "start", roleHandle: writer.handle, auditHandle: auditor.handle });
+    await send("Fix STOP_FIXTURE", { reviewTaskHead: finished.taskState.finalCommitSha });
     const stopping = await wait("new writer waiting", ({ liveTurns }) => liveTurns.some(({ text }) => text === "WRITER_STOP_ACTIVE"));
     await enqueue("@writer pending until later", writer.id);
-    await send("@writer 停止");
+    const activeWriter = stopping.liveTurns.find(({ roleId }) => roleId === writer.id)!;
+    await request(roomPath + "/turns/" + activeWriter.turnId + "/stop", 200, "POST", {});
     const paused = await wait("explicit writer stop", ({ status, hasActiveJob }) => status === "paused" && !hasActiveJob);
     assert(paused.taskState.mandateEpoch > stopping.taskState.mandateEpoch);
     assert.equal(paused.queue.length, 1);
@@ -240,7 +235,14 @@ async function verify() {
 
     const history = "/rooms/" + inactiveRoom.id;
     const expectedHistory = Array.from({ length: 137 }, (_, index) => "History " + (index + 1));
-    for (const text of expectedHistory) await request(history + "/messages", 202, "POST", { text });
+    const historyStore = new Store(join(scratch, "state", "data.sqlite"));
+    try {
+      historyStore.transaction(() => {
+        for (const contentText of expectedHistory) {
+          historyStore.appendEvent(inactiveRoom, { kind: "human_message", actorType: "human", actorId: "operator", contentText });
+        }
+      });
+    } finally { historyStore.close(); }
     const recent = await request<View>(history + "?diff=0");
     assert.equal(recent.events.length, 60);
     assert(recent.hasMoreEvents);
@@ -257,7 +259,7 @@ async function verify() {
     assert.deepEqual(allEvents.map(({ contentText }) => contentText), expectedHistory);
     assert.equal(new Set(allEvents.map(({ id }) => id)).size, expectedHistory.length);
     assert.equal(await readFile(join(repo, "sample.txt"), "utf8"), "original\n");
-    console.log("V7 parallel chat: writer isolation, independent stop, approval, FIFO/cancel, non-cancelling ACP silence, workspace activity and bounded history passed.");
+    console.log("V7 parallel chat: writer isolation, independent stop, read-only permissions, FIFO/cancel, non-cancelling ACP silence, workspace activity and bounded history passed.");
   } finally {
     for (const socket of sockets) socket.close();
     try { await daemon?.close(); } finally { await rm(scratch, { recursive: true, force: true }); }

@@ -5,15 +5,11 @@ import { fileURLToPath } from "node:url";
 import { ProcessSupervisor } from "../packages/server/src/process/process-supervisor.js";
 
 const tests = [
-  "probes/probe-memory", "probes/probe-git-proc",
-  "git-process", "m1-permissions-context", "coordination-routing", "ux-turn-stop",
-  "ux-command-policy", "v1-storage-git", "ux-room-management",
-  "task-tool-autonomy", "ux-diff-parser", "p0-trust-and-clarity", "p0-message-route",
-  "ux-v3-files", "ux-v3-markdown", "p1-message-media", "p1-acp-pool",
-  "ux-v3-coordination", "p2-workspace-setup", "p2-git-delivery", "p2-diff-review",
-  "p2-review-worktree", "ux-v4-prism", "v4-markdown-chunker", "v4-knowledge-memory",
-  "v5-diff-decouple", "v5-leader-autonomy", "v6-auto-memory", "personal-room",
-  "v7-parallel-chat-queue", "v7-workbench-tools",
+  "probes/probe-memory", "probes/probe-git-proc", "git-process", "ux-command-policy",
+  "v1-storage-git", "ux-room-management", "ux-diff-parser", "ux-v3-files", "ux-v3-markdown",
+  "p1-message-media", "p1-acp-pool", "p2-workspace-setup", "p2-git-delivery", "p2-diff-review",
+  "p2-review-worktree", "ux-v4-prism", "v4-markdown-chunker", "v4-knowledge-memory", "v5-diff-decouple",
+  "v6-auto-memory", "personal-room", "v7-parallel-chat-queue", "v7-workbench-tools", "v8-organization",
 ];
 const root = fileURLToPath(new URL("../", import.meta.url));
 const tsx = import.meta.resolve("tsx");

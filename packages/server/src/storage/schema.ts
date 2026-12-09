@@ -7,13 +7,6 @@ export const schema = `
     created_at INTEGER NOT NULL,
     settings_json TEXT
   );
-  CREATE TABLE IF NOT EXISTS workspace_tool_grants (
-    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-    grant_key TEXT NOT NULL,
-    label TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    PRIMARY KEY (workspace_id, grant_key)
-  );
   CREATE TABLE IF NOT EXISTS roles (
     id TEXT PRIMARY KEY NOT NULL,
     handle TEXT NOT NULL UNIQUE,
@@ -36,7 +29,6 @@ export const schema = `
     title TEXT NOT NULL,
     status TEXT NOT NULL,
     mandate_epoch INTEGER NOT NULL,
-    active_plan_version INTEGER NOT NULL,
     task_branch TEXT,
     worktree_path TEXT,
     base_commit_sha TEXT,
@@ -74,19 +66,6 @@ export const schema = `
     PRIMARY KEY (room_id, role_id),
     FOREIGN KEY (room_id, last_seen_event_id) REFERENCES events(room_id, id)
   );
-  CREATE TABLE IF NOT EXISTS plans (
-    id TEXT PRIMARY KEY NOT NULL,
-    room_id TEXT NOT NULL,
-    version INTEGER NOT NULL,
-    source_event_id INTEGER NOT NULL,
-    summary_md TEXT NOT NULL,
-    constraints_json TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('draft', 'active', 'superseded')),
-    created_at INTEGER NOT NULL,
-    UNIQUE (room_id, version),
-    FOREIGN KEY (room_id, source_event_id) REFERENCES events(room_id, id)
-  );
-  CREATE UNIQUE INDEX IF NOT EXISTS plans_active_room ON plans(room_id) WHERE status = 'active';
   CREATE TABLE IF NOT EXISTS knowledge_docs (
     id TEXT PRIMARY KEY NOT NULL,
     workspace_id TEXT NOT NULL REFERENCES workspaces(id),

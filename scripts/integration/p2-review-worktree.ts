@@ -1,3 +1,4 @@
+import { configureTestRoom, installShortTaskTeam } from "./short-task-peer.js";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -76,21 +77,18 @@ async function verify() {
     daemon = await startDaemon(join(root, "state"), 0);
     const workspace = await api<{ id: string }>("/api/workspaces", { name: "P2 review", repoRoot: repo }, 201);
     const room = await api<{ id: string }>(`/api/workspaces/${workspace.id}/rooms`, { title: "Review on the existing task" }, 201);
-    for (const role of ["writer", "audit"]) await api("/api/roles", { handle: role, displayName: role,
+    const writer = await api<{id:string}>("/api/roles", { handle: "writer", displayName: "Writer",
       rolePrompt: "Inline review lifecycle fixture", acpCommand: process.execPath,
-      acpArgs: ["--import", import.meta.resolve("tsx"), fileURLToPath(import.meta.url), fixture, role] }, 201);
+      acpArgs: ["--import", import.meta.resolve("tsx"), fileURLToPath(import.meta.url), fixture, "writer"] }, 201);
+    await configureTestRoom(daemon.url, room.id, await installShortTaskTeam(daemon.url, writer.id));
     const path = `/api/rooms/${room.id}`;
-    await api(path + "/messages", { text: "@writer 修复初始值", auditHandle: "audit" }, 202);
+    await api(path + "/messages", { text: "修复初始值" }, 202);
     const delivered = await complete(path);
     const { finalCommitSha: reviewed, taskBranch, worktreePath } = delivered;
     assert(reviewed && taskBranch && worktreePath);
-    const fix = { text: "@writer 修复以下行级批注\nanswer.ts:1\nREVIEW_REWRITE", auditHandle: "audit", reviewTaskHead: reviewed };
-    for (const anchor of [reviewed, original]) {
-      const rejected = await api<{ error: string }>(path + "/messages", { ...fix, text: "@writer 看看这条批注", reviewTaskHead: anchor }, 400);
-      assert.match(rejected.error, /需要直接开工/u);
-      assert.doesNotMatch(rejected.error, /已变更|已清理/u);
-    }
-    assert.match((await api<{ error: string }>(path + "/messages", { ...fix, reviewTaskHead: original }, 409)).error, /任务提交已变更/u);
+    const fix = { text: "修复以下行级批注\nanswer.ts:1\nREVIEW_REWRITE", reviewTaskHead: reviewed };
+    await api(path + "/messages", { ...fix, text: "@writer 看看这条批注" }, 409);
+    await api(path + "/messages", { ...fix, reviewTaskHead: original }, 409);
     const ref = "refs/heads/" + taskBranch;
     const extra = await git(worktreePath, "commit-tree", "--no-gpg-sign", reviewed + "^{tree}", "-p", reviewed, "-m", "Externally moved ref");
     await git(worktreePath, "update-ref", ref, extra, reviewed);

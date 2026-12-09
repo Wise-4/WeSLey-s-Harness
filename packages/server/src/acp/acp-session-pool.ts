@@ -3,6 +3,8 @@ import type { AcpCapabilitiesNormalized, AcpClient, AcpSessionSettings } from ".
 export interface AcpPoolKey extends AcpSessionSettings {
   roomId: string;
   roleId: string;
+  instanceId?: string;
+  tier?: string;
   cwd: string;
   profileVersion: number;
   mode: "readonly" | "edit";
@@ -30,8 +32,8 @@ export interface AcpLease {
   retire(): Promise<Exit>;
 }
 
-const poolId = ({ roomId, roleId, cwd, profileVersion, mode, model, effort, speedTier }: AcpPoolKey) =>
-  JSON.stringify([roomId, roleId, cwd, profileVersion, mode, model, effort, speedTier]);
+const poolId = ({ roomId, roleId, instanceId, tier, cwd, profileVersion, mode, model, effort, speedTier }: AcpPoolKey) =>
+  JSON.stringify([roomId, roleId, instanceId, tier, cwd, profileVersion, mode, model, effort, speedTier]);
 
 function poolLimit(name: string, fallback: number, maximum = Number.MAX_SAFE_INTEGER): number {
   const configured = process.env[name];
@@ -56,7 +58,7 @@ export class AcpSessionPool {
     },
   ) {}
 
-  async acquire(key: AcpPoolKey, launch: () => AcpClient, signal: AbortSignal): Promise<AcpLease> {
+  async acquire(key: AcpPoolKey, launch: () => AcpClient, signal: AbortSignal, roomCapacity = 0): Promise<AcpLease> {
     const id = poolId(key);
     for (;;) {
       signal.throwIfAborted();
@@ -66,7 +68,7 @@ export class AcpSessionPool {
       if (existing) {
         if (existing.usable && !existing.busy) return this.lease(existing, true);
         if (!existing.usable && !existing.retirement) throw new Error("An ACP process must exit before its session can be reused");
-      } else if (entries.length < this.limits.maximum) {
+      } else if (entries.length < (process.env.MYHARNESS_ACP_POOL_MAX ? this.limits.maximum : Math.max(this.limits.maximum, roomCapacity))) {
         const client = launch();
         const ready = client.start();
         const entry: Entry = { key, id, client, ready, busy: true, usable: true };

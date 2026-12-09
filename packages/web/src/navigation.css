@@ -192,7 +192,6 @@
 .harness-room-dot[data-tone="interrupted"] { background: var(--warning); border-radius: 2px; }
 .harness-room-dot[data-tone="danger"] { background: var(--danger); }
 
-.harness-room-approvals,
 .harness-team-active {
   flex: none;
   padding: 1px 5px;
@@ -201,7 +200,6 @@
   line-height: 1.35;
 }
 
-.harness-room-approvals { background: color-mix(in srgb, var(--warning) 14%, transparent); color: var(--warning); }
 
 .harness-sidebar-team { flex: none; min-height: 0; padding: 6px 8px 8px; border-top: 1px solid var(--line); }
 .harness-team-list { max-height: min(24dvh, 210px); }
@@ -368,9 +366,6 @@
 }
 
 .harness-field > span { color: var(--muted); font-weight: 400; }
-.harness-tool-grants { display: grid; gap: 7px; }
-.harness-tool-grants ul { display: grid; gap: 5px; list-style: none; padding: 0; margin: 0; max-height: 12rem; overflow-y: auto; }
-.harness-tool-grants li { display: flex; align-items: center; justify-content: space-between; gap: 8px; overflow-wrap: anywhere; }
 
 .harness-field :where(input,select,textarea) {
   display: block;
@@ -665,22 +660,6 @@
 .harness-fast-switch input:checked { background: var(--accent); color: var(--accent-text); }
 .harness-fast-switch input:checked::before { left: 16px; }
 
-.harness-plan-source {
-  max-height: 122px;
-  overflow: auto;
-  margin: 0;
-  padding: 9px 11px;
-  border-left: 2px solid var(--accent);
-  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
-  background: var(--elevated);
-  color: var(--text);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  font-size: var(--fs-control);
-  line-height: 1.5;
-}
-.harness-plan-origin .harness-plan-source { margin-top: 7px; }
-
 .harness-command-panel {
   min-width: 0;
   padding: 8px 9px 9px;
@@ -706,3 +685,6 @@
 
 .harness-room-unread { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--accent); }
 .harness-room-copy .harness-room-activity { color: var(--muted); }
+
+.harness-checkbox { display: flex; align-items: center; gap: 6px; }
+.harness-checkbox input { accent-color: var(--accent); }

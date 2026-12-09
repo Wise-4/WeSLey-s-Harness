@@ -5,8 +5,8 @@ import { WebSocket, WebSocketServer } from "ws";
 import { roomActivityKinds, type MemoryContext, type MemoryScopeFilter, type MemorySectionSelector,
   type RoomActivityUpdate, type WsEnvelope } from "@myharness/shared";
 import {
-  approvalInput, deliveryHeadsInput, HttpError, memoryInput, memoryProfileSaveInput, memoryProfileTarget, memoryUndoInput, messageInput, overrideInput, planInput, revertInput, roleInput, roomInput,
-  retryTurnInput, roomUpdateInput, workspaceInput, workspaceOpenInput, workspaceSettingsInput, worktreeRemovalInput,
+  decisionInput, deliveryHeadsInput, HttpError, memoryInput, memoryProfileSaveInput, memoryProfileTarget, memoryUndoInput, messageInput, overrideInput, revertInput, roleInput, roomInput,
+  roomUpdateInput, workspaceInput, workspaceOpenInput, workspaceSettingsInput, worktreeRemovalInput,
 } from "../runtime/inputs.js";
 import type { RoomRuntime } from "../runtime/room-runtime.js";
 import type { RoomEvent } from "../storage/store.js";
@@ -158,6 +158,7 @@ async function handleKnowledgeMemory(runtime: RoomRuntime, request: IncomingMess
     if (target === "preference" && query.has("workspaceId")) throw new HttpError(400, "Personal preference is global");
     const workspaceId = target === "facts" ? context("workspace").workspaceId : undefined;
     if (method === "GET") return respond(response, 200, runtime.memoryProfiles.read(target, workspaceId));
+    if (target === "preference") throw new HttpError(403, "Ask neon to update global preferences");
     const { markdown, expectedRevision } = memoryProfileSaveInput(await readJsonBody(request));
     return respond(response, 200, runtime.memoryProfiles.save(target, workspaceId, markdown, expectedRevision));
   }
@@ -270,17 +271,10 @@ async function handleApi(
         }
       }
       if (get && action === "branches" && parts.length === 4) return respond(response, 200, await runtime.listBranches(id));
-      if (action === "tool-grants" && parts.length === 4 && (get || request.method === "DELETE")) {
-        if (!runtime.store.getWorkspace(id)) throw new HttpError(404, "Workspace not found");
-        if (get) return respond(response, 200, runtime.store.listWorkspaceToolGrants(id));
-        const grantKey = url.searchParams.get("grantKey");
-        if (!grantKey || Buffer.byteLength(grantKey) > 8192 || /\p{Cc}/u.test(grantKey)) throw new HttpError(400, "Invalid grant key");
-        return respond(response, 200, { grantKey, deleted: runtime.store.deleteWorkspaceToolGrant(id, grantKey) });
-      }
       if (action === "rooms" && parts.length === 4) {
         if (get) {
           if (!runtime.store.getWorkspace(id)) throw new HttpError(404, "Workspace not found");
-          return respond(response, 200, runtime.store.listRooms(id));
+          return respond(response, 200, runtime.store.listRooms(id).map(room => runtime.roomSummary(room)));
         }
         if (post) return respond(response, 201, await runtime.createRoom(id, roomInput(await readJsonBody(request)).title));
       }
@@ -323,6 +317,9 @@ async function handleApi(
     if (action === "delivery" && parts.length === 5) {
       if (get && key === "preflight") return respond(response, 200, await runtime.deliveryPreflight(id));
       if (post && key === "merge") return respond(response, 200, await runtime.deliver(id, deliveryHeadsInput(await readJsonBody(request))));
+    }
+    if (get && action === "nodes" && key && subAction === "diff" && parts.length === 6) {
+      return respond(response, 200, await runtime.childDiff(id, key));
     }
     if (get && action === "diffs" && parts.length === 4) {
       const source = url.searchParams.get("source");
@@ -395,8 +392,7 @@ async function handleApi(
       return respond(response, 200, await runtime.stopTurn(id, key));
     }
     if (post && action === "turns" && key && subAction === "retry" && parts.length === 6) {
-      const { trustGrantKey } = retryTurnInput(await readJsonBody(request));
-      return respond(response, 202, runtime.retryTurn(id, key, trustGrantKey));
+      return respond(response, 202, runtime.retryTurn(id, key));
     }
     if (post && parts.length === 4) {
       if (action === "messages") {
@@ -410,12 +406,10 @@ async function handleApi(
     if (post && action === "task" && key === "reset" && parts.length === 5) {
       return respond(response, 200, await runtime.resetTask(id));
     }
-    if (post && action === "plans" && key === "adopt" && parts.length === 5) {
-      return respond(response, 202, await runtime.adoptPlan(id, planInput(await readJsonBody(request))));
-    }
-    if (post && action === "approvals" && key && parts.length === 5) {
-      const { decision, scope } = approvalInput(await readJsonBody(request));
-      return respond(response, 200, await runtime.resolveApproval(id, key, decision, scope));
+    if (post && action === "resume" && parts.length === 4) return respond(response, 202, await runtime.resume(id));
+    if (post && action === "decision" && parts.length === 4) {
+      const { cardId, optionId } = decisionInput(await readJsonBody(request));
+      return respond(response, 202, await runtime.decide(id, cardId, optionId));
     }
     if (post && action === "roles" && key && subAction === "override" && parts.length === 6) {
       return respond(response, 200, await runtime.overrideRole(id, key, overrideInput(await readJsonBody(request))));
@@ -461,7 +455,7 @@ export async function startHttpServer(runtime: RoomRuntime, onMcp: McpHandler, {
         if (room) {
           subscriptions.set(client, room.id);
           client.once("close", () => subscriptions.delete(client));
-          const { status, taskState } = room;
+          const { status, taskState } = runtime.roomSummary(room);
           const initial: WsEnvelope = { type: "room.state_changed", roomId: room.id, seq: 0, ts: Date.now(), payload: { status, taskState } };
           client.send(JSON.stringify(initial));
         } else if (workspaceId) {
@@ -496,7 +490,7 @@ export async function startHttpServer(runtime: RoomRuntime, onMcp: McpHandler, {
     if (!room) return;
     const activity: WsEnvelope<RoomActivityUpdate> = {
       ...envelope, type: "workspace.room_activity",
-      payload: { status: room.status, updatedAt: Math.max(room.updatedAt, event?.createdAt ?? 0), lastActivityId: event?.id },
+      payload: { status: room.status, inboxGroup: runtime.roomSummary(room).taskState.inboxGroup, updatedAt: Math.max(room.updatedAt, event?.createdAt ?? 0), lastActivityId: event?.id },
     };
     let activityFrame: string | undefined;
     for (const [client, workspaceId] of workspaceSubscriptions) {
