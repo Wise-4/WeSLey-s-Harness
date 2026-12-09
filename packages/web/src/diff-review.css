@@ -12,7 +12,7 @@
   cursor: pointer;
 }
 .mh-diff-gutter:hover, .mh-diff-gutter:focus-visible, .mh-diff-gutter[data-commented="true"] {
-  color: var(--accent);
+  color: var(--accent-ink);
   background: var(--accent-soft);
 }
 .mh-diff-comment, .mh-diff-review {

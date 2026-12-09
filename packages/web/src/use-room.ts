@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { appendTurnChunk, roomActivityKinds, type AgentChunk, type DiffSourceResult, type LiveTurn, type RoomQueueItem, type RoomStateChanged, type TerminalState, type WsEnvelope } from "@myharness/shared";
+import { appendTurnChunk, roomActivityKinds, type AgentChunk, type DiffSourceResult, type LiveTurn, type RoomQueueItem, type RoomStateChanged, type TaskState, type TerminalState, type WsEnvelope } from "@myharness/shared";
 import { api, errorText, roomEventsPath, roomPath } from "./api.js";
 import type { GitDiff, RoomDetail, RoomEvent, RoomHistoryPage } from "./types.js";
 
@@ -7,8 +7,22 @@ type Connection = "connecting" | "online" | "reconnecting";
 export type RoomObservation = { room: RoomDetail } | { envelope: WsEnvelope };
 export type TerminalUpdate = { roomId: string; seq: number; state: TerminalState };
 
+function subtaskGoals(task: TaskState, previous?: RoomDetail) {
+  if (!task.organization) return;
+  const goals = new Map<string, string>();
+  for (const node of task.organization.nodes) {
+    if (node.tier !== "subagent") continue;
+    // The daemon replaces the initial task summary with the outcome when the node finishes.
+    const goal = previous?.subtaskGoals?.get(node.id) ??
+      (node.status === "running" || node.status === "waiting" ? node.summary : undefined);
+    if (goal) goals.set(node.id, goal);
+  }
+  return goals.size ? goals : undefined;
+}
+
 export function retainHistory(previous: RoomDetail | undefined, snapshot: RoomDetail): RoomDetail {
   const first = snapshot.events[0]?.id;
+  snapshot = { ...snapshot, subtaskGoals: subtaskGoals(snapshot.taskState, previous) };
   if (!previous || first === undefined || !previous.events.some((event) => event.id >= first)) return snapshot;
   const earlier = previous.events.filter((event) => event.id < first);
   return earlier.length ? { ...snapshot, events: [...earlier, ...snapshot.events], hasMoreEvents: previous.hasMoreEvents } : snapshot;
@@ -23,7 +37,8 @@ export function roomUpdate(view: RoomDetail, envelope: WsEnvelope): RoomDetail {
       const clear = taskState.mandateEpoch !== view.taskState.mandateEpoch;
       const routing = hasActiveJob === undefined ? {} : { hasActiveJob };
       const liveTurns = clear ? [] : activeTurnIds ? view.liveTurns.filter(({ turnId }) => activeTurnIds.includes(turnId)) : view.liveTurns;
-      return { ...next, status, taskState, ...routing, ...(activeRoleIds && { activeRoleIds }), liveTurns };
+      return { ...next, status, taskState, updatedAt: Math.max(view.updatedAt, envelope.ts),
+        subtaskGoals: subtaskGoals(taskState, view), ...routing, ...(activeRoleIds && { activeRoleIds }), liveTurns };
     }
     case "event.appended": {
       const event = envelope.payload as RoomEvent;

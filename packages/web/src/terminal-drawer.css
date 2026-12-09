@@ -21,24 +21,24 @@
   z-index: 2;
   touch-action: none;
 }
-.mh-terminal-resize:hover, .mh-terminal-resize:focus-visible { color: var(--accent); }
+.mh-terminal-resize:hover, .mh-terminal-resize:focus-visible { color: var(--accent-ink); }
 .mh-terminal-drawer > header {
   display: flex; align-items: center; min-width: 0; gap: 6px;
-  padding: 5px 12px 3px; font-size: 12px;
+  padding: 5px 12px 3px; font-size: var(--fs-meta);
 }
 .mh-terminal-actions { margin-inline-start: auto; display: flex; gap: 2px; }
 .mh-terminal-drawer .icon-button { width: 28px; height: 28px; }
-.mh-terminal-status, .mh-terminal-cwd { color: var(--muted); white-space: nowrap; font-size: 11px; }
+.mh-terminal-status, .mh-terminal-cwd { color: var(--muted); white-space: nowrap; font-size: var(--fs-meta); }
 .mh-terminal-cwd { padding: 2px 6px; background: var(--raised); border-radius: 4px; }
 .mh-terminal-output {
   overflow: auto; min-height: 0; margin: 0; padding: 6px 12px;
-  background: var(--bg); font: 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere;
+  background: var(--bg); font: var(--fs-meta)/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .mh-terminal-command { color: var(--muted); }
 .mh-terminal-output [data-stream="stderr"], .mh-terminal-error { color: var(--danger); }
-.mh-terminal-error { margin: 4px 12px 0; font-size: 12px; overflow-wrap: anywhere; }
+.mh-terminal-error { margin: 4px 12px 0; font-size: var(--fs-meta); overflow-wrap: anywhere; }
 .mh-terminal-drawer form { display: grid; gap: 5px; padding: 5px 12px 7px; }
 .mh-terminal-presets, .mh-terminal-entry { display: flex; gap: 5px; }
-.mh-terminal-presets .button { font: 11px var(--mono); min-height: 22px; padding: 2px 7px; border-radius: 999px; }
-.mh-terminal-entry .field { min-width: 0; flex: 1; min-height: 28px; padding: 3px 7px; font: 12px var(--mono); }
-.mh-terminal-entry .button { min-height: 28px; padding: 3px 7px; font-size: 12px; }
+.mh-terminal-presets .button { font: var(--fs-meta) var(--mono); min-height: 22px; padding: 2px 7px; border-radius: 999px; }
+.mh-terminal-entry .field { min-width: 0; flex: 1; min-height: 28px; padding: 3px 7px; font: var(--fs-meta) var(--mono); }
+.mh-terminal-entry .button { min-height: 28px; padding: 3px 7px; font-size: var(--fs-meta); }

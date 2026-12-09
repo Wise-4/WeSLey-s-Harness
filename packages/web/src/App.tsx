@@ -1,11 +1,12 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import { AlertTriangle, Check, ChevronRight, CircleAlert, ClipboardCheck, Command, Ellipsis, FolderGit2, FolderOpen, GitBranch, GitMerge, Menu, MessageSquare, Network, PanelLeftClose, PanelLeftOpen, PanelRight, Play, RefreshCw, Search, Square, Terminal, X } from "lucide-react";
+import { AlertTriangle, Check, ChevronRight, CircleAlert, Command, Ellipsis, FolderGit2, FolderOpen, GitMerge, Menu, MessageSquare, Network, PanelLeftClose, PanelLeftOpen, PanelRight, Play, RefreshCw, Search, Square, Terminal, X } from "lucide-react";
 import { roomActivityKinds, type DeleteResult, type DiffSourceKind, type GitSnapshot, type RoleProfile,
   type DeliveryPreview, type DeliveryResult, type RoomActivityUpdate, type RoomStatus, type StopTurnResult, type TeamConfig, type WorkspaceSettingsUpdate, type WsEnvelope } from "@myharness/shared";
 import { api, ApiError, errorText, roomPath, workspacePath, workspaceRooms } from "./api.js";
 import type { ChatDisplay, ComposerHandle } from "./Chat.js";
+import type { StageRequest } from "./Inspector.js";
 import type { DialogRequest } from "./Dialogs.js";
-import { readOperatorProfile, readSidebarCollapsed, saveOperatorProfile, saveSidebarCollapsed, type OperatorProfile } from "./preferences.js";
+import { readDefaultTeam, readOperatorProfile, readSidebarCollapsed, saveOperatorProfile, saveSidebarCollapsed, type OperatorProfile } from "./preferences.js";
 import { RoomNotificationButton, useRoomNotifications } from "./RoomNotifications.js";
 import { Sidebar } from "./Sidebar.js";
 import { applyTheme, readTheme, type Theme } from "./themes.js";
@@ -13,13 +14,13 @@ import { statusLabels, type MemoryHit, type MessageDraft, type OverrideInput, ty
   type RoomDetail, type RoomEvent, type RoomSummary, type Workspace } from "./types.js";
 import { useRoom } from "./use-room.js";
 
-const chatDisplayKey = "myharness.chat-display";
+const chatDisplayKey = "myharness.v8.chat-display";
 function readChatDisplay(): ChatDisplay {
   try {
     const value = localStorage.getItem(chatDisplayKey);
-    return value === "compact" || value === "full" ? value : "timeline";
+    return value === "timeline" || value === "full" ? value : "briefing";
   } catch {
-    return "timeline";
+    return "briefing";
   }
 }
 
@@ -68,10 +69,10 @@ function HeaderMenu({ onTeam, onPalette }: { onTeam(): void; onPalette(): void }
       title="更多房间操作" onClick={() => setOpen(!open)}><Ellipsis size={18} aria-hidden="true" /></button>
     {open && <div className="harness-header-menu" role="menu">
       <button type="button" role="menuitem" onClick={() => { setOpen(false); onTeam(); }}>
-        <Network size={15} aria-hidden="true" /><span><strong>房间团队</strong><small>主脑、工程主脑和执行池</small></span>
+        <Network size={15} aria-hidden="true" />团队配置
       </button>
       <button type="button" role="menuitem" onClick={() => { setOpen(false); onPalette(); }}>
-        <Command size={15} aria-hidden="true" /><span><strong>命令面板</strong><small>快速切换与执行操作</small></span>
+        <Command size={15} aria-hidden="true" />命令面板
       </button>
     </div>}
   </div>;
@@ -99,22 +100,11 @@ function storeSelection(selection: Selection) {
   try { localStorage.setItem(selectionKey, JSON.stringify(selection)); } catch { /* URL remains usable. */ }
 }
 
-function Notices({ room, busy, onDecide, onResume, onTeam, onModel }: {
-  room: RoomDetail; busy: boolean; onDecide(cardId: string, optionId: string): void; onResume(): void; onTeam(): void; onModel(roleId: string): void;
+function Notices({ room, busy, onResume, onTeam, onModel }: {
+  room: RoomDetail; busy: boolean; onResume(): void; onTeam(): void; onModel(roleId: string): void;
 }) {
   const { taskState, status } = room;
-  const decision = taskState.organization?.decision;
-  if (decision) return <section className="room-notices" aria-label="待我拍板">
-    <div className="notice decision-notice">
-      <ClipboardCheck size={18} aria-hidden="true" />
-      <div className="notice-content"><strong>待我拍板</strong><p>{decision.question}</p>
-        <div className="notice-actions">
-          {decision.options.map((option) => <button key={option.id} type="button" className="button secondary" disabled={busy || room.hasActiveJob}
-            onClick={() => onDecide(decision.id, option.id)}>{option.label}</button>)}
-        </div>
-      </div>
-    </div>
-  </section>;
+  if (taskState.organization?.decision) return null;
   if (status === "paused" || status === "interrupted_on_restart" || status === "needs_check" || status === "awaiting_approval") {
     const quotaRole = status === "awaiting_approval" ? taskState.organization?.nodes.findLast(({ status }) => status === "failed")?.roleId : undefined;
     const restart = status === "interrupted_on_restart" ? room.events.findLast(({ kind }) => kind === "restart_detected")?.payload as {
@@ -158,20 +148,22 @@ export function App() {
   const [roomsAttempt, setRoomsAttempt] = useState(0);
   const [readActivity, setReadActivity] = useState(readRoomActivity);
   const [dialog, setDialog] = useState<DialogRequest>();
-  const [inspector, setInspector] = useState(window.innerWidth >= 1100);
+  const [stageOverride, setInspector] = useState<boolean>();
+  const [wide, setWide] = useState(() => window.matchMedia("(min-width: 1051px)").matches);
+  const inspector = stageOverride ?? wide;
   const [sidebarCollapsed, setSidebarCollapsed] = useState(readSidebarCollapsed);
   const [profile, setProfile] = useState<OperatorProfile>(readOperatorProfile);
   const [profileOpen, setProfileOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
-  const [diffSourceRequest, setDiffSourceRequest] = useState<{ source: DiffSourceKind; roomId: string; nonce: number }>();
+  const [stageRequest, setStageRequest] = useState<StageRequest>();
   const [nav, setNav] = useState(false);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const composer = useRef<ComposerHandle>(null);
   const stoppingById = useRef(new Set<string>());
   const [stoppingTurns, setStoppingTurns] = useState<ReadonlySet<string>>(() => new Set());
-  const [alert, setAlert] = useState<{ text: string; tone: "error" | "success"; action?: { label: string; run(): void } }>();
+  const [alert, setAlert] = useState<{ text: string; tone: "error" | "success"; roomId?: string; action?: { label: string; run(): void } }>();
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [focusedSource, setFocusedSource] = useState<RoomEvent>();
   const sourceRequest = useRef<AbortController | undefined>(undefined);
@@ -186,6 +178,13 @@ export function App() {
   const visibleRoom = useRef(roomId);
 
   useEffect(() => { visibleRoom.current = roomId; }, [roomId]);
+  useEffect(() => {
+    const query = window.matchMedia("(min-width: 1051px)");
+    const update = () => setWide(query.matches);
+    update();
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
 
   const observedActivity = Math.max(room?.lastActivityId ?? 0, selectedRoom?.id === roomId ? selectedRoom?.lastActivityId ?? 0 : 0,
     room?.events.findLast(({ kind }) => roomActivityKinds.some((item) => item === kind))?.id ?? 0);
@@ -293,7 +292,7 @@ export function App() {
   }, [catalogReady, workspaceId, roomId, roomLists?.workspaceId]);
 
   useEffect(() => {
-    setAlert(undefined);
+    setAlert((current) => current?.roomId === roomId ? current : undefined);
   }, [roomId]);
 
   useEffect(() => {
@@ -329,7 +328,7 @@ export function App() {
       if (mod && !event.altKey && (key === "i" || event.key === ".")) {
         if (!roomId) return;
         event.preventDefault();
-        setInspector((open) => !open);
+        setInspector(!inspector);
         return;
       }
       if (event.key === "Escape") {
@@ -369,7 +368,7 @@ export function App() {
       setSelection({ workspaceId, roomId: event.roomId });
       if (!rooms.some(({ id }) => id === event.roomId)) setRoomsAttempt((value) => value + 1);
       setNav(false);
-      if (window.matchMedia("(max-width: 900px)").matches) setInspector(false);
+      if (!wide) setInspector(false);
     } catch (error) {
       if (signal.aborted) return;
       if (error instanceof ApiError && error.status === 404) throw new Error("当前工作区中找不到这条原话。");
@@ -385,7 +384,7 @@ export function App() {
   }
 
   async function roomAction(path: string, body: unknown, success?: string, method?: "DELETE") {
-    if (!roomId || busyRef.current) return;
+    if (!roomId || busyRef.current) throw new Error("房间操作暂不可用");
     busyRef.current = true;
     setBusy(true);
     setAlert(undefined);
@@ -399,7 +398,10 @@ export function App() {
       const message = path === "/revert-turn" && error instanceof ApiError && error.status === 409
         ? "回退冲突：停止后工作树或暂存区发生变更，已保留现场。"
         : errorText(error);
-      if (visibleRoom.current === roomId) setAlert({ tone: "error", text: message });
+      if (visibleRoom.current === roomId) {
+        setAlert({ tone: "error", text: message });
+        if (path === "/decision" && error instanceof ApiError && error.status === 409) refresh();
+      }
       throw error;
     } finally {
       busyRef.current = false;
@@ -431,7 +433,16 @@ export function App() {
 
   async function createRoom(title: string) {
     if (!workspaceId) return;
-    const created = await api<RoomSummary>(workspaceRooms(workspaceId), { body: { title } });
+    let created = await api<RoomSummary>(workspaceRooms(workspaceId), { body: { title } });
+    const team = readDefaultTeam();
+    if (team) {
+      try {
+        created = await api<RoomSummary>(roomPath(created.id), { method: "PATCH", body: { team } });
+      } catch (error) {
+        setAlert({ tone: "error", roomId: created.id, text: `房间已创建，应用默认团队失败。 ${errorText(error)}`,
+          action: { label: "配置团队", run: () => setDialog({ kind: "team", room: created }) } });
+      }
+    }
     setRoomLists((current) => ({
       workspaceId, rooms: [created, ...(current?.workspaceId === workspaceId ? current.rooms.filter(({ id }) => id !== created.id) : [])],
     }));
@@ -528,9 +539,8 @@ export function App() {
     await roomAction("/roles/" + encodeURIComponent(roleId) + "/override", input, "已更新当前聊天的模型设置。");
   }
 
-  const openRoleModel = (role: RoleProfile) => roomId
-    ? setDialog({ kind: "override", roleId: role.id })
-    : setDialog({ kind: "roles", roleId: role.id });
+  const openRoleModel = (roleId: string) => setDialog({ kind: "override", roleId });
+  const openTeam = () => setDialog({ kind: "team", room: room ?? selectedRoom });
   const toggleSidebar = () => {
     setSidebarCollapsed((current) => {
       saveSidebarCollapsed(!current);
@@ -538,10 +548,11 @@ export function App() {
     });
   };
   const changeTheme = (value: Theme) => { applyTheme(value); setTheme(value); };
-  const openDiffSource = (source: DiffSourceKind) => {
+  const openStage = (request: Omit<StageRequest, "roomId"> = {}) => {
     if (!roomId) return;
+    setNav(false);
     setInspector(true);
-    setDiffSourceRequest((current) => ({ source, roomId, nonce: (current?.nonce ?? 0) + 1 }));
+    setStageRequest({ roomId, ...request });
   };
   const send = (draft: MessageDraft) => roomAction("/messages", draft);
   const cancelQueued = (id?: string) => {
@@ -551,9 +562,7 @@ export function App() {
   const retryTurn = (turnId: string) => { void roomAction(`/turns/${encodeURIComponent(turnId)}/retry`, {}).catch(() => {}); };
   const stop = () => { void roomAction("/stop", {}).catch(() => {}); };
   const revert = (expected: GitSnapshot) => { void roomAction("/revert-turn", { expected }, "已退回本轮修改前。").catch(() => {}); };
-  const decide = (cardId: string, optionId: string) => {
-    void roomAction("/decision", { cardId, optionId }).catch(() => {});
-  };
+  const decide = (cardId: string, optionId: string) => roomAction("/decision", { cardId, optionId });
   const headerRoom = room ?? (selectedRoom?.id === roomId ? selectedRoom : undefined);
   const running = room?.hasActiveJob || headerRoom?.status === "stopping";
   const headerStatus = headerRoom && (headerRoom.taskState.organization?.decision ? "待拍板"
@@ -567,8 +576,7 @@ export function App() {
   return (
     <div className={"workspace-shell" + (sidebarCollapsed ? " sidebar-collapsed" : "") + (inspector && room ? " inspector-open" : "") + (nav ? " nav-open" : "")}>
       <Sidebar workspaces={workspaces} rooms={sidebarRooms} workspaceId={workspaceId} roomId={roomId}
-        roles={roles} readActivity={readActivity} activeRoleIds={room?.activeRoleIds ?? room?.liveTurns.map(({ roleId }) => roleId) ?? []}
-        theme={theme} profile={profile} room={room} onThemeChange={changeTheme}
+        readActivity={readActivity} theme={theme} profile={profile} onThemeChange={changeTheme}
         onWorkspaceChange={(id) => { if (id !== workspaceId) selectRoom({ workspaceId: id }); }}
         onRoomChange={(id) => { selectRoom({ workspaceId, roomId: id }); setNav(false); }}
         onAddWorkspace={() => setDialog({ kind: "workspace" })}
@@ -576,56 +584,54 @@ export function App() {
         onAddRoom={() => setDialog({ kind: "room" })}
         onRenameRoom={(room) => setDialog({ kind: "renameRoom", room })}
         onDeleteRoom={(room) => setDialog({ kind: "deleteRoom", room })}
-        onMention={(handle) => { composer.current?.insertMention(handle); setNav(false); }}
-        onConfigureRole={(role) => setDialog({ kind: "roles", roleId: role.id })}
-        onOverrideRole={openRoleModel}
+        onConfigureTeam={openTeam}
         onOpenProfile={() => setProfileOpen(true)}
         onManageRoles={() => setDialog({ kind: "roles" })} />
 
-      <main className="room-panel">
-        <header className="room-header">
-          <button type="button" className="icon-button nav-toggle" aria-label="切换工作区导航" aria-expanded={nav} onClick={() => {
-            if (!nav) setInspector(false);
-            setNav(!nav);
-          }}><Menu size={20} /></button>
-          <button type="button" className="icon-button sidebar-toggle" aria-label={sidebarCollapsed ? "展开侧栏" : "收起侧栏"}
-            aria-expanded={!sidebarCollapsed} title={sidebarCollapsed ? "展开侧栏" : "收起侧栏"} onClick={toggleSidebar}>
-            {sidebarCollapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
-          </button>
-          <div className="room-heading">
-            {workspace && <span className="room-path" title={workspace.repoRoot}>{workspace.name}</span>}
-            {workspace && headerRoom && <ChevronRight size={11} aria-hidden="true" />}
-            <h1>{headerRoom?.title ?? "工作台"}</h1>
-          </div>
-          <div className="header-controls">
-            <span className="connection" data-connected={connecting === "online"} role="status"><i />{connectionText}</span>
-            {headerRoom && <span className="status-badge" data-status={room?.retryableTurnIds?.length ? "paused" : headerRoom.status}>
-              <i className="status-dot" />{headerStatus}</span>}
-            {workspace && <button className="icon-button mh-memory-toggle" type="button" onClick={() => setMemoryOpen(true)}
-              aria-label="搜索项目记忆" title="搜索项目记忆 (⌘K 可打开命令面板)"><Search size={17} aria-hidden="true" /></button>}
-            {running && <button className="button stop-button" type="button" onClick={stop} disabled={busy || headerRoom?.status === "stopping"}>
-              <Square size={12} fill="currentColor" />全部停止
-            </button>}
-            {room && <select className="mh-chat-display" aria-label="消息展示模式" value={chatDisplay} onChange={(event) => {
-              const value = event.currentTarget.value as ChatDisplay;
-              setChatDisplay(value);
-              try { localStorage.setItem(chatDisplayKey, value); } catch { /* 仅保留当前页面的选择。 */ }
-            }}>
-              <option value="timeline">时间线</option>
-              <option value="compact">精简</option>
-              <option value="full">完整</option>
-            </select>}
-            <RoomNotificationButton controls={notifications} />
-            {room && <HeaderMenu onTeam={() => setDialog({ kind: "team", room })} onPalette={() => setPaletteOpen(true)} />}
-            {room && <button className="icon-button" type="button" aria-label={terminalOpen ? "收起终端" : "打开终端"}
-              title="终端（⌘J / Ctrl+J）" aria-expanded={terminalOpen} onClick={() => setTerminalOpen((open) => !open)}>
-              <Terminal size={17} aria-hidden="true" />
-            </button>}
-            {room && <button className="icon-button inspection-toggle" type="button" onClick={() => { setNav(false); setInspector(!inspector); }}
-              aria-label={inspector ? "隐藏检视台" : "打开检视台"} aria-expanded={inspector} title="检视台 (⌘I)"><PanelRight size={18} /></button>}
-          </div>
-        </header>
+      <header className="room-header">
+        <button type="button" className="icon-button nav-toggle" aria-label="切换工作区导航" aria-expanded={nav} onClick={() => {
+          if (!nav) setInspector(false);
+          setNav(!nav);
+        }}><Menu size={20} /></button>
+        <button type="button" className="icon-button sidebar-toggle" aria-label={sidebarCollapsed ? "展开侧栏" : "收起侧栏"}
+          aria-expanded={!sidebarCollapsed} title={sidebarCollapsed ? "展开侧栏" : "收起侧栏"} onClick={toggleSidebar}>
+          {sidebarCollapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
+        </button>
+        <div className="room-heading">
+          {workspace && <span className="room-path" title={workspace.repoRoot}>{workspace.name}</span>}
+          {workspace && headerRoom && <ChevronRight size={11} aria-hidden="true" />}
+          <h1>{headerRoom?.title ?? "工作台"}</h1>
+        </div>
+        <div className="header-controls">
+          <span className="connection" data-connected={connecting === "online"} role="status"><i />{connectionText}</span>
+          {headerRoom && <span className="status-badge" data-status={room?.retryableTurnIds?.length ? "paused" : headerRoom.status}>
+            <i className="status-dot" />{headerStatus}</span>}
+          {workspace && <button className="icon-button mh-memory-toggle" type="button" onClick={() => setMemoryOpen(true)}
+            aria-label="搜索项目记忆" title="搜索项目记忆 (⌘K 可打开命令面板)"><Search size={17} aria-hidden="true" /></button>}
+          {running && <button className="button stop-button" type="button" aria-label="全部停止" title="全部停止" onClick={stop} disabled={busy || headerRoom?.status === "stopping"}>
+            <Square size={12} fill="currentColor" /><span>全部停止</span>
+          </button>}
+          {room && <select className="mh-chat-display" aria-label="消息展示模式" value={chatDisplay} onChange={(event) => {
+            const value = event.currentTarget.value as ChatDisplay;
+            setChatDisplay(value);
+            try { localStorage.setItem(chatDisplayKey, value); } catch { /* 仅保留当前页面的选择。 */ }
+          }}>
+            <option value="briefing">简报</option>
+            <option value="timeline">时间线</option>
+            <option value="full">完整</option>
+          </select>}
+          <RoomNotificationButton controls={notifications} />
+          {room && <HeaderMenu onTeam={openTeam} onPalette={() => setPaletteOpen(true)} />}
+          {room && <button className="icon-button" type="button" aria-label={terminalOpen ? "收起终端" : "打开终端"}
+            title="终端（⌘J / Ctrl+J）" aria-expanded={terminalOpen} onClick={() => setTerminalOpen((open) => !open)}>
+            <Terminal size={17} aria-hidden="true" />
+          </button>}
+          {room && <button className="icon-button inspection-toggle" type="button" onClick={() => { setNav(false); setInspector(!inspector); }}
+            aria-label={inspector ? "隐藏工作舞台" : "打开工作舞台"} aria-expanded={inspector} title="工作舞台 (⌘I)"><PanelRight size={18} /></button>}
+        </div>
+      </header>
 
+      <main className="room-panel">
         {loadError && <div className="flash flash-error" role="alert">
           <CircleAlert size={17} /><span>{loadError}</span>
           <button type="button" className="button secondary" onClick={() => {
@@ -647,11 +653,11 @@ export function App() {
           </div>
         </div>}
         {room ? <>
-          <Notices room={room} busy={busy} onResume={resume} onDecide={decide} onModel={(roleId) => setDialog({ kind: "override", roleId })} onTeam={() => setDialog({ kind: "team", room })} />
+          <Notices room={room} busy={busy} onResume={resume} onModel={openRoleModel} onTeam={openTeam} />
           <Suspense fallback={<div className="workspace-empty" role="status"><p>正在加载房间消息…</p></div>}>
             <ChatTimeline key={"timeline-" + room.id} room={room} roles={roles} display={chatDisplay} operator={profile} focusedSource={source} onOpenSource={openMemoryBadge}
               stoppingTurnIds={stoppingTurns} onStopTurn={(turnId) => { void stopTurn(turnId); }} onRetry={retryTurn} retryBusy={busy}
-              onLoadHistory={loadHistory} />
+              onLoadHistory={loadHistory} onDecide={decide} onOpenStage={(nodeId) => openStage({ nodeId })} />
             <Composer ref={composer} key={"composer-" + room.id} room={room} roles={roles} sending={busy} onSend={send}
               onCancelQueued={cancelQueued} />
           </Suspense>
@@ -672,17 +678,18 @@ export function App() {
       </main>
 
       {inspector && room && <Suspense fallback={null}>
-        <Inspector room={room} onClose={() => setInspector(false)} onRevert={revert} onOpenSource={openMemoryBadge} busy={busy}
-          roles={roles} sourceRequest={diffSourceRequest} onRestored={refresh} onComposeReview={(text) => {
+        <Inspector room={room} onClose={() => setInspector(false)} onRevert={revert} onOpenSource={openMemoryBadge}
+          onOpenMemory={() => setMemoryOpen(true)} onModel={openRoleModel} busy={busy} collapsedSidebar={sidebarCollapsed}
+          roles={roles} stageRequest={stageRequest} onRestored={refresh} onComposeReview={(text) => {
             composer.current?.insertReviewDraft(text, room.taskState.worktreePath ? room.taskState.finalCommitSha : undefined);
-            if (window.matchMedia("(max-width: 900px)").matches) setInspector(false);
+            if (!wide) setInspector(false);
           }}
           deliveryActions={workspace && <div className="p2-inspector-actions">
             <button type="button" className="button secondary" onClick={() => {
               const id = room.taskState.worktreePath?.split(/[\\/]/u).at(-1);
               void openDirectory(workspace.id, id).catch((error: unknown) => setAlert({ tone: "error", text: errorText(error) }));
             }}><FolderOpen size={15} aria-hidden="true" />在本地打开目录</button>
-            {room.taskState.finalCommitSha && <button type="button" className="button secondary" disabled={busy || room.hasActiveJob}
+            {room.taskState.inboxGroup === "merge" && <button type="button" className="button primary" disabled={busy || room.hasActiveJob}
               onClick={() => setDialog({ kind: "delivery", room })}><GitMerge size={15} aria-hidden="true" />合入默认分支</button>}
             {(room.taskState.taskBranch || room.taskState.organization) &&
               <button type="button" className="button secondary" disabled={busy || room.hasActiveJob ||
@@ -693,19 +700,20 @@ export function App() {
       </Suspense>}
       <Suspense fallback={null}>
         {paletteOpen && <CommandPalette workspaces={workspaces} workspaceId={workspaceId} rooms={sidebarRooms} roomId={roomId}
-          theme={theme} inspector={inspector && !!room} sidebarCollapsed={sidebarCollapsed}
+          theme={theme} inspector={inspector && !!room} sidebarCollapsed={sidebarCollapsed} roles={roles}
           onClose={() => setPaletteOpen(false)}
           onWorkspaceChange={(id) => { if (id !== workspaceId) selectRoom({ workspaceId: id }); }}
           onRoomChange={(id) => { selectRoom({ workspaceId, roomId: id }); setNav(false); }}
           onNewRoom={() => setDialog({ kind: "room" })}
-          onToggleInspector={() => { if (roomId) setInspector((open) => !open); }}
+          onToggleInspector={() => { if (roomId) setInspector(!inspector); }}
           onToggleSidebar={toggleSidebar}
           onThemeChange={changeTheme}
           onFocusComposer={() => composer.current?.focus()}
           onOpenMemory={() => setMemoryOpen(true)}
           onManageRoles={() => setDialog({ kind: "roles" })}
           onOpenProfile={() => setProfileOpen(true)}
-          onDiffSource={openDiffSource} />}
+          onDiffSource={(source) => openStage({ source })}
+          onConfigureTeam={openTeam} onOverrideRole={openRoleModel} />}
         {memoryOpen && workspace && <MemorySearch key={`${workspace.id}:${roomId ?? ""}`} workspace={workspace} rooms={sidebarRooms} roomId={roomId}
           onClose={() => setMemoryOpen(false)} onOpen={openMemorySource} />}
         {profileOpen && <ProfileDialog profile={profile} onClose={() => setProfileOpen(false)}

@@ -92,6 +92,7 @@ export interface RoomDetail extends RoomSummary {
   retryableTurnIds?: string[];
   streamSeq: number;
   liveTurns: LiveTurn[];
+  subtaskGoals?: ReadonlyMap<string, string>;
   activeRoleIds?: string[];
   queue?: RoomQueueItem[];
   hasMoreEvents?: boolean;

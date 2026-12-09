@@ -20,7 +20,7 @@ Web 通过 HTTP 发送命令，订阅房间和工作区的 WebSocket。daemon �
 | transport/mcp-bridge.ts | 当轮绑定和动作输入校验，支持 HTTP 和 stdio MCP |
 | git、runtime/delivery-service.ts | 工作树初始化、受保护文件、Git 快照、Diff、Checkpoint、安全本地合入与清理 |
 | storage | Node 内置 SQLite、事件游标、分层知识库、全局偏好、项目事实和附件 |
-| web | 现有房间、聊天与检视台，以及三层配置、简报和拍板入口 |
+| web | 状态收件箱、简报和拍板、执行树与工作舞台，复用房间快照和 WS 推送 |
 
 ## 数据和进程生命周期
 

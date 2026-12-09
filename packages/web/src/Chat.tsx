@@ -1,7 +1,7 @@
 import type { AgentToolActivity, TurnActivity } from "@myharness/shared";
 import {
-  AtSign, ArrowDown, ArrowRight, ArrowUp, BookOpen, ChevronDown, CircleAlert, FileCode2,
-  GitCommitHorizontal, ListChecks, MessageSquare, RotateCcw, ShieldX, Square, Terminal, X,
+  AtSign, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, CircleAlert, FileCode2,
+  GitCommitHorizontal, ListChecks, MessageSquare, PanelRight, RotateCcw, ShieldX, Square, Terminal, X,
 } from "lucide-react";
 import {
   memo, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState,
@@ -11,7 +11,7 @@ import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
   findRoleMentions, maskRoleMentionCode, normalizeRoleHandle, resolveMessageRoutePreview, roleHandlePattern,
-  type CommandSpec, type EmptyFailure, type MemoryUndonePayload, type MemoryUpdatedPayload, type MessageMedia, type MessageImageInput,
+  type CommandSpec, type DecisionCard, type EmptyFailure, type MemoryUndonePayload, type MemoryUpdatedPayload, type MessageMedia, type MessageImageInput,
   type OrganizationState, type RoleProfile, type RoomFileReference,
 } from "@myharness/shared";
 import { ActivityRail, ThoughtStep, ToolSteps } from "./ActivityRail.js";
@@ -117,20 +117,17 @@ function MessageHeading({ role, at, human, humanName, options, live, children }:
   </div>;
 }
 
-export type ChatDisplay = "timeline" | "compact" | "full";
+export type ChatDisplay = "briefing" | "timeline" | "full";
 
 function AgentBody({ text, activity, display, roles, live, startedAt, durationMs }: {
   text?: string; activity?: TurnActivity; display: ChatDisplay; roles: ReadonlyMap<string, RoleProfile>;
   live?: boolean; startedAt?: number; durationMs?: number;
 }) {
+  if (display === "briefing") return text && <MessageMarkdown text={text} roles={roles} />;
   const blocks = activity?.blocks;
   const expanded = display === "full";
   const rail = <ActivityRail activity={activity} live={live} startedAt={startedAt} durationMs={durationMs}
-    summaryOnly={display === "compact" || !!blocks?.length} expanded={expanded} />;
-  if (display === "compact") {
-    const final = blocks?.findLast((block) => block.type === "text")?.text ?? text;
-    return <>{rail}{final && (!live || !activity?.thought && !activity?.toolCount) && <MessageMarkdown text={final} roles={roles} />}</>;
-  }
+    summaryOnly={!!blocks?.length} expanded={expanded} />;
   if (!blocks?.length) return <>{text && <MessageMarkdown text={text} roles={roles} />}{rail}</>;
   const hasActivity = blocks.some(({ type }) => type !== "text");
   const toolsById = new Map(activity?.toolActivity?.map((tool) => [tool.id, tool]));
@@ -162,7 +159,7 @@ function LiveMessage({ turn, role, rolesByHandle, display, stopping, onStop }: {
   return <article className="mh-message mh-message--agent" data-role-tone={roleTone(author)} data-turn-id={turn.turnId}>
     <RoleAvatar role={author} active />
     <div className="mh-message-content">
-      <MessageHeading role={role} at={turn.startedAt} options={turn.configOptions} live>
+      <MessageHeading role={role} at={turn.startedAt} options={display === "briefing" ? undefined : turn.configOptions} live>
         <button className="mh-turn-stop" type="button" aria-label={role ? `停止 @${role.handle}` : "停止回合"}
           title="仅停止此回合" disabled={stopping} onClick={onStop}>
           <Square size={11} aria-hidden="true" /> {stopping ? "停止中" : "停止"}
@@ -236,7 +233,7 @@ function ChatMessage({ event, role, rolesByHandle, display, operator, focused, o
     className={`mh-message mh-message--${human ? "human" : "agent"}`}>
     <RoleAvatar role={human ? operatorRole : author} />
     <div className="mh-message-content">
-      <MessageHeading role={role} human={human} humanName={operator.name} at={event.createdAt} options={payload?.configOptions} />
+      <MessageHeading role={role} human={human} humanName={operator.name} at={event.createdAt} options={display === "briefing" ? undefined : payload?.configOptions} />
       {human ? (body && <div className="mh-human-text"><MentionText text={body} roles={rolesByHandle} /></div>)
         : <AgentBody text={body} activity={payload?.activity} display={display} roles={rolesByHandle} durationMs={payload?.durationMs} />}
       {hasMedia && <StoredMessageMedia roomId={event.roomId} attachments={payload?.attachments ?? []} references={payload?.fileReferences ?? []} />}
@@ -287,7 +284,46 @@ function EvidenceCard({ event, focused, Icon, title, result, tone, children }: {
   </article>;
 }
 
-function TimelineEvent({ event, roles, rolesByHandle, display, operator, currentBranch, focused, onOpenSource, retryableTurnIds, onRetry, retryBusy, undoneMemory }: {
+type DecisionChoice = { cardId: string; optionId: string };
+type Decide = (cardId: string, optionId: string) => Promise<void>;
+type OpenStage = (nodeId?: string) => void;
+
+function DecisionNotice({ card, event, focused, active, selected, disabled, onDecide }: {
+  card: DecisionCard; event?: RoomEvent; focused?: boolean; active: boolean; selected?: string; disabled: boolean; onDecide: Decide;
+}) {
+  return <article id={event && `event-${event.id}`} tabIndex={-1} data-memory-target={focused || undefined}
+    className="mh-decision" data-active={active || undefined}>
+    <header className="mh-evidence-header">
+      {selected ? <Check size={15} aria-hidden="true" /> : <ListChecks size={15} aria-hidden="true" />}
+      <strong>{selected ? "已拍板" : active ? "待我拍板" : "拍板记录"}</strong>
+      {event && <Timestamp at={event.createdAt} />}
+    </header>
+    <p>{card.question}</p>
+    <div className="mh-decision-options" role="group" aria-label="拍板选项">
+      {card.options.map(({ id, label }) => <button key={id} type="button" className="button secondary"
+        aria-pressed={selected === id} disabled={!active || disabled || !!selected}
+        onClick={() => { void onDecide(card.id, id); }}>
+        {selected === id && <Check size={14} aria-hidden="true" />}{label}
+      </button>)}
+    </div>
+  </article>;
+}
+
+function ProcessCapsule({ label, live, nodeId, onOpenStage, children }: {
+  label: string; live?: boolean; nodeId?: string; onOpenStage?: OpenStage; children?: ReactNode;
+}) {
+  const content = <><i aria-hidden="true" /><span title={label}>{label}</span></>;
+  return <div className="mh-process" data-live={live || undefined}>
+    {onOpenStage
+      ? <button type="button" className="mh-process-link" onClick={() => onOpenStage(nodeId)}>
+        {content}<PanelRight size={13} aria-hidden="true" /><span className="mh-process-action">查看舞台</span>
+      </button>
+      : <span className="mh-process-link">{content}</span>}
+    {children}
+  </div>;
+}
+
+function TimelineEvent({ event, roles, rolesByHandle, display, operator, currentBranch, focused, onOpenSource, retryableTurnIds, onRetry, retryBusy, undoneMemory, decision }: {
   event: RoomEvent;
   roles: Map<string, RoleProfile>;
   rolesByHandle: ReadonlyMap<string, RoleProfile>;
@@ -300,6 +336,7 @@ function TimelineEvent({ event, roles, rolesByHandle, display, operator, current
   onRetry: RetryTurn;
   retryBusy: boolean;
   undoneMemory: boolean;
+  decision: Pick<Parameters<typeof DecisionNotice>[0], "active" | "selected" | "disabled" | "onDecide">;
 }) {
   const role = roles.get(event.actorId);
   switch (event.kind) {
@@ -320,16 +357,14 @@ function TimelineEvent({ event, roles, rolesByHandle, display, operator, current
       </EvidenceCard>;
     }
     case "decision_requested":
-      return <EvidenceCard event={event} focused={focused} Icon={ListChecks} title="请求拍板" tone="warn">
-        {event.contentText && <MessageMarkdown text={event.contentText} roles={rolesByHandle} />}
-      </EvidenceCard>;
+      return <DecisionNotice card={event.payload as DecisionCard} event={event} focused={focused} {...decision} />;
     case "briefing": {
       const brief = event.payload as NonNullable<OrganizationState["briefing"]>;
-      return <EvidenceCard event={event} focused={focused} Icon={ListChecks} title="主脑简报" tone="good">
+      return <EvidenceCard event={event} focused={focused} Icon={ListChecks} title="neon 简报" tone="good">
         <MessageMarkdown text={brief.summary} roles={rolesByHandle} />
-        {brief.verification && <details className="mh-stream-detail mh-command-output">
-          <summary><ChevronDown size={13} aria-hidden="true" />验证结果 · {brief.files.length} 个改动文件</summary>
-          <pre>{brief.verification}</pre>
+        {(brief.verification || brief.files.length > 0) && <details className="mh-stream-detail mh-command-output">
+          <summary><ChevronDown size={13} aria-hidden="true" />{brief.verification ? "验证结果 · " : ""}{brief.files.length} 个改动文件</summary>
+          {brief.verification && <pre>{brief.verification}</pre>}
           {!!brief.files.length && <ul>{brief.files.map((file) => <li key={file}><code>{file}</code></li>)}</ul>}
         </details>}
       </EvidenceCard>;
@@ -366,7 +401,7 @@ function TimelineEvent({ event, roles, rolesByHandle, display, operator, current
   }
 }
 
-export function ChatTimeline({ room, roles, display = "timeline", operator = defaultOperatorProfile, focusedSource, onOpenSource, onStopTurn, stoppingTurnIds, onRetry, retryBusy, onLoadHistory }: {
+export function ChatTimeline({ room, roles, display = "briefing", operator = defaultOperatorProfile, focusedSource, onOpenSource, onStopTurn, stoppingTurnIds, onRetry, retryBusy, onLoadHistory, onDecide, onOpenStage }: {
   room: RoomDetail;
   roles: RoleProfile[];
   display?: ChatDisplay;
@@ -378,6 +413,8 @@ export function ChatTimeline({ room, roles, display = "timeline", operator = def
   onRetry: RetryTurn;
   retryBusy: boolean;
   onLoadHistory?(until?: number, signal?: AbortSignal): Promise<boolean>;
+  onDecide?: Decide;
+  onOpenStage?: OpenStage;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
   const followTail = useRef(true);
@@ -446,7 +483,7 @@ export function ChatTimeline({ room, roles, display = "timeline", operator = def
       view.scrollTop += view.scrollHeight - anchor.current.height;
       anchor.current = undefined;
     } else if (followTail.current && !seekingSource) view.scrollTop = view.scrollHeight;
-  }, [room.id, room.events, room.liveTurns, room.retryableTurnIds, firstEventId, seekingSource]);
+  }, [room.id, room.events, room.liveTurns, room.retryableTurnIds, room.taskState.organization?.decision, display, firstEventId, seekingSource]);
 
   useLayoutEffect(() => {
     if (!target) return;
@@ -467,17 +504,73 @@ export function ChatTimeline({ room, roles, display = "timeline", operator = def
     setShowLatest(!nearTail);
   }
 
-  const { events, undoneMemory } = useMemo(() => {
+  const organization = room.taskState.organization;
+  const activeCard = organization?.decision;
+  const [accepted, setAccepted] = useState<DecisionChoice>();
+  const deciding = useRef(false);
+  async function choose(cardId: string, optionId: string) {
+    if (!onDecide || deciding.current) return;
+    deciding.current = true;
+    try {
+      await onDecide(cardId, optionId);
+      setAccepted({ cardId, optionId });
+    } catch { /* The room reports the failed request. */ }
+    finally { deciding.current = false; }
+  }
+
+  const { events, undoneMemory, choices } = useMemo(() => {
     const list: RoomEvent[] = [];
     const undoneMemory = new Set<number>();
+    const choices = new Map<string, string>();
     for (const event of room.events) {
       if (event.kind === "memory.undone") undoneMemory.add((event.payload as MemoryUndonePayload).eventId);
+      if (event.kind === "human_message") {
+        const choice = event.payload as DecisionChoice | undefined;
+        if (choice?.cardId && choice.optionId) choices.set(choice.cardId, choice.optionId);
+      }
       if (visibleEvents.has(event.kind) || event.id === target?.id) list.push(event);
     }
     if (target && !list.some(({ id }) => id === target.id)) list.push(target);
-    return { events: target ? list.sort((left, right) => left.seq - right.seq) : list, undoneMemory };
+    return { events: target ? list.sort((left, right) => left.seq - right.seq) : list, undoneMemory, choices };
   }, [room.events, target]);
-  return <section className="mh-timeline" aria-label="房间消息">
+
+  const entries = useMemo(() => {
+    const result: Array<RoomEvent | RoomEvent[]> = [];
+    if (display !== "briefing") return events;
+    const directRequests = new Set(events.filter((event) => event.kind === "human_message" &&
+      findRoleMentions(event.contentText?.trimStart() ?? "")[0]?.start === 0).map(({ id }) => id));
+    const briefTexts = new Set(events.filter(({ kind }) => kind === "briefing")
+      .map(({ mandateEpoch, payload }) => `${mandateEpoch}:${(payload as OrganizationState["briefing"])?.summary}`));
+    for (const event of events) {
+      const payload = event.payload as { requestEventId?: number; instanceId?: string; cardId?: string; emptyFailure?: EmptyFailure } | undefined;
+      const focused = target?.id === event.id;
+      const isAgent = event.kind === "agent_message";
+      const role = roleById.get(event.actorId);
+      if (!focused && (event.kind === "human_message" && payload?.cardId ||
+        isAgent && event.actorId === room.taskState.team?.neonRoleId && !payload?.emptyFailure &&
+          briefTexts.has(`${event.mandateEpoch}:${event.contentText}`))) continue;
+      const astra = event.actorId === room.taskState.team?.astraRoleId || role?.handle === "astra";
+      const process = event.kind === "test_result" || event.kind === "commit_created" ||
+        isAgent && !payload?.emptyFailure && (payload?.instanceId || astra && payload?.requestEventId !== undefined && !directRequests.has(payload.requestEventId));
+      if (process && !focused) {
+        const previous = result.at(-1);
+        if (Array.isArray(previous)) previous.push(event);
+        else result.push([event]);
+      } else result.push(event);
+    }
+    return result;
+  }, [display, events, roleById, room.taskState.team, target]);
+
+  const hasCardEvent = events.some(({ kind, payload }) => kind === "decision_requested" && (payload as DecisionCard).id === activeCard?.id);
+  function decisionProps(cardId?: string) {
+    return {
+      active: !!cardId && activeCard?.id === cardId,
+      selected: cardId ? choices.get(cardId) ?? (accepted?.cardId === cardId ? accepted.optionId : undefined) : undefined,
+      disabled: retryBusy || !!room.hasActiveJob || !onDecide,
+      onDecide: choose,
+    };
+  }
+  return <section className="mh-timeline" aria-label="房间消息" data-display={display}>
     <div className="mh-timeline-scroll" ref={scroller} onScroll={trackScroll} tabIndex={0}>
       <div className="mh-timeline-content">
         {room.hasMoreEvents && onLoadHistory && <div className="mh-history-start">
@@ -486,7 +579,7 @@ export function ChatTimeline({ room, roles, display = "timeline", operator = def
           </button>
           {historyError && <p role="alert">{historyError}</p>}
         </div>}
-        {events.length === 0 && room.liveTurns.length === 0 && <div className="mh-chat-empty">
+        {entries.length === 0 && !activeCard && room.liveTurns.length === 0 && <div className="mh-chat-empty">
           <span><MessageSquare size={22} aria-hidden="true" /></span>
           <strong>发一条消息开始协作</strong>
           <p>直接给 neon 发消息，或在开头 @ 单个角色直聊。</p>
@@ -496,12 +589,42 @@ export function ChatTimeline({ room, roles, display = "timeline", operator = def
             <span><kbd>Shift</kbd> + <kbd>Enter</kbd> 换行</span>
           </div>
         </div>}
-        {events.map((event) => <TimelineEvent key={event.id} event={event} roles={roleById} rolesByHandle={roleByHandle} display={display} operator={operator} focused={event.id === target?.id}
-          currentBranch={event.kind === "commit_created" && event.contentText === room.taskState.finalCommitSha ? room.taskState.taskBranch : undefined}
-          onOpenSource={onOpenSource}
-          retryableTurnIds={room.retryableTurnIds} onRetry={onRetry} retryBusy={retryBusy} undoneMemory={undoneMemory.has(event.id)} />)}
-        {room.liveTurns.map((turn) => <LiveMessage key={turn.turnId} turn={turn} role={roleById.get(turn.roleId)} rolesByHandle={roleByHandle} display={display}
-          stopping={stoppingTurnIds?.has(turn.turnId) ?? false} onStop={() => onStopTurn(turn.turnId)} />)}
+        {entries.map((entry) => {
+          if (Array.isArray(entry)) {
+            const names = [...new Set(entry.filter(({ kind }) => kind === "agent_message").map(({ actorId }) => roleById.get(actorId)?.handle ?? actorId))];
+            const label = names.length ? names.map((name) => `@${name}`).join("、") : "验证与交付";
+            const last = entry.at(-1)!;
+            const payload = last.payload as { instanceId?: string; requestEventId?: number } | undefined;
+            const node = organization?.nodes.find(({ id, tier, roleId }) => payload?.instanceId
+              ? id === payload.instanceId : tier === "astra" && roleId === last.actorId);
+            const currentTask = last.mandateEpoch === room.taskState.mandateEpoch || (payload?.requestEventId !== undefined &&
+              payload.requestEventId === room.taskState.taskSourceEventId);
+            return <ProcessCapsule key={entry[0]!.id} label={`${label} · ${entry.length} 条执行记录`}
+              onOpenStage={currentTask && organization ? onOpenStage : undefined} nodeId={node?.id} />;
+          }
+          const cardId = entry.kind === "decision_requested" ? (entry.payload as DecisionCard).id : undefined;
+          return <TimelineEvent key={entry.id} event={entry} roles={roleById} rolesByHandle={roleByHandle}
+            display={display} operator={operator} focused={entry.id === target?.id}
+            currentBranch={entry.kind === "commit_created" && entry.contentText === room.taskState.finalCommitSha ? room.taskState.taskBranch : undefined}
+            onOpenSource={onOpenSource} retryableTurnIds={room.retryableTurnIds} onRetry={onRetry} retryBusy={retryBusy}
+            undoneMemory={undoneMemory.has(entry.id)} decision={decisionProps(cardId)} />;
+        })}
+        {activeCard && !hasCardEvent && <DecisionNotice card={activeCard} {...decisionProps(activeCard.id)} />}
+        {room.liveTurns.map((turn) => {
+          const role = roleById.get(turn.roleId);
+          const stopping = stoppingTurnIds?.has(turn.turnId) ?? false;
+          const onStop = () => onStopTurn(turn.turnId);
+          const nodes = organization?.nodes.filter(({ tier, roleId, status }) => tier !== "neon" && roleId === turn.roleId && status === "running");
+          if (display === "briefing" && nodes?.length && turn.roleId !== room.taskState.team?.neonRoleId) {
+            return <ProcessCapsule key={turn.turnId} label={`@${role?.handle ?? turn.roleId} · 执行中`} live
+              onOpenStage={onOpenStage} nodeId={nodes.length === 1 ? nodes[0]?.id : undefined}>
+              <button type="button" className="icon-button" disabled={stopping} onClick={onStop}
+                aria-label={role ? `停止 @${role.handle}` : "停止回合"} title="仅停止此回合"><Square size={11} /></button>
+            </ProcessCapsule>;
+          }
+          return <LiveMessage key={turn.turnId} turn={turn} role={role} rolesByHandle={roleByHandle} display={display}
+            stopping={stopping} onStop={onStop} />;
+        })}
       </div>
     </div>
     {showLatest && <button type="button" className="button secondary mh-latest-button" onClick={jumpToLatest}>
@@ -528,7 +651,6 @@ function mentionAt(text: string, caret: number): Mention | undefined {
 }
 
 export interface ComposerHandle {
-  insertMention(handle: string): void;
   insertReviewDraft(text: string, taskHead?: string): void;
   focus(): void;
 }
@@ -587,11 +709,12 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
   const directReview = !!reviewTaskHead && route?.kind === "direct";
   const invalidRoute = staleReview || directReview || route?.kind === "invalid";
   const recipient = route && route.kind !== "invalid" ? roles.find(({ id }) => id === route.roleId) : undefined;
+  const routeLabel = route?.kind === "direct" && recipient ? `直聊 @${recipient.handle}` : "neon";
   const hint = staleReview ? "批注所基于的提交已变更，请核对后重新选择。"
     : directReview ? "任务批注由主脑接收。移除开头的点名，或取消沿用原提交。"
-    : route?.kind === "invalid" ? route.message : recipient ? `${route?.kind === "direct" ? "直聊" : "交给主脑"} @${recipient.handle}` : "";
+    : route?.kind === "invalid" ? route.message : "";
   const lastHumanText = useMemo(() =>
-    room.events.findLast((event) => event.kind === "human_message" && !!event.contentText?.trim())?.contentText ?? "", [room.events]);
+    room.events.findLast((event) => event.kind === "human_message" && !(event.payload as DecisionChoice | undefined)?.cardId && !!event.contentText?.trim())?.contentText ?? "", [room.events]);
 
   useLayoutEffect(() => {
     const input = textarea.current;
@@ -683,17 +806,6 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
     placeCaret(start);
   }
 
-  function insertMention(handle: string) {
-    const role = byHandle.get(normalizeRoleHandle(handle));
-    if (!role) return;
-    const content = text.trimStart();
-    const [first] = findRoleMentions(content);
-    const body = first?.start === 0 ? content.slice(first.end).trimStart() : content;
-    const prefix = `@${role.handle} `;
-    updateText(prefix + body, prefix.length);
-    placeCaret(prefix.length);
-  }
-
   function insertReviewDraft(value: string, taskHead?: string) {
     const next = text.startsWith(value) ? text : text.trim() ? `${value}\n\n---\n\n${text}` : value;
     setReviewTaskHead(taskHead);
@@ -701,7 +813,7 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
     placeCaret(value.length);
   }
 
-  useImperativeHandle(ref, () => ({ insertMention, insertReviewDraft, focus: () => textarea.current?.focus() }));
+  useImperativeHandle(ref, () => ({ insertReviewDraft, focus: () => textarea.current?.focus() }));
 
   function cancelReviewBase() {
     draftRevision.current++;
@@ -819,14 +931,11 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
             onClick={cancelReviewBase}><X size={13} aria-hidden="true" /></button>
         </div>
       </div>}
-      {hint && <p className="mh-composer-hint" data-invalid={invalidRoute || undefined} role="status" aria-label="路由预览">
-        {!invalidRoute && <ArrowRight size={11} aria-hidden="true" />}
-        <span>{hint}</span>
-      </p>}
+      {hint && <p className="mh-composer-error" role="status">{hint}</p>}
       {preview ? <div className="mh-composer-preview" role="region" aria-label="消息 Markdown 预览" tabIndex={0}>
         {text ? <MessageMarkdown text={text} roles={byHandle} /> : <p className="mh-mode-hint">暂无内容</p>}
       </div> : <div className="mh-composer-field" data-composing={composing || undefined}>
-        <textarea ref={textarea} className="mh-composer-input" rows={2} aria-label="发消息" placeholder="输入消息，用 @ 点名角色或查找文件…"
+        <textarea ref={textarea} className="mh-composer-input" rows={2} aria-label="发消息" placeholder="输入消息，@ 点名或引用文件"
           value={text} aria-autocomplete="list" aria-controls={optionCount ? listId : undefined}
           aria-activedescendant={activeOptionId}
           onChange={(event) => updateText(event.target.value, event.target.selectionStart)}
@@ -879,6 +988,9 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
           aria-label={preview ? "返回编辑" : "Markdown 预览"} title={preview ? "返回编辑" : "Markdown 预览"}>
           <BookOpen size={16} aria-hidden="true" />
         </button>
+        <span className="mh-composer-route" role="status" aria-label="消息接收方" title={routeLabel}>
+          {route?.kind !== "direct" && <ArrowRight size={13} aria-hidden="true" />}{routeLabel}
+        </span>
         <button type="submit" className="button primary mh-send" disabled={sending || encoding || composing || !hasContent || invalidRoute}
           title="Enter 发送，Shift + Enter 换行">
           {encoding ? "读取图片中" : sending ? "发送中" : "发送"} <ArrowUp size={15} aria-hidden="true" />

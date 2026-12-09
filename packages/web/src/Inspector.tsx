@@ -1,45 +1,41 @@
-import { Activity, ChevronRight, FileCode2, GitBranch, GitCommitHorizontal, PanelRightClose, RefreshCw, Terminal, Undo2 } from "lucide-react";
+import { BookOpen, ChevronRight, FileCode2, Files, GitCompareArrows, PanelRightClose, RefreshCw, Search, Undo2 } from "lucide-react";
 import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
   type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
-import { type DiffSourceKind, type DiffSourceResult, type GitSnapshot, type LocalBranches, type RoleProfile, type TaskCheckpoint } from "@myharness/shared";
+import { type DiffSourceKind, type DiffSourceResult, type ExecutionNode, type GitSnapshot, type LocalBranches, type RoleProfile, type TaskCheckpoint } from "@myharness/shared";
 import { api, errorText, roomPath, workspacePath } from "./api.js";
 import { DiffReviewActions, PatchView, readDiffView, saveDiffView, useDiffComments, type DiffView } from "./DiffReview.js";
+import { ExecutionTree, NodeDetails, Verification } from "./LiveStage.js";
 import { MemorySourceBadges, memorySources } from "./MemorySourceBadges.js";
 import { parsePatch, type PatchFile } from "./patch.js";
-import { statusLabels, type MemoryHit, type RoomDetail } from "./types.js";
+import { type MemoryHit, type RoomDetail } from "./types.js";
 import "./inspector.css";
 
 const FileBrowser = lazy(() => import("./FileBrowser.js").then(({ FileBrowser }) => ({ default: FileBrowser })));
 
+const MemoryProfiles = lazy(() => import("./Memory.js").then(({ MemoryProfiles }) => ({ default: MemoryProfiles })));
+
+export interface StageRequest { roomId: string; source?: DiffSourceKind; nodeId?: string }
+
 const widthStorageKey = "myharness.inspector.width";
-const initialWidth = 408;
-const minimumWidth = 320;
+const minimumWidth = 340;
 const tabs = [
-  { id: "diff", label: "改动 Diff" },
-  { id: "files", label: "文件 Files" },
-  { id: "status", label: "执行状态" },
+  { id: "diff", label: "Diff & 交付", Icon: GitCompareArrows },
+  { id: "files", label: "文件", Icon: Files },
+  { id: "memory", label: "记忆", Icon: BookOpen },
 ] as const;
 type Tab = typeof tabs[number]["id"];
 
-function savedWidth() {
+function savedWidth(): number | undefined {
   try {
     const width = Number(localStorage.getItem(widthStorageKey));
-    return Number.isFinite(width) && width > 0 ? width : initialWidth;
+    return Number.isFinite(width) && width > 0 ? width : undefined;
   } catch {
-    return initialWidth;
+    return undefined;
   }
 }
 
 function persistWidth(width: number) {
   try { localStorage.setItem(widthStorageKey, String(width)); } catch { /* Browser storage can be disabled. */ }
-}
-
-function testSummary(command: string) {
-  try {
-    const parts: unknown = JSON.parse(command);
-    if (Array.isArray(parts)) return parts.map((part) => typeof part === "string" && /\s/.test(part) ? JSON.stringify(part) : String(part)).join(" ");
-  } catch { /* Existing text commands use their stored display value. */ }
-  return command;
 }
 
 function FileCounts({ file }: { file: PatchFile }) {
@@ -94,20 +90,19 @@ function DiffSourcePicker({ source, onSourceChange, hasTask, branches, branch, o
   </div>;
 }
 
-function DiffPanel({ roomId, files, error, loading, empty, meta, scroller, onComposeReview, readOnly, sourcePicker }: {
-  roomId: string;
+function DiffPanel({ files, error, loading, empty, meta, scroller, onComposeReview, review, sourcePicker, children }: {
   files: PatchFile[];
   error?: string;
   loading?: boolean;
   empty: string;
   meta?: string;
   scroller: RefObject<HTMLDivElement | null>;
-  onComposeReview(text: string): void;
-  readOnly: boolean;
+  onComposeReview?(text: string): void;
+  review?: ReturnType<typeof useDiffComments>;
   sourcePicker: ReactNode;
+  children?: ReactNode;
 }) {
   const id = useId();
-  const review = useDiffComments(roomId);
   const [view, setView] = useState<DiffView>(readDiffView);
   const [open, setOpen] = useState<Set<string>>();
   const [focusFile, setFocusFile] = useState<{ path: string }>();
@@ -142,7 +137,7 @@ function DiffPanel({ roomId, files, error, loading, empty, meta, scroller, onCom
     }
   }, [focusFile, scroller]);
 
-  const actions = readOnly ? null : <DiffReviewActions files={files} review={review} onCompose={onComposeReview} />;
+  const actions = review && onComposeReview && <DiffReviewActions files={files} review={review} onCompose={onComposeReview} />;
   const header = <>
     <div className="mh-inspector-diff-toolbar">
       {sourcePicker}
@@ -152,6 +147,7 @@ function DiffPanel({ roomId, files, error, loading, empty, meta, scroller, onCom
       </div>
     </div>
     {meta && <p className="mh-inspector-diff-meta">{meta}</p>}
+    {children}
     {actions}
   </>;
   if (loading) return <>{header}<p className="mh-inspector-empty" role="status">正在读取 Diff…</p></>;
@@ -192,7 +188,7 @@ function DiffPanel({ roomId, files, error, loading, empty, meta, scroller, onCom
             <FileCounts file={file} />
           </button>
           <div id={patchId} hidden={!expanded}>
-            {expanded && (file.lines.length ? <PatchView file={file} view={view} review={readOnly ? undefined : review} />
+            {expanded && (file.lines.length ? <PatchView file={file} view={view} review={review} />
               : <p className="mh-inspector-empty">暂无可显示的补丁。</p>)}
           </div>
         </section>;
@@ -201,43 +197,37 @@ function DiffPanel({ roomId, files, error, loading, empty, meta, scroller, onCom
   </>;
 }
 
-function RuntimePanel({ room, roles, onOpenSource, deliveryActions }: { room: RoomDetail; roles: RoleProfile[]; onOpenSource(hit: MemoryHit): void; deliveryActions?: ReactNode }) {
-  const { taskState: task } = room;
-  const sources = room.events.flatMap(memorySources);
-  return <>
-    <dl className="mh-inspector-task">
-      <div><dt><Activity size={14} aria-hidden="true" /> 状态</dt><dd>{statusLabels[room.status]}</dd></div>
-      <div><dt><GitBranch size={14} aria-hidden="true" /> 分支</dt><dd title={task.taskBranch}>{task.taskBranch ?? "—"}</dd></div>
-      {task.setup && <div><dt><Terminal size={14} aria-hidden="true" /> 环境初始化</dt>
-        <dd title={task.setup.detail} data-tone={task.setup.status === "passed" ? "good" : task.setup.status === "failed" ? "danger" : undefined}>
-          {{ running: "执行中", passed: "已完成", failed: "失败", interrupted: "已中断" }[task.setup.status]}
-          {task.setup.exitCode !== undefined && ` · 退出 ${task.setup.exitCode}`}
-        </dd>
-      </div>}
-      <div><dt><Terminal size={14} aria-hidden="true" /> 测试</dt>
-        <dd data-tone={task.lastTestExitCode === 0 ? "good" : task.lastTestExitCode === undefined ? undefined : "danger"}>
-          {task.lastTestExitCode === undefined ? "尚无结果" : `退出 ${task.lastTestExitCode}`}
-        </dd>
-      </div>
-      <div><dt><GitCommitHorizontal size={14} aria-hidden="true" /> 提交</dt><dd title={task.finalCommitSha}>{task.finalCommitSha?.slice(0, 12) ?? "—"}</dd></div>
-    </dl>
-    {!!task.organization?.nodes.length && <section className="mh-inspector-nodes">
-      <h3>执行记录</h3>
-      <ul>{task.organization.nodes.map((node) => <li key={node.id}>
-        <strong>{node.tier} · @{roles.find(({ id }) => id === node.roleId)?.handle ?? node.roleId}</strong>
-        <small>{{ running: "运行中", waiting: "等待中", completed: "完成", stopped: "已停止", failed: "失败"}[node.status]}
-          {node.endedAt !== undefined && ` · ${((node.endedAt - node.startedAt) / 1000).toFixed(1)} 秒`}</small>
-        {node.summary && <p>{node.summary}</p>}
-        {node.changes && <pre>{node.changes}</pre>}
-      </li>)}</ul>
-    </section>}
-    {deliveryActions}
-    {task.lastTestCommand && <code className="mh-inspector-test-command">{testSummary(task.lastTestCommand)}</code>}
-    {sources.some(({ sourceEventId }) => sourceEventId !== undefined) && <section className="mh-inspector-sources">
-      <h3>房间引用</h3>
-      <MemorySourceBadges hits={sources} onOpen={onOpenSource} />
-    </section>}
-  </>;
+function ChildDiff({ roomId, node, scroller }: {
+  roomId: string; node: ExecutionNode; scroller: RefObject<HTMLDivElement | null>;
+}) {
+  const { id, commit, worktree, status } = node;
+  const available = !!(commit || worktree);
+  const [attempt, setAttempt] = useState(0);
+  const [result, setResult] = useState<DiffSourceResult>();
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(available);
+  useEffect(() => {
+    if (!available) return;
+    const controller = new AbortController();
+    setLoading(true);
+    setError("");
+    void api<DiffSourceResult>(roomPath(roomId) + "/nodes/" + encodeURIComponent(id) + "/diff", { signal: controller.signal })
+      .then((value) => { if (!controller.signal.aborted) setResult(value); })
+      .catch((cause: unknown) => { if (!controller.signal.aborted) setError(errorText(cause)); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [roomId, id, available, commit, worktree, status, attempt]);
+  const files = useMemo(() => result ? parsePatch(result.patch, result.files) : [], [result]);
+
+  return <section className="mh-child-diff" aria-label="子任务 Diff">
+    {available ? <DiffPanel files={files} error={error} loading={loading}
+      empty="此子任务没有文件改动" meta={result && `${result.base.slice(0, 12)} → ${result.target.slice(0, 12)}`}
+      scroller={scroller} sourcePicker={<div className="mh-child-diff-heading">
+        <h3>子任务 Diff</h3>
+        <button type="button" className="icon-button" aria-label="刷新子任务 Diff" title="刷新子任务 Diff"
+          onClick={() => setAttempt((value) => value + 1)} disabled={loading}><RefreshCw size={14} aria-hidden="true" /></button>
+      </div>} /> : <p className="mh-inspector-empty">此节点暂无独立工作树 Diff。</p>}
+  </section>;
 }
 
 const checkpointTime = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "short" });
@@ -309,23 +299,35 @@ function TaskCheckpoints({ room, roles, busy, onRestored }: {
   </details>;
 }
 
-function InspectorTabs({ room, onOpenSource, onClose, roles, onComposeReview, deliveryActions, sourceRequest, busy, onRestored }: {
+interface StageProps {
   deliveryActions?: ReactNode;
   room: RoomDetail;
   onOpenSource(hit: MemoryHit): void;
+  onOpenMemory(): void;
+  onModel(roleId: string): void;
   onClose(): void;
   roles: RoleProfile[];
   onComposeReview(text: string): void;
-  sourceRequest?: { source: DiffSourceKind; roomId: string; nonce: number };
+  stageRequest?: StageRequest;
   busy: boolean;
   onRestored?(): void;
-}) {
+}
+
+const noNodes: ExecutionNode[] = [];
+
+function InspectorTabs({ room, onOpenSource, onOpenMemory, onModel, onClose, roles, onComposeReview, deliveryActions, stageRequest, busy, onRestored }: StageProps) {
   const id = useId();
   const scroller = useRef<HTMLDivElement>(null);
   const tabButtons = useRef<Array<HTMLButtonElement | null>>([]);
-  const [tab, setTab] = useState<Tab>("diff");
-  const hasTask = !!(room.taskState.worktreePath && room.taskState.baseCommitSha);
-  const [source, setSource] = useState<DiffSourceKind>(hasTask ? "task" : "working_tree");
+  const [view, setView] = useState<Tab | { nodeId: string }>("diff");
+  const { taskState: task } = room;
+  const organization = task.organization;
+  const nodes = organization?.nodes ?? noNodes;
+  const selectedNode = typeof view === "string" ? undefined : nodes.find((node) => node.id === view.nodeId);
+  const tab = typeof view === "string" ? view : selectedNode ? undefined : "diff";
+  const hasTask = !!(task.worktreePath && task.baseCommitSha);
+  const [preferredSource, setSource] = useState<DiffSourceKind>();
+  const source = preferredSource && (preferredSource !== "task" || hasTask) ? preferredSource : hasTask ? "task" : "working_tree";
   const [branch, setBranch] = useState<string>();
   const [branches, setBranches] = useState<LocalBranches>();
   const [branchesError, setBranchesError] = useState("");
@@ -333,34 +335,31 @@ function InspectorTabs({ room, onOpenSource, onClose, roles, onComposeReview, de
   const [remoteError, setRemoteError] = useState("");
   const [remoteLoading, setRemoteLoading] = useState(false);
   const [remoteAttempt, setRemoteAttempt] = useState(0);
+  const review = useDiffComments(room.id);
   const taskDiff = room.diff && "patch" in room.diff ? room.diff : undefined;
   const taskError = room.diff && "error" in room.diff ? room.diff.error : undefined;
   const remoteMatches = remote?.source === source && (source !== "branch" || remote.ref === branch);
   const activeDiff = source === "task" ? taskDiff : remoteMatches ? remote.value : undefined;
   const activeError = source === "task" ? taskError : remoteError;
   const files = useMemo(() => activeDiff ? parsePatch(activeDiff.patch, activeDiff.files) : [], [activeDiff]);
-  const current = tabs.findIndex(({ id: label }) => label === tab);
+  const sources = useMemo(() => room.events.flatMap(memorySources), [room.events]);
+  const memoryActivity = room.events.findLast(({ kind }) => kind === "memory.updated" || kind === "memory.undone")?.id;
 
   useEffect(() => {
-    if (!hasTask && source === "task") setSource("working_tree");
-  }, [hasTask, source]);
+    if (stageRequest?.roomId !== room.id) return;
+    setView(stageRequest.nodeId ? { nodeId: stageRequest.nodeId } : "diff");
+    if (stageRequest.source) setSource(stageRequest.source);
+  }, [stageRequest, room.id]);
 
   useEffect(() => {
-    if (!sourceRequest || sourceRequest.roomId !== room.id) return;
-    if (sourceRequest.source === "task" && !hasTask) return;
-    setTab("diff");
-    setSource(sourceRequest.source);
-  }, [sourceRequest, hasTask, room.id]);
-
-  useEffect(() => {
-    if (source !== "branch" || branches) return;
+    if (tab !== "diff" || source !== "branch" || branches) return;
     const controller = new AbortController();
     setBranchesError("");
     void api<LocalBranches>(workspacePath(room.workspaceId) + "/branches", { signal: controller.signal })
       .then((value) => { if (!controller.signal.aborted) setBranches(value); })
       .catch((error: unknown) => { if (!controller.signal.aborted) setBranchesError(errorText(error)); });
     return () => controller.abort();
-  }, [source, branches, room.workspaceId, remoteAttempt]);
+  }, [tab, source, branches, room.workspaceId, remoteAttempt]);
 
   useEffect(() => {
     if (source !== "branch" || branch || !branches) return;
@@ -370,6 +369,7 @@ function InspectorTabs({ room, onOpenSource, onClose, roles, onComposeReview, de
   }, [source, branch, branches]);
 
   useEffect(() => {
+    if (tab !== "diff") return;
     if (source === "task") {
       setRemote(undefined);
       setRemoteError("");
@@ -401,11 +401,11 @@ function InspectorTabs({ room, onOpenSource, onClose, roles, onComposeReview, de
         if (!controller.signal.aborted) setRemoteLoading(false);
       });
     return () => controller.abort();
-  }, [room.id, source, branch, remoteAttempt]);
+  }, [room.id, tab, source, branch, remoteAttempt]);
 
   useLayoutEffect(() => {
     if (scroller.current) scroller.current.scrollTop = 0;
-  }, [tab, source, branch]);
+  }, [tab, selectedNode?.id, source, branch]);
 
   function navigateTabs(event: KeyboardEvent<HTMLButtonElement>, index: number) {
     const offset = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
@@ -413,7 +413,7 @@ function InspectorTabs({ room, onOpenSource, onClose, roles, onComposeReview, de
       : event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : undefined;
     if (next === undefined) return;
     event.preventDefault();
-    setTab(tabs[next]!.id);
+    setView(tabs[next]!.id);
     tabButtons.current[next]?.focus();
   }
 
@@ -424,63 +424,83 @@ function InspectorTabs({ room, onOpenSource, onClose, roles, onComposeReview, de
   const empty = source === "task" ? (hasTask ? "任务工作区暂无改动" : "房间还没有任务工作树")
     : source === "working_tree" ? "主仓库没有未提交改动"
     : branch ? "所选分支没有可显示的差异" : "选择一个本地分支进行对比";
-  const sourcePicker = <>
-    <DiffSourcePicker source={source} onSourceChange={setSource} hasTask={hasTask}
-      branches={branches} branch={branch} onBranchChange={setBranch} branchesError={branchesError}
-      loading={remoteLoading} onRefresh={() => setRemoteAttempt((attempt) => attempt + 1)} />
-    {source === "task" && hasTask && tab === "diff" && <TaskCheckpoints room={room} roles={roles} busy={busy} onRestored={onRestored} />}
-  </>;
-
   return <>
     <div className="mh-inspector-bar">
-      <div className="mh-inspector-tabs" role="tablist" aria-label="检视台分类">
-        {tabs.map(({ id: value, label }, index) => <button key={value} type="button" role="tab"
-          id={`${id}-tab-${value}`} aria-controls={`${id}-panel-${value}`} aria-selected={tab === value} tabIndex={tab === value ? 0 : -1}
-          onClick={() => setTab(value)} onKeyDown={(event) => navigateTabs(event, index)}
+      <div className="mh-inspector-tabs" role="tablist" aria-label="工作舞台">
+        {tabs.map(({ id: value, label, Icon }, index) => <button key={value} type="button" role="tab"
+          id={`${id}-tab-${value}`} aria-controls={`${id}-panel-${value}`} aria-selected={tab === value}
+          tabIndex={(tab ?? "diff") === value ? 0 : -1}
+          onClick={() => setView(value)} onKeyDown={(event) => navigateTabs(event, index)}
           ref={(node) => { tabButtons.current[index] = node; }}>
-          {label}
-          {value === "diff" && <small>{files.length}</small>}
+          <Icon size={15} aria-hidden="true" />{label}
         </button>)}
       </div>
-      <button type="button" className="icon-button mh-inspector-close" aria-label="收起检视台" title="收起检视台" onClick={onClose}>
+      <button type="button" className="icon-button mh-inspector-close" aria-label="收起工作舞台" title="收起工作舞台" onClick={onClose}>
         <PanelRightClose size={17} aria-hidden="true" />
       </button>
     </div>
+    <ExecutionTree nodes={nodes} roles={roles} updatedAt={room.updatedAt} selectedId={selectedNode?.id}
+      onSelect={(nodeId) => setView({ nodeId })} />
     <div className="mh-inspector-scroll" ref={scroller}>
-      {tabs.map(({ id: value }, index) => <div key={value} hidden={index !== current} role="tabpanel"
+      {tabs.map(({ id: value }) => <div key={value} hidden={tab !== value} role="tabpanel"
         className="mh-inspector-content" id={`${id}-panel-${value}`} aria-labelledby={`${id}-tab-${value}`}>
         {value === "diff" && <DiffPanel key={source === "branch" ? "branch:" + (branch ?? "") : source}
-          roomId={room.id} files={files} error={activeError} loading={source !== "task" && remoteLoading}
+          files={files} error={activeError} loading={source !== "task" && remoteLoading}
           empty={empty} meta={sourceMeta} scroller={scroller} onComposeReview={onComposeReview}
-          readOnly={source !== "task"} sourcePicker={sourcePicker} />}
-        {value === "files" && index === current && <Suspense fallback={<p className="mh-inspector-empty" role="status">正在打开文件浏览器…</p>}>
+          review={source === "task" ? review : undefined} sourcePicker={<DiffSourcePicker source={source} onSourceChange={setSource} hasTask={hasTask}
+            branches={branches} branch={branch} onBranchChange={setBranch} branchesError={branchesError}
+            loading={remoteLoading} onRefresh={() => setRemoteAttempt((attempt) => attempt + 1)} />}>
+          <section className="mh-stage-delivery" aria-label="本地交付">
+            {(task.taskBranch || task.finalCommitSha || task.setup) && <div className="mh-stage-delivery-meta">
+              {task.taskBranch && <code title={task.taskBranch}>{task.taskBranch}</code>}
+              {task.finalCommitSha && <code title={task.finalCommitSha}>{task.finalCommitSha.slice(0, 12)}</code>}
+              {task.setup && <span title={task.setup.detail}>
+                环境初始化 · {{ running: "执行中", passed: "通过", failed: "失败", interrupted: "已中断" }[task.setup.status]}
+              </span>}
+            </div>}
+            <Verification evidence={organization?.evidence} />
+            {hasTask && <TaskCheckpoints room={room} roles={roles} busy={busy} onRestored={onRestored} />}
+            {deliveryActions}
+          </section>
+        </DiffPanel>}
+        {value === "files" && tab === value && <Suspense fallback={<p className="mh-inspector-empty" role="status">正在打开文件浏览器…</p>}>
           <FileBrowser room={room} />
         </Suspense>}
-        {value === "status" && index === current && <RuntimePanel room={room} roles={roles} onOpenSource={onOpenSource} deliveryActions={deliveryActions} />}
+        {value === "memory" && tab === value && <>
+          <Suspense fallback={<p className="mh-inspector-empty" role="status">正在打开记忆档案…</p>}>
+            <MemoryProfiles workspaceId={room.workspaceId} activityId={memoryActivity} />
+          </Suspense>
+          <button type="button" className="button secondary mh-stage-memory-search" onClick={onOpenMemory}>
+            <Search size={14} aria-hidden="true" />搜索项目记忆
+          </button>
+          {sources.some(({ sourceEventId }) => sourceEventId !== undefined) && <section className="mh-inspector-sources">
+            <h3>房间引用</h3>
+            <MemorySourceBadges hits={sources} onOpen={onOpenSource} />
+          </section>}
+        </>}
       </div>)}
+      {selectedNode && organization && <div key={selectedNode.id} className="mh-inspector-content">
+        <NodeDetails node={selectedNode} role={roles.find(({ id }) => id === selectedNode.roleId)}
+          organization={organization} updatedAt={room.updatedAt} goal={room.subtaskGoals?.get(selectedNode.id)} onModel={onModel} />
+        {selectedNode.tier === "subagent" && <ChildDiff roomId={room.id} node={selectedNode} scroller={scroller} />}
+      </div>}
     </div>
   </>;
 }
 
-export function Inspector({ room, onClose, onRevert, onOpenSource, busy, roles, onComposeReview, deliveryActions, sourceRequest, onRestored }: {
-  deliveryActions?: ReactNode;
-  room: RoomDetail;
-  onClose(): void;
+export function Inspector({ onRevert, collapsedSidebar, ...props }: StageProps & {
   onRevert(expected: GitSnapshot): void;
-  onOpenSource(hit: MemoryHit): void;
-  busy: boolean;
-  roles: RoleProfile[];
-  onComposeReview(text: string): void;
-  sourceRequest?: { source: DiffSourceKind; roomId: string; nonce: number };
-  onRestored?(): void;
+  collapsedSidebar: boolean;
 }) {
+  const { room, busy } = props;
   const [requestedWidth, setRequestedWidth] = useState(savedWidth);
   const [viewport, setViewport] = useState(() => window.innerWidth);
   const [resizing, setResizing] = useState(false);
   const drag = useRef<{ pointerId: number; x: number; start: number; current: number } | undefined>(undefined);
-  const maximumWidth = Math.max(minimumWidth, Math.floor(viewport * 0.65));
+  const remaining = viewport - (collapsedSidebar ? 0 : 236) - 340;
+  const maximumWidth = Math.max(minimumWidth, Math.min(remaining, Math.floor(viewport * 0.66)));
   const clamp = (value: number) => Math.max(minimumWidth, Math.min(maximumWidth, Math.round(value)));
-  const width = clamp(requestedWidth);
+  const width = clamp(requestedWidth ?? Math.min(720, viewport * 0.39));
   const stopped = !room.hasActiveJob && (room.status === "paused" || room.status === "idle")
     ? room.taskState.stoppedSnapshot : undefined;
 
@@ -525,14 +545,13 @@ export function Inspector({ room, onClose, onRevert, onOpenSource, busy, roles, 
     persistWidth(value);
   }
 
-  return <aside className="mh-inspector" aria-label="检视台" data-resizing={resizing}
+  return <aside className="mh-inspector" aria-label="活体工作舞台" data-resizing={resizing}
     style={{ "--mh-inspector-width": `${width}px` } as CSSProperties}>
-    <div className="mh-inspector-resize" role="separator" tabIndex={0} aria-label="调整检视台宽度"
+    <div className="mh-inspector-resize" role="separator" tabIndex={0} aria-label="调整工作舞台宽度"
       aria-orientation="vertical" aria-valuemin={minimumWidth} aria-valuemax={maximumWidth} aria-valuenow={width}
       onPointerDown={beginResize} onPointerMove={moveResize} onPointerUp={endResize} onPointerCancel={endResize}
       onLostPointerCapture={endResize} onKeyDown={resizeWithKeys} />
-    <InspectorTabs key={room.id} room={room} onClose={onClose} onOpenSource={onOpenSource} roles={roles}
-      onComposeReview={onComposeReview} deliveryActions={deliveryActions} sourceRequest={sourceRequest} busy={busy} onRestored={onRestored} />
+    <InspectorTabs key={room.id} {...props} />
     {stopped && <div className="mh-inspector-footer">
       <button type="button" className="button secondary" disabled={busy} onClick={() => onRevert(stopped)}>
         <Undo2 size={16} aria-hidden="true" />退回本轮修改前

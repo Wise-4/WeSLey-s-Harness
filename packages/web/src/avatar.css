@@ -17,14 +17,14 @@
   border-radius: 9px;
   background: color-mix(in srgb, var(--role-color, var(--accent)) 13%, var(--panel));
   color: var(--role-color, var(--accent));
-  font-size: 13px;
+  font-size: var(--fs-control);
   font-weight: 700;
   line-height: 1;
   white-space: nowrap;
 }
 
-.mh-role-avatar[data-size="sm"] { width: 26px; height: 26px; border-radius: 7px; font-size: 11px; }
-.mh-role-avatar[data-size="lg"] { width: 42px; height: 42px; border-radius: 11px; font-size: 17px; }
+.mh-role-avatar[data-size="sm"] { width: 26px; height: 26px; border-radius: 7px; font-size: var(--fs-meta); }
+.mh-role-avatar[data-size="lg"] { width: 42px; height: 42px; border-radius: 11px; font-size: var(--fs-title); }
 
 .mh-role-avatar-image {
   display: block;

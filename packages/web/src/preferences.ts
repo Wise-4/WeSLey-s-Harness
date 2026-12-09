@@ -1,20 +1,15 @@
+import type { RoleProfile, TeamConfig } from "@myharness/shared";
+
 export interface OperatorProfile {
   name: string;
   avatar?: string;
 }
 
-export interface SidebarSections {
-  workspaces: boolean;
-  rooms: boolean;
-  team: boolean;
-}
-
 export const operatorProfileKey = "myharness.operator.profile";
 export const sidebarCollapsedKey = "myharness.sidebar.collapsed";
-export const sidebarSectionsKey = "myharness.sidebar.sections";
+const defaultTeamKey = "myharness.team.default";
 
 export const defaultOperatorProfile: OperatorProfile = { name: "你" };
-export const defaultSidebarSections: SidebarSections = { workspaces: false, rooms: false, team: false };
 
 interface StorageLike {
   getItem(key: string): string | null;
@@ -80,17 +75,25 @@ export function saveSidebarCollapsed(collapsed: boolean): void {
   }
 }
 
-export function readSidebarSections(): SidebarSections {
-  const saved = readJson(sidebarSectionsKey);
-  if (!saved || typeof saved !== "object") return defaultSidebarSections;
-  const { workspaces, rooms, team } = saved as Partial<Record<keyof SidebarSections, unknown>>;
-  return {
-    workspaces: typeof workspaces === "boolean" ? workspaces : false,
-    rooms: typeof rooms === "boolean" ? rooms : false,
-    team: typeof team === "boolean" ? team : false,
-  };
+export function readDefaultTeam(): TeamConfig | undefined {
+  const saved = readJson(defaultTeamKey);
+  if (!saved || typeof saved !== "object") return;
+  const { neonRoleId, astraRoleId, subagentRoleIds, maxConcurrency } = saved as Partial<TeamConfig>;
+  if (typeof neonRoleId === "string" && typeof astraRoleId === "string" && Array.isArray(subagentRoleIds) &&
+    subagentRoleIds.every((id) => typeof id === "string") && maxConcurrency && Number.isSafeInteger(maxConcurrency) && maxConcurrency > 0) {
+    return { neonRoleId, astraRoleId, subagentRoleIds, maxConcurrency };
+  }
 }
 
-export function saveSidebarSections(sections: SidebarSections): void {
-  writeJson(sidebarSectionsKey, sections);
+export function saveDefaultTeam(team: TeamConfig): void {
+  localStorage.setItem(defaultTeamKey, JSON.stringify(team));
+}
+
+export function suggestedTeam(roles: RoleProfile[]): TeamConfig {
+  const neonRoleId = roles.find(({ handle }) => handle === "neon")?.id ?? "";
+  const astraRoleId = roles.find(({ handle }) => handle === "astra")?.id ?? "";
+  return {
+    neonRoleId, astraRoleId, maxConcurrency: 10,
+    subagentRoleIds: roles.filter(({ id }) => id !== neonRoleId && id !== astraRoleId).map(({ id }) => id),
+  };
 }

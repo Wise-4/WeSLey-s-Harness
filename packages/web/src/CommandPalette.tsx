@@ -1,10 +1,10 @@
 import {
-  Focus, FolderGit2, Layers, MessageSquare, Palette, PanelLeft, PanelRight, Plus, Search,
+  Focus, FolderGit2, Layers, MessageSquare, Network, Palette, PanelLeft, PanelRight, Plus, Search,
   SlidersHorizontal, Sparkles, Terminal, UserRound, type LucideIcon,
 } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import type { DiffSourceKind } from "@myharness/shared";
-import { isDarkTheme, type Theme } from "./themes.js";
+import type { DiffSourceKind, RoleProfile } from "@myharness/shared";
+import type { Theme } from "./themes.js";
 import { statusLabels, type RoomSummary, type Workspace } from "./types.js";
 import "./command-palette.css";
 
@@ -23,9 +23,9 @@ const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/u.test(naviga
 const mod = isMac ? "⌘" : "Ctrl";
 
 export default function CommandPalette({
-  workspaces, workspaceId, rooms, roomId, theme, inspector, sidebarCollapsed,
+  workspaces, workspaceId, rooms, roomId, theme, inspector, sidebarCollapsed, roles,
   onClose, onWorkspaceChange, onRoomChange, onNewRoom, onToggleInspector, onToggleSidebar, onThemeChange,
-  onFocusComposer, onOpenMemory, onManageRoles, onOpenProfile, onDiffSource,
+  onFocusComposer, onOpenMemory, onManageRoles, onOpenProfile, onDiffSource, onConfigureTeam, onOverrideRole,
 }: {
   workspaces: Workspace[];
   workspaceId?: string;
@@ -34,6 +34,7 @@ export default function CommandPalette({
   theme: Theme;
   inspector: boolean;
   sidebarCollapsed: boolean;
+  roles: RoleProfile[];
   onClose(): void;
   onWorkspaceChange(id: string): void;
   onRoomChange(id: string): void;
@@ -46,6 +47,8 @@ export default function CommandPalette({
   onManageRoles(): void;
   onOpenProfile(): void;
   onDiffSource(source: DiffSourceKind): void;
+  onConfigureTeam(): void;
+  onOverrideRole(roleId: string): void;
 }) {
   const [query, setQuery] = useState("");
   const [index, setIndex] = useState(0);
@@ -57,16 +60,17 @@ export default function CommandPalette({
   const commands = useMemo<Command[]>(() => {
     const actions: Command[] = [
       ...(workspaceId ? [{ id: "new-room", group: "操作", label: "新建房间", keywords: "create room 会话", Icon: Plus, run: onNewRoom }] : []),
-      { id: "toggle-inspector", group: "操作", label: inspector ? "关闭检视台" : "打开检视台",
+      { id: "toggle-inspector", group: "操作", label: inspector ? "关闭工作舞台" : "打开工作舞台",
         hint: inspector ? "隐藏右侧面板" : "显示右侧面板", keywords: "inspector diff panel 右侧 面板", shortcut: `${mod} I`,
         Icon: PanelRight, run: onToggleInspector },
       { id: "toggle-sidebar", group: "操作", label: sidebarCollapsed ? "展开侧栏" : "折叠侧栏", keywords: "sidebar nav 侧栏",
         shortcut: `${mod} B`, Icon: PanelLeft, run: onToggleSidebar },
-      { id: "toggle-theme", group: "操作", label: isDarkTheme(theme) ? "切换到浅色主题" : "切换到深色主题",
-        hint: isDarkTheme(theme) ? "白昼冷晶" : "深空石墨", keywords: "theme dark light 外观 主题", Icon: Palette,
-        run: () => onThemeChange(isDarkTheme(theme) ? "crystal" : "obsidian") },
+      { id: "toggle-theme", group: "操作", label: theme === "dark" ? "切换到浅色主题" : "切换到深色主题",
+        keywords: "theme dark light 外观 主题", Icon: Palette,
+        run: () => onThemeChange(theme === "dark" ? "light" : "dark") },
       { id: "focus-composer", group: "操作", label: "聚焦输入框", keywords: "focus composer message 输入 消息", Icon: Focus, run: onFocusComposer },
       { id: "memory", group: "操作", label: "搜索项目记忆", keywords: "memory search 记忆 检索", Icon: Search, run: onOpenMemory },
+      { id: "team", group: "操作", label: "团队配置", keywords: "team neon astra subagents", Icon: Network, run: onConfigureTeam },
       { id: "roles", group: "操作", label: "角色管理", keywords: "role manage 团队 角色", Icon: SlidersHorizontal, run: onManageRoles },
       { id: "profile", group: "操作", label: "个人资料", keywords: "profile 昵称 头像", Icon: UserRound, run: onOpenProfile },
       ...(roomId ? [
@@ -86,9 +90,13 @@ export default function CommandPalette({
       id: "workspace:" + workspace.id, group: "工作区", label: workspace.name, hint: workspace.defaultBranch,
       keywords: "workspace repo 仓库 " + workspace.repoRoot, Icon: FolderGit2, run: () => onWorkspaceChange(workspace.id),
     }));
-    return [...actions, ...roomCommands, ...workspaceCommands];
-  }, [workspaces, workspaceId, rooms, roomId, theme, inspector, sidebarCollapsed,
-    onNewRoom, onToggleInspector, onToggleSidebar, onThemeChange, onFocusComposer, onOpenMemory, onManageRoles, onOpenProfile, onDiffSource, onRoomChange, onWorkspaceChange]);
+    const modelCommands: Command[] = roomId ? roles.map((role) => ({
+      id: "model:" + role.id, group: "本房间模型", label: `切换 @${role.handle} 的模型`,
+      hint: role.displayName, keywords: "role model", Icon: SlidersHorizontal, run: () => onOverrideRole(role.id),
+    })) : [];
+    return [...actions, ...roomCommands, ...workspaceCommands, ...modelCommands];
+  }, [workspaces, workspaceId, rooms, roomId, theme, inspector, sidebarCollapsed, roles,
+    onNewRoom, onToggleInspector, onToggleSidebar, onThemeChange, onFocusComposer, onOpenMemory, onManageRoles, onOpenProfile, onDiffSource, onConfigureTeam, onOverrideRole, onRoomChange, onWorkspaceChange]);
 
   const matches = useMemo(() => {
     const tokens = query.trim().toLowerCase().split(/\s+/u).filter(Boolean);

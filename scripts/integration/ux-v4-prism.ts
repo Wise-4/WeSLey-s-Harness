@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { RoleProfile } from "../../packages/shared/src/index.js";
+import type { DecisionCard, ExecutionNode, InboxGroup, OrganizationState, RoleProfile, TeamConfig } from "../../packages/shared/src/index.js";
 import { HttpError, roleInput } from "../../packages/server/src/runtime/inputs.js";
 import { composeRolePrompt } from "../../packages/server/src/runtime/room-runtime.js";
 import { startDaemon } from "../../packages/server/src/index.js";
@@ -18,8 +18,8 @@ interface TestStorage {
 interface ProfileModule {
   readOperatorProfile(): { name: string; avatar?: string };
   saveOperatorProfile(profile: { name: string; avatar?: string }): { name: string; avatar?: string };
-  readSidebarSections(): { workspaces: boolean; rooms: boolean; team: boolean };
-  saveSidebarSections(sections: { workspaces: boolean; rooms: boolean; team: boolean }): void;
+  readDefaultTeam(): TeamConfig | undefined;
+  saveDefaultTeam(team: TeamConfig): void;
   readSidebarCollapsed(): boolean;
   saveSidebarCollapsed(collapsed: boolean): void;
 }
@@ -39,9 +39,11 @@ const role: RoleProfile = {
   id: "astra", handle: "astra", displayName: "Astra", avatar: "prism",
   acpCommand: "fixture", acpArgs: [], rolePrompt: "Fixture", profileVersion: 1, defaultAccess: "discuss",
 };
+const roles = [role, ...["neon", "worker"].map((id) => ({ ...role, id, handle: id, displayName: id }))];
+const team: TeamConfig = { neonRoleId: "neon", astraRoleId: "astra", subagentRoleIds: ["worker"], maxConcurrency: 20 };
 const workspace = { id: "ws", name: "Repo", repoRoot: "/tmp/repo", defaultBranch: "main", createdAt: 0 };
 const room = {
-  id: "room", workspaceId: "ws", title: "演示房间", status: "idle" as const, taskState: {}, createdAt: 0, updatedAt: 0,
+  id: "room", workspaceId: "ws", title: "演示房间", status: "idle" as const, taskState: { roomId: "room", mandateEpoch: 1, inboxGroup: "idle" as InboxGroup }, createdAt: 0, updatedAt: 0,
 };
 
 const server = await createServer({
@@ -56,6 +58,8 @@ try {
   const { Sidebar } = await server.ssrLoadModule("/src/Sidebar.tsx");
   const { ProfileDialog } = await server.ssrLoadModule("/src/Profile.tsx");
   const { RoleAvatar } = await server.ssrLoadModule("/src/Avatar.tsx");
+  const { ExecutionTree, NodeDetails, Verification } = await server.ssrLoadModule("/src/LiveStage.tsx");
+  const { readTheme, themes } = await server.ssrLoadModule("/src/themes.ts");
   const preferences = await server.ssrLoadModule("/src/preferences.ts") as ProfileModule;
 
   assert.deepEqual(preferences.readOperatorProfile(), { name: "你" });
@@ -67,8 +71,11 @@ try {
   assert.equal(preferences.readSidebarCollapsed(), true);
   preferences.saveSidebarCollapsed(false);
   assert.equal(preferences.readSidebarCollapsed(), false);
-  preferences.saveSidebarSections({ workspaces: false, rooms: true, team: false });
-  assert.deepEqual(preferences.readSidebarSections(), { workspaces: false, rooms: true, team: false });
+  assert.equal(themes.length, 2);
+  for (const [key, theme] of [["obsidian", "dark"], ["warm", "dark"], ["crystal", "light"], ["alabaster", "light"], ["unknown", "dark"]] as const) {
+    values.set("myharness.theme", key);
+    assert.equal(readTheme(), theme);
+  }
 
   const composer = renderToStaticMarkup(createElement(Composer, {
     room: { ...room, sessions: [], events: [], liveTurns: [], streamSeq: 0 },
@@ -78,7 +85,7 @@ try {
   assert(!composer.includes("本聊天模型"));
   assert(!composer.includes("测试命令"));
   assert(!composer.includes("mh-room-role"));
-  assert(!composer.includes("mh-composer-hint"));
+  assert(composer.includes("mh-composer-route") && composer.includes("neon"));
   assert(composer.includes('rows="2"'));
   assert(composer.includes("mh-composer-bar"));
   assert(composer.includes('aria-label="发消息"'));
@@ -87,14 +94,18 @@ try {
   assert(composer.includes('aria-label="点名角色"'));
   assert(!composer.includes('aria-label="消息模式"'));
 
-  const team = { neonRoleId: "neon", astraRoleId: "astra", subagentRoleIds: ["worker"], maxConcurrency: 20 };
-  const configuredRoom = { ...room, taskState: { team } };
+  const configuredRoom = { ...room, taskState: { ...room.taskState, team } };
   const settings = renderToStaticMarkup(createElement(Dialogs, {
-    dialog: { kind: "team", room: configuredRoom }, roles: [role, ...["neon", "worker"].map((id) => ({ ...role, id, handle: id }))],
+    dialog: { kind: "team", room: configuredRoom }, roles,
     room: configuredRoom, onClose: () => {},
   }));
   assert(settings.includes("交互主脑 neon") && settings.includes("工程主脑 astra") && settings.includes("执行池"));
-  assert(settings.includes('value="20"') && settings.includes("保存团队"));
+  assert(settings.includes('value="20"') && settings.includes("保存团队") && settings.includes("新房间默认"));
+  const renderDefaults = () => renderToStaticMarkup(createElement(Dialogs, { dialog: { kind: "team" }, roles, onClose: () => {} }));
+  assert(renderDefaults().includes('value="10"'));
+  preferences.saveDefaultTeam(team);
+  assert.deepEqual(preferences.readDefaultTeam(), team);
+  assert(renderDefaults().includes('value="20"'));
 
   const humanEvent: RoomEvent = {
     id: 1, roomId: "room", workspaceId: "ws", seq: 1, kind: "human_message", actorType: "human",
@@ -104,27 +115,76 @@ try {
     id: 2, roomId: "room", workspaceId: "ws", seq: 2, kind: "agent_message", actorType: "agent",
     actorId: role.id, mandateEpoch: 1, contentText: "好的", createdAt: Date.now(),
   };
-  const timeline = renderToStaticMarkup(createElement(ChatTimeline, {
-    room: { ...room, events: [humanEvent, agentEvent], sessions: [], streamSeq: 2, liveTurns: [] },
-    roles: [role], operator: { name: "小林", avatar: "prism" },
-    onOpenSource: () => {}, onStopTurn: () => {}, onRetry: () => {}, retryBusy: false,
-  }));
+  const decision: DecisionCard = { id: "choice", kind: "functional", question: "继续使用现有接口？",
+    options: [{ id: "keep", label: "沿用接口" }, { id: "switch", label: "切换接口" }] };
+  const now = Date.now();
+  const nodes: ExecutionNode[] = [
+    { id: "n", tier: "neon", roleId: "neon", status: "waiting", summary: "等待拍板", startedAt: now - 4000 },
+    { id: "a", tier: "astra", parentId: "n", roleId: "astra", status: "completed", summary: "验证通过", startedAt: now - 3500, endedAt: now - 1000 },
+    ...["child-a", "child-b"].map((id): ExecutionNode => ({ id, tier: "subagent", parentId: "a", roleId: "worker", status: "completed",
+      summary: id, startedAt: now - 2000, endedAt: now - 1000, changes: " 1 file changed, 2 insertions(+)" })),
+  ];
+  const organization: OrganizationState = { phase: "decision", request: "修复导出", revisionCount: 2, nodes, decision,
+    assignment: { background: "旧接口仍在使用", goal: "修复任务", constraints: ["保留旧接口"], preferences: "" },
+    evidence: { head: "head", tree: "tree", indexTree: "tree", files: [], stat: "", verification: "pnpm test exit=0\npassed",
+      exitCode: 0, test: { command: "pnpm", args: ["test"] } } };
+  const decisionEvent: RoomEvent = { ...agentEvent, kind: "decision_requested", id: 4, seq: 4, actorType: "system", payload: decision };
+  const completedChoice: RoomEvent = { ...humanEvent, id: 5, seq: 5, contentText: decision.options[0]?.label,
+    payload: { cardId: decision.id, optionId: "keep" } };
+  const timelineProps = {
+    room: { ...configuredRoom, taskState: { ...configuredRoom.taskState, organization },
+      events: [humanEvent, { ...agentEvent, payload: { requestEventId: humanEvent.id } },
+        { ...agentEvent, id: 3, seq: 3, actorId: "worker", contentText: "子任务内部输出", payload: { instanceId: "child-a" } }, decisionEvent],
+      sessions: [], streamSeq: 4, liveTurns: [] },
+    roles, operator: { name: "小林", avatar: "prism" },
+    onOpenSource: () => {}, onStopTurn: () => {}, onRetry: () => {}, retryBusy: false, onDecide: async () => {},
+  };
+  const timeline = renderToStaticMarkup(createElement(ChatTimeline, timelineProps));
   assert(timeline.includes("mh-message--human") && timeline.includes("mh-message--agent"));
   assert(timeline.includes("mh-human-text") && timeline.includes("小林") && timeline.includes("Astra"));
+  assert(timeline.includes("待我拍板") && timeline.includes("沿用接口") && timeline.includes("切换接口"));
+  assert(timeline.includes("mh-process") && !timeline.includes("子任务内部输出"));
+  assert(renderToStaticMarkup(createElement(ChatTimeline, { ...timelineProps, display: "full" })).includes("子任务内部输出"));
+
+  const resolved = renderToStaticMarkup(createElement(ChatTimeline, { ...timelineProps, room: { ...timelineProps.room,
+    events: [...timelineProps.room.events, completedChoice], taskState: { ...configuredRoom.taskState, organization: { ...organization, decision: undefined } } } }));
+  assert(resolved.includes("已拍板") && resolved.includes('aria-pressed="true"'));
+  const snapshotCard = renderToStaticMarkup(createElement(ChatTimeline, { ...timelineProps, room: { ...timelineProps.room, events: [] } }));
+  assert(snapshotCard.includes(decision.question));
+
+  const tree = renderToStaticMarkup(createElement(ExecutionTree, { nodes, roles, updatedAt: now, selectedId: "child-b", onSelect: () => {} }));
+  assert(tree.indexOf("neon · @neon") < tree.indexOf("astra · @astra"));
+  assert.equal(tree.match(/class="mh-stage-node"/gu)?.length, 4);
+  assert(tree.includes('aria-pressed="true"') && tree.includes("1 file changed"));
+  const { retainHistory, roomUpdate } = await server.ssrLoadModule("/src/use-room.ts");
+  const runningWorker = { ...nodes[2], status: "running", summary: "迁移导出字段" };
+  const observed = retainHistory(undefined, { ...timelineProps.room,
+    taskState: { ...configuredRoom.taskState, organization: { ...organization, nodes: [runningWorker] } } });
+  const completed = roomUpdate(observed, { type: "room.state_changed", seq: 5, ts: now,
+    payload: { status: "idle", taskState: { ...configuredRoom.taskState, organization } } });
+  assert.equal(completed.subtaskGoals.get("child-a"), runningWorker.summary);
+  const child = renderToStaticMarkup(createElement(NodeDetails, { node: nodes[2], role: roles[2], organization, updatedAt: now,
+    goal: completed.subtaskGoals.get("child-a"), onModel: () => {} }));
+  assert(child.includes("子任务目标") && child.includes(runningWorker.summary));
+
+  const details = renderToStaticMarkup(createElement(NodeDetails, { node: nodes[1], role, organization, updatedAt: now, onModel: () => {} }));
+  assert(details.includes("返工 2 轮") && details.includes("保留旧接口") && details.includes("回归验证通过") && details.includes("pnpm test exit=0"));
+  assert(renderToStaticMarkup(createElement(Verification, { evidence: { ...organization.evidence, exitCode: 7 } })).includes("回归验证失败"));
 
   const sidebar = renderToStaticMarkup(createElement(Sidebar, {
-    workspaces: [workspace], rooms: [room], roles: [role], activeRoleIds: [], theme: "obsidian",
-    profile: { name: "小林", avatar: "prism" }, room: { ...room, sessions: [], events: [], liveTurns: [], streamSeq: 0 },
-    workspaceId: "ws", roomId: "room",
+    workspaces: [workspace], rooms: [{ ...room, taskState: { ...room.taskState, inboxGroup: "merge" } },
+      { ...room, id: "running", title: "后台任务", lastActivityId: 10, taskState: { ...room.taskState, inboxGroup: "running" } },
+      { ...room, id: "choice", title: "设计确认", taskState: { ...room.taskState, inboxGroup: "decision" } }],
+    readActivity: {}, theme: "dark", profile: { name: "小林", avatar: "prism" }, workspaceId: "ws", roomId: "room",
     onWorkspaceChange: () => {}, onRoomChange: () => {}, onAddWorkspace: () => {}, onWorkspaceSettings: () => {},
-    onAddRoom: () => {}, onManageRoles: () => {}, onRenameRoom: () => {}, onDeleteRoom: () => {}, onMention: () => {},
-    onConfigureRole: () => {}, onOverrideRole: () => {}, onOpenProfile: () => {}, onThemeChange: () => {},
+    onAddRoom: () => {}, onManageRoles: () => {}, onRenameRoom: () => {}, onDeleteRoom: () => {},
+    onConfigureTeam: () => {}, onOpenProfile: () => {}, onThemeChange: () => {},
   }));
-  assert(sidebar.includes("harness-section-count"));
-  assert(sidebar.includes('aria-expanded="false"'));
-  assert(!sidebar.includes("演示房间"));
-  assert(sidebar.includes("个人资料") && sidebar.includes("小林"));
-  assert(sidebar.includes('aria-label="临时切换 @astra 的模型"'));
+  assert.equal(sidebar.match(/class="harness-section-count"/gu)?.length, 3);
+  assert(sidebar.indexOf("待我拍板") < sidebar.indexOf("执行中") && sidebar.indexOf("执行中") < sidebar.indexOf("待合入"));
+  assert(!sidebar.includes('data-group="idle"') && !sidebar.includes("harness-team-list"));
+  assert(sidebar.includes("演示房间") && sidebar.includes("个人资料") && sidebar.includes("小林"));
+  assert(sidebar.includes("有未读消息") && sidebar.includes("团队配置"));
 
   const profileDialog = renderToStaticMarkup(createElement(ProfileDialog, {
     profile: { name: "小林", avatar: "prism" }, onSave: () => {}, onClose: () => {},
@@ -146,6 +206,8 @@ try {
   assert(composeRolePrompt("Custom", "astra", "edit").startsWith("Custom\n\nYou are @astra"));
   assert(composeRolePrompt("Custom", "astra", "edit").includes("authorized to edit"));
 
+  console.log("V8 Stage 2 UI (SSR): themes, inbox, default team, composer, briefing, decisions, execution tree and verification passed.");
+
   data = await mkdtemp(join(tmpdir(), "myharness-v4-prism-"));
   daemon = await startDaemon(data, 0);
   async function request(path: string, body: unknown) {
@@ -160,7 +222,7 @@ try {
   const rejected = await request("/roles", { handle: "坏提示", displayName: "坏提示", acpCommand: process.execPath, acpArgs: [], rolePrompt: "a\0b" });
   assert.equal(rejected.status, 400);
 
-  console.log("V4 Prism (SSR + API): empty role prompt creation, prompt assembly without leading blank lines, compact composer, human/agent alignment, profile persistence and sidebar collapse passed.");
+  console.log("V4 Prism (SSR + API): empty role prompt creation, prompt assembly without leading blank lines, operator profile and sidebar persistence passed.");
 } finally {
   await server.close();
   await daemon?.close();

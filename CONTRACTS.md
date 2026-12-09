@@ -1,4 +1,4 @@
-# V8 Stage 1 共享契约
+# V8 共享契约
 
 跨端类型在 `packages/shared/src/index.ts`，运行时入口校验在 `runtime/inputs.ts` 和 `transport/mcp-bridge.ts`。以下路径均以 `/api` 为前缀，WS 与当轮 MCP 除外。
 
@@ -46,6 +46,10 @@ astra 的功能性问题先回到 neon。neon 可签发 `functional` 待决策�
 `taskState.organization` 可选。它包含 `phase, request, revisionCount, nodes` 及当前 `assignment, evidence, briefing, decision` 等阶段数据。`nodes` 为带父指针的树，每个节点有 `id,parentId?,tier,roleId,status,startedAt,endedAt?,summary,changes?,worktree?,commit?`。阶段为 neon / small / astra / review / decision / done，节点状态为 running / waiting / completed / stopped / failed。已完成节点以时间戳差计算耗时。终审证据包括验证对应的 Git head、工作树、暂存区、文件、stat、实际命令与退出码。简报为 `{summary,files,verification}`，`briefing` 和 `decision_requested` 事件保留于时间线。
 
 房间 WS 包络为 `{type,roomId,seq,ts,payload}`。初始连接及 `room.state_changed` 带 `status,taskState`，变更推送附 `activeRoleIds` 与 `activeTurnIds`。客户端先读快照，以 seq 去重，按 turnId 跟踪 `agent.chunk`。`event.appended` 推送落盘事件，`room.queue_changed` / `turn.retries_changed` / `diff.updated` / `terminal.updated` 分别更新队列、重试、Diff 和终端。工作区 WS 使用 `workspace.room_activity`，包括 `status,inboxGroup,updatedAt,lastActivityId?`，供列表分组与未读水位使用。
+
+### Web 客户端
+
+工作台使用 `taskState.inboxGroup` 分组，按 `organization.nodes[].parentId` 投影执行树。独立子任务 Diff 复用 `GET /rooms/:id/nodes/:nodeId/diff`。当前拍板卡以快照为准，已选项从成功决策生成的 `human_message` 事件的 `cardId` 和 `optionId` 恢复。浏览器保存的新房间默认团队在创建成功后通过现有 `PATCH /rooms/:id` 应用。
 
 ## ACP 会话
 

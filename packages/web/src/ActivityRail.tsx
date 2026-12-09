@@ -8,7 +8,7 @@ const statusLabels: Record<NonNullable<AgentToolActivity["status"]>, string> = {
 };
 const timeFormat = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
 
-function compactDuration(ms: number): string {
+export function compactDuration(ms: number): string {
   const seconds = Math.max(0, Math.round(ms / 1000));
   if (seconds < 60) return `${seconds}s`;
   return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;

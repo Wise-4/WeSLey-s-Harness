@@ -193,3 +193,11 @@ macOS arm64、Node.js v24.10.0 上 `pnpm typecheck`、`pnpm --filter @myharness/
 2026-12-09，macOS / Node.js v24.10.0。`pnpm typecheck` 和 Web 构建退出 0，主入口 298.15 kB（gzip 93.07 kB）。原生 `pnpm p2:accept` 为 10/24；14 套均因宿主拒绝监听 127.0.0.1（EPERM）停止。相同的 24 套脚本以进程内 HTTP/WS 流和跨子进程测试信箱替换 TCP 传输后，24/24 通过，用时 105.46 秒。Git、SQLite、验证命令、受监管 ACP 子进程和生产 HTTP/MCP/WS 处理器均实际运行。V8 八个场景包括同角色实例重叠、合并冲突、回归退出 7 后修复至退出 0、卡片重启与重复选择拒绝，以及 Stop 时保全子工作树。尚待 Windows 实机验证。
 
 本机 headless Chromium 与 Chrome 均在加载空白页时因宿主沙箱启动失败。Web 已通过构建、SSR 与状态更新回归；真实浏览器点击仍待验收。
+
+## V8 Stage 2 · 三栏工作台
+
+- [x] 深浅旗舰主题、状态收件箱、房间与新房间默认团队配置。
+- [x] 简报、拍板卡、角色直聊提示、历史时间线与偏好撤销。
+- [x] 执行节点详情、独立子任务 Diff、多源 Diff、回归证据、Checkpoint、合入入口和记忆档案。
+
+macOS / Node.js v24.10.0。类型检查和生产构建通过，主入口 295.61 kB（gzip 92.51 kB），无体积警告。UX Prism SSR 与角色创建接口回归通过。借助 Stage 1 的无端口测试传输执行 `pnpm p2:accept`，24/24 通过，用时 113.88 秒。Chrome 用隔离页面和固定接口响应验证深浅主题、拍板、子任务 Diff、Split、记忆、快捷键和窄屏抽屉。宿主机回环端口与 Windows 实机待验。

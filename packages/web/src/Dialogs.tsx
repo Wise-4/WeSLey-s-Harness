@@ -4,6 +4,7 @@ import type { DeliveryPreview, ManagedWorktree, RoleProfile, SpeedTier, TeamConf
   WorkspaceSettingsUpdate, WorktreePruneResult } from "@myharness/shared";
 import { api, errorText, roomPath, workspacePath } from "./api.js";
 import { avatarGlyph, avatarPresets, RoleAvatar } from "./Avatar.js";
+import { readDefaultTeam, saveDefaultTeam, suggestedTeam } from "./preferences.js";
 import { roleOptions, statusLabels, type ConfigOption, type DirectoryListing, type OverrideInput,
   type RoleInput, type RolePreset, type RoomDetail, type RoomSummary, type Workspace } from "./types.js";
 import "./navigation.css";
@@ -14,7 +15,8 @@ export type DialogRequest =
   | { kind: "workspaceSettings" | "worktrees"; workspace: Workspace }
   | { kind: "delivery"; room: RoomSummary }
   | { kind: "roles"; roleId?: string }
-  | { kind: "renameRoom" | "deleteRoom" | "team"; room: RoomSummary }
+  | { kind: "renameRoom" | "deleteRoom"; room: RoomSummary }
+  | { kind: "team"; room?: RoomSummary }
   | { kind: "override" | "deleteRole"; roleId: string };
 
 interface DialogsProps {
@@ -668,31 +670,55 @@ function RoleManager({ roles, presets, roleId, actions, onSave, onRequestDelete 
   );
 }
 
-function TeamForm({ room, roles, actions, onSave }: {
-  room: RoomSummary; roles: RoleProfile[]; actions: FormActions; onSave: DialogsProps["onSaveTeam"];
+function TeamSettings({ room, roles, actions, onSave }: {
+  room?: RoomSummary; roles: RoleProfile[]; actions: FormActions; onSave: DialogsProps["onSaveTeam"];
 }) {
-  const saved = room.taskState.team;
-  const [neon, setNeon] = useState(saved?.neonRoleId ?? "");
-  const [astra, setAstra] = useState(saved?.astraRoleId ?? "");
-  const [pool, setPool] = useState<string[]>(saved?.subagentRoleIds ?? []);
+  const [scope, setScope] = useState(room ? "room" : "default");
+  const target = scope === "room" ? room : undefined;
+  const saved = target?.taskState.team ?? readDefaultTeam() ?? suggestedTeam(roles);
+  const locked = target?.taskState.organization && target.taskState.organization.phase !== "done";
+  return <>
+    {room && <div className="harness-team-scope" role="group" aria-label="团队配置范围">
+      <button type="button" aria-pressed={scope === "room"} disabled={actions.pending}
+        onClick={() => { setScope("room"); actions.clearError(); }}>当前房间</button>
+      <button type="button" aria-pressed={scope === "default"} disabled={actions.pending}
+        onClick={() => { setScope("default"); actions.clearError(); }}>新房间默认</button>
+    </div>}
+    <TeamForm key={scope} saved={saved} roles={roles} actions={actions} locked={!!locked} isDefault={!target}
+      onSave={async (team) => {
+        if (target) await onSave(target.id, team);
+        else saveDefaultTeam(team);
+      }} />
+  </>;
+}
+
+function TeamForm({ saved, roles, actions, isDefault, locked, onSave }: {
+  saved: TeamConfig; roles: RoleProfile[]; actions: FormActions; isDefault: boolean; locked: boolean;
+  onSave(team: TeamConfig): Promise<void>;
+}) {
+  const [neon, setNeon] = useState(() => roles.some(({ id }) => id === saved.neonRoleId) ? saved.neonRoleId : "");
+  const [astra, setAstra] = useState(() => roles.some(({ id }) => id === saved.astraRoleId) ? saved.astraRoleId : "");
+  const [pool, setPool] = useState(saved.subagentRoleIds);
   const available = roles.filter(({ id }) => id !== neon && id !== astra);
   const subagentRoleIds = available.filter(({ id }) => pool.includes(id)).map(({ id }) => id);
-  return <form className="harness-dialog-body" onSubmit={actions.submit((data) => onSave(room.id, {
+  return <form className="harness-dialog-body" onSubmit={actions.submit((data) => onSave({
     neonRoleId: neon, astraRoleId: astra, subagentRoleIds, maxConcurrency: Number(field(data, "maxConcurrency")),
   }))}>
+    {isDefault && <p className="harness-dialog-hint">应用于此浏览器创建的新房间。</p>}
+    {locked && <p className="harness-dialog-hint">当前任务结束后可更改房间团队。</p>}
     {([{ label: "交互主脑 neon", value: neon, set: setNeon, other: astra },
       { label: "工程主脑 astra", value: astra, set: setAstra, other: neon }] as const).map(({ label, value, set, other }) =>
       <label className="harness-field" key={label}>{label}
-        <select required value={value} onChange={(event) => set(event.currentTarget.value)} disabled={actions.pending}>
+        <select required value={value} onChange={(event) => set(event.currentTarget.value)} disabled={actions.pending || locked}>
           <option value="">选择角色</option>
           {roles.map(({ id, handle, displayName }) => <option key={id} value={id} disabled={id === other}>
             @{handle} · {displayName}
           </option>)}
         </select>
       </label>)}
-    <Section title="执行池">
+    <Section title="执行池 subagents">
       {available.map(({ id, handle, displayName }) => <label key={id} className="harness-checkbox">
-        <input type="checkbox" disabled={actions.pending} checked={pool.includes(id)} onChange={(event) => {
+        <input type="checkbox" disabled={actions.pending || locked} checked={pool.includes(id)} onChange={(event) => {
           const checked = event.currentTarget.checked;
           setPool((ids) => checked ? [...ids, id] : ids.filter((item) => item !== id));
         }} /> @{handle} · {displayName}
@@ -700,10 +726,10 @@ function TeamForm({ room, roles, actions, onSave }: {
       {!available.length && <p className="harness-dialog-hint">在角色管理中添加执行角色。</p>}
       <label className="harness-field">并发实例上限
         <input name="maxConcurrency" type="number" min={1} max={Number.MAX_SAFE_INTEGER} step={1}
-          defaultValue={saved?.maxConcurrency ?? 10} required disabled={actions.pending} />
+          defaultValue={saved.maxConcurrency} required disabled={actions.pending || locked} />
       </label>
     </Section>
-    <Footer actions={actions} label="保存团队" disabled={!neon || !astra || !subagentRoleIds.length} />
+    <Footer actions={actions} label={isDefault ? "保存默认团队" : "保存团队"} disabled={locked || !neon || !astra || !subagentRoleIds.length} />
   </form>;
 }
 
@@ -991,8 +1017,8 @@ function DialogView({ dialog, roles, presets, workspaces, room, onClose, onRegis
     );
   }
 
-  if (dialog.kind === "team") return <Modal title="房间团队" context={dialog.room.title} actions={actions}>
-    <TeamForm room={dialog.room} roles={roles} actions={actions} onSave={onSaveTeam} />
+  if (dialog.kind === "team") return <Modal title="团队配置" context={dialog.room?.title} actions={actions}>
+    <TeamSettings room={room?.id === dialog.room?.id ? room : dialog.room} roles={roles} actions={actions} onSave={onSaveTeam} />
   </Modal>;
 
   if (dialog.kind === "roles") {
@@ -1035,6 +1061,6 @@ function DialogView({ dialog, roles, presets, workspaces, room, onClose, onRegis
 
 export function Dialogs(props: DialogsProps) {
   const { dialog } = props;
-  const key = "roleId" in dialog ? dialog.roleId : "room" in dialog ? dialog.room.id : "workspace" in dialog ? dialog.workspace.id : undefined;
+  const key = "roleId" in dialog ? dialog.roleId : "room" in dialog ? dialog.room?.id : "workspace" in dialog ? dialog.workspace.id : undefined;
   return <DialogView key={`${dialog.kind}:${key ?? ""}`} {...props} />;
 }

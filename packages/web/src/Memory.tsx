@@ -13,8 +13,8 @@ const scopeLabels: Record<MemoryScopeFilter, string> = {
 const scopes = ["room", "workspace", "global", "all"] as const;
 const pageSize = 20;
 
-function MemoryProfileCard({ target, workspaceId, onSaved }: {
-  target: MemoryProfileTarget; workspaceId: string; onSaved(): void;
+function MemoryProfileCard({ target, workspaceId, onSaved, activityId }: {
+  target: MemoryProfileTarget; workspaceId: string; onSaved?(): void; activityId?: number;
 }) {
   const heading = useId();
   const title = target === "preference" ? "个人偏好" : "项目事实";
@@ -35,7 +35,7 @@ function MemoryProfileCard({ target, workspaceId, onSaved }: {
         if (!controller.signal.aborted) setNotice({ error: true, text: errorText(error) });
       });
     return () => controller.abort();
-  }, [path, reload]);
+  }, [path, reload, activityId]);
   useEffect(() => () => writeRequest.current?.abort(), []);
 
   function resolveConflict(keepDraft: boolean) {
@@ -62,7 +62,7 @@ function MemoryProfileCard({ target, workspaceId, onSaved }: {
       setProfile(updated);
       setDraft(undefined);
       setNotice({ text: "已保存。" });
-      onSaved();
+      onSaved?.();
     } catch (error) {
       if (signal.aborted) return;
       if (error instanceof ApiError && error.status === 409) {
@@ -124,6 +124,15 @@ function MemoryProfileCard({ target, workspaceId, onSaved }: {
     {notice && <p className={notice.error ? "harness-dialog-error" : "mh-memory-status"}
       role={notice.error ? "alert" : "status"}>{notice.text}</p>}
   </section>;
+}
+
+export function MemoryProfiles({ workspaceId, activityId, onSaved }: {
+  workspaceId: string; activityId?: number; onSaved?(): void;
+}) {
+  return <div className="mh-memory-profiles">
+    <MemoryProfileCard target="preference" workspaceId={workspaceId} onSaved={onSaved} activityId={activityId} />
+    <MemoryProfileCard key={workspaceId} target="facts" workspaceId={workspaceId} onSaved={onSaved} activityId={activityId} />
+  </div>;
 }
 
 const managedProfileDoc = (docId?: string) => docId?.startsWith("memory-profile:");
@@ -415,10 +424,7 @@ export function MemorySearch({ workspace, rooms, roomId, onClose, onOpen }: {
       <button type="button" className="icon-button" aria-label="关闭项目记忆" onClick={onClose} disabled={busy}><X size={18} aria-hidden="true" /></button>
     </header>
     <div className="mh-memory-body">
-      <div className="mh-memory-profiles">
-        <MemoryProfileCard target="preference" workspaceId={workspace.id} onSaved={refreshList} />
-        <MemoryProfileCard key={workspace.id} target="facts" workspaceId={workspace.id} onSaved={refreshList} />
-      </div>
+      <MemoryProfiles workspaceId={workspace.id} onSaved={refreshList} />
       <div className="mh-memory-tabs" role="tablist" aria-label="记忆范围">
         {scopes.map((item, index) => <button key={item} type="button" role="tab" id={`${viewId}-${item}`}
           aria-selected={scope === item} aria-controls={viewId} tabIndex={scope === item ? 0 : -1}
