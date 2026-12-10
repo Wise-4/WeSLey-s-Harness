@@ -1,4 +1,4 @@
-import { imageMimeTypes, isRoleHandle, messageMediaLimits, normalizeRoleHandle, type CommandSpec,
+import { imageMimeTypes, isRoleHandle, messageMediaLimits, normalizeRoleHandle, routingCapabilityLimit, workerExperienceLimit, type CommandSpec,
   type GitSnapshot, type ImageMimeType, type MemoryProfileTarget, type MessageImageInput, type MessageRouteInput, type PreviousProcessAcknowledgement, type RoleProfile, type RoomFileReference,
   type RoomRenameInput, type RoomRoleOverride, type RoomUpdateInput, type SpeedTier, type WorkspaceSettingsUpdate } from "@myharness/shared";
 import { mappedPathKey, validMappedPath } from "../git/worktree-environment.js";
@@ -28,8 +28,8 @@ export function memoryUndoInput(value: unknown): { roomId: string; eventId: numb
   return { roomId: required(data.roomId, "roomId"), eventId: number(data.eventId, "eventId") };
 }
 
-export type RoleInput = Omit<RoleProfile, "id" | "profileVersion" | "defaultAccess" | "avatar"> &
-  Partial<Pick<RoleProfile, "defaultAccess">> & { avatar?: string | null };
+export type RoleInput = Omit<RoleProfile, "id" | "profileVersion" | "defaultAccess" | "avatar" | "routing"> &
+  Partial<Pick<RoleProfile, "defaultAccess">> & { avatar?: string | null; routing?: RoleProfile["routing"] | null };
 export type OverrideInput = Pick<RoomRoleOverride, "model" | "effort" | "speedTier">;
 
 export interface MessageInput extends MessageRouteInput {
@@ -60,6 +60,28 @@ function promptText(value: unknown): string {
     throw new HttpError(400, "rolePrompt must be a string without null characters");
   }
   return value;
+}
+
+export function workerExperienceInput(value: unknown): { note: string; expectedRevision: number } {
+  const { note, expectedRevision } = object(value);
+  if (typeof note !== "string" || note.length > workerExperienceLimit || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(note)) {
+    throw new HttpError(400, `note must fit on one line of at most ${workerExperienceLimit} characters`);
+  }
+  if (typeof expectedRevision !== "number" || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
+    throw new HttpError(400, "expectedRevision must be a nonnegative integer");
+  }
+  return { note: note.trim(), expectedRevision };
+}
+
+function routingInput(value: unknown): RoleInput["routing"] {
+  if (value === null || value === undefined) return value;
+  const { capabilityLabel, cost } = object(value);
+  const label = optional(capabilityLabel, "routing.capabilityLabel")?.trim();
+  if (label && (label.length > routingCapabilityLimit || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(label))) {
+    throw new HttpError(400, `routing.capabilityLabel must fit on one line of at most ${routingCapabilityLimit} characters`);
+  }
+  if (cost !== undefined && cost !== "included" && cost !== "metered") throw new HttpError(400, "Invalid routing cost preference");
+  return label || cost ? { capabilityLabel: label, cost } : null;
 }
 
 function checkedHandle(value: unknown, field: string): string {
@@ -152,6 +174,7 @@ export function roleInput(value: unknown): RoleInput {
     effort: optional(data.effort, "effort"),
     speedTier: speed(data.speedTier),
     rolePrompt: promptText(data.rolePrompt),
+    routing: routingInput(data.routing),
     defaultAccess: access,
   };
 }

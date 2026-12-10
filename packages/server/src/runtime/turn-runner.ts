@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { appendTurnChunk, type AgentChunk, type AgentToolActivity, type CommandSpec, type DeniedTool,
-  type EmptyFailure, type LiveTurn, type MessageMedia, type RoleProfile, type StopTurnResult } from "@myharness/shared";
+  type EmptyFailure, type LiveTurn, type MessageMedia, type RoleProfile, type StopTurnResult,
+  type WorkerExperience, type WorkerOutcome } from "@myharness/shared";
 import { AcpClient, AcpProviderError, type AcpPermissionRequest } from "../acp/acp-client.js";
 import { AcpSessionPool, type AcpLease, type AcpPoolKey } from "../acp/acp-session-pool.js";
 import { roleLaunchArgs } from "../acp/launch-args.js";
@@ -11,7 +12,7 @@ import { ProcessExitUnconfirmedError, runCommand, type ProcessSupervisor } from 
 import type { AttachmentStore } from "../storage/attachments.js";
 import type { MemoryProfiles } from "../storage/memory-profiles.js";
 import type { MemoryHit, RoomEvent, RoomRoleSessionRecord, Store } from "../storage/store.js";
-import type { McpBridge, OrganizationAction } from "../transport/mcp-bridge.js";
+import { workerExperienceTool, type McpBridge, type OrganizationAction, type WorkerExperienceInput } from "../transport/mcp-bridge.js";
 import { workspaceSetupCommand } from "./workspace-setup.js";
 import { HttpError, type OverrideInput } from "./inputs.js";
 import { inspectToolPermission, prohibitedCommand } from "./permission-policy.js";
@@ -51,14 +52,21 @@ interface TurnRetry {
   resume: () => void;
 }
 
-interface TurnResult { text: string }
+interface TurnResult { text: string; turnId: string }
 
 export interface TurnOptions {
   tier?: "neon" | "astra" | "subagent" | "direct";
+  nodeId?: string;
   instanceId?: string;
   actions?: OrganizationAction["type"][];
-  onAction?: (action: OrganizationAction) => void;
+  onAction?: (action: OrganizationAction, checkTurn: () => void) => void | Promise<void>;
+  onToolActivity?: (activity: AgentToolActivity) => void;
   conclusion?: boolean;
+  worker?: { nodeId: string; reworkOf?: string };
+  astraRouting?: {
+    redact(text: string): string;
+    saveExperience(input: WorkerExperienceInput): WorkerExperience;
+  };
 }
 
 function permissionLabel(request: AcpPermissionRequest): string {
@@ -301,6 +309,9 @@ export class TurnRunner {
     }), job.controller.signal, state.team?.maxConcurrency);
     const { client } = lease;
     const turnId = randomUUID();
+    const attemptStarted = performance.now();
+    const routingContext = options.astraRouting ? "astra-routing-v1" : undefined;
+    const permittedMcpTools = options.astraRouting ? [...options.actions ?? [], workerExperienceTool] : options.actions;
     let finish!: () => void;
     const finished = new Promise<void>((resolve) => { finish = resolve; });
     const active: LiveAgent = {
@@ -319,6 +330,7 @@ export class TurnRunner {
     const toolStatuses = new Map<string, AgentToolActivity["status"]>();
     const sources = new Map<number, MemoryHit>();
     let binding: ReturnType<McpBridge["bind"]> | undefined;
+    let dispatchPending: Promise<void> | undefined;
     let prompting = false;
     let retainProcess = false;
     let rejectInterrupted!: (error: Error) => void;
@@ -344,21 +356,29 @@ export class TurnRunner {
         sources.set(id, { id, roomId, sourceEventId, sourceKind, title, snippet, createdAt });
       }
     };
+    let workerOutcome: WorkerOutcome = "failed";
     try {
+      if (options.worker) this.store.startWorkerAttempt(room, role.id, { ...options.worker, turnId, startedAt: Date.now() });
       const capabilities = await Promise.race([lease.ready, interrupted]);
       currentTurn();
       const uniqueMcpName = capabilities.systemPromptStrategy === "antigravity_meta";
       let resumed = !options.instanceId && capabilities.supportsLoadSession &&
-        roleSession?.profileVersion === role.profileVersion && roleSession.cwd === cwd ? roleSession.acpSessionId : undefined;
+        roleSession?.profileVersion === role.profileVersion && roleSession.cwd === cwd &&
+        roleSession.routingContext === routingContext ? roleSession.acpSessionId : undefined;
       let dispatched = false;
       binding = this.mcp.bind({
         actions: options.actions ?? [],
-        dispatch: action => {
+        dispatch: async action => {
           currentToolTurn();
-          if (dispatched) throw new Error("This turn has already dispatched an action");
+          if (dispatched || dispatchPending) throw new Error("This turn has already dispatched an action");
           if (!options.onAction) throw new Error("No orchestration action is available");
-          options.onAction(action);
-          dispatched = true;
+          dispatchPending = Promise.resolve(options.onAction(action, currentToolTurn));
+          try {
+            await dispatchPending;
+            dispatched = true;
+          } finally {
+            dispatchPending = undefined;
+          }
         },
         source: (eventId) => {
           currentToolTurn();
@@ -385,6 +405,10 @@ export class TurnRunner {
           if (event) this.room.emit(current.id, "event.appended", event);
           return { changed };
         },
+        saveWorkerExperience: options.astraRouting && ((input) => {
+          currentToolTurn();
+          return options.astraRouting!.saveExperience(input);
+        }),
       }, capabilities.supportsMcpHttp, uniqueMcpName);
       const mcpServer = binding.server;
       const rolePrompt = composeRolePrompt(role.rolePrompt, role.handle, mode);
@@ -404,7 +428,9 @@ export class TurnRunner {
       const cursor = resumed ? roleSession?.lastSeenEventId ?? 0 : 0;
       const checkpointCursor = this.store.roomEventCursor(room.id);
       const delta = this.store.promptEvents(room.id, cursor, job.epoch);
-      const history = delta.map(({ id, actorType, contentText }) => "[" + id + " " + actorType + "] " + contentText).join("\n").slice(-24000);
+      const redact = options.astraRouting?.redact;
+      const history = delta.map(({ id, actorType, contentText }) =>
+        "[" + id + " " + actorType + "] " + (redact && actorType !== "human" ? redact(contentText ?? "") : contentText)).join("\n").slice(-24000);
       const taskHeader = JSON.stringify({
         mandateEpoch: state.mandateEpoch, tier: options.tier ?? "direct",
         taskBranch: state.taskBranch, baseCommitSha: state.baseCommitSha, openingTree: state.lastShadowTreeSha,
@@ -434,15 +460,16 @@ export class TurnRunner {
       const mcpContext = uniqueMcpName ? `<active_mcp_server name="${mcpServer.name}">\n` +
         `Use only tools starting with mcp_${mcpServer.name}_ for this turn's myHarness work. Prior myharness-mcp tools and aliases are expired.\n` +
         "</active_mcp_server>\n\n" : "";
+      const memory = memoryProfileContext(this.memoryProfiles, room.workspaceId, options.tier === "neon");
       const prompt = "<pinned_task_state>\n" + taskHeader + "\n</pinned_task_state>\n<room_delta>\n" +
-        history + "\n</room_delta>\n\n" + mcpContext + memoryProfileContext(this.memoryProfiles, room.workspaceId, options.tier === "neon") + mediaContext + text;
+        history + "\n</room_delta>\n\n" + mcpContext + (redact ? redact(memory) : memory) + mediaContext + text;
       const checkpoint: RoomRoleSessionRecord = {
         ...roleSession, roomId: room.id, roleId: role.id, profileVersion: role.profileVersion,
-        acpSessionId: created.sessionId, cwd, sessionStatus: "running", updatedAt: Date.now(),
+        acpSessionId: created.sessionId, cwd, routingContext, sessionStatus: "running", updatedAt: Date.now(),
       };
       if (!options.instanceId) this.store.putRoomRoleSession(checkpoint);
       const turn: LiveTurn = {
-        turnId, roleId: role.id, startedAt: Date.now(), lastSeq: 0,
+        turnId, roleId: role.id, nodeId: options.nodeId, requestEventId: job.sourceEventId, startedAt: Date.now(), lastSeq: 0,
         text: "", thought: "", tool: [], configOptions: created.configOptions,
       };
       job.liveTurns.set(turnId, turn);
@@ -454,31 +481,33 @@ export class TurnRunner {
         onSilence: (silentMs) => {
           if (!turnActive()) return;
           this.room.append(this.room.current(job), system("agent_silent", `@${role.handle} 已 ${Math.round(silentMs / 1000)} 秒无 ACP 更新。可继续等待，或点击停止。`,
-            { turnId, roleId: role.id, silentMs, startedAt: turn.startedAt }));
+            { turnId, roleId: role.id, nodeId: options.nodeId, requestEventId: job.sourceEventId, silentMs, startedAt: turn.startedAt }));
         },
         onEvent: ({ channel, delta, toolUpdate, previousToolCategory }) => {
           if ((!delta && !toolUpdate) || !turnActive()) return;
           if (toolUpdate && (toolUpdate.status || !toolStatuses.has(toolUpdate.id))) {
             toolStatuses.set(toolUpdate.id, toolUpdate.status);
           }
+          if (toolUpdate) options.onToolActivity?.(toolUpdate);
           const live = job.liveTurns.get(turnId)!;
           const chunk: AgentChunk = {
             roleId: role.id, turnId, channel, delta, toolUpdate, previousToolCategory,
-            ...(!live.lastSeq && { startedAt: live.startedAt, configOptions: live.configOptions }),
+            ...(!live.lastSeq && { nodeId: live.nodeId, requestEventId: live.requestEventId,
+              startedAt: live.startedAt, configOptions: live.configOptions }),
           };
           job.liveTurns.set(turnId, appendTurnChunk(live, chunk, this.room.seq(room.id) + 1));
           this.room.emit(room.id, "agent.chunk", chunk);
         },
         onPermissionRequest: async (request) => {
           if (request.sessionId !== created.sessionId || !turnActive()) return "deny";
-          const checked = await inspectToolPermission(request.toolCall, cwd, mode, mcpServer.name, options.actions,
+          const checked = await inspectToolPermission(request.toolCall, cwd, mode, mcpServer.name, permittedMcpTools,
             join(this.dataDir, "memory"));
           if (!turnActive()) return "deny";
           if (checked.decision === "allow") return "allow";
           const label = permissionLabel(request);
           deniedTools.set(label, { label });
           this.room.append(this.room.current(job), { kind: "tool_denied", actorType: "agent", actorId: role.id,
-            contentText: label, payload: { turnId, kind: request.toolCall.kind } });
+            contentText: label, payload: { turnId, nodeId: options.nodeId, requestEventId: job.sourceEventId, kind: request.toolCall.kind } });
           return "deny";
         },
       }), interrupted]).catch((error: unknown) => {
@@ -502,9 +531,11 @@ export class TurnRunner {
       const stopReason = interruptedTurn instanceof AcpTurnTimeoutError ? "timeout" : interruptedTurn ? "cancelled" :
         empty ? "empty_reply" : acpStopReason === "cancelled" ? "adapter_cancelled" : acpStopReason ?? "provider_error";
       const complete = stopReason === "end_turn";
+      if (empty) workerOutcome = "empty_reply";
       const event = { kind: "agent_message" as const, actorType: "agent" as const, actorId: role.id,
         mandateEpoch: job.epoch, contentText: finalText,
-        payload: { turnId, instanceId: options.instanceId, stopReason, durationMs, requestEventId: job.sourceEventId, configOptions: created.configOptions, memorySources: [...sources.values()],
+        payload: { turnId, nodeId: options.nodeId, instanceId: options.instanceId, stopReason, durationMs,
+          requestEventId: job.sourceEventId, configOptions: created.configOptions, memorySources: [...sources.values()],
           ...(job.side && { sideDiscussion: true }),
           ...(acpStopReason === "cancelled" && !interruptedTurn && { acpStopReason }),
           ...(emptyFailure && { emptyFailure }),
@@ -526,18 +557,25 @@ export class TurnRunner {
         throw new Error(client.diagnostic(message + " Check any partial edits before continuing."));
       }
       retainProcess = !options.instanceId && capabilities.supportsLoadSession;
-      return { text: finalText };
+      workerOutcome = "completed";
+      return { text: finalText, turnId };
     } catch (error) {
-      if (error instanceof AcpTurnTimeoutError) error.message = client.diagnostic(error.message);
+      if (error instanceof AcpTurnTimeoutError) {
+        workerOutcome = "timeout";
+        error.message = client.diagnostic(error.message);
+      } else if (error instanceof TurnCancelledError) workerOutcome = "cancelled";
       throw error;
     } finally {
       clearTimeout(deadline);
       signal.removeEventListener("abort", onAbort);
+      const durationMs = Math.round(performance.now() - attemptStarted);
       try {
         job.liveTurns.delete(turnId);
         binding?.release();
+        await dispatchPending?.catch(() => undefined);
         const exited = await (active.cancellation ?? lease.release(retainProcess && turnActive() && !active.unverified));
         if (exited && !exited.verifiedExited) {
+          if (workerOutcome === "completed") workerOutcome = "failed";
           active.unverified = job.unverified = true;
           throw new ProcessExitUnconfirmedError("Could not verify ACP process tree exited");
         }
@@ -546,8 +584,12 @@ export class TurnRunner {
           this.store.putRoomRoleSession({ ...last, sessionStatus: "interrupted", updatedAt: Date.now() });
         }
       } finally {
-        job.agents.delete(turnId);
-        finish();
+        try {
+          if (options.worker) this.store.finishWorkerAttempt(turnId, workerOutcome, durationMs);
+        } finally {
+          job.agents.delete(turnId);
+          finish();
+        }
       }
     }
   }

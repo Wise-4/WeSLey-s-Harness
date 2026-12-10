@@ -4,7 +4,7 @@ import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, use
 import { type DiffSourceKind, type DiffSourceResult, type ExecutionNode, type GitSnapshot, type LocalBranches, type RoleProfile, type TaskCheckpoint } from "@myharness/shared";
 import { api, errorText, roomPath, workspacePath } from "./api.js";
 import { DiffReviewActions, PatchView, readDiffView, saveDiffView, useDiffComments, type DiffView } from "./DiffReview.js";
-import { ExecutionTree, NodeDetails, ParticipantDetails, roomParticipants, Verification } from "./LiveStage.js";
+import { AgentHistory, ExecutionTree, NodeDetails, ParticipantDetails, roomParticipants, Verification } from "./LiveStage.js";
 import { MemorySourceBadges, memorySources } from "./MemorySourceBadges.js";
 import { parsePatch, type PatchFile } from "./patch.js";
 import { type MemoryHit, type RoomDetail } from "./types.js";
@@ -235,36 +235,42 @@ function DiffPanel({ files, error, loading, empty, meta, scroller, onComposeRevi
   </>;
 }
 
-function ChildDiff({ roomId, node, scroller }: {
-  roomId: string; node: ExecutionNode; scroller: RefObject<HTMLDivElement | null>;
+function LazyStageDiff({ path, label, revision, scroller }: {
+  path: string; label: string; revision?: string; scroller: RefObject<HTMLDivElement | null>;
 }) {
-  const { id, commit, worktree, status } = node;
-  const available = !!(commit || worktree);
+  const [open, setOpen] = useState(false);
+  return <details className="mh-child-diff" onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <summary>{label}</summary>
+    {open && <StageDiff path={path} label={label} revision={revision} scroller={scroller} />}
+  </details>;
+}
+
+function StageDiff({ path, label, revision, scroller }: {
+  path: string; label: string; revision?: string; scroller: RefObject<HTMLDivElement | null>;
+}) {
   const [attempt, setAttempt] = useState(0);
   const [result, setResult] = useState<DiffSourceResult>();
   const [error, setError] = useState("");
-  const [loading, setLoading] = useState(available);
+  const [loading, setLoading] = useState(true);
   useEffect(() => {
-    if (!available) return;
     const controller = new AbortController();
     setLoading(true);
     setError("");
-    void api<DiffSourceResult>(roomPath(roomId) + "/nodes/" + encodeURIComponent(id) + "/diff", { signal: controller.signal })
+    void api<DiffSourceResult>(path, { signal: controller.signal })
       .then((value) => { if (!controller.signal.aborted) setResult(value); })
       .catch((cause: unknown) => { if (!controller.signal.aborted) setError(errorText(cause)); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [roomId, id, available, commit, worktree, status, attempt]);
+  }, [path, revision, attempt]);
   const files = useMemo(() => result ? parsePatch(result.patch, result.files) : [], [result]);
 
-  return <section className="mh-child-diff" aria-label="子任务 Diff">
-    {available ? <DiffPanel files={files} error={error} loading={loading}
-      empty="此子任务没有文件改动" meta={result && `${result.base.slice(0, 12)} → ${result.target.slice(0, 12)}`}
+  return <section aria-label={label}>
+    <DiffPanel files={files} error={error} loading={loading}
+      empty="此快照没有文件改动" meta={result && `${result.base.slice(0, 12)} → ${result.target.slice(0, 12)}`}
       scroller={scroller} sourcePicker={<div className="mh-child-diff-heading">
-        <h3>子任务 Diff</h3>
-        <button type="button" className="icon-button" aria-label="刷新子任务 Diff" title="刷新子任务 Diff"
+        <button type="button" className="icon-button" aria-label={`刷新${label}`} title={`刷新${label}`}
           onClick={() => setAttempt((value) => value + 1)} disabled={loading}><RefreshCw size={14} aria-hidden="true" /></button>
-      </div>} /> : <p className="mh-inspector-empty">此节点暂无独立工作树 Diff。</p>}
+      </div>} />
   </section>;
 }
 
@@ -341,6 +347,7 @@ interface StageProps {
   deliveryActions?: ReactNode;
   room: RoomDetail;
   onOpenSource(hit: MemoryHit): void;
+  onLocateEvent(id: number): void;
   onOpenMemory(): void;
   onModel(roleId: string): void;
   onClose(): void;
@@ -353,18 +360,19 @@ interface StageProps {
 
 const noNodes: ExecutionNode[] = [];
 
-function InspectorTabs({ room, onOpenSource, onOpenMemory, onModel, onClose, roles, onComposeReview, deliveryActions, stageRequest, busy, onRestored }: StageProps) {
+function InspectorTabs({ room, onLocateEvent, onOpenSource, onOpenMemory, onModel, onClose, roles, onComposeReview, deliveryActions, stageRequest, busy, onRestored }: StageProps) {
   const id = useId();
   const scroller = useRef<HTMLDivElement>(null);
   const tabButtons = useRef<Array<HTMLButtonElement | null>>([]);
-  const [view, setView] = useState<Tab | { nodeId: string } | { participantRoleId: string }>("diff");
+  const [view, setView] = useState<Tab | { nodeId: string; roleId?: string } | { roleId: string }>("diff");
   const { taskState: task } = room;
   const organization = task.organization;
   const nodes = organization?.nodes ?? noNodes;
-  const participants = useMemo(() => roomParticipants(room, roles), [room, roles]);
+  const participants = useMemo(() => roomParticipants(room, roles), [room.agentParticipants, room.liveTurns, roles]);
+  const taskRoles = useMemo(() => new Set(nodes.map(({ roleId }) => roleId)), [nodes]);
   const selectedNode = typeof view === "string" ? undefined : "nodeId" in view ? nodes.find((node) => node.id === view.nodeId) : undefined;
-  const selectedParticipant = typeof view === "string" || "nodeId" in view
-    ? undefined : participants.find((participant) => participant.roleId === view.participantRoleId);
+  const selectedParticipant = typeof view === "string" || selectedNode
+    ? undefined : participants.find((participant) => participant.roleId === view.roleId);
   const tab = typeof view === "string" ? view : selectedNode || selectedParticipant ? undefined : "diff";
   const hasTask = !!(task.worktreePath && task.baseCommitSha);
   const [preferredSource, setSource] = useState<DiffSourceKind>();
@@ -481,8 +489,9 @@ function InspectorTabs({ room, onOpenSource, onOpenMemory, onModel, onClose, rol
       </button>
     </div>
     {(tab === "diff" || selectedNode || selectedParticipant) && <ExecutionTree nodes={nodes} roles={roles} updatedAt={room.updatedAt} selectedId={selectedNode?.id}
-      onSelect={(nodeId) => setView({ nodeId })} participants={participants} selectedParticipantId={selectedParticipant?.roleId}
-      onSelectParticipant={(roleId) => setView({ participantRoleId: roleId })} />}
+      onSelect={(nodeId) => setView({ nodeId, roleId: nodes.find(({ id }) => id === nodeId)?.roleId })}
+      participants={participants.filter(({ roleId }) => !taskRoles.has(roleId) || roleId === selectedParticipant?.roleId)}
+      selectedParticipantId={selectedParticipant?.roleId} onSelectParticipant={(roleId) => setView({ roleId })} />}
     <div className="mh-inspector-scroll" data-tab={tab} ref={scroller}>
       {tabs.map(({ id: value }) => <div key={value} hidden={tab !== value} role="tabpanel"
         className="mh-inspector-content" data-panel={value} id={`${id}-panel-${value}`} aria-labelledby={`${id}-tab-${value}`}>
@@ -523,11 +532,17 @@ function InspectorTabs({ room, onOpenSource, onOpenMemory, onModel, onClose, rol
       </div>)}
       {selectedNode && organization && <div key={selectedNode.id} className="mh-inspector-content">
         <NodeDetails node={selectedNode} role={roles.find(({ id }) => id === selectedNode.roleId)}
-          organization={organization} updatedAt={room.updatedAt} goal={room.subtaskGoals?.get(selectedNode.id)} onModel={onModel} />
-        {selectedNode.tier === "subagent" && <ChildDiff roomId={room.id} node={selectedNode} scroller={scroller} />}
+          organization={organization} updatedAt={room.updatedAt} onModel={onModel} />
+        {selectedNode.tier === "subagent" && (selectedNode.worktree || selectedNode.commit) && <LazyStageDiff
+          path={roomPath(room.id) + "/nodes/" + encodeURIComponent(selectedNode.id) + "/diff"}
+          label="子任务 Diff" revision={selectedNode.commit ?? selectedNode.status} scroller={scroller} />}
+        <AgentHistory onLocateEvent={onLocateEvent} room={room} roleId={selectedNode.roleId} node={selectedNode} renderDiff={(path, label) =>
+          <LazyStageDiff path={path} label={label} scroller={scroller} />} />
       </div>}
       {selectedParticipant && <div key={"participant:" + selectedParticipant.roleId} className="mh-inspector-content">
         <ParticipantDetails participant={selectedParticipant} updatedAt={room.updatedAt} onModel={onModel} />
+        <AgentHistory onLocateEvent={onLocateEvent} room={room} roleId={selectedParticipant.roleId} renderDiff={(path, label) =>
+          <LazyStageDiff path={path} label={label} scroller={scroller} />} />
       </div>}
     </div>
   </>;

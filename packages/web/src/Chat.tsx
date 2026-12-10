@@ -1,12 +1,13 @@
 import type { AgentToolActivity, TurnActivity } from "@myharness/shared";
 import {
-  AtSign, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronUp, CircleAlert, Copy, FileCode2,
+  AtSign, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronUp, CircleAlert, Code2, Copy, FileCode2,
   GitCommitHorizontal, ListChecks, MessageSquare, PanelRight, RotateCcw, ShieldX, Square, Terminal, X,
 } from "lucide-react";
 import {
-  memo, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
-  type FormEvent, type KeyboardEvent, type ReactNode, type Ref, type UIEvent,
+  lazy, memo, Suspense, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
+  type FormEvent, type ReactNode, type Ref, type UIEvent,
 } from "react";
+import type { EditorView } from "@codemirror/view";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
@@ -24,6 +25,7 @@ import { MemorySourceBadges, memorySources } from "./MemorySourceBadges.js";
 import { MemoryWriteNotice } from "./MemoryWriteNotice.js";
 import { AddImagesButton, DraftMedia, StoredMessageMedia, encodeDraftImages, fileSourceLabel, useComposerMedia, useFileSuggestions } from "./MessageMedia.js";
 import { defaultOperatorProfile, type OperatorProfile } from "./preferences.js";
+import { RoomNavigator } from "./RoomNavigator.js";
 import { roomDraft } from "./room-drafts.js";
 import type { ConfigOption, LiveTurn, MemoryHit, MessageDraft, RoomDetail, RoomEvent } from "./types.js";
 import { timelineEntryId, useTimelineWindow, type TimelineEntry } from "./use-timeline-window.js";
@@ -32,7 +34,7 @@ import "./chat.css";
 const timeFormat = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
 const visibleEvents = new Set<RoomEvent["kind"]>([
   "human_message", "agent_message", "test_result", "commit_created", "decision_requested", "briefing",
-  "restart_detected", "previous_processes_detached", "quota_exhausted", "paused",
+  "restart_detected", "previous_processes_detached", "quota_exhausted", "paused", "stopped",
   "tool_denied", "attachment_notice", "worktree_missing", "memory.updated", "agent_silent",
 ]);
 const markdownPlugins = [remarkGfm];
@@ -439,14 +441,19 @@ function DecisionNotice({ card, event, focused, active, selected, disabled, onDe
   </article>;
 }
 
-function ProcessCapsule({ label, live, nodeId, onOpenStage, children }: {
+function ProcessCapsule({ label, live, nodeId, onOpenStage, expanded, onToggle, children }: {
   label: string; live?: boolean; nodeId?: string; onOpenStage?: OpenStage; children?: ReactNode;
+  expanded?: boolean; onToggle?: () => void;
 }) {
   const content = <><i aria-hidden="true" /><span title={label}>{label}</span></>;
   return <div className="mh-process" data-live={live || undefined}>
     {onOpenStage
       ? <button type="button" className="mh-process-link" onClick={() => onOpenStage(nodeId)}>
         {content}<PanelRight size={13} aria-hidden="true" /><span className="mh-process-action">查看舞台</span>
+      </button>
+      : onToggle
+      ? <button type="button" className="mh-process-link" aria-expanded={expanded} onClick={onToggle}>
+        {content}<ChevronDown size={13} aria-hidden="true" /><span className="mh-process-action">查看记录</span>
       </button>
       : <span className="mh-process-link">{content}</span>}
     {children}
@@ -519,9 +526,11 @@ const TimelineEvent = memo(function TimelineEvent({ event, roles, rolesByHandle,
       return <EvidenceCard event={event} focused={focused} Icon={Check} title="操作者已核对并解除旧进程关联">
         <p>{event.contentText}</p>
       </EvidenceCard>;
+    case "stopped":
     case "paused":
     case "quota_exhausted":
-      return <EvidenceCard event={event} focused={focused} Icon={CircleAlert} title={event.kind === "paused" ? "任务已暂停" : "模型额度受限"} tone="warn">
+      return <EvidenceCard event={event} focused={focused} Icon={CircleAlert}
+        title={event.kind === "paused" ? "任务已暂停" : event.kind === "stopped" ? "执行已中断" : "模型额度受限"} tone="warn">
         {event.contentText && <p>{event.contentText}</p>}
       </EvidenceCard>;
     default:
@@ -537,6 +546,7 @@ interface ChatTimelineProps {
   display?: ChatDisplay;
   operator?: OperatorProfile;
   focusedSource?: RoomEvent;
+  historyTarget?: { roomId: string; id: number };
   onOpenSource: (hit: MemoryHit) => void;
   onStopTurn: (turnId: string) => void;
   stoppingTurnIds?: ReadonlySet<string>;
@@ -552,17 +562,48 @@ export function ChatTimeline(props: ChatTimelineProps) {
   return <RoomTimeline key={props.room.id} {...props} />;
 }
 
-function RoomTimeline({ room, roles, display = "briefing", operator = defaultOperatorProfile, focusedSource, onOpenSource, onStopTurn, stoppingTurnIds, onRetry, retryBusy, onLoadHistory, onDecide, onOpenStage, collapseAllSignal }: ChatTimelineProps) {
+type ProcessPayload = {
+  nodeId?: string; instanceId?: string; requestEventId?: number; cardId?: string; stopReason?: string; sideDiscussion?: boolean;
+  emptyFailure?: EmptyFailure; code?: number; timedOut?: boolean; signal?: string;
+};
+
+function RoomTimeline({ room, roles, display = "briefing", operator = defaultOperatorProfile, focusedSource, historyTarget,
+  onOpenSource, onStopTurn, stoppingTurnIds, onRetry, retryBusy, onLoadHistory, onDecide, onOpenStage, collapseAllSignal }: ChatTimelineProps) {
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [historyError, setHistoryError] = useState<{ message: string; until?: number }>();
+  const [expandedProcesses, setExpandedProcesses] = useState<ReadonlySet<number>>(() => new Set());
   const historyRequest = useRef<AbortController | undefined>(undefined);
   const autoHistory = useRef<number | undefined>(undefined);
+  const [historyAttempt, setHistoryAttempt] = useState(0);
   const [folds] = useState<MessageFolds>(() => new Map());
   const firstEventId = room.events[0]?.id;
   const source = focusedSource?.roomId === room.id ? focusedSource : undefined;
-  const seekingSource = source !== undefined && firstEventId !== undefined && source.id < firstEventId &&
-    room.hasMoreEvents && !!onLoadHistory;
-  const target = !seekingSource || historyError?.until === source?.id ? source : undefined;
+  const stageTarget = historyTarget?.roomId === room.id ? historyTarget : undefined;
+  const external = stageTarget ?? source;
+  const [localNavigation, setLocalNavigation] = useState<{ id?: number; external: typeof external }>();
+  const navigation = (localNavigation?.external === external ? localNavigation : undefined) ?? stageTarget;
+  const destinationId = navigation ? navigation.id : source?.id;
+  const target = useMemo(() => destinationId === undefined ? undefined :
+    room.events.find(({ id }) => id === destinationId) ??
+    (!navigation && (!room.hasMoreEvents || firstEventId === undefined || destinationId >= firstEventId ||
+      historyError?.until === destinationId) ? source : undefined),
+  [room.events, destinationId, navigation, room.hasMoreEvents, firstEventId, historyError?.until, source]);
+  const cancelHistory = useCallback(() => {
+    historyRequest.current?.abort();
+    historyRequest.current = undefined;
+    autoHistory.current = undefined;
+    setLoadingHistory(false);
+    setHistoryError(undefined);
+  }, []);
+  const jump = useCallback((id: number) => {
+    cancelHistory();
+    setLocalNavigation({ id, external });
+  }, [cancelHistory, external]);
+  const retryHistory = useCallback(() => {
+    cancelHistory();
+    setHistoryAttempt((value) => value + 1);
+  }, [cancelHistory]);
+  useLayoutEffect(cancelHistory, [cancelHistory, external]);
   const roleById = useMemo(() => new Map(roles.map((role) => [role.id, role])), [roles]);
   const roleByHandle = useMemo(() => new Map(roles.map((role) => [normalizeRoleHandle(role.handle), role])), [roles]);
   const { organization, team, mandateEpoch, taskSourceEventId, finalCommitSha, taskBranch } = room.taskState;
@@ -624,30 +665,48 @@ function RoomTimeline({ room, roles, display = "briefing", operator = defaultOpe
     const result: TimelineEntry[] = [];
     const directRequests = new Set(events.filter((event) => event.kind === "human_message" &&
       findRoleMentions(event.contentText?.trimStart() ?? "")[0]?.start === 0).map(({ id }) => id));
-    const briefTexts = new Set(events.filter(({ kind }) => kind === "briefing")
-      .map(({ mandateEpoch, payload }) => `${mandateEpoch}:${((payload as OrganizationState["briefing"])?.summary ?? "").trim()}`));
+    const briefs = new Map<number, Set<string>>();
     for (const event of events) {
-      const payload = event.payload as { requestEventId?: number; instanceId?: string; cardId?: string; emptyFailure?: EmptyFailure } | undefined;
+      if (event.kind !== "briefing") continue;
+      const texts = briefs.get(event.mandateEpoch) ?? new Set<string>();
+      texts.add((event.payload as OrganizationState["briefing"])?.summary.trim() ?? "");
+      briefs.set(event.mandateEpoch, texts);
+    }
+    let previousProcess: string | undefined;
+    for (const event of events) {
+      const payload = event.payload as ProcessPayload | undefined;
       const focused = target?.id === event.id;
       const isAgent = event.kind === "agent_message";
       const role = roleById.get(event.actorId);
-      if (!focused && (event.kind === "human_message" && payload?.cardId ||
-        isAgent && event.actorId === team?.neonRoleId && !payload?.emptyFailure &&
-          briefTexts.has(`${event.mandateEpoch}:${(event.contentText ?? "").trim()}`))) continue;
+      const neon = event.actorId === team?.neonRoleId || role?.handle === "neon";
       const astra = event.actorId === team?.astraRoleId || role?.handle === "astra";
-      const process = event.kind === "test_result" || event.kind === "commit_created" ||
-        isAgent && !payload?.emptyFailure && (payload?.instanceId || astra && payload?.requestEventId !== undefined && !directRequests.has(payload.requestEventId));
+      const direct = !payload?.instanceId && (payload?.sideDiscussion || payload?.requestEventId !== undefined &&
+        directRequests.has(payload.requestEventId));
+      const agentError = payload?.emptyFailure || payload?.stopReason && payload.stopReason !== "end_turn";
+      const brief = isAgent && neon && !direct && !agentError ? briefs.get(event.mandateEpoch) : undefined;
+      if (!focused && (event.kind === "human_message" && payload?.cardId ||
+        brief?.has((event.contentText ?? "").trim()))) continue;
+      const verification = event.kind === "commit_created" ||
+        event.kind === "test_result" && !payload?.timedOut && !payload?.signal && !payload?.code;
+      const process = verification ? `${event.mandateEpoch}:delivery`
+        : isAgent && !direct && !agentError && (payload?.instanceId || brief || astra && payload?.requestEventId !== undefined)
+          ? `${event.mandateEpoch}:${payload?.instanceId ?? event.actorId}`
+          : undefined;
       if (process && !focused) {
         const previous = result.at(-1);
-        if (Array.isArray(previous)) previous.push(event);
+        if (previousProcess === process && Array.isArray(previous)) previous.push(event);
         else result.push([event]);
-      } else result.push(event);
+        previousProcess = process;
+      } else {
+        result.push(event);
+        previousProcess = undefined;
+      }
     }
     return { entries: result, omitBriefingIds };
   }, [display, events, roleById, team, target]);
 
-  const timeline = useTimelineWindow(room.id, display, entries, target);
-  const destination = source?.id ?? timeline.restoreEventId;
+  const timeline = useTimelineWindow(room.id, display, entries, target, navigation);
+  const destination = navigation ? navigation.id : destinationId ?? timeline.restoreEventId;
   const until = onLoadHistory && room.hasMoreEvents && destination !== undefined &&
     firstEventId !== undefined && destination < firstEventId ? destination : undefined;
   async function readMore(to?: number) {
@@ -658,7 +717,10 @@ function RoomTimeline({ room, roles, display = "briefing", operator = defaultOpe
     setLoadingHistory(true);
     setHistoryError(undefined);
     try {
-      await onLoadHistory(to, request.signal);
+      const loaded = await onLoadHistory(to, request.signal);
+      if (!loaded && to !== undefined && !request.signal.aborted) {
+        setHistoryError({ message: "历史加载已中断，请重试。", until: to });
+      }
     } catch (error) {
       if (!request.signal.aborted) setHistoryError({ message: errorText(error), until: to });
     } finally {
@@ -667,7 +729,7 @@ function RoomTimeline({ room, roles, display = "briefing", operator = defaultOpe
     }
   }
 
-  useEffect(() => () => historyRequest.current?.abort(), []);
+  useLayoutEffect(() => () => historyRequest.current?.abort(), []);
   useEffect(() => {
     if (until === undefined) {
       autoHistory.current = undefined;
@@ -679,7 +741,7 @@ function RoomTimeline({ room, roles, display = "briefing", operator = defaultOpe
       void readMore(until);
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [until, loadingHistory, onLoadHistory]);
+  }, [until, loadingHistory, onLoadHistory, historyAttempt, navigation]);
 
   function trackScroll({ currentTarget }: UIEvent<HTMLDivElement>) {
     if (timeline.trackScroll(currentTarget) && currentTarget.scrollTop < 72 && !historyError && until === undefined) void readMore();
@@ -696,33 +758,42 @@ function RoomTimeline({ room, roles, display = "briefing", operator = defaultOpe
   }, [activeCard?.id, accepted, choices, disabled, choose]);
   const { start, end } = timeline.range;
   const { retryableTurnIds } = room;
+  const toggleProcess = useCallback((id: number) => setExpandedProcesses((previous) => {
+    const next = new Set(previous);
+    if (!next.delete(id)) next.add(id);
+    return next;
+  }), []);
   const historyRows = useMemo(() => entries.slice(start, end).map((entry) => {
     const id = timelineEntryId(entry);
+    const renderEvent = (event: RoomEvent, mode = display) =>
+      <TimelineEvent key={event.id} event={event} roles={roleById} rolesByHandle={roleByHandle} display={mode}
+        operator={operator} focused={event.id === target?.id}
+        currentBranch={event.kind === "commit_created" && event.contentText === finalCommitSha ? taskBranch : undefined}
+        onOpenSource={onOpenSource} retryableTurnIds={retryableTurnIds} onRetry={onRetry} retryBusy={retryBusy}
+        undoneMemory={undoneMemory.has(event.id)}
+        decision={event.kind === "decision_requested" ? decisionProps((event.payload as DecisionCard).id) : undefined}
+        omitBriefingSummary={omitBriefingIds.has(event.id)} folds={folds} collapseAllSignal={collapseAllSignal} />;
     if (Array.isArray(entry)) {
-      const names = [...new Set(entry.filter(({ kind }) => kind === "agent_message").map(({ actorId }) => roleById.get(actorId)?.handle ?? actorId))];
-      const label = names.length ? names.map((name) => `@${name}`).join("、") : "验证与交付";
+      const agent = entry[0]!.kind === "agent_message" ? entry[0] : undefined;
+      const label = agent ? `@${roleById.get(agent.actorId)?.handle ?? agent.actorId}` : "验证与交付";
       const last = entry.at(-1)!;
-      const payload = last.payload as { instanceId?: string; requestEventId?: number } | undefined;
-      const node = organization?.nodes.find(({ id, tier, roleId }) => payload?.instanceId
-        ? id === payload.instanceId : tier === "astra" && roleId === last.actorId);
-      const currentTask = last.mandateEpoch === mandateEpoch || (payload?.requestEventId !== undefined &&
-        payload.requestEventId === taskSourceEventId);
+      const payload = last.payload as ProcessPayload | undefined;
+      const currentTask = payload?.requestEventId !== undefined ? payload.requestEventId === taskSourceEventId : last.mandateEpoch === mandateEpoch;
+      const nodeId = payload?.nodeId ?? payload?.instanceId;
+      const node = currentTask ? organization?.nodes.find(({ id, tier, roleId }) => nodeId
+        ? id === nodeId : tier !== "subagent" && roleId === last.actorId) : undefined;
+      const stage = node || currentTask && !agent && organization ? onOpenStage : undefined;
+      const expanded = expandedProcesses.has(id);
       return <div key={id} data-timeline-row={id} className="mh-timeline-row">
         <ProcessCapsule label={`${label} · ${entry.length} 条执行记录`}
-          onOpenStage={currentTask && organization ? onOpenStage : undefined} nodeId={node?.id} />
+          onOpenStage={stage} nodeId={node?.id} expanded={expanded} onToggle={stage ? undefined : () => toggleProcess(id)} />
+        {expanded && <div className="mh-process-history">{entry.map((event) => renderEvent(event, "timeline"))}</div>}
       </div>;
     }
-    return <div key={id} data-timeline-row={id} className="mh-timeline-row">
-      <TimelineEvent event={entry} roles={roleById} rolesByHandle={roleByHandle} display={display}
-        operator={operator} focused={id === target?.id}
-        currentBranch={entry.kind === "commit_created" && entry.contentText === finalCommitSha ? taskBranch : undefined}
-        onOpenSource={onOpenSource} retryableTurnIds={retryableTurnIds} onRetry={onRetry} retryBusy={retryBusy}
-        undoneMemory={undoneMemory.has(id)} decision={entry.kind === "decision_requested" ? decisionProps((entry.payload as DecisionCard).id) : undefined}
-        omitBriefingSummary={omitBriefingIds.has(id)} folds={folds} collapseAllSignal={collapseAllSignal} />
-    </div>;
+    return <div key={id} data-timeline-row={id} className="mh-timeline-row">{renderEvent(entry)}</div>;
   }), [entries, start, end, roleById, roleByHandle, organization, mandateEpoch, taskSourceEventId, onOpenStage,
     display, operator, target?.id, finalCommitSha, taskBranch, onOpenSource, retryableTurnIds, onRetry, retryBusy,
-    undoneMemory, decisionProps, omitBriefingIds, folds, collapseAllSignal]);
+    undoneMemory, decisionProps, omitBriefingIds, folds, collapseAllSignal, expandedProcesses, toggleProcess]);
   const historyBusy = loadingHistory || until !== undefined && autoHistory.current !== until;
   return <section className="mh-timeline" aria-label="房间消息" data-display={display}>
     <div className="mh-timeline-scroll" ref={timeline.view} onScroll={trackScroll} tabIndex={0}>
@@ -754,10 +825,10 @@ function RoomTimeline({ room, roles, display = "briefing", operator = defaultOpe
           const role = roleById.get(turn.roleId);
           const stopping = stoppingTurnIds?.has(turn.turnId) ?? false;
           const onStop = () => onStopTurn(turn.turnId);
-          const nodes = organization?.nodes.filter(({ tier, roleId, status }) => tier !== "neon" && roleId === turn.roleId && status === "running");
-          if (display === "briefing" && nodes?.length && turn.roleId !== team?.neonRoleId) {
+          const worker = turn.nodeId ? organization?.nodes.find(({ id, tier }) => id === turn.nodeId && tier !== "neon") : undefined;
+          if (display === "briefing" && worker) {
             return <ProcessCapsule key={turn.turnId} label={`@${role?.handle ?? turn.roleId} · 执行中`} live
-              onOpenStage={onOpenStage} nodeId={nodes.length === 1 ? nodes[0]?.id : undefined}>
+              onOpenStage={onOpenStage} nodeId={worker.id}>
               <button type="button" className="icon-button" disabled={stopping} onClick={onStop}
                 aria-label={role ? `停止 @${role.handle}` : "停止回合"} title="仅停止此回合"><Square size={11} /></button>
             </ProcessCapsule>;
@@ -767,7 +838,14 @@ function RoomTimeline({ room, roles, display = "briefing", operator = defaultOpe
         })}
       </div>
     </div>
-    {timeline.showLatest && <button type="button" className="button secondary mh-latest-button" onClick={timeline.jumpToLatest}>
+    <RoomNavigator roomId={room.id} latestEventId={room.events.at(-1)?.id} prefetch={room.hasMoreEvents} readingEventId={timeline.readingEventId}
+      onJump={jump} pendingId={navigation && !target ? until : undefined}
+      failure={navigation && !target ? historyError?.message : undefined} onRetry={retryHistory} />
+    {timeline.showLatest && <button type="button" className="button secondary mh-latest-button" onClick={() => {
+      cancelHistory();
+      setLocalNavigation({ external });
+      timeline.jumpToLatest();
+    }}>
       <ArrowDown size={14} aria-hidden="true" /> 滚动到底部
     </button>}
   </section>;
@@ -782,6 +860,7 @@ interface Mention {
 const mentionPrefix = /(?<![A-Za-z0-9._%+@-])@([^\s@`"'，。；、：！？,;:!?]*)$/u;
 const mentionSuffix = /^[^\s@`"'，。；、：！？,;:!?]*/u;
 const roleQuery = new RegExp(`^(?:${roleHandlePattern})?$`, "u");
+const MarkdownComposer = lazy(() => import("./MarkdownComposer.js").then(({ MarkdownComposer }) => ({ default: MarkdownComposer })));
 
 function mentionAt(text: string, caret: number): Mention | undefined {
   const masked = maskRoleMentionCode(text);
@@ -812,21 +891,19 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
   const [draftStore] = useState(() => roomDraft(room.id));
   const { content: { text, reviewTaskHead }, images, references, phase, error } =
     useSyncExternalStore(draftStore.subscribe, draftStore.read, draftStore.read);
-  const [caret, setCaret] = useState(0);
+  const [caret, setCaret] = useState<number | undefined>(0);
   const [index, setIndex] = useState(0);
   const [focused, setFocused] = useState(false);
   const [dismissed, setDismissed] = useState(false);
   const [composing, setComposing] = useState(false);
-  const [preview, setPreview] = useState(false);
+  const [source, setSource] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [mentionLeft, setMentionLeft] = useState(0);
-  const selection = useRef({ start: 0, end: 0 });
-  const textarea = useRef<HTMLTextAreaElement>(null);
-  const measure = useRef<CanvasRenderingContext2D | undefined>(undefined);
+  const editor = useRef<EditorView>(null);
   const media = useComposerMedia(draftStore);
   const encoding = phase === "encoding";
   const listId = useId();
-  const currentMention = !dismissed && !composing && focused && !preview ? mentionAt(text, caret) : undefined;
+  const currentMention = !dismissed && !composing && focused && caret !== undefined ? mentionAt(text, caret) : undefined;
   const query = currentMention?.query ?? "";
   const normalizedQuery = normalizeRoleHandle(query);
   const matches = currentMention && roleQuery.test(query) ? roles.filter(({ handle, displayName }) =>
@@ -835,8 +912,7 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
   const optionCount = matches.length + fileOptions.files.length;
   const highlight = Math.min(index, Math.max(0, optionCount - 1));
   const expanded = !!currentMention;
-  const activeOptionId = optionCount ? `${listId}-${highlight}` : undefined;
-  const byHandle = new Map(roles.map((role) => [normalizeRoleHandle(role.handle), role]));
+  const activeOptionId = expanded && optionCount ? `${listId}-${highlight}` : undefined;
   const hasContent = !!text.trim() || images.length > 0;
   const route = hasContent && !composing ? resolveMessageRoutePreview({ text }, roles, room) : undefined;
   const staleReview = !!reviewTaskHead && reviewTaskHead !== room.taskState.finalCommitSha;
@@ -850,104 +926,81 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
   const lastHumanText = useMemo(() =>
     room.events.findLast((event) => event.kind === "human_message" && !(event.payload as DecisionChoice | undefined)?.cardId && !!event.contentText?.trim())?.contentText ?? "", [room.events]);
 
-  useLayoutEffect(() => {
-    const input = textarea.current;
-    if (!input || preview) return;
-    input.style.height = "auto";
-    input.style.height = Math.min(input.scrollHeight, 220) + "px";
-    input.style.overflowY = input.scrollHeight > 220 ? "auto" : "hidden";
-  }, [text, preview]);
-
   function positionMentions() {
-    if (!expanded) return;
-    const input = textarea.current;
-    if (!input) return;
-    const style = getComputedStyle(input);
-    if (!measure.current) measure.current = document.createElement("canvas").getContext("2d") ?? undefined;
-    const context = measure.current;
-    const line = text.slice(0, caret).split("\n").at(-1) ?? "";
-    let width = line.length * 8;
-    if (context) {
-      context.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
-      width = context.measureText(line).width;
-    }
-    const paddingLeft = parseFloat(style.paddingLeft) || 12;
-    const popupWidth = Math.min(320, Math.max(0, input.clientWidth - 16));
-    const left = Math.max(8, Math.min(paddingLeft + width - input.scrollLeft - 12, input.clientWidth - popupWidth - 8));
-    setMentionLeft(left);
+    const view = editor.current;
+    if (!expanded || !view) return;
+    const { left, width } = view.dom.getBoundingClientRect();
+    const position = view.coordsAtPos(view.state.selection.main.head, -1);
+    const limit = Math.max(8, width - 328);
+    setMentionLeft(Math.max(8, Math.min(position ? position.left - left - 12 : 8, limit)));
   }
 
   useLayoutEffect(() => {
     if (expanded) positionMentions();
-  }, [expanded, text, caret]);
+  }, [expanded, text, caret, source]);
 
   useLayoutEffect(() => {
     if (activeOptionId) document.getElementById(activeOptionId)?.scrollIntoView({ block: "nearest" });
   }, [activeOptionId]);
 
-  function updateText(value: string, position: number, review = { reviewTaskHead }) {
-    const taskHead = value.trim() ? review.reviewTaskHead : undefined;
-    if (value !== text || taskHead !== reviewTaskHead) {
+  function updateText(value: string, taskHead = draftStore.read().content.reviewTaskHead) {
+    const { content } = draftStore.read();
+    if (!value.trim()) taskHead = undefined;
+    if (value !== content.text || taskHead !== content.reviewTaskHead) {
       draftStore.update({ content: { text: value, reviewTaskHead: taskHead }, error: undefined });
     }
+  }
+
+  function trackSelection(position: number | undefined) {
     setCaret(position);
     setIndex(0);
     setDismissed(false);
   }
 
-  function placeCaret(position: number) {
-    setPreview(false);
-    requestAnimationFrame(() => {
-      textarea.current?.focus();
-      textarea.current?.setSelectionRange(position, position);
-    });
-  }
-
-  function togglePreview() {
-    if (composing) return;
-    if (!preview) {
-      selection.current = { start: textarea.current?.selectionStart ?? caret, end: textarea.current?.selectionEnd ?? caret };
-      setFocused(false);
-      setPreview(true);
-    } else {
-      setPreview(false);
-      requestAnimationFrame(() => {
-        textarea.current?.focus();
-        textarea.current?.setSelectionRange(selection.current.start, selection.current.end);
-      });
-    }
+  function edit(view: EditorView, from: number, to: number, insert: string) {
+    const content = view.state.toText(insert);
+    view.focus();
+    view.dispatch({ changes: { from, to, insert: content }, selection: { anchor: from + content.length }, scrollIntoView: true,
+      userEvent: "input.complete" });
   }
 
   function insertAtCaret(value: string, replace?: Mention) {
-    const start = replace?.start ?? textarea.current?.selectionStart ?? text.length;
-    const end = replace?.end ?? textarea.current?.selectionEnd ?? start;
-    const left = text.slice(0, start);
-    const prefix = /[A-Za-z0-9._%+@-]$/u.test(left) ? " " : "";
-    const position = start + prefix.length + value.length;
-    updateText(left + prefix + value + text.slice(end), position);
-    placeCaret(position);
+    const view = editor.current;
+    if (!view || view.compositionStarted) return;
+    const start = replace?.start ?? view.state.selection.main.from;
+    const end = replace?.end ?? view.state.selection.main.to;
+    const prefix = /[A-Za-z0-9._%+@-]$/u.test(view.state.sliceDoc(Math.max(0, start - 1), start)) ? " " : "";
+    edit(view, start, end, prefix + value);
   }
 
   function selectRole(role: RoleProfile) {
-    if (!currentMention) return;
+    if (!currentMention || caret === undefined) return;
     const token = findRoleMentions(text).find(({ start, end }) => start === currentMention.start && end >= caret);
     insertAtCaret(`@${role.handle} `, { ...currentMention, end: token?.end ?? caret });
   }
 
   function selectFile(file: RoomFileReference) {
-    if (!currentMention || !media.addReference(file)) return;
+    const view = editor.current;
+    if (!view || view.compositionStarted || !currentMention || !media.addReference(file)) return;
     const { start, end } = currentMention;
-    updateText(text.slice(0, start) + text.slice(end), start);
-    placeCaret(start);
+    edit(view, start, end, "");
   }
 
   function insertReviewDraft(value: string, taskHead?: string) {
-    const next = text.startsWith(value) ? text : text.trim() ? `${value}\n\n---\n\n${text}` : value;
-    updateText(next, value.length, { reviewTaskHead: taskHead });
-    placeCaret(value.length);
+    const { content } = draftStore.read();
+    const next = content.text.startsWith(value) ? content.text : content.text.trim() ? `${value}\n\n---\n\n${content.text}` : value;
+    if (next !== content.text || taskHead !== content.reviewTaskHead) {
+      draftStore.update({ content: { text: next, reviewTaskHead: taskHead }, error: undefined });
+    }
+    requestAnimationFrame(() => {
+      const view = editor.current;
+      if (!view || !view.state.doc.eq(view.state.toText(next))) return;
+      view.focus();
+      view.dispatch({ selection: { anchor: view.state.toText(value).length }, scrollIntoView: true });
+    });
   }
 
-  useImperativeHandle(ref, () => ({ insertReviewDraft, focus: () => textarea.current?.focus() }));
+  useImperativeHandle(ref, () => ({ insertReviewDraft, focus: () => editor.current?.focus() }));
 
   function cancelReviewBase() {
     draftStore.update({ content: { text } });
@@ -955,7 +1008,7 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
 
   async function submit() {
     const submitted = draftStore.read();
-    if (!hasContent || invalidRoute || sending || composing || submitted.phase) return;
+    if (!hasContent || invalidRoute || sending || composing || editor.current?.compositionStarted || submitted.phase) return;
     const draft: MessageDraft = {
       ...submitted.content,
       ...(submitted.references.length > 0 && { fileReferences: submitted.references }),
@@ -968,16 +1021,13 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
       }
       await onSend(draft);
       const latest = draftStore.read();
-      const unchanged = latest.content === submitted.content;
+      const unchanged = latest.content === submitted.content && !editor.current?.compositionStarted;
       draftStore.update({
         content: unchanged ? { text: "" } : latest.content,
         images: latest.images.filter((image) => !submitted.images.includes(image)),
         references: latest.references.filter((reference) => !submitted.references.includes(reference)),
       });
-      if (unchanged) {
-        setCaret(0);
-        setPreview(false);
-      }
+      if (unchanged) setCaret(0);
     } catch (cause) {
       draftStore.update({ error: errorText(cause) });
     } finally {
@@ -985,42 +1035,32 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
     }
   }
 
-  function handleKey(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (composing || event.nativeEvent.isComposing || event.keyCode === 229) return;
-    if (!expanded && !text && event.key === "ArrowUp" && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
-      if (lastHumanText) {
-        event.preventDefault();
-        updateText(lastHumanText, lastHumanText.length);
-        placeCaret(lastHumanText.length);
-      }
-      return;
+  function handleKey(event: KeyboardEvent, view: EditorView) {
+    if (composing) return false;
+    const mod = event.ctrlKey || event.metaKey;
+    if (!expanded && !view.state.doc.length && lastHumanText && event.key === "ArrowUp" && !event.shiftKey && !event.altKey && !mod) {
+      edit(view, 0, 0, lastHumanText);
+      return true;
     }
     if (expanded) {
       if (optionCount > 0 && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
-        event.preventDefault();
         setIndex((highlight + (event.key === "ArrowDown" ? 1 : optionCount - 1)) % optionCount);
-        return;
+        return true;
       }
       if (optionCount > 0 && !event.shiftKey && (event.key === "Enter" || event.key === "Tab")) {
-        event.preventDefault();
         if (highlight < matches.length) selectRole(matches[highlight]!);
         else selectFile(fileOptions.files[highlight - matches.length]!);
-        return;
+        return true;
       }
       if (fileOptions.loading && !event.shiftKey && event.key === "Enter") {
-        event.preventDefault();
-        return;
+        return true;
       }
       if (event.key === "Escape") {
-        event.preventDefault();
         setDismissed(true);
-        return;
+        return true;
       }
     }
-    if (event.key === "Enter" && !event.shiftKey) {
-      event.preventDefault();
-      void submit();
-    }
+    return false;
   }
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -1041,7 +1081,7 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
       </li>)}</ol>
     </section>}
     <form className="mh-composer" onSubmit={handleSubmit} data-image-drag={dragging || undefined}
-      onPaste={(event) => {
+      onPasteCapture={(event) => {
         const { clipboardData } = event;
         const files = Array.from(clipboardData.files).filter(({ type }) => type.startsWith("image/"));
         if (!files.length) for (const item of clipboardData.items) {
@@ -1058,7 +1098,7 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
         setDragging(true);
       }} onDragLeave={(event) => {
         if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDragging(false);
-      }} onDrop={(event) => {
+      }} onDropCapture={(event) => {
         if (!event.dataTransfer.types.includes("Files")) return;
         event.preventDefault();
         setDragging(false);
@@ -1072,24 +1112,12 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
         </div>
       </div>}
       {hint && <p className="mh-composer-error" role="status">{hint}</p>}
-      {preview ? <div className="mh-composer-preview" role="region" aria-label="消息 Markdown 预览" tabIndex={0}>
-        {text ? <MessageMarkdown text={text} roles={byHandle} /> : <p className="mh-mode-hint">暂无内容</p>}
-      </div> : <div className="mh-composer-field" data-composing={composing || undefined}>
-        <textarea ref={textarea} className="mh-composer-input" rows={2} aria-label="发消息" placeholder="输入消息，@ 点名或引用文件"
-          value={text} aria-autocomplete="list" aria-controls={optionCount ? listId : undefined}
-          aria-activedescendant={activeOptionId}
-          onChange={(event) => updateText(event.target.value, event.target.selectionStart)}
-          onScroll={positionMentions}
-          onCompositionStart={() => setComposing(true)} onCompositionEnd={() => setComposing(false)}
-          onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
-          onSelect={(event) => {
-            if (event.currentTarget.selectionStart !== caret) {
-              setCaret(event.currentTarget.selectionStart);
-              setIndex(0);
-              setDismissed(false);
-            }
-          }}
-          onKeyDown={handleKey} />
+      <div className="mh-composer-field" data-composing={composing || undefined} onScrollCapture={positionMentions}>
+        <Suspense fallback={<div className="mh-composer-input mh-composer-loading" aria-busy="true" />}>
+          <MarkdownComposer editor={editor} text={text} source={source} listId={activeOptionId ? listId : undefined}
+            activeOptionId={activeOptionId} onChange={updateText} onSelection={trackSelection}
+            onFocus={setFocused} onComposition={setComposing} onKeyDown={handleKey} onSubmit={() => { void submit(); }} />
+        </Suspense>
         {expanded && <div className="mh-mentions" style={{ left: mentionLeft }}>
           {optionCount > 0 && <div role="listbox" id={listId} aria-label="角色与文件">
             {matches.map((role, position) => <button type="button" role="option" key={role.id} id={`${listId}-${position}`}
@@ -1115,7 +1143,7 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
             <p className="mh-file-suggestion-status" role="status">没有匹配的文件</p>}
           {fileOptions.truncated && <p className="mh-file-suggestion-status" role="status">输入更具体的路径以缩小结果</p>}
         </div>}
-      </div>}
+      </div>
       <DraftMedia images={images} references={references} warning={[error, media.warning].filter(Boolean).join("\n")}
         onRemoveImage={media.removeImage} onRemoveReference={media.removeReference} />
       <div className="mh-composer-bar">
@@ -1124,15 +1152,16 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
           aria-label={roles.length ? "点名角色" : "引用文件"} title="点名角色或查找文件">
           <AtSign size={16} aria-hidden="true" />
         </button>
-        <button type="button" className="icon-button mh-preview-toggle" aria-pressed={preview} disabled={composing} onClick={togglePreview}
-          aria-label={preview ? "返回编辑" : "Markdown 预览"} title={preview ? "返回编辑" : "Markdown 预览"}>
-          <BookOpen size={16} aria-hidden="true" />
+        <button type="button" className="icon-button mh-source-toggle" aria-pressed={source} disabled={composing}
+          onClick={() => { setSource(!source); editor.current?.focus(); }}
+          aria-label={source ? "返回 Markdown 排版" : "Markdown 源码"} title={source ? "返回 Markdown 排版" : "Markdown 源码"}>
+          <Code2 size={16} aria-hidden="true" />
         </button>
         <span className="mh-composer-route" role="status" aria-label="消息接收方" title={routeLabel}>
           {route?.kind !== "direct" && <ArrowRight size={13} aria-hidden="true" />}{routeLabel}
         </span>
         <button type="submit" className="button primary mh-send" disabled={sending || !!phase || composing || !hasContent || invalidRoute}
-          title="Enter 发送，Shift + Enter 换行">
+          aria-keyshortcuts="Control+Enter Meta+Enter" title="⌘ / Ctrl + Enter 发送">
           {encoding ? "读取图片中" : sending || phase ? "发送中" : "发送"} <ArrowUp size={15} aria-hidden="true" />
         </button>
       </div>

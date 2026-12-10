@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ArrowUp, ChevronRight, Folder, FolderGit2, Plus, RotateCcw, Type, X } from "lucide-react";
-import type { DeliveryPreview, ManagedWorktree, PreviousProcessAcknowledgement, RoleProfile, SpeedTier, TeamConfig,
-  WorkspaceSettingsUpdate, WorktreePruneResult } from "@myharness/shared";
+import { routingCapabilityLimit, summarizeWorkerAttempts, workerExperienceLimit, workerFeedbackSampleSize,
+  type DeliveryPreview, type ManagedWorktree, type PreviousProcessAcknowledgement, type RoleProfile, type RoleRouting, type SpeedTier, type TeamConfig,
+  type WorkerExperience, type WorkerFeedback, type WorkerOutcome, type WorkspaceSettingsUpdate, type WorktreePruneResult } from "@myharness/shared";
 import { api, errorText, roomPath, workspacePath } from "./api.js";
 import { avatarGlyph, avatarPresets, RoleAvatar } from "./Avatar.js";
 import { readDefaultTeam, saveDefaultTeam, suggestedTeam } from "./preferences.js";
@@ -25,6 +26,7 @@ interface DialogsProps {
   roles: RoleProfile[];
   presets: RolePreset[];
   workspaces: Workspace[];
+  workspace?: Workspace;
   room?: RoomDetail;
   onClose(): void;
   onRegisterWorkspace(input: { name: string; repoRoot: string }): Promise<"created" | "existing">;
@@ -457,8 +459,72 @@ function AvatarSelector({ value, displayName, handle, onChange }: {
   </fieldset>;
 }
 
-function RoleEditor({ role, roles, presets, actions, onSave, onRequestDelete }: {
+const workerOutcomeLabels: Record<WorkerOutcome, string> = {
+  completed: "回合完成", failed: "执行失败", empty_reply: "空回", timeout: "超时", cancelled: "已取消",
+};
+
+function WorkerExperienceEditor({ roleId, workspace, actions }: { roleId: string; workspace: Workspace; actions: FormActions }) {
+  const path = workspacePath(workspace.id) + "/worker-feedback/" + encodeURIComponent(roleId);
+  const [feedback, setFeedback] = useState<WorkerFeedback>();
+  const [note, setNote] = useState("");
+  const [loadError, setLoadError] = useState("");
+  useEffect(() => {
+    const abort = new AbortController();
+    void api<WorkerFeedback>(path, { signal: abort.signal }).then((value) => {
+      if (abort.signal.aborted) return;
+      setFeedback(value);
+      setNote(value.experience.note);
+    }).catch((cause: unknown) => {
+      if (!abort.signal.aborted) setLoadError(errorText(cause));
+    });
+    return () => abort.abort();
+  }, [path]);
+
+  function save(value: string) {
+    actions.execute(async () => {
+      const experience = await api<WorkerExperience>(path, {
+        method: "PUT", body: { note: value, expectedRevision: feedback!.experience.revision },
+      });
+      setFeedback((current) => ({ ...current!, experience }));
+      setNote(experience.note);
+    }, true);
+  }
+
+  if (!feedback) return <Section title={`派单档案 · ${workspace.name}`}>
+    {loadError ? <p role="alert" className="harness-dialog-error">{loadError}</p> : <p role="status">正在读取派单档案…</p>}
+  </Section>;
+  const { nodes, turns, timedAttempts, averageDurationMs, tests, conflicts, reworks, outcomes } = summarizeWorkerAttempts(feedback.attempts);
+  return <Section title={`派单档案 · ${workspace.name}`}>
+    <p className="harness-dialog-hint">最近 {nodes} 个子任务（最多 {workerFeedbackSampleSize} 个），{turns} 次回合。平均耗时 {averageDurationMs === null ? "未知" : `${(averageDurationMs / 1000).toFixed(1)} 秒（${timedAttempts} 次计时）`}。</p>
+    <p className="harness-dialog-hint">独立测试通过 {tests.passed}，失败 {tests.failed}，未知 {tests.unknown}。空回 {outcomes.empty_reply}，超时 {outcomes.timeout}，其他失败 {outcomes.failed}，冲突 {conflicts}，返工 {reworks}。</p>
+    {feedback.attempts.length > 0 && <details className="harness-command-panel">
+      <summary>执行证据</summary>
+      <ul>{feedback.attempts.map((attempt) => <li key={attempt.turnId}>
+        {new Date(attempt.startedAt).toLocaleString()} · {attempt.outcome ? workerOutcomeLabels[attempt.outcome] : "未记录结果"}
+        {" · "}{attempt.test ? <span title={JSON.stringify([attempt.test.command.command, ...attempt.test.command.args])}>
+          {attempt.test.timedOut ? "测试超时" : `测试 exit=${attempt.test.exitCode}`}
+        </span> : "独立测试未知"}
+        <div style={{ overflowWrap: "anywhere" }} title={`回合 ${attempt.turnId}`}>节点 <code>{attempt.nodeId}</code></div>
+      </li>)}</ul>
+    </details>}
+    <label className="harness-field">Astra 经验
+      <input name="workerExperience" maxLength={workerExperienceLimit} value={note} disabled={actions.pending}
+        onChange={(event) => setNote(event.currentTarget.value)} />
+    </label>
+    {feedback.experience.updatedAt !== undefined && <p className="harness-dialog-hint" style={{ overflowWrap: "anywhere" }}>
+      {feedback.experience.source ? `Astra 更新 · 节点 ${feedback.experience.source.nodeId}` : "操作者更新"}
+    </p>}
+    <div className="harness-probe-actions">
+      <button className="button secondary" type="button" disabled={actions.pending || !note.trim() || note.trim() === feedback.experience.note}
+        onClick={() => save(note)}>保存经验</button>
+      <button className="button secondary" type="button" disabled={actions.pending || !feedback.experience.note} onClick={() => save("")}>清空经验</button>
+    </div>
+  </Section>;
+}
+
+function RoleEditor({ role, roles, presets, workspace, actions, onSave, onRequestDelete }: {
   role?: RoleProfile; roles: RoleProfile[]; presets: RolePreset[]; actions: FormActions; onSave: DialogsProps["onSaveRole"];
+  workspace?: Workspace;
   onRequestDelete(roleId: string): void;
 }) {
   const savedArgs = role?.acpArgs.join("\n") ?? "";
@@ -469,6 +535,8 @@ function RoleEditor({ role, roles, presets, actions, onSave, onRequestDelete }: 
   const [nameOverride, setName] = useState(role?.displayName);
   const [avatar, setAvatar] = useState(role?.avatar);
   const [prompt, setPrompt] = useState(role?.rolePrompt ?? "");
+  const [capabilityLabel, setCapabilityLabel] = useState(role?.routing?.capabilityLabel ?? "");
+  const [routingCost, setRoutingCost] = useState<RoleRouting["cost"]>(role?.routing?.cost);
   const [isolateHostPlugins, setIsolateHostPlugins] = useState(!!role?.isolateHostPlugins);
   const [manual, setManual] = useState(false);
   const [choicesResult, setChoicesResult] = useState<RoleChoicesResult>();
@@ -552,6 +620,7 @@ function RoleEditor({ role, roles, presets, actions, onSave, onRequestDelete }: 
       acpCommand: command.trim(),
       acpArgs: role && args === savedArgs ? role.acpArgs : argv(args),
       rolePrompt: prompt,
+      routing: capabilityLabel.trim() || routingCost ? { capabilityLabel: capabilityLabel.trim() || undefined, cost: routingCost } : null,
       ...(isAgy || role?.isolateHostPlugins ? { isolateHostPlugins: isAgy && isolateHostPlugins } : {}),
       model: values.model?.trim() || undefined,
       effort: values.effort?.trim() || undefined,
@@ -621,6 +690,22 @@ function RoleEditor({ role, roles, presets, actions, onSave, onRequestDelete }: 
             placeholder="可选，填写角色的工作方式或表达偏好。" />
         </label>
       </Section>
+      <Section title="Astra 派单名片">
+        <div className="harness-dialog-grid">
+          <label className="harness-field">能力标签
+            <input name="capabilityLabel" maxLength={routingCapabilityLimit} value={capabilityLabel}
+              onChange={(event) => setCapabilityLabel(event.currentTarget.value)} />
+          </label>
+          <label className="harness-field">路由成本
+            <select value={routingCost ?? ""} onChange={(event) => setRoutingCost((event.currentTarget.value || undefined) as RoleRouting["cost"])}>
+              <option value="">未配置</option>
+              <option value="included">额度内</option>
+              <option value="metered">按量计费</option>
+            </select>
+          </label>
+        </div>
+      </Section>
+      {role && workspace && <WorkerExperienceEditor key={workspace.id} roleId={role.id} workspace={workspace} actions={actions} />}
       {!preset && <details className="harness-command-panel" open={advancedOpen} onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}>
         <summary>高级设置</summary>
         <div>
@@ -642,8 +727,9 @@ function RoleEditor({ role, roles, presets, actions, onSave, onRequestDelete }: 
   );
 }
 
-function RoleManager({ roles, presets, roleId, actions, onSave, onRequestDelete }: {
+function RoleManager({ roles, presets, roleId, workspace, actions, onSave, onRequestDelete }: {
   roles: RoleProfile[]; presets: RolePreset[]; roleId?: string; actions: FormActions; onSave: DialogsProps["onSaveRole"];
+  workspace?: Workspace;
   onRequestDelete(roleId: string): void;
 }) {
   const [selected, setSelected] = useState(roleId ?? roles[0]?.id ?? "");
@@ -668,7 +754,8 @@ function RoleManager({ roles, presets, roleId, actions, onSave, onRequestDelete 
           </button>
         ))}
       </nav>}
-      <RoleEditor key={role?.id ?? "new"} role={role} roles={roles} presets={presets} actions={actions} onSave={onSave} onRequestDelete={onRequestDelete} />
+      <RoleEditor key={role?.id ?? "new"} role={role} roles={roles} presets={presets} workspace={workspace}
+        actions={actions} onSave={onSave} onRequestDelete={onRequestDelete} />
     </div>
   );
 }
@@ -934,7 +1021,7 @@ function DeliveryForm({ roomId, actions, onConfirm }: {
   </form>;
 }
 
-function DialogView({ dialog, roles, presets, workspaces, room, onClose, onRegisterWorkspace, onCreateRoom, onRenameRoom, onDeleteRoom, onDetachProcesses, onSaveTeam,
+function DialogView({ dialog, roles, presets, workspaces, workspace, room, onClose, onRegisterWorkspace, onCreateRoom, onRenameRoom, onDeleteRoom, onDetachProcesses, onSaveTeam,
   onSaveWorkspace, onOpenDirectory, onWorktreeRemoved, onManageWorktrees, onConfirmDelivery,
   onSaveRole, onDeleteRole, onRequestDeleteRole, onOverrideRole, onResetRoleSession }: DialogsProps) {
   const [pending, setPending] = useState(false);
@@ -1034,7 +1121,8 @@ function DialogView({ dialog, roles, presets, workspaces, room, onClose, onRegis
   if (dialog.kind === "roles") {
     return (
       <Modal title="角色管理" context="角色配置在所有工作区共用。" actions={actions} wide={!!roles.length}>
-        <RoleManager roles={roles} presets={presets} roleId={dialog.roleId} actions={actions} onSave={onSaveRole} onRequestDelete={onRequestDeleteRole} />
+        <RoleManager roles={roles} presets={presets} roleId={dialog.roleId} workspace={workspace}
+          actions={actions} onSave={onSaveRole} onRequestDelete={onRequestDeleteRole} />
       </Modal>
     );
   }

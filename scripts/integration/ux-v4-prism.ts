@@ -89,10 +89,9 @@ try {
   assert(!composer.includes("测试命令"));
   assert(!composer.includes("mh-room-role"));
   assert(composer.includes("mh-composer-route") && composer.includes("neon"));
-  assert(composer.includes('rows="2"'));
+  assert(composer.includes("mh-composer-input"));
   assert(composer.includes("mh-composer-bar"));
-  assert(composer.includes('aria-label="发消息"'));
-  assert(composer.includes('aria-label="Markdown 预览"'));
+  assert(composer.includes('aria-label="Markdown 源码"'));
   assert(composer.includes('aria-label="添加图片"'));
   assert(composer.includes('aria-label="点名角色"'));
   assert(!composer.includes('aria-label="消息模式"'));
@@ -130,7 +129,7 @@ try {
       summary: "### 验证通过\n\n- [验证报告](https://example.com/report)\n- **接口兼容**\n\n第五行\n第六行只在展开后可见",
       startedAt: now - 3500, endedAt: now - 1000 },
     ...["child-a", "child-b"].map((id): ExecutionNode => ({ id, tier: "subagent", parentId: "a", roleId: "worker", status: "completed",
-      summary: id, startedAt: now - 2000, endedAt: now - 1000, changes: " 1 file changed, 2 insertions(+)" })),
+      goal: "**迁移导出字段**", summary: id, startedAt: now - 2000, endedAt: now - 1000, changes: " 1 file changed, 2 insertions(+)" })),
   ];
   const organization: OrganizationState = { phase: "decision", request: "修复导出", revisionCount: 2, nodes, decision,
     assignment: { background: "### 旧接口仍在使用", goal: "```ts\nconst result = true;\n```", constraints: ["保留旧接口"], preferences: "" },
@@ -185,14 +184,13 @@ try {
   assert.equal(tree.match(/class="mh-stage-node"/gu)?.length, 4);
   assert(tree.includes('aria-pressed="true"') && tree.includes("1 file changed"));
   const { retainHistory, roomUpdate } = await server.ssrLoadModule("/src/use-room.ts");
-  const runningWorker = { ...nodes[2], status: "running", summary: "**迁移导出字段**" };
+  const runningWorker = { ...nodes[2]!, status: "running", summary: "running display summary" };
   const observed = retainHistory(undefined, { ...timelineProps.room,
     taskState: { ...configuredRoom.taskState, organization: { ...organization, nodes: [runningWorker] } } });
   const completed = roomUpdate(observed, { type: "room.state_changed", seq: 5, ts: now,
     payload: { status: "idle", taskState: { ...configuredRoom.taskState, organization } } });
-  assert.equal(completed.subtaskGoals.get("child-a"), runningWorker.summary);
-  const child = renderToStaticMarkup(createElement(NodeDetails, { node: nodes[2], role: roles[2], organization, updatedAt: now,
-    goal: completed.subtaskGoals.get("child-a"), onModel: () => {} }));
+  assert.equal(completed.taskState.organization.nodes.find(({ id }: ExecutionNode) => id === "child-a").goal, runningWorker.goal);
+  const child = renderToStaticMarkup(createElement(NodeDetails, { node: nodes[2], role: roles[2], organization, updatedAt: now, onModel: () => {} }));
   assert(child.includes("子任务目标") && child.includes("<strong>迁移导出字段</strong>"));
 
   const details = renderToStaticMarkup(createElement(NodeDetails, { node: nodes[1], role, organization, updatedAt: now, onModel: () => {} }));
@@ -205,20 +203,19 @@ try {
   assert.equal(renderToStaticMarkup(createElement(ExecutionTree, { nodes: [], roles, updatedAt: now, onSelect: () => {} })), "");
   const { roomParticipants, ParticipantDetails } = await server.ssrLoadModule("/src/LiveStage.tsx");
   const participants = roomParticipants({
-    events: [{ ...agentEvent, id: 6, seq: 6, actorId: "worker", contentText: "直聊回复" }],
+    agentParticipants: [{ roleId: "worker", turns: 1, lastAt: now }],
     liveTurns: [{ roleId: "neon", turnId: "live", startedAt: now, lastSeq: 0, text: "回复中", thought: "", tool: [], configOptions: [] }],
-    taskState: configuredRoom.taskState,
   }, roles);
   assert.deepEqual(participants.map(({ roleId }: { roleId: string }) => roleId).sort(), ["neon", "worker"]);
   const participantTree = renderToStaticMarkup(createElement(ExecutionTree, {
     nodes: [], roles, updatedAt: now, onSelect: () => {}, participants, onSelectParticipant: () => {},
   }));
-  assert(participantTree.includes("参与对话 / 直聊") && participantTree.includes("mh-participant-node"));
+  assert(participantTree.includes("房间参与角色") && participantTree.includes("mh-participant-node"));
   assert(participantTree.includes("@worker") && participantTree.includes("直聊回复") === false);
   const participantDetails = renderToStaticMarkup(createElement(ParticipantDetails, {
     participant: participants.find(({ roleId }: { roleId: string }) => roleId === "worker"), updatedAt: now, onModel: () => {},
   }));
-  assert(participantDetails.includes("本房间切模") && participantDetails.includes("本房间参与摘要") && participantDetails.includes("直聊回复"));
+  assert(participantDetails.includes("本房间切模") && participantDetails.includes("1 轮发言"));
   const files = renderToStaticMarkup(createElement(FileBrowser, { room: timelineProps.room }));
   assert(files.includes("主仓库") && files.includes("任务工作区") && files.includes('aria-label="搜索文件名"'));
   assert(files.includes('aria-label="刷新文件树"') && !files.includes("<select"));

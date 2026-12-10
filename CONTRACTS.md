@@ -10,7 +10,7 @@
 {"team":{"neonRoleId":"role-n","astraRoleId":"role-a","subagentRoleIds":["role-w"],"maxConcurrency":20}}
 ```
 
-ID 对应已注册角色，neon 与 astra 两个主脑须为不同角色。`subagentRoleIds: []` 表示向 neon 的小任务和 astra 的工程派单开放全部已注册角色。非空数组限定池内角色，允许包含主脑，ID 不重复。花名册随主脑提示词提供每个角色的 `id, handle, displayName, model, effort, rolePrompt` 和派单资格，未配置的模型或 effort 为 `null`。astra 可亲自实现，也可多次实例化同一角色。并发上限须为正安全整数，省略为 10。显式设置的进程级 `MYHARNESS_ACP_POOL_MAX` 仍约束所有房间。新房间按现有 neon、astra 句柄初始化开放执行池。未配团队时仍支持单角色直聊。
+ID 对应已注册角色，neon 与 astra 两个主脑须为不同角色。`subagentRoleIds: []` 表示向 neon 的小任务和 astra 的工程派单开放全部已注册角色。非空数组限定池内角色，允许包含主脑，ID 不重复。Neon 的花名册提供每个角色的 `id, handle, displayName, model, effort, rolePrompt` 和派单资格，未配置的模型或 effort 为 `null`。astra 可亲自实现，也可多次实例化同一角色。并发上限须为正安全整数，省略为 10。显式设置的进程级 `MYHARNESS_ACP_POOL_MAX` 仍约束所有房间。新房间按现有 neon、astra 句柄初始化开放执行池。未配团队时仍支持单角色直聊。
 
 `POST /rooms/:id/messages` 接受 `{text, attachments?, fileReferences?, test?, reviewTaskHead?}`，返回 202 和已记录的事件或排队项。开头的单个 `@handle` 进入直聊，正文提及、自然语言指令和模型回复均不触发隐式转派。其余请求交给 neon。neon 主对话和直聊以注册仓库为工作目录，可执行本地编辑与命令。Diff 批注通过 `reviewTaskHead` 核对原审阅提交。用户提供的 `test` 优先于角色提出的回归命令，命令形状为 `{command,args,timeoutMs?}`。
 
@@ -23,10 +23,14 @@ ID 对应已注册角色，neon 与 astra 两个主脑须为不同角色。`suba
 | explore | neon 调查 | `{tasks:[{roleId,task}]}`，每项创建只读实例 |
 | assign_small | neon 派单 | `{roleId,task,test}`，单个池角色编辑主任务树 |
 | assign_astra | neon 派单 | `{background,goal,constraints:string[],preferences:string}` |
-| assign_workers | astra 实现 | `{tasks:[{roleId,task}]}`，每项从同一冻结基线创建子工作树 |
+| assign_workers | astra 实现 | `{tasks:[{roleId,task}]}`，每项可携带独立 `test` 与历史节点 ID `reworkOf`，从同一冻结基线创建子工作树 |
 | report | astra 验收 | `{summary,test}`，daemon 在整合后的主任务树运行命令 |
 | review | neon 终审 | `{verdict:"approve" \| "revise_non_functional",summary}` |
 | escalate_functional | astra 上报或 neon 裁决 | `{question,options:[{id,label}]}`，至少两个不同选项 |
+
+Astra 名册包含 `id,handle,model,eligibleForAssignment,routing?`，可派角色另带 `performance,experience`。角色管理可设置 `routing.capabilityLabel`（最多 120 字符）及 `routing.cost`（included / metered）。交接中的 preferences 继续传给 Astra。角色自身的执行指令通过其 ACP 回合加载。
+
+Astra 实现回合可调用 `save_worker_experience {nodeId,note,expectedRevision}`，依据本工程任务下已有结束记录的子节点写入工作区角色经验。同一回合仍能报告验收。经验为最多 400 字符的单行文本。操作者通过 `GET /workspaces/:wsId/worker-feedback/:roleId` 读取经验与该角色最近 20 个节点的尝试；`PUT` 接受 `{note,expectedRevision}`，空字符串清空笔记，版本冲突返回 409。独立测试按回合、命令、树与退出码归因，缺少独立测试记为 unknown。
 
 astra 的功能性问题先回到 neon。neon 可签发 `functional` 待决策卡。两次非功能返工后仍需修改时签发 `revision_limit` 卡。卡片带 `id,kind,question,options`；`POST /rooms/:id/decision` 消费 `{cardId,optionId}` 后沿原任务继续，重复或过期选择返回 409。显式恢复其他中断任务使用 `POST /rooms/:id/resume`。
 
@@ -49,7 +53,13 @@ astra 的功能性问题先回到 neon。neon 可签发 `functional` 待决策�
 
 ### Web 客户端
 
-工作台使用 `taskState.inboxGroup` 分组，在 Diff & 交付按 `organization.nodes[].parentId` 投影执行树。执行树同时汇总 `room.liveTurns` 与历史 `agent_message` 中未出现在当前任务节点里的角色，标记为「参与对话 / 直聊」，可查看本房间参与摘要并快捷切模。节点详情渲染 Markdown 并折叠长文本。独立子任务 Diff 复用 `GET /rooms/:id/nodes/:nodeId/diff`。文件页复用目录、搜索和预览 API，支持主仓库与任务工作区切换及独立预览。当前拍板卡以快照为准，已选项从成功决策生成的 `human_message` 事件的 `cardId` 和 `optionId` 恢复。浏览器保存的新房间默认团队在创建成功后通过现有 `PATCH /rooms/:id` 应用。
+第二波 A 的执行树按节点 ID 区分同一角色的并行实例。新派单保留不可变的 `goal`。隔离编辑子任务的 `workerStage`、最近公开活动 `progress` 和产出 `commit` 随房间任务状态持久化；旧记录缺少字段时仍可读取。阶段包括 queued、running、committed、merged、conflict、interrupted 和 failed。committed 表示已有可核验的子任务产出，merged 表示改动已应用于主任务工作树。重连到同一数据目录时读取原房间；独立数据目录各自管理房间。
+
+工作台使用 `taskState.inboxGroup` 分组，在 Diff & 交付按 `organization.nodes[].parentId` 投影执行树。房间快照的 `agentParticipants` 按角色汇总发言数和最近活动时间，包含已翻出消息窗口的参与者。Web 结合实时回合与当前节点展示参与角色。节点详情渲染 Markdown 并折叠长文本。独立子任务 Diff 复用 `GET /rooms/:id/nodes/:nodeId/diff`。文件页复用目录、搜索和预览 API，支持主仓库与任务工作区切换及独立预览。当前拍板卡以快照为准，已选项从成功决策生成的 `human_message` 事件的 `cardId` 和 `optionId` 恢复。浏览器保存的新房间默认团队在创建成功后通过现有 `PATCH /rooms/:id` 应用。
+
+- `GET /rooms/:id/agent-history?roleId=…&scope=task|room&nodeId=…&beforeId=…&limit=…` 返回按事件 ID 倒序的 `{entries,beforeId?}`，默认 12 条，上限 30。nodeId 只用于当前任务，区分同角色并行实例。taskSourceEventId 将同一任务的多次恢复连在一起。旧记录缺少归属时仍可按角色查看。
+- `GET /rooms/:id/agent-history/:eventId` 返回公开正文及已记录的工具摘要，`/diff` 按房间解析保留的子任务或验证引用。新事件 `agent_assigned`、`agent_artifact` 和对应节点状态在同一事务落库。`test_result` 记录可归属的节点。实时回合和首个增量帧可携带 nodeId、requestEventId。
+- `GET /rooms/:id/milestones?afterId=…` 返回 `{milestones,throughId}`，条目只含 id、kind、createdAt 和短摘要。目录按游标增量更新，选中旧消息时按事件 ID 补页、挂载和定位。
 
 热切房先显示标签页内缓存（最多 8 间，每间最近 120 条事件），新连接用 HTTP 快照重建序号基线，再合并 WS 帧。阅读位置按房间保留事件 ID 与相对偏移，回到更早的记录时可按游标补页。文本草稿和批注绑定的提交保存在本地浏览器，同标签内保留图片、文件引用和发送状态。
 
@@ -76,6 +86,8 @@ astra 的功能性问题先回到 neon。neon 可签发 `functional` 待决策�
 ## 存储与知识
 
 `workspaces,roles,rooms,events,room_role_sessions` 保存工作区、角色、房间和消息。`rooms.task_state_json` 保存团队槽位、组织阶段、节点、验证证据、Git 绑定及卡片。子实例拥有独立 ACP 会话，避免覆盖同角色持久会话的游标。V7 数据原位迁移，保留事件、Git 绑定、角色覆盖、附件、已采纳方案的历史事件与记忆来源；旧工具信任和方案工作流表退役。
+
+`rooms.task_state_json` 中的 `organization.workerBatch` 保存冻结基线、派单节点 ID、父树起始快照及可选应用计划。批次和全部节点先于 MCP 派单回执持久化。隔离子提交与所属引用原子发布，恢复时核对引用、父提交与父树快照。若父树现场已变化，保留修改、标记冲突并交回 Astra。旧版派单缺少批次证据时沿用原有恢复入口。`worker_attempts` 以 turnId 去重，`worker_experience` 按 workspaceId 和 roleId 保存笔记与版本。
 
 `room_message_queue` 按房间和插入序号保存 FIFO。队列预览只返回 `id,text,roleIds,createdAt`，完整输入（含图片、文件引用、审阅提交与验证命令）留在 SQLite。每间上限 16 项，图片 Base64 累计上限 24 MiB。出队、写入 `human_message` 和更新房间任务状态在同一事务中完成。恢复检查结束并建立 MCP 入口后，可运行的队列继续消费；暂停、待拍板和进程复检中的房间等待恢复。显式房间 Stop 清空队列，单回合 Stop 和 daemon 关停保留队列。
 

@@ -24,13 +24,20 @@ pnpm p2:accept
 | `node --import tsx scripts/integration/acp-turn-deadline.ts` | 静默、持续输出与配置卡住时的硬超时，正常 Stop、空白、异常返回和无正文组织动作 |
 | `node --import tsx scripts/integration/v7-durable-message-queue.ts` | 独立 daemon 正常与异常重启、事务回滚、原始附件、并发取消与 FIFO |
 | `node --import tsx scripts/integration/ux-room-notifications.ts` | 真实跨工作区 WS、单次通知、重连、异常及手动 Stop |
+| `wave2-agent-history.ts` | 真实 SQLite、HTTP、Git、ACP 和浏览器；同角色两个实例、旧参与者、跨恢复历史、旧验证与子任务 Diff |
+| `wave2-navigator.ts` | 170 轮真实房间，跨页跳转、过期请求取消、焦点与窄屏目录 |
+| `wave2-worker-recovery.ts` | 独立 daemon 在派单、子提交、父树应用窗口异常退出，换端口对账，核验调用次数、人工暂存和冲突工作树 |
+| `wave2-worker-feedback.ts` | 真实 ACP 名册、按节点归因的测试、经验版本冲突、跨工作区隔离和浏览器编辑清空 |
+| `wave2-composer-browser.ts` | Chromium 真实键盘、剪贴板和中文合成，验证列表、文件角色补全、附件、切房和 Diff 草稿 |
 | `pnpm probe:acp` | 连接本机已认证订阅 CLI，验证实际适配器能力 |
 
 普通集成测试使用本地确定性 ACP 子进程、隔离的 Git 仓库和 SQLite。商业模型探针与 Windows 桌面实机验收单独记录。
 
 ### 浏览器交互回归
 
-`pnpm p2:accept` 默认运行 27 套回归。下列三项使用独立的临时浏览器配置和回环端口。先执行 Web 构建；前两项读取已有的 Playwright 安装，可用 `MYHARNESS_PLAYWRIGHT_MODULE` 指定其模块路径，`MYHARNESS_CHROMIUM_EXECUTABLE` 可指定浏览器可执行文件。
+`pnpm p2:accept` 先构建 Web，再默认运行 32 套回归。新增浏览器用例使用锁定的 Playwright，可用本机 Chrome，或先运行 `pnpm exec playwright install chromium` 安装匹配的 Chromium。`MYHARNESS_CHROMIUM_EXECUTABLE` 可指定其他安装位置。各专项可用 `node --import tsx scripts/integration/<文件名>` 单独执行。
+
+下列第一波独立用例使用临时浏览器配置和回环端口。先执行 Web 构建；前两项读取已有的 Playwright 安装，可用 `MYHARNESS_PLAYWRIGHT_MODULE` 指定其模块路径，`MYHARNESS_CHROMIUM_EXECUTABLE` 可指定浏览器可执行文件。
 
 ```text
 node --import tsx scripts/integration/ux-room-switch-browser.ts

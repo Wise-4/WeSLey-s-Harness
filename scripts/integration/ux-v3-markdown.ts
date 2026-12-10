@@ -70,8 +70,8 @@ try {
     room,
     roles: [role], sending: false, onSend: async () => {},
   }));
-  assert(composer.includes("Markdown 预览") && composer.includes('aria-label="发消息"'));
-  console.log("V3 Markdown (SSR): streaming/history code, GFM table, code keyboard focus/collapse, literal mentions, image/HTML/unsafe-link suppression, avatar prop refresh, structured delivery briefing, same-role turn streams, stale frame suppression, paged history and composer preview entry passed. Browser interactions still require live UI validation.");
+  assert(composer.includes('aria-label="Markdown 源码"') && composer.includes('class="mh-composer-input mh-composer-loading"'));
+  console.log("V3 Markdown (SSR): streaming/history code, GFM table, code keyboard focus/collapse, literal mentions, image/HTML/unsafe-link suppression, avatar prop refresh, structured delivery briefing, same-role turn streams, stale frame suppression, paged history and composer lazy editor and source toggle passed. Browser interactions still require live UI validation.");
 } finally {
   await server.close();
 }

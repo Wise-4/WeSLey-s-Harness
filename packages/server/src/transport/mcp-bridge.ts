@@ -1,8 +1,8 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { fileURLToPath } from "node:url";
-import { type KnowledgeDocIndex, type MemoryEntryInput, type MemoryScopeFilter,
-  type MemorySectionResult, type MemorySectionSelector, type ScopedMemoryHit } from "@myharness/shared";
+import { workerExperienceLimit, type KnowledgeDocIndex, type MemoryEntryInput, type MemoryScopeFilter,
+  type MemorySectionResult, type MemorySectionSelector, type ScopedMemoryHit, type WorkerExperience } from "@myharness/shared";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
@@ -15,10 +15,19 @@ const testCommand = z.object({
   timeoutMs: z.number().int().positive().max(2_147_483_647).optional(),
 }).strict();
 const taskBatch = z.object({ tasks: z.array(z.object({ roleId: textField, task: textField }).strict()).min(1) }).strict();
+const workerAssignment = z.object({ roleId: textField, task: textField, test: testCommand.optional(), reworkOf: z.uuid().optional() }).strict();
+export type WorkerAssignment = z.infer<typeof workerAssignment>;
+const workerExperience = z.object({
+  nodeId: z.uuid(),
+  note: z.string().trim().min(1).max(workerExperienceLimit).refine(value => !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value)),
+  expectedRevision: z.number().int().nonnegative(),
+}).strict();
+export type WorkerExperienceInput = z.infer<typeof workerExperience>;
+export const workerExperienceTool = "save_worker_experience";
 
 const actionSchemas = {
   explore: taskBatch,
-  assign_workers: taskBatch,
+  assign_workers: z.object({ tasks: z.array(workerAssignment).min(1) }).strict(),
   assign_small: z.object({ roleId: textField, task: textField, test: testCommand }).strict(),
   assign_astra: z.object({ background: textField, goal: textField, constraints: z.array(textField), preferences: z.string().max(4096) }).strict(),
   report: z.object({ summary: textField, test: testCommand }).strict(),
@@ -28,7 +37,8 @@ const actionSchemas = {
 };
 const actionDescriptions = {
   explore: "Assign parallel read-only investigations. Specify role IDs and the question each should investigate.",
-  assign_workers: "Dispatch implementation tasks to isolated worker worktrees. Use the same pool role ID more than once if appropriate.",
+  assign_workers: "Dispatch isolated editing tasks. A role may be used more than once. An optional test command runs in that worker's worktree. " +
+    "Set reworkOf to a prior worker node ID only for a follow-up to that worker's assignment.",
   assign_small: "Assign one small implementation task and its local regression command to an execution pool role.",
   assign_astra: "Delegate engineering ownership with background, goal, constraints and a summary of applicable engineering preferences.",
   report: "Report completed engineering work to neon with its local verification command (program and argv).",
@@ -41,12 +51,13 @@ export type OrganizationAction = {
 
 export interface TurnTools {
   actions: readonly OrganizationAction["type"][];
-  dispatch(action: OrganizationAction): void;
+  dispatch(action: OrganizationAction): void | Promise<void>;
   source(eventId: number): unknown;
   listKnowledge(scope: MemoryScopeFilter, limit: number): KnowledgeDocIndex[];
   searchMemory(query: string, scope: MemoryScopeFilter, limit: number): ScopedMemoryHit[];
   readMemorySection(selector: MemorySectionSelector): MemorySectionResult | undefined;
   upsertMemoryEntry(input: MemoryEntryInput): { changed: boolean };
+  saveWorkerExperience?(input: WorkerExperienceInput): WorkerExperience;
 }
 
 export const myHarnessMcpName = "myharness-mcp";
@@ -118,12 +129,18 @@ export class McpBridge {
       server.registerTool(type, {
         description: actionDescriptions[type] + " End this turn after the tool confirms.",
         inputSchema: actionSchemas[type],
-      }, (input: Record<string, unknown>) => {
+      }, async (input: Record<string, unknown>) => {
         // Each registered tool has already validated its own discriminated payload above.
-        tools.dispatch({ type, ...input } as OrganizationAction);
+        await tools.dispatch({ type, ...input } as OrganizationAction);
         return content({ queued: true });
       });
     }
+    const saveExperience = tools.saveWorkerExperience;
+    if (saveExperience) server.registerTool(workerExperienceTool, {
+      description: "Record one reusable routing observation from a finished worker node you supervised in this task. " +
+        "Use the current experience revision from the roster. You can still report verification in this turn.",
+      inputSchema: workerExperience,
+    }, (input) => content(saveExperience(input)));
     server.registerTool(builtInMcpTools.source, {
       description: "Open the source event referenced by a memory search hit.",
       inputSchema: { event_id: z.number().int().positive() },

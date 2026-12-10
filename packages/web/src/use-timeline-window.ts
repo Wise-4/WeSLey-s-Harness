@@ -38,18 +38,20 @@ function historyTop(view: HTMLElement, history: HTMLElement) {
   return view.scrollTop + history.getBoundingClientRect().top - view.getBoundingClientRect().top;
 }
 
-export function useTimelineWindow(roomId: string, display: string, entries: TimelineEntry[], target?: RoomEvent) {
+export function useTimelineWindow(roomId: string, display: string, entries: TimelineEntry[], target?: RoomEvent, navigation?: object) {
   const view = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const history = useRef<HTMLDivElement>(null);
   const initial = useRef(positions.get(roomId)).current;
   // An absent position follows the tail. Otherwise the offset is relative to the top of the event row.
   const position = useRef<Position>(initial);
-  const shownTarget = useRef<RoomEvent | undefined>(undefined);
+  const shownTarget = useRef<object | undefined>(undefined);
   const appliedScroll = useRef<number | undefined>(undefined);
+  const glide = useRef<{ destination: number; frame: number } | undefined>(undefined);
   const heights = useMemo(() => new Map<number, number>(), [display]);
   const [revision, setRevision] = useState(0);
   const [showLatest, setShowLatest] = useState(false);
+  const [readingEventId, setReadingEventId] = useState(initial?.eventId);
   const { ids, byEvent } = useMemo(() => {
     const byEvent = new Map<number, number>();
     const ids = entries.map((entry, index) => {
@@ -66,7 +68,8 @@ export function useTimelineWindow(roomId: string, display: string, entries: Time
   }, [ids, heights, revision]);
   const indexFor = useCallback((eventId: number) => byEvent.get(eventId) ??
     Math.min(ids.length - 1, firstGreater(ids, eventId)), [byEvent, ids]);
-  const requestedTarget = target === shownTarget.current ? undefined : target;
+  const request = target && (navigation ?? target);
+  const requestedTarget = request === shownTarget.current ? undefined : target;
   const anchorId = requestedTarget?.id ?? position.current?.eventId;
   const anchorIndex = anchorId === undefined ? ids.length - 1 : indexFor(anchorId);
   const start = Math.max(0, Math.min(anchorIndex - (anchorId === undefined ? initialRows - 1 : initialRows / 2), ids.length - initialRows));
@@ -94,19 +97,50 @@ export function useTimelineWindow(roomId: string, display: string, entries: Time
     return { eventId: ids[index]!, offset: relative - offsets[index]!, beyondHistory: relative >= offsets.at(-1)! };
   }, [ids, offsets]);
 
-  const applyScroll = useCallback((element: HTMLElement, top: number) => {
+  const setScroll = useCallback((element: HTMLElement, top: number) => {
     const clamped = Math.max(0, Math.min(top, element.scrollHeight - element.clientHeight));
     if (Math.abs(clamped - element.scrollTop) < 1) return;
     element.scrollTop = clamped;
     appliedScroll.current = element.scrollTop;
   }, []);
 
+  const stopGlide = useCallback(() => {
+    if (glide.current) cancelAnimationFrame(glide.current.frame);
+    glide.current = undefined;
+  }, []);
+
+  const applyScroll = useCallback((element: HTMLElement, top: number) => {
+    if (glide.current) glide.current.destination = top;
+    else setScroll(element, top);
+  }, [setScroll]);
+
+  const glideToAnchor = useCallback((element: HTMLElement, previousTop: number) => {
+    const destination = element.scrollTop;
+    // Once a distant row is mounted, animate only the final visible stretch.
+    const distance = Math.min(160, element.clientHeight / 3);
+    const delta = Math.max(-distance, Math.min(distance, previousTop - destination));
+    if (Math.abs(delta) < 2 || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const start = performance.now();
+    const motion = { destination, frame: 0 };
+    glide.current = motion;
+    const step = (now: number) => {
+      const remaining = Math.max(0, 1 - (now - start) / 150);
+      setScroll(element, motion.destination + delta * remaining ** 3);
+      if (remaining > 0) motion.frame = requestAnimationFrame(step);
+      else glide.current = undefined;
+    };
+    step(start);
+  }, [setScroll]);
+
   function trackScroll(element: HTMLDivElement): boolean {
     if (!history.current || Math.abs(element.scrollTop - (appliedScroll.current ?? -1)) < 1) return false;
+    stopGlide();
     appliedScroll.current = undefined;
     const top = historyTop(element, history.current);
     const nearTail = element.scrollHeight - element.scrollTop - element.clientHeight < tailThreshold;
-    save(nearTail ? undefined : readPosition(element, top));
+    const next = nearTail ? undefined : readPosition(element, top);
+    save(next);
+    setReadingEventId(next?.eventId);
     updateWindow(element, nearTail ? offsets.at(-1)! - element.clientHeight : element.scrollTop - top);
     return true;
   }
@@ -116,7 +150,9 @@ export function useTimelineWindow(roomId: string, display: string, entries: Time
   }
 
   function jumpToLatest() {
+    stopGlide();
     save(undefined);
+    setReadingEventId(undefined);
     const element = view.current;
     if (!element || !history.current) return;
     applyScroll(element, element.scrollHeight);
@@ -129,19 +165,22 @@ export function useTimelineWindow(roomId: string, display: string, entries: Time
     const top = historyTop(element, history.current);
     let logicalRelative = offsets.at(-1)! - element.clientHeight;
     if (!target) shownTarget.current = undefined;
-    if (target && shownTarget.current !== target) {
+    if (target && shownTarget.current !== request) {
       const article = document.getElementById(`event-${target.id}`);
       if (article && element.contains(article)) {
+        const previousTop = element.scrollTop;
         const bounds = article.getBoundingClientRect();
         applyScroll(element, element.scrollTop + bounds.top - element.getBoundingClientRect().top - Math.max(12, (element.clientHeight - bounds.height) / 3));
-        article.focus({ preventScroll: true });
+        if (!navigation) article.focus({ preventScroll: true });
         const row = article.closest<HTMLElement>("[data-timeline-row]");
         const next = row ? { eventId: target.id, offset: element.getBoundingClientRect().top - row.getBoundingClientRect().top }
           : readPosition(element, top);
         position.current = next;
         remember(roomId, next);
-        shownTarget.current = target;
+        shownTarget.current = request;
+        setReadingEventId(target.id);
         logicalRelative = next ? (offsets[indexFor(next.eventId)] ?? 0) + next.offset : element.scrollTop - top;
+        if (navigation) glideToAnchor(element, previousTop);
       } else {
         logicalRelative = offsets[indexFor(target.id)] ?? 0;
         applyScroll(element, top + logicalRelative);
@@ -157,8 +196,9 @@ export function useTimelineWindow(roomId: string, display: string, entries: Time
       applyScroll(element, element.scrollHeight);
     }
     updateWindow(element, logicalRelative);
-  }, [applyScroll, ids, indexFor, offsets, readPosition, roomId, target, updateWindow]);
+  }, [applyScroll, glideToAnchor, ids, indexFor, navigation, offsets, readPosition, request, roomId, target, updateWindow]);
 
+  useLayoutEffect(() => stopGlide, [request, stopGlide]);
   useLayoutEffect(restore, [restore, range.start, range.end]);
   useLayoutEffect(() => {
     if (!view.current || !content.current) return;
@@ -186,7 +226,7 @@ export function useTimelineWindow(roomId: string, display: string, entries: Time
   }, [ids, heights, range.start, range.end]);
 
   return {
-    view, content, history, range, trackScroll, holdPosition, jumpToLatest, showLatest,
+    view, content, history, range, trackScroll, holdPosition, jumpToLatest, showLatest, readingEventId,
     before: offsets[range.start]!,
     after: offsets.at(-1)! - offsets[range.end]!,
     restoreEventId: initial?.eventId,

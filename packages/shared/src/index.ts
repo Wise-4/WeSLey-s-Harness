@@ -2,6 +2,11 @@ export type EffortLevel = string;
 export type SpeedTier = "standard" | "fast";
 export type RoleAccess = "discuss" | "code" | "audit";
 
+export interface RoleRouting {
+  capabilityLabel?: string;
+  cost?: "included" | "metered";
+}
+
 export interface RoleProfile {
   id: string;
   handle: string;
@@ -14,8 +19,72 @@ export interface RoleProfile {
   effort?: EffortLevel;
   speedTier?: SpeedTier;
   rolePrompt: string;
+  routing?: RoleRouting;
   profileVersion: number;
   defaultAccess: RoleAccess;
+}
+
+export const workerFeedbackSampleSize = 20;
+export const workerExperienceLimit = 400;
+export const routingCapabilityLimit = 120;
+
+export type WorkerOutcome = "completed" | "failed" | "empty_reply" | "timeout" | "cancelled";
+
+export interface WorkerTestEvidence {
+  command: CommandSpec;
+  tree: string;
+  exitCode: number;
+  timedOut: boolean;
+}
+
+export interface WorkerAttempt {
+  roomId: string;
+  nodeId: string;
+  turnId: string;
+  startedAt: number;
+  outcome?: WorkerOutcome;
+  durationMs?: number;
+  test?: WorkerTestEvidence;
+  conflict?: boolean;
+  reworkOf?: string;
+}
+
+export interface WorkerExperience {
+  note: string;
+  revision: number;
+  updatedAt?: number;
+  source?: { roomId: string; nodeId: string; astraRoleId: string };
+}
+
+export interface WorkerFeedback {
+  experience: WorkerExperience;
+  attempts: WorkerAttempt[];
+}
+
+export function summarizeWorkerAttempts(attempts: WorkerAttempt[]) {
+  const latest = new Map<string, WorkerAttempt>();
+  const conflicts = new Set<string>();
+  const outcomes = { completed: 0, failed: 0, empty_reply: 0, timeout: 0, cancelled: 0, unfinished: 0 };
+  let durationMs = 0;
+  let timedAttempts = 0;
+  for (const attempt of attempts) {
+    if (!latest.has(attempt.nodeId)) latest.set(attempt.nodeId, attempt);
+    if (attempt.conflict) conflicts.add(attempt.nodeId);
+    outcomes[attempt.outcome ?? "unfinished"]++;
+    if (attempt.durationMs !== undefined) {
+      durationMs += attempt.durationMs;
+      timedAttempts++;
+    }
+  }
+  const nodes = [...latest.values()];
+  const tests = nodes.flatMap(({ test }) => test ? [test] : []);
+  return {
+    nodes: nodes.length, turns: attempts.length, outcomes, timedAttempts,
+    averageDurationMs: timedAttempts ? Math.round(durationMs / timedAttempts) : null,
+    tests: { passed: tests.filter(({ exitCode }) => exitCode === 0).length, failed: tests.filter(({ exitCode }) => exitCode !== 0).length,
+      unknown: nodes.length - tests.length },
+    conflicts: conflicts.size, reworks: nodes.filter(({ reworkOf }) => reworkOf).length,
+  };
 }
 
 export interface RoomRoleOverride {
@@ -330,12 +399,51 @@ export interface ExecutionNode {
   tier: "neon" | "astra" | "subagent";
   roleId: string;
   status: "running" | "completed" | "failed" | "stopped" | "waiting";
+  /** Immutable assignment, present on newly dispatched nodes. */
+  goal?: string;
+  /** Durable dispatch phase for isolated editing workers. */
+  workerStage?: "queued" | "running" | "committed" | "merged" | "conflict" | "interrupted" | "failed";
+  workerTest?: CommandSpec;
+  reworkOf?: string;
+  /** Most recent public activity summary for this worker. */
+  progress?: string;
   summary: string;
   startedAt: number;
   endedAt?: number;
   changes?: string;
   worktree?: string;
   commit?: string;
+}
+
+export interface AgentParticipant {
+  roleId: string;
+  turns: number;
+  lastAt: number;
+}
+
+export type AgentHistoryKind = "agent_assigned" | "agent_message" | "agent_silent" | "tool_denied" | "agent_artifact" | "test_result";
+
+export interface AgentHistoryEntry {
+  id: number;
+  kind: AgentHistoryKind;
+  createdAt: number;
+  preview?: string;
+  nodeId?: string;
+  stopReason?: string;
+  commit?: string;
+  exitCode?: number;
+  hasDiff: boolean;
+}
+
+export interface AgentHistoryPage {
+  entries: AgentHistoryEntry[];
+  beforeId?: number;
+}
+
+export interface AgentHistoryDetail {
+  text?: string;
+  tools?: Array<Pick<AgentToolActivity, "title" | "kind" | "status">>;
+  toolCount?: number;
 }
 
 export interface DecisionCard {
@@ -345,8 +453,17 @@ export interface DecisionCard {
   options: Array<{ id: string; label: string }>;
 }
 
+export interface WorkerBatch {
+  id: string;
+  nodeIds: string[];
+  base: string;
+  opening: GitSnapshot;
+  integration?: { tree: string; nodeIds: string[] };
+}
+
 export interface OrganizationState {
   nodes: ExecutionNode[];
+  workerBatch?: WorkerBatch;
   request: string;
   revisionCount: number;
   phase: "neon" | "small" | "astra" | "review" | "decision" | "done";
@@ -415,6 +532,8 @@ export interface RoomStateChanged {
 
 export type RoomEventKind =
   | "agent_silent"
+  | "agent_assigned"
+  | "agent_artifact"
   | "checkpoint.created"
   | "memory.updated"
   | "memory.undone"
@@ -441,6 +560,29 @@ export type StoredEventKind = RoomEventKind | "plan_proposed" | "plan_adopted" |
   "handoff_queued" | "audit_verdict" | "approval_requested" | "approval_resolved";
 
 export const roomActivityKinds = ["agent_message", "briefing", "decision_requested", "commit_created", "paused", "stopped", "quota_exhausted", "agent_silent"] as const satisfies readonly RoomEventKind[];
+
+export const roomMilestoneLabels = {
+  human_message: "操作者",
+  decision_requested: "拍板",
+  briefing: "简报",
+  paused: "暂停",
+  stopped: "中断",
+  quota_exhausted: "额度受限",
+  restart_detected: "服务重启",
+  tool_denied: "工具被拒绝",
+  attachment_notice: "附件异常",
+  worktree_missing: "工作树缺失",
+  agent_silent: "角色静默",
+  test_result: "验证失败",
+  agent_message: "回复异常",
+} as const satisfies Partial<Record<RoomEventKind, string>>;
+
+export interface RoomMilestone {
+  id: number;
+  kind: keyof typeof roomMilestoneLabels;
+  createdAt: number;
+  summary: string;
+}
 
 export interface AcpConfigOptionView {
   id: string;
@@ -490,6 +632,8 @@ export interface TurnActivity {
 export interface LiveTurn extends TurnActivity {
   roleId: string;
   turnId: string;
+  nodeId?: string;
+  requestEventId?: number;
   startedAt: number;
   lastSeq: number;
   text: string;
@@ -500,6 +644,8 @@ export interface LiveTurn extends TurnActivity {
 export interface AgentChunk {
   roleId: string;
   turnId: string;
+  nodeId?: string;
+  requestEventId?: number;
   channel: "text" | "thought" | "tool";
   delta: string;
   startedAt?: number;

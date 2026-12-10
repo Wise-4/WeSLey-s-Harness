@@ -19,6 +19,7 @@ export const schema = `
     effort TEXT,
     speed_tier TEXT,
     role_prompt TEXT NOT NULL,
+    routing_json TEXT,
     profile_version INTEGER NOT NULL,
     default_access TEXT NOT NULL,
     updated_at INTEGER NOT NULL
@@ -53,6 +54,10 @@ export const schema = `
     UNIQUE (room_id, id),
     FOREIGN KEY (room_id, workspace_id) REFERENCES rooms(id, workspace_id)
   );
+  CREATE INDEX IF NOT EXISTS agent_history_by_role ON events(room_id, actor_id, id)
+    WHERE kind IN ('agent_message', 'agent_assigned', 'agent_artifact', 'tool_denied');
+  CREATE INDEX IF NOT EXISTS agent_history_system ON events(room_id, kind, id)
+    WHERE kind IN ('agent_silent', 'test_result');
   CREATE TABLE IF NOT EXISTS room_message_queue (
     position INTEGER PRIMARY KEY,
     room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
@@ -72,10 +77,36 @@ export const schema = `
     profile_version INTEGER NOT NULL,
     override_json TEXT,
     last_seen_event_id INTEGER,
+    routing_context TEXT,
     session_status TEXT NOT NULL,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (room_id, role_id),
     FOREIGN KEY (room_id, last_seen_event_id) REFERENCES events(room_id, id)
+  );
+  CREATE TABLE IF NOT EXISTS worker_attempts (
+    turn_id TEXT PRIMARY KEY NOT NULL,
+    workspace_id TEXT NOT NULL,
+    room_id TEXT NOT NULL,
+    role_id TEXT NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+    node_id TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    outcome TEXT,
+    duration_ms INTEGER,
+    test_json TEXT,
+    merge_conflict INTEGER NOT NULL DEFAULT 0,
+    rework_of TEXT,
+    FOREIGN KEY (room_id, workspace_id) REFERENCES rooms(id, workspace_id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS worker_attempts_role ON worker_attempts(workspace_id, role_id, node_id, started_at DESC);
+  CREATE INDEX IF NOT EXISTS worker_attempts_node ON worker_attempts(room_id, node_id);
+  CREATE TABLE IF NOT EXISTS worker_experience (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    role_id TEXT NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+    note TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    source_json TEXT,
+    PRIMARY KEY (workspace_id, role_id)
   );
   CREATE TABLE IF NOT EXISTS knowledge_docs (
     id TEXT PRIMARY KEY NOT NULL,

@@ -2,13 +2,16 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
-import type { KnowledgeDoc, KnowledgeDocIndex, MemoryContext, MemoryScopeFilter, MemorySectionResult, MemorySectionSelector,
-  MessageImage, RoleProfile, RoomEventKind, RoomQueueItem, RoomRoleOverride, RoomStatus, ScopedMemoryHit, StoredEventKind, TaskState, TeamConfig, WorkspaceSettings } from "@myharness/shared";
+import { workerFeedbackSampleSize, type RoomMilestone, type AgentHistoryDetail, type AgentHistoryEntry, type AgentHistoryPage,
+  type AgentParticipant, type TurnActivity, type KnowledgeDoc, type KnowledgeDocIndex, type MemoryContext, type MemoryScopeFilter, type MemorySectionResult, type MemorySectionSelector,
+  type MessageImage, type RoleProfile, type RoomEventKind, type RoomQueueItem, type RoomRoleOverride, type RoomStatus,
+  type ScopedMemoryHit, type StoredEventKind, type TaskState, type TeamConfig, type WorkerAttempt, type WorkerExperience,
+  type WorkerFeedback, type WorkerOutcome, type WorkerTestEvidence, type WorkspaceSettings } from "@myharness/shared";
 import { decodeKnowledgeDoc, decodeKnowledgeIndex, decodeKnowledgeSource, decodeScopedMemory, globalMemoryWorkspace, indexResult,
   memoryOwner, memoryProfileDocPrefix, sectionResult, visibleMemory, type KnowledgeDocInput, type KnowledgeDocRow, type KnowledgeDocSource,
   type ScopedMemoryRow, type SectionIndexItem } from "./knowledge.js";
 import { tokenizeForMemory } from "./memory-tokenizer.js";
-import { roomActivityKinds } from "@myharness/shared";
+import { roomActivityKinds, roomMilestoneLabels } from "@myharness/shared";
 import { knowledgeIndexes, memoryItemColumns, schema } from "./schema.js";
 
 export type { KnowledgeDocInput, KnowledgeDocSource } from "./knowledge.js";
@@ -59,6 +62,7 @@ export interface RoomRoleSessionRecord {
   profileVersion: number;
   override?: Pick<RoomRoleOverride, "model" | "effort" | "speedTier">;
   lastSeenEventId?: number;
+  routingContext?: string;
   sessionStatus: string;
   updatedAt: number;
 }
@@ -89,15 +93,17 @@ const decodeWorkspace = ({ settingsJson, ...workspace }: WorkspaceRow): Workspac
   ({ ...workspace, settings: settingsJson === null ? undefined : JSON.parse(settingsJson) as WorkspaceSettings });
 const roleColumns = `id, handle, display_name AS displayName, avatar, acp_command AS acpCommand, acp_args_json AS acpArgsJson,
   model, effort, speed_tier AS speedTier, role_prompt AS rolePrompt, profile_version AS profileVersion,
-  default_access AS defaultAccess, isolate_host_plugins AS isolateHostPlugins`;
+  default_access AS defaultAccess, isolate_host_plugins AS isolateHostPlugins, routing_json AS routingJson`;
 const roomColumns = `id, workspace_id AS workspaceId, title, status, task_state_json AS taskStateJson,
   created_at AS createdAt, updated_at AS updatedAt`;
 const eventColumns = `id, room_id AS roomId, workspace_id AS workspaceId, seq, kind, actor_type AS actorType,
   actor_id AS actorId, mandate_epoch AS mandateEpoch, content_text AS contentText, payload_json AS payloadJson,
   created_at AS createdAt`;
+const agentHistoryKinds = "'agent_message', 'agent_assigned', 'agent_artifact', 'tool_denied'";
+const agentHistorySystemKinds = "'agent_silent', 'test_result'";
 const sessionColumns = `room_id AS roomId, role_id AS roleId, acp_session_id AS acpSessionId, cwd,
   profile_version AS profileVersion, override_json AS overrideJson, last_seen_event_id AS lastSeenEventId,
-  session_status AS sessionStatus, updated_at AS updatedAt`;
+  routing_context AS routingContext, session_status AS sessionStatus, updated_at AS updatedAt`;
 const memoryHitColumns = `item.id, item.room_id AS roomId, item.source_event_id AS sourceEventId,
   item.source_kind AS sourceKind, item.title, substr(item.raw_text, 1, 240) AS snippet, item.created_at AS createdAt`;
 const scopedMemoryColumns = `${memoryHitColumns}, item.scope, item.doc_id AS docId, item.section_path AS sectionPath`;
@@ -110,6 +116,7 @@ const memoryIndexText = (text: string) => tokenizeForMemory(text).map(({ indexed
 const memoryMatch = (query: string) => tokenizeForMemory(query).map(({ match }) => match).join(" AND ");
 
 type RoleRow = Omit<RoleProfile, "avatar" | "isolateHostPlugins" | "acpArgs" | "model" | "effort" | "speedTier"> & {
+  routingJson: string | null;
   avatar: string | null;
   isolateHostPlugins: number | null;
   acpArgsJson: string;
@@ -119,13 +126,14 @@ type RoleRow = Omit<RoleProfile, "avatar" | "isolateHostPlugins" | "acpArgs" | "
 };
 type RoomRow = Omit<RoomRecord, "taskState"> & { taskStateJson: string };
 type EventRow = Omit<RoomEvent, "contentText" | "payload"> & { contentText: string | null; payloadJson: string | null };
-type SessionRow = Omit<RoomRoleSessionRecord, "acpSessionId" | "cwd" | "override" | "lastSeenEventId"> & {
+type SessionRow = Omit<RoomRoleSessionRecord, "acpSessionId" | "cwd" | "override" | "lastSeenEventId" | "routingContext"> & {
   acpSessionId: string | null;
   cwd: string | null;
   overrideJson: string | null;
   lastSeenEventId: number | null;
+  routingContext: string | null;
 };
-function decodeRole({ avatar, isolateHostPlugins, acpArgsJson, model, effort, speedTier, ...fields }: RoleRow): RoleProfile {
+function decodeRole({ avatar, isolateHostPlugins, acpArgsJson, model, effort, speedTier, routingJson, ...fields }: RoleRow): RoleProfile {
   return {
     ...fields,
     ...(avatar !== null && { avatar }),
@@ -134,6 +142,7 @@ function decodeRole({ avatar, isolateHostPlugins, acpArgsJson, model, effort, sp
     ...(model !== null && { model }),
     ...(effort !== null && { effort }),
     ...(speedTier !== null && { speedTier }),
+    ...(routingJson !== null && { routing: JSON.parse(routingJson) as RoleProfile["routing"] }),
   };
 }
 
@@ -149,13 +158,14 @@ function decodeEvent({ contentText, payloadJson, ...fields }: EventRow): RoomEve
   };
 }
 
-function decodeSession({ acpSessionId, cwd, overrideJson, lastSeenEventId, ...fields }: SessionRow): RoomRoleSessionRecord {
+function decodeSession({ acpSessionId, cwd, overrideJson, lastSeenEventId, routingContext, ...fields }: SessionRow): RoomRoleSessionRecord {
   return {
     ...fields,
     ...(acpSessionId !== null && { acpSessionId }),
     ...(cwd !== null && { cwd }),
     ...(overrideJson !== null && { override: JSON.parse(overrideJson) as RoomRoleSessionRecord["override"] }),
     ...(lastSeenEventId !== null && { lastSeenEventId }),
+    ...(routingContext !== null && { routingContext }),
   };
 }
 
@@ -180,6 +190,10 @@ export class Store {
         }
         if (!roleFields.has("isolate_host_plugins")) {
           this.db.exec("ALTER TABLE roles ADD COLUMN isolate_host_plugins INTEGER");
+        }
+        if (!roleFields.has("routing_json")) this.db.exec("ALTER TABLE roles ADD COLUMN routing_json TEXT");
+        if (!this.db.prepare("PRAGMA table_info(room_role_sessions)").all().some(({ name }) => name === "routing_context")) {
+          this.db.exec("ALTER TABLE room_role_sessions ADD COLUMN routing_context TEXT");
         }
         if (this.db.prepare("PRAGMA table_info(rooms)").all().some(({ name }) => name === "active_plan_version")) {
           // Keep event history, FTS sources, checkpoints and delivered Git refs when retiring V7 mandates.
@@ -288,15 +302,83 @@ export class Store {
 
   putRole(role: RoleProfile): void {
     this.statement(`INSERT INTO roles (id, handle, display_name, avatar, acp_command, acp_args_json, model, effort, speed_tier,
-      role_prompt, profile_version, default_access, isolate_host_plugins, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      role_prompt, profile_version, default_access, isolate_host_plugins, routing_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (id) DO UPDATE SET handle = excluded.handle, display_name = excluded.display_name,
         avatar = excluded.avatar, acp_command = excluded.acp_command, acp_args_json = excluded.acp_args_json, model = excluded.model,
         effort = excluded.effort, speed_tier = excluded.speed_tier, role_prompt = excluded.role_prompt,
         profile_version = excluded.profile_version, default_access = excluded.default_access,
-        isolate_host_plugins = excluded.isolate_host_plugins, updated_at = excluded.updated_at`)
+        isolate_host_plugins = excluded.isolate_host_plugins, routing_json = excluded.routing_json, updated_at = excluded.updated_at`)
       .run(role.id, role.handle, role.displayName, role.avatar ?? null, role.acpCommand, JSON.stringify(role.acpArgs), role.model ?? null,
         role.effort ?? null, role.speedTier ?? null, role.rolePrompt, role.profileVersion, role.defaultAccess,
-        role.isolateHostPlugins === undefined ? null : Number(role.isolateHostPlugins), Date.now());
+        role.isolateHostPlugins === undefined ? null : Number(role.isolateHostPlugins), JSON.stringify(role.routing) ?? null, Date.now());
+  }
+
+  startWorkerAttempt(room: RoomRecord, roleId: string, attempt: Pick<WorkerAttempt, "nodeId" | "turnId" | "startedAt" | "reworkOf">): void {
+    this.statement(`INSERT INTO worker_attempts (workspace_id, room_id, role_id, node_id, turn_id, started_at, rework_of)
+      VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (turn_id) DO NOTHING`)
+      .run(room.workspaceId, room.id, roleId, attempt.nodeId, attempt.turnId, attempt.startedAt, attempt.reworkOf ?? null);
+  }
+
+  finishWorkerAttempt(turnId: string, outcome: WorkerOutcome, durationMs: number): void {
+    this.statement("UPDATE worker_attempts SET outcome = ?, duration_ms = ? WHERE turn_id = ? AND outcome IS NULL")
+      .run(outcome, durationMs, turnId);
+  }
+
+  recordWorkerTest(turnId: string, test: WorkerTestEvidence): void {
+    this.statement("UPDATE worker_attempts SET test_json = ? WHERE turn_id = ? AND outcome = 'completed' AND test_json IS NULL")
+      .run(JSON.stringify(test), turnId);
+  }
+
+  recordWorkerConflict(roomId: string, nodeId: string): void {
+    this.statement("UPDATE worker_attempts SET merge_conflict = 1 WHERE room_id = ? AND node_id = ?").run(roomId, nodeId);
+  }
+
+  hasFinishedWorkerAttempt(roomId: string, nodeId: string): boolean {
+    return !!this.get("SELECT 1 FROM worker_attempts WHERE room_id = ? AND node_id = ? AND outcome IS NOT NULL LIMIT 1", roomId, nodeId);
+  }
+
+  workerExperience(workspaceId: string, roleId: string): WorkerExperience {
+    const row = this.get<{ note: string; revision: number; updatedAt: number; sourceJson: string | null }>(`
+      SELECT note, revision, updated_at AS updatedAt, source_json AS sourceJson FROM worker_experience WHERE workspace_id = ? AND role_id = ?`,
+      workspaceId, roleId);
+    if (!row) return { note: "", revision: 0 };
+    const { sourceJson, ...experience } = row;
+    return sourceJson ? { ...experience, source: JSON.parse(sourceJson) as WorkerExperience["source"] } : experience;
+  }
+
+  saveWorkerExperience(workspaceId: string, roleId: string, note: string, expectedRevision: number, source?: WorkerExperience["source"]): WorkerExperience | undefined {
+    return this.transaction(() => {
+      const current = this.workerExperience(workspaceId, roleId);
+      if (current.revision !== expectedRevision) return;
+      if (note === current.note && JSON.stringify(source) === JSON.stringify(current.source)) return current;
+      const revision = current.revision + 1;
+      const updatedAt = Date.now();
+      this.statement(`INSERT INTO worker_experience (workspace_id, role_id, note, revision, updated_at, source_json) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT (workspace_id, role_id) DO UPDATE SET note = excluded.note, revision = excluded.revision,
+          updated_at = excluded.updated_at, source_json = excluded.source_json`)
+        .run(workspaceId, roleId, note, revision, updatedAt, JSON.stringify(source) ?? null);
+      return { note, revision, updatedAt, source };
+    });
+  }
+
+  workerFeedback(workspaceId: string, roleId: string): WorkerFeedback {
+    type Row = Pick<WorkerAttempt, "roomId" | "nodeId" | "turnId" | "startedAt"> & {
+      outcome: WorkerOutcome | null; durationMs: number | null; testJson: string | null; conflict: number; reworkOf: string | null;
+    };
+    const attempts = this.all<Row>(`
+      WITH recent AS (
+        SELECT node_id FROM worker_attempts WHERE workspace_id = ? AND role_id = ? GROUP BY node_id
+        ORDER BY MAX(started_at) DESC, node_id LIMIT ?
+      )
+      SELECT room_id AS roomId, node_id AS nodeId, turn_id AS turnId, started_at AS startedAt, outcome,
+        duration_ms AS durationMs, test_json AS testJson, merge_conflict AS conflict, rework_of AS reworkOf
+      FROM worker_attempts WHERE workspace_id = ? AND role_id = ? AND node_id IN (SELECT node_id FROM recent)
+      ORDER BY started_at DESC, rowid DESC`, workspaceId, roleId, workerFeedbackSampleSize, workspaceId, roleId);
+    return { experience: this.workerExperience(workspaceId, roleId), attempts: attempts.map(({ outcome, durationMs, testJson, conflict, reworkOf, ...attempt }) => ({
+      ...attempt, ...(outcome !== null && { outcome }), ...(durationMs !== null && { durationMs }),
+      ...(testJson !== null && { test: JSON.parse(testJson) as WorkerTestEvidence }),
+      conflict: !!conflict, ...(reworkOf !== null && { reworkOf }),
+    })) };
   }
 
   deleteRole(roleId: string): void {
@@ -418,13 +500,82 @@ export class Store {
     return { events: rows.slice(0, limit).reverse().map(decodeEvent), hasMoreEvents: rows.length > limit };
   }
 
+  agentParticipants(roomId: string): AgentParticipant[] {
+    return this.all<AgentParticipant>(`SELECT actor_id AS roleId, SUM(kind = 'agent_message') AS turns, MAX(created_at) AS lastAt
+      FROM events WHERE room_id = ? AND kind IN (${agentHistoryKinds}) GROUP BY actor_id
+      ORDER BY lastAt DESC, roleId`, roomId);
+  }
+
+  agentHistory(roomId: string, roleId: string, scope: { nodeId?: string; taskId?: number; legacyAncestor?: boolean },
+    beforeId = Number.MAX_SAFE_INTEGER, limit = 12): AgentHistoryPage {
+    const rows = this.all<Omit<AgentHistoryEntry, "hasDiff"> & { hasDiff: number }>(`WITH history AS (
+      SELECT e.*, COALESCE(json_extract(payload_json, '$.nodeId'), json_extract(payload_json, '$.instanceId')) AS nodeId
+      FROM events AS e WHERE room_id = ? AND id < ? AND kind IN (${agentHistoryKinds}) AND actor_id = ?
+      UNION ALL
+      SELECT e.*, json_extract(payload_json, '$.nodeId') AS nodeId FROM events AS e
+      WHERE room_id = ? AND id < ? AND kind IN (${agentHistorySystemKinds})
+        AND kind = 'agent_silent' AND json_extract(payload_json, '$.roleId') = ?
+      UNION ALL
+      SELECT e.*, CASE WHEN COUNT(*) = 1 THEN json_extract(node.value, '$.id') END AS nodeId
+      FROM events AS e, json_each(e.payload_json, '$.history.nodes') AS node
+      WHERE e.room_id = ? AND e.id < ? AND e.kind IN (${agentHistorySystemKinds}) AND e.kind = 'test_result'
+        AND json_extract(node.value, '$.roleId') = ? AND (? IS NULL OR json_extract(node.value, '$.id') = ?)
+      GROUP BY e.id
+    )
+    SELECT id, kind, created_at AS createdAt, substr(content_text, 1, 180) AS preview, nodeId,
+      json_extract(payload_json, '$.stopReason') AS stopReason,
+      json_extract(payload_json, '$.commit') AS "commit",
+      CASE WHEN kind = 'test_result' THEN json_extract(payload_json, '$.history.exitCode') END AS exitCode,
+      (kind = 'agent_artifact' OR (kind = 'test_result' AND json_extract(payload_json, '$.history.refId') IS NOT NULL)) AS hasDiff
+    FROM history WHERE nodeId = ? OR (
+      (? IS NULL OR COALESCE(json_extract(payload_json, '$.taskSourceEventId'), json_extract(payload_json, '$.requestEventId')) = ?)
+      AND (? IS NULL OR (? = 1 AND nodeId IS NULL AND kind = 'agent_message')))
+    ORDER BY id DESC LIMIT ?`, roomId, beforeId, roleId, roomId, beforeId, roleId, roomId, beforeId, roleId, scope.nodeId ?? null, scope.nodeId ?? null,
+    scope.nodeId ?? null, scope.taskId ?? null, scope.taskId ?? null, scope.nodeId ?? null, scope.legacyAncestor ? 1 : 0, limit + 1);
+    const entries = rows.slice(0, limit).map(({ id, kind, createdAt, preview, nodeId, stopReason, commit, exitCode, hasDiff }) => ({
+      id, kind, createdAt, hasDiff: !!hasDiff,
+      ...(preview && { preview }), ...(nodeId && { nodeId }), ...(stopReason && { stopReason }), ...(commit && { commit }),
+      ...(exitCode != null && { exitCode }),
+    }));
+    return { entries, ...(rows.length > limit && { beforeId: entries.at(-1)!.id }) };
+  }
+
+  agentHistoryDetail(roomId: string, id: number): AgentHistoryDetail | undefined {
+    const row = this.get<{ text: string | null; activity: string | null }>(`SELECT content_text AS text,
+      CASE WHEN kind = 'agent_message' THEN json_extract(payload_json, '$.activity') END AS activity
+      FROM events WHERE room_id = ? AND id = ? AND kind IN (${agentHistoryKinds}, ${agentHistorySystemKinds})`, roomId, id);
+    if (!row) return;
+    const activity = row.activity ? JSON.parse(row.activity) as TurnActivity : undefined;
+    const tools = activity?.toolActivity?.length
+      ? activity.toolActivity.map(({ title, kind, status }) => ({ title, kind, status }))
+      : activity?.tool.map((title) => ({ title }));
+    return { ...(row.text !== null && { text: row.text }), ...(tools?.length && { tools, toolCount: activity?.toolCount ?? tools.length }) };
+  }
+
+  roomMilestones(roomId: string, afterId: number): RoomMilestone[] {
+    const kinds = Object.keys(roomMilestoneLabels);
+    return this.all<RoomMilestone>(`SELECT id, kind, created_at AS createdAt, substr(trim(COALESCE(
+        CASE kind WHEN 'decision_requested' THEN json_extract(payload_json, '$.question')
+          WHEN 'briefing' THEN json_extract(payload_json, '$.summary') END, content_text, '')), 1, 160) AS summary
+      FROM events WHERE room_id = ? AND id > ? AND kind IN (${kinds.map(() => "?").join(", ")})
+        AND (kind <> 'human_message' OR json_extract(payload_json, '$.cardId') IS NULL)
+        AND (kind <> 'test_result' OR json_extract(payload_json, '$.code') <> 0
+          OR json_extract(payload_json, '$.timedOut') = 1 OR json_extract(payload_json, '$.signal') IS NOT NULL)
+        AND (kind <> 'agent_message' OR json_extract(payload_json, '$.stopReason') <> 'end_turn'
+          OR json_extract(payload_json, '$.emptyFailure') IS NOT NULL)
+      ORDER BY id`, roomId, afterId, ...kinds).map((row) => ({
+        ...row, summary: row.summary.trimStart().split(/\r?\n/, 1)[0]!.trim(),
+      }));
+  }
+
   roomEventCursor(roomId: string): number {
     return this.get<{ id: number }>("SELECT id FROM events WHERE room_id = ? ORDER BY id DESC LIMIT 1", roomId)?.id ?? 0;
   }
 
   promptEvents(roomId: string, afterId: number, throughEpoch: number): RoomEvent[] {
     return this.all<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND id > ? AND mandate_epoch <= ?
-      AND content_text <> '' ORDER BY id DESC LIMIT 20`, roomId, afterId, throughEpoch).reverse().map(decodeEvent);
+      AND kind NOT IN ('agent_assigned', 'agent_artifact') AND content_text <> '' ORDER BY id DESC LIMIT 20`,
+      roomId, afterId, throughEpoch).reverse().map(decodeEvent);
   }
 
   latestRestart(roomId: string): RoomEvent | undefined {
@@ -473,12 +624,12 @@ export class Store {
 
   putRoomRoleSession(session: RoomRoleSessionRecord): void {
     this.statement(`INSERT INTO room_role_sessions (room_id, role_id, acp_session_id, cwd, profile_version, override_json,
-      last_seen_event_id, session_status, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      last_seen_event_id, routing_context, session_status, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (room_id, role_id) DO UPDATE SET acp_session_id = excluded.acp_session_id, cwd = excluded.cwd,
         profile_version = excluded.profile_version, override_json = excluded.override_json, last_seen_event_id = excluded.last_seen_event_id,
-        session_status = excluded.session_status, updated_at = excluded.updated_at`)
+        routing_context = excluded.routing_context, session_status = excluded.session_status, updated_at = excluded.updated_at`)
       .run(session.roomId, session.roleId, session.acpSessionId ?? null, session.cwd ?? null, session.profileVersion,
-        JSON.stringify(session.override) ?? null, session.lastSeenEventId ?? null, session.sessionStatus, session.updatedAt);
+        JSON.stringify(session.override) ?? null, session.lastSeenEventId ?? null, session.routingContext ?? null, session.sessionStatus, session.updatedAt);
   }
 
   indexMemory(item: MemoryItemInput): number {

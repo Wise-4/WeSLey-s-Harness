@@ -484,13 +484,18 @@ export async function diff(cwd: string, baseSha: string, expected?: GitSnapshot)
   return compareDiff(cwd, [base, tree]);
 }
 
-export async function updateRefs(cwd: string, commands: string[]): Promise<void> {
-  await temporaryDirectory(async (hooksPath) => {
-    const command = gitProcess(cwd, ["update-ref", "--no-deref", "--stdin"], { hooksPath, isolated: true });
-    const pending = run("git", command.args, command.options);
-    pending.child.stdin?.on("error", () => undefined);
-    pending.child.stdin?.end(commands.join("\n") + "\n");
-    await pending;
+async function refTransaction(cwd: string, commands: string[], hooksPath: string): Promise<void> {
+  const command = gitProcess(cwd, ["update-ref", "--no-deref", "--stdin"], { hooksPath, isolated: true });
+  const pending = run("git", command.args, command.options);
+  pending.child.stdin?.on("error", () => undefined);
+  pending.child.stdin?.end(commands.join("\n") + "\n");
+  await pending;
+}
+
+export function updateRefs(cwd: string, commands: string[], beforeUpdate?: () => void): Promise<void> {
+  return temporaryDirectory((hooksPath) => {
+    beforeUpdate?.();
+    return refTransaction(cwd, commands, hooksPath);
   });
 }
 
@@ -549,7 +554,7 @@ function equalSnapshot(a: GitSnapshot, b: GitSnapshot): boolean {
   return a.head === b.head && a.worktreeTree === b.worktreeTree && a.indexTree === b.indexTree;
 }
 
-export async function restore(cwd: string, before: GitSnapshot, expected: GitSnapshot, expectedBranch?: string): Promise<void> {
+export async function restore(cwd: string, before: GitSnapshot, expected: GitSnapshot, expectedBranch?: string, beforeApply?: () => void): Promise<void> {
   if (before.head !== expected.head) throw new GitConflictError("Task HEAD changed during the turn");
   const ref = await taskRef(cwd);
   if (expectedBranch && ref !== `refs/heads/${expectedBranch}`) throw new GitConflictError("Task branch changed before restore");
@@ -575,6 +580,7 @@ export async function restore(cwd: string, before: GitSnapshot, expected: GitSna
     if (before.worktreeTree !== expected.worktreeTree) {
       const tree = (await git(cwd, ["rev-parse", "--verify", "--end-of-options", `${before.worktreeTree}^{tree}`])).trim();
       // The temporary index describes the expected files. Two-tree merge refuses to overwrite re-dirtied paths.
+      beforeApply?.();
       try {
         await git(cwd, ["read-tree", "-m", "-u", actual.worktreeTree, tree], { indexFile });
       } catch (error) {
@@ -591,6 +597,7 @@ export async function commitAudited(
   message: string,
   expectedBranch?: string,
   beforeRefUpdate?: () => void,
+  outputRef?: string,
 ): Promise<string> {
   const ref = await taskRef(cwd);
   if (expectedBranch && ref !== `refs/heads/${expectedBranch}`) throw new GitConflictError("Task branch changed after audit");
@@ -614,14 +621,16 @@ export async function commitAudited(
     beforeRefUpdate?.();
     try {
       // Compare-and-swap publishes the immutable tree on the task ref only.
-      await git(cwd, ["update-ref", "-m", "myHarness audited commit", ref, sha, head], { hooksPath });
+      if (outputRef) await refTransaction(cwd, [`update ${ref} ${sha} ${head}`, `create ${outputRef} ${sha}`], hooksPath);
+      else await git(cwd, ["update-ref", "-m", "myHarness audited commit", ref, sha, head], { hooksPath });
     } catch (error) {
       throw new GitConflictError("Task branch could not be updated after audit", { cause: error });
     }
     try {
       if (stagedChanged) await install();
     } catch (error) {
-      await git(cwd, ["update-ref", "-m", "myHarness index update failed", ref, head, sha], { hooksPath });
+      if (outputRef) await refTransaction(cwd, [`update ${ref} ${head} ${sha}`, `delete ${outputRef} ${sha}`], hooksPath);
+      else await git(cwd, ["update-ref", "-m", "myHarness index update failed", ref, head, sha], { hooksPath });
       throw error;
     }
     return sha;

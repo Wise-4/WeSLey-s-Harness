@@ -65,11 +65,19 @@ async function fixture(handle: string, root: string) {
       };
       if (tools.includes("assign_astra") || tools.includes("assign_workers")) {
         const roster = JSON.parse(prompt.split("\n").find((line) => line.startsWith('{"neonRoleId":'))!) as {
-          subagentRoleIds: string[]; roles: Array<typeof workerProfile & { id: string; handle: string; eligibleForAssignment: boolean }>;
+          subagentRoleIds: string[]; roles: Array<Partial<typeof workerProfile> & {
+            id: string; handle: string; eligibleForAssignment: boolean; performance?: unknown; experience?: unknown;
+          }>;
         };
-        assert.deepEqual(roster.roles.find(({ id }) => id === worker), {
-          id: worker, handle: "worker", ...workerProfile, eligibleForAssignment: true,
-        });
+        const entry = roster.roles.find(({ id }) => id === worker);
+        assert(entry);
+        if (tools.includes("assign_astra")) {
+          assert.deepEqual(entry, { id: worker, handle: "worker", ...workerProfile, eligibleForAssignment: true });
+        } else {
+          const { performance, experience, ...card } = entry;
+          assert(performance && experience);
+          assert.deepEqual(card, { id: worker, handle: "worker", model: workerProfile.model, eligibleForAssignment: true });
+        }
         assert.equal(roster.roles.find(({ handle }) => handle === "astra")?.eligibleForAssignment, roster.subagentRoleIds.length === 0);
       }
       const log = (entry: WorkerLog) => appendFile(join(path, "workers"), JSON.stringify(entry) + "\n");
@@ -281,10 +289,12 @@ async function verify() {
         assert.equal(stopped.status, "paused");
         assert(!stopped.hasActiveJob);
         const children = stopped.taskState.organization!.nodes.filter((node) => node.tier === "subagent");
-        assert.equal(children.length, 2);
+        assert.equal(children.length, 3);
+        assert.equal(children.filter(({ workerStage }) => workerStage === "queued").length, 1);
         const worktrees = await api<ManagedWorktree[]>("/workspaces/" + workspace.id + "/worktrees", 200);
-        for (const node of children) {
+        for (const node of children.filter(({ workerStage }) => workerStage !== "queued")) {
           assert.equal(node.status, "stopped");
+          assert.equal(node.workerStage, "interrupted");
           const retained = worktrees.find((tree) => tree.path === node.worktree);
           assert(retained?.dirty && retained.canClean && !retained.canPrune);
           const changes = await api<{ files: string[] }>(route + "/nodes/" + node.id + "/diff", 200);

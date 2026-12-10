@@ -12,7 +12,7 @@ import type { MemoryItemInput, RoomEvent, RoomEventInput, RoomRecord, Store } fr
 import type { McpBridge } from "../transport/mcp-bridge.js";
 import { roomFileError, validateRoomFileReference } from "../transport/room-files.js";
 import { HttpError, type MessageInput, type OverrideInput, type RoleInput } from "./inputs.js";
-import { Organization } from "./organization.js";
+import { interruptOrganization, Organization, type VerificationHistory } from "./organization.js";
 import { DeliveryService, taskLocation, WorkspaceProvisioningError } from "./delivery-service.js";
 import { acpConfig, acpConfigKeys, TurnCancelledError, TurnRunner, type Job, type LiveAgent } from "./turn-runner.js";
 import { conflict, errorMessage, system } from "./room-state.js";
@@ -91,7 +91,7 @@ export class RoomRuntime {
         return updated;
       },
     });
-    this.organization = new Organization(this.turns, this.delivery, state, (id) => this.role(id), () => store.listRoles());
+    this.organization = new Organization(this.turns, this.delivery, state, (id) => this.role(id), store, dataDir);
     this.terminal = new TerminalService({
       ...state, fileRoot: this.fileRoot.bind(this),
     }, this.maintenance, dataDir);
@@ -162,7 +162,8 @@ export class RoomRuntime {
       previous.defaultAccess !== defaultAccess || JSON.stringify(previous.acpArgs) !== JSON.stringify(input.acpArgs) || resetsAcpDefault
     );
     const avatar = input.avatar === null ? undefined : input.avatar ?? previous?.avatar;
-    const role = { ...input, avatar, defaultAccess, isolateHostPlugins, id: roleId ?? randomUUID(),
+    const routing = input.routing === null ? undefined : input.routing ?? previous?.routing;
+    const role = { ...input, avatar, defaultAccess, isolateHostPlugins, routing, id: roleId ?? randomUUID(),
       profileVersion: (previous?.profileVersion ?? 1) + (changed ? 1 : 0) };
     const save = () => {
       if (this.store.listRoles().some((item) => item.handle === input.handle && item.id !== roleId)) conflict("Role handle already exists");
@@ -246,8 +247,9 @@ export class RoomRuntime {
   async deleteRole(roleId: string): Promise<DeleteResult> {
     this.role(roleId);
     if (this.roleAssigned(roleId) ||
-      this.store.listRooms().some(({ taskState: { team } }) => team &&
-        [team.neonRoleId, team.astraRoleId, ...team.subagentRoleIds].includes(roleId))) {
+      this.store.listRooms().some(({ taskState: { team, organization } }) =>
+        (team && [team.neonRoleId, team.astraRoleId, ...team.subagentRoleIds].includes(roleId)) ||
+        organization?.nodes.some(node => node.roleId === roleId && organization.workerBatch?.nodeIds.includes(node.id)))) {
       conflict("Role is still assigned to a running or unfinished task");
     }
     await this.changeRole(roleId, () => this.store.deleteRole(roleId));
@@ -266,12 +268,7 @@ export class RoomRuntime {
   inspectDiff(roomId: string, source: DiffSourceKind, ref?: string) { return this.delivery.inspectDiff(roomId, source, ref); }
   childDiff(roomId: string, nodeId: string) { return this.organization.childDiff(roomId, nodeId, this.dataDir); }
 
-  async resetTask(roomId: string) {
-    const releaseChildren = await this.organization.retainedChildren(roomId);
-    const result = await this.delivery.resetTask(roomId);
-    await releaseChildren();
-    return result;
-  }
+  resetTask(roomId: string) { return this.delivery.resetTask(roomId); }
   revertTurn(roomId: string, expected: GitSnapshot) { return this.delivery.revertTurn(roomId, expected); }
   retryTurn(roomId: string, turnId: string) { return this.turns.retryTurn(roomId, turnId); }
 
@@ -288,6 +285,47 @@ export class RoomRuntime {
   roomEvents(roomId: string, beforeId?: number, limit = 50) {
     this.getRoom(roomId);
     return this.store.roomEventPage(roomId, beforeId, limit);
+  }
+
+  agentHistory(roomId: string, roleId: string, scope: "room" | "task", nodeId?: string, beforeId?: number, limit?: number) {
+    const { taskState } = this.getRoom(roomId);
+    if (scope === "room") return this.store.agentHistory(roomId, roleId, {}, beforeId, limit);
+    const nodes = taskState.organization?.nodes ?? [];
+    const node = nodeId ? nodes.find((entry) => entry.id === nodeId && entry.roleId === roleId) : undefined;
+    if (nodeId && !node) throw new HttpError(404, "Current execution node not found");
+    const taskId = taskState.taskSourceEventId;
+    if (!node && taskId === undefined) return { entries: [] };
+    const legacyAncestor = taskId !== undefined && node?.tier !== "subagent" &&
+      nodes.filter((entry) => entry.roleId === roleId && entry.tier !== "subagent").length === 1;
+    return this.store.agentHistory(roomId, roleId, { nodeId, taskId, legacyAncestor }, beforeId, limit);
+  }
+
+  agentHistoryDetail(roomId: string, eventId: number) {
+    this.getRoom(roomId);
+    const result = this.store.agentHistoryDetail(roomId, eventId);
+    if (!result) throw new HttpError(404, "Agent history event not found");
+    return result;
+  }
+
+  agentHistoryDiff(roomId: string, eventId: number) {
+    const room = this.getRoom(roomId);
+    const event = this.store.getEvent(room.workspaceId, eventId);
+    if (event?.roomId === roomId) {
+      if (event.kind === "test_result") {
+        const ref = (event.payload as { history?: VerificationHistory } | undefined)?.history?.refId;
+        if (ref) return this.organization.verificationDiff(roomId, ref);
+      }
+      if (event.kind === "agent_artifact") {
+        const nodeId = (event.payload as { nodeId: string }).nodeId;
+        return this.childDiff(roomId, nodeId);
+      }
+    }
+    throw new HttpError(404, "Agent history diff not found");
+  }
+
+  roomMilestones(roomId: string, afterId: number) {
+    this.getRoom(roomId);
+    return { milestones: this.store.roomMilestones(roomId, afterId), throughId: this.store.roomEventCursor(roomId) };
   }
 
   roomSummary<T extends RoomRecord>(room: T): T {
@@ -307,7 +345,7 @@ export class RoomRuntime {
     const jobs = this.roomJobs(roomId).filter((job) => job.epoch === latest.taskState.mandateEpoch);
     const page = this.store.roomEventPage(roomId, undefined, 60);
     return {
-      ...this.roomSummary(latest), ...page,
+      ...this.roomSummary(latest), ...page, agentParticipants: this.store.agentParticipants(roomId),
       sessions: this.store.listRoomRoleSessions(roomId), diff: currentDiff,
       hasActiveJob: !!jobs.length,
       activeRoleIds: this.activeRoles(latest, jobs), queue: this.store.queueItems(roomId),
@@ -378,10 +416,31 @@ export class RoomRuntime {
     const recorded = this.store.transaction(() => {
       this.store.updateRoom(updated);
       persist?.();
-      return event && this.persistEvent(updated, event);
+      const events = event ? [this.persistEvent(updated, event)] : [];
+      const previousNodes = room.taskState.organization?.nodes;
+      const nodes = taskState.organization?.nodes;
+      if (nodes && nodes !== previousNodes) {
+        const previous = new Map(previousNodes?.map((node) => [node.id, node]));
+        for (const node of nodes) {
+          const prior = previous.get(node.id);
+          const payload = { nodeId: node.id, taskSourceEventId: taskState.taskSourceEventId };
+          if (!prior && node.goal !== undefined) {
+            events.push(this.store.appendEvent(updated, {
+              kind: "agent_assigned", actorType: "system", actorId: node.roleId, contentText: node.goal,
+              payload: { ...payload, parentId: node.parentId, tier: node.tier },
+            }));
+          }
+          if (node.tier === "subagent" && node.commit && prior?.commit !== node.commit) {
+            events.push(this.store.appendEvent(updated, {
+              kind: "agent_artifact", actorType: "system", actorId: node.roleId, payload: { ...payload, commit: node.commit },
+            }));
+          }
+        }
+      }
+      return events;
     });
     this.publishState(updated);
-    if (recorded) this.emit(room.id, "event.appended", recorded);
+    for (const event of recorded) this.emit(room.id, "event.appended", event);
     this.drainQueue(room.id);
     return updated;
   }
@@ -853,7 +912,7 @@ export class RoomRuntime {
   private revoke(room: RoomRecord, reason: string, persist?: () => void): RoomRecord {
     const updated = this.change(room, "stopping", {
       mandateEpoch: room.taskState.mandateEpoch + 1, pauseReason: reason, stoppedSnapshot: undefined,
-      organization: this.stoppedOrganization(room),
+      organization: interruptOrganization(room.taskState.organization),
       ...(room.taskState.setup?.status === "running" && { setup: { status: "interrupted", detail: reason } }),
     }, system("stopped", reason), persist);
     for (const job of this.roomJobs(room.id)) this.turns.signalRevocation(job);
@@ -874,6 +933,7 @@ export class RoomRuntime {
     if (state.ownedProcessIds?.some(processIdMayBeActive)) {
       throw new ProcessExitUnconfirmedError("An owned process is still alive");
     }
+    const organization = await this.reconcileWorkers(room, state.organization, true);
     const stoppedSnapshot = await this.delivery.taskSnapshot(state.worktreePath);
     const writer = state.organization?.nodes.findLast((node) => node.worktree === state.worktreePath && node.status === "stopped");
     if (writerWasActive && job && writer && stoppedSnapshot) {
@@ -881,7 +941,7 @@ export class RoomRuntime {
         this.append(this.getRoom(roomId), system("stopped", "Could not capture the stopped writer checkpoint: " + errorMessage(error)));
       });
     }
-    const sealed = this.change(room, status, { ...location, stoppedSnapshot, pauseReason: status === "paused" ? reason : undefined, ownedProcessIds: undefined,
+    const sealed = this.change(room, status, { ...location, organization, stoppedSnapshot, pauseReason: status === "paused" ? reason : undefined, ownedProcessIds: undefined,
       ...(state.setup === undefined && job?.created && job.setupRequested && { setup: { status: "interrupted", detail: reason } }),
     },
       status === "paused" ? system("paused", reason, stoppedSnapshot) : undefined, () => { this.retireSessions(roomId); });
@@ -953,9 +1013,14 @@ export class RoomRuntime {
     return agent.stopped;
   }
 
-  private stoppedOrganization(room: RoomRecord) {
-    const org = room.taskState.organization;
-    if (org) return { ...org, nodes: org.nodes.map((node) => node.status === "running" ? { ...node, status: "stopped" as const, endedAt: Date.now() } : node) };
+  private async reconcileWorkers(room: RoomRecord, organization: TaskState["organization"], inspectParent: boolean) {
+    if (!organization?.workerBatch) return organization;
+    try {
+      return await this.organization.reconcileWorkers(room, organization, inspectParent);
+    } catch (error) {
+      console.warn(`Could not reconcile workers for room ${room.id}: ${errorMessage(error)}`);
+      return organization;
+    }
   }
 
   async recover(): Promise<void> {
@@ -971,12 +1036,15 @@ export class RoomRuntime {
       else if (!wasInterrupted && (priorStatus === "paused" || priorStatus === "interrupted_on_restart" || priorStatus === "needs_check")) status = priorStatus;
       const pauseReason = wasInterrupted ? status === "interrupted_on_restart" ? "Daemon restarted; select Continue to resume" : undefined
         : state.processCheck ? state.processCheck.pauseReason : state.pauseReason;
+      const organization = await this.reconcileWorkers(room,
+        wasInterrupted ? interruptOrganization(state.organization) : state.organization, !alive.length);
       const event = wasInterrupted ? system("restart_detected", "Daemon restarted; no work was resumed", {
         previousStatus: room.status, diff: await this.delivery.taskDiff(room), testCommand: state.lastTestCommand, testExitCode: state.lastTestExitCode,
       }) : undefined;
-      if (wasInterrupted || state.processCheck || status !== room.status || alive.length) {
+      if (wasInterrupted || state.processCheck || status !== room.status || alive.length || organization !== state.organization) {
         this.change(room, alive.length ? "needs_check" : status, {
-          ...(wasInterrupted && { mandateEpoch: state.mandateEpoch + 1, organization: this.stoppedOrganization(room) }),
+          ...(wasInterrupted && { mandateEpoch: state.mandateEpoch + 1 }),
+          organization,
           ownedProcessIds: alive.length ? alive : undefined,
           processCheck: alive.length ? { status, pauseReason, recoveryId: randomUUID() } : undefined,
           pauseReason: alive.length ? processCheckReason(alive) : pauseReason,

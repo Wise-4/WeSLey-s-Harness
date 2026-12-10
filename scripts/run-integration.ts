@@ -11,6 +11,7 @@ const tests = [
   "p1-message-media", "p1-acp-pool", "p2-workspace-setup", "p2-git-delivery", "p2-diff-review",
   "p2-review-worktree", "ux-v4-prism", "v4-markdown-chunker", "v4-knowledge-memory", "v5-diff-decouple",
   "v6-auto-memory", "personal-room", "v7-parallel-chat-queue", "v7-workbench-tools", "v8-organization",
+  "wave2-agent-history", "wave2-navigator", "wave2-worker-recovery", "wave2-worker-feedback", "wave2-composer-browser",
 ];
 const root = fileURLToPath(new URL("../", import.meta.url));
 const tsx = import.meta.resolve("tsx");

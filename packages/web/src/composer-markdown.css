@@ -1,0 +1,28 @@
+.mh-composer-input .cm-editor.cm-focused { outline: none; }
+.mh-composer-input .cm-scroller { max-height: 220px; font: inherit; scrollbar-gutter: stable; }
+.mh-composer-input .cm-content {
+  min-height: calc(2 * 1.6em + 20px);
+  padding: 10px 13px;
+  caret-color: var(--text);
+}
+.mh-composer-input .cm-line { padding: 0; overflow-wrap: anywhere; }
+.mh-composer-input .cm-placeholder { color: var(--faint); }
+.mh-composer-input .cm-content ::selection { background: color-mix(in srgb, var(--accent) 28%, transparent); }
+.mh-composer-input .mh-md-list-marker { color: var(--muted); font-variant-numeric: tabular-nums; }
+.mh-composer-input .mh-md-inline-code {
+  border-radius: var(--radius-xs);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-family: var(--mono);
+}
+.mh-composer-input .mh-md-quote {
+  padding-inline-start: 9px;
+  border-inline-start: 2px solid var(--line);
+  color: var(--muted);
+}
+.mh-composer-input .mh-md-code {
+  padding-inline: 8px;
+  background: var(--canvas);
+  font-family: var(--mono);
+}
+.mh-composer-input .mh-md-fence { color: var(--muted); }

@@ -1,7 +1,8 @@
-import { Check, ChevronRight, GitBranch, X } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
-import type { ExecutionNode, OrganizationState, RoleProfile } from "@myharness/shared";
+import { Check, ChevronDown, ChevronRight, GitBranch, X } from "lucide-react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import type { AgentHistoryDetail, AgentHistoryEntry, AgentHistoryPage, ExecutionNode, LiveTurn, OrganizationState, RoleProfile } from "@myharness/shared";
 import { compactDuration } from "./ActivityRail.js";
+import { api, errorText, roomPath } from "./api.js";
 import { RoleAvatar } from "./Avatar.js";
 import { MessageMarkdown } from "./Chat.js";
 import type { RoomDetail } from "./types.js";
@@ -10,6 +11,10 @@ const tierLabels = { neon: "neon", astra: "astra", subagent: "subagent" };
 const nodeStatuses: Record<ExecutionNode["status"], string> = {
   running: "执行中", waiting: "等待中", completed: "已完成", stopped: "已停止", failed: "失败",
 };
+const workerStages: Record<NonNullable<ExecutionNode["workerStage"]>, string> = {
+  queued: "已排队", running: "执行中", committed: "已提交", merged: "已集成", conflict: "合并冲突", interrupted: "已中断", failed: "失败",
+};
+const nodeStatus = (node: ExecutionNode) => node.workerStage ? workerStages[node.workerStage] : nodeStatuses[node.status];
 
 function useActiveClock(active: boolean) {
   const [now, setNow] = useState(Date.now);
@@ -27,8 +32,8 @@ function elapsed(node: ExecutionNode, now: number, updatedAt: number) {
 }
 
 function NodeStatus({ node }: { node: ExecutionNode }) {
-  return <span className="mh-node-status" data-status={node.status}>
-    <i aria-hidden="true" />{nodeStatuses[node.status]}
+  return <span className="mh-node-status" data-status={node.workerStage ?? node.status}>
+    <i aria-hidden="true" />{nodeStatus(node)}
   </span>;
 }
 
@@ -38,43 +43,17 @@ export interface RoomParticipant {
   turns: number;
   lastAt: number;
   live: boolean;
-  summary?: string;
 }
 
-/**
- * Agents that took part in this room outside the current task tree: direct
- * chats, earlier neon rounds, and live turns whose nodes are already gone.
- */
-export function roomParticipants(room: Pick<RoomDetail, "events" | "liveTurns" | "taskState">, roles: RoleProfile[]): RoomParticipant[] {
-  const taskRoles = new Set(room.taskState.organization?.nodes.map(({ roleId }) => roleId) ?? []);
+export function roomParticipants(room: Pick<RoomDetail, "agentParticipants" | "liveTurns">, roles: RoleProfile[]): RoomParticipant[] {
   const roleById = new Map(roles.map((role) => [role.id, role]));
-  const found = new Map<string, { turns: number; lastAt: number; live: boolean; summary?: string }>();
-  const touch = (roleId: string, at: number) => {
-    const entry = found.get(roleId) ?? { turns: 0, lastAt: 0, live: false };
-    entry.lastAt = Math.max(entry.lastAt, at);
-    found.set(roleId, entry);
-    return entry;
-  };
-  for (const event of room.events) {
-    if (event.kind !== "agent_message") continue;
-    const entry = touch(event.actorId, event.createdAt);
-    entry.turns += 1;
-    const text = event.contentText?.trim();
-    if (text) entry.summary = text;
-  }
+  const found = new Map((room.agentParticipants ?? []).map((entry) => [entry.roleId, { ...entry, live: false }]));
   for (const turn of room.liveTurns) {
-    const entry = touch(turn.roleId, turn.startedAt);
-    entry.turns += 1;
-    entry.live = true;
-    const text = turn.text.trim();
-    if (text) entry.summary = text;
+    const entry = found.get(turn.roleId);
+    found.set(turn.roleId, { roleId: turn.roleId, live: true, turns: entry?.turns ?? 0,
+      lastAt: Math.max(entry?.lastAt ?? 0, turn.startedAt) });
   }
-  return [...found]
-    .filter(([roleId]) => !taskRoles.has(roleId))
-    .map(([roleId, entry]) => ({
-      roleId, role: roleById.get(roleId), turns: entry.turns, lastAt: entry.lastAt, live: entry.live,
-      ...(entry.summary && { summary: entry.summary.slice(0, 1200) }),
-    }))
+  return [...found.values()].map((entry) => ({ ...entry, role: roleById.get(entry.roleId) }))
     .sort((left, right) => right.lastAt - left.lastAt);
 }
 
@@ -83,6 +62,8 @@ export function ExecutionTree({ nodes, roles, updatedAt, selectedId, onSelect, p
   participants?: RoomParticipant[]; selectedParticipantId?: string; onSelectParticipant?(roleId: string): void;
 }) {
   const now = useActiveClock(nodes.some(({ status }) => status === "running"));
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
+  const [participantsOpen, setParticipantsOpen] = useState(true);
   const handles = new Map(roles.map(({ id, handle }) => [id, handle]));
   const nodeIds = new Set(nodes.map(({ id }) => id));
   const children = new Map<string | undefined, ExecutionNode[]>();
@@ -98,15 +79,29 @@ export function ExecutionTree({ nodes, roles, updatedAt, selectedId, onSelect, p
       {children.get(parent)?.map((node) => {
         const title = `${tierLabels[node.tier]} · @${handles.get(node.roleId) ?? node.roleId}`;
         const change = node.changes?.trim().split("\n").find((line) => /files? changed/u.test(line))?.trim();
-        const detail = change || node.summary.split("\n").find((line) => line.trim())?.trim().slice(0, 120);
+        const goal = node.tier === "subagent" ? compactLine(node.goal) : undefined;
+        const saved = node.workerStage === "committed" || node.workerStage === "merged";
+        const detail = compactLine((saved && change) || node.progress || change || (!goal && node.summary) || undefined);
+        const branch = children.has(node.id);
+        const expanded = !collapsed.has(node.id);
+        const Icon = expanded ? ChevronDown : ChevronRight;
         return <li key={node.id}>
-          <button type="button" className="mh-stage-node" aria-pressed={selectedId === node.id}
-            title={[title, nodeStatuses[node.status], detail].filter(Boolean).join(" · ")} onClick={() => onSelect(node.id)}>
-            <span className="mh-stage-node-title">{title}</span>
-            <span className="mh-stage-node-meta"><NodeStatus node={node} /><span>{elapsed(node, now, updatedAt)}</span></span>
-            {detail && <span className="mh-stage-node-caption">{detail}</span>}
-          </button>
-          {children.has(node.id) && <><ChevronRight className="mh-stage-edge" size={13} aria-hidden="true" />{renderNodes(node.id)}</>}
+          <div className="mh-stage-tree-row">
+            {branch ? <button type="button" className="mh-stage-edge" aria-expanded={expanded} aria-label={`${expanded ? "收起" : "展开"} ${title}`}
+              onClick={() => setCollapsed((previous) => {
+                const next = new Set(previous);
+                if (expanded) next.add(node.id);
+                else next.delete(node.id);
+                return next;
+              })}><Icon size={14} aria-hidden="true" /></button> : <span className="mh-stage-edge" />}
+            <button type="button" className="mh-stage-node" data-node-id={node.id} aria-pressed={selectedId === node.id}
+              title={[title, goal, nodeStatus(node), detail].filter(Boolean).join(" · ")} onClick={() => onSelect(node.id)}>
+              <span className="mh-stage-node-title">{title}{goal && " · " + goal}</span>
+              <span className="mh-stage-node-meta"><NodeStatus node={node} /><span>{elapsed(node, now, updatedAt)}</span></span>
+              {detail && <span className="mh-stage-node-caption">{detail}</span>}
+            </button>
+          </div>
+          {branch && expanded && renderNodes(node.id)}
         </li>;
       })}
     </ul>;
@@ -114,11 +109,16 @@ export function ExecutionTree({ nodes, roles, updatedAt, selectedId, onSelect, p
 
   if (!nodes.length && !participants.length) return null;
   return <section className="mh-stage-tree" aria-label="活体执行树">
-    <header><GitBranch size={14} aria-hidden="true" /><h2>执行树</h2><span>{nodes.length + participants.length}</span></header>
-    <div className="mh-stage-tree-scroll">{renderNodes()}</div>
-    {!!participants.length && <div className="mh-participant-lane" aria-label="参与过本房间对话的角色">
-      <span className="mh-participant-lane-label">参与对话 / 直聊</span>
-      <ul className="mh-stage-lane">
+    <header><GitBranch size={14} aria-hidden="true" /><h2>执行树</h2><span>{nodes.length || undefined}</span></header>
+    <div className="mh-stage-tree-scroll">
+      {!!nodes.length && renderNodes()}
+      {!!participants.length && <div className="mh-participant-lane" aria-label="参与过本房间对话的角色">
+        <button type="button" className="mh-participant-lane-label" aria-expanded={participantsOpen}
+          onClick={() => setParticipantsOpen(!participantsOpen)}>
+          {participantsOpen ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
+          房间参与角色 <span>{participants.length}</span>
+        </button>
+        {participantsOpen && <ul className="mh-stage-lane">
         {participants.map((participant) => {
           const handle = participant.role?.handle ?? participant.roleId;
           return <li key={participant.roleId}>
@@ -137,8 +137,9 @@ export function ExecutionTree({ nodes, roles, updatedAt, selectedId, onSelect, p
             </button>
           </li>;
         })}
-      </ul>
-    </div>}
+        </ul>}
+      </div>}
+    </div>
   </section>;
 }
 
@@ -171,19 +172,14 @@ function DetailMarkdown({ label, text }: { label: string; text: string }) {
   </div>;
 }
 
-export function NodeDetails({ node, role, organization, updatedAt, goal, onModel }: {
-  node: ExecutionNode; role?: RoleProfile; organization: OrganizationState; updatedAt: number; goal?: string; onModel(roleId: string): void;
+export function NodeDetails({ node, role, organization, updatedAt, onModel }: {
+  node: ExecutionNode; role?: RoleProfile; organization: OrganizationState; updatedAt: number; onModel(roleId: string): void;
 }) {
   const now = useActiveClock(node.status === "running");
   const worker = node.tier === "subagent";
   const assignment = organization.assignment;
-  const parent = worker ? organization.nodes.find(({ id }) => id === node.parentId) : undefined;
-  const small = organization.small;
-  const smallGoal = parent?.tier === "neon" && small?.roleId === node.roleId && node.worktree ? small.task : undefined;
-  const inProgress = node.status === "running" || node.status === "waiting";
-  const subtaskGoal = worker ? goal || smallGoal || (inProgress ? node.summary : undefined) : undefined;
   const background = assignment?.background || organization.request;
-  const summary = [subtaskGoal, background, assignment?.goal].includes(node.summary) ? undefined : node.summary;
+  const summary = [node.goal, background, assignment?.goal, node.progress].includes(node.summary) ? undefined : node.summary;
   return <section className="mh-node-details" aria-label="执行节点详情">
     <header>
       <div><h2>{role?.displayName ?? node.roleId}</h2><small>{tierLabels[node.tier]} · @{role?.handle ?? node.roleId}</small></div>
@@ -193,13 +189,13 @@ export function NodeDetails({ node, role, organization, updatedAt, goal, onModel
       <NodeStatus node={node} /><span>耗时 {elapsed(node, now, updatedAt)}</span>
       {!worker && <span>返工 {organization.revisionCount} 轮</span>}
       {node.commit && <code title={node.commit}>{node.commit.slice(0, 12)}</code>}
+      <code title={node.id}>实例 {node.id.slice(0, 8)}</code>
     </div>
     {!worker && <Verification evidence={organization.evidence} />}
     {node.changes && <dl><div><dt>改动统计</dt><dd><pre>{node.changes.trim()}</pre></dd></div></dl>}
     <dl>
       {worker ? <>
-        {subtaskGoal && <DetailMarkdown label="子任务目标" text={subtaskGoal} />}
-        {!subtaskGoal && parent?.tier === "astra" && assignment?.goal && <DetailMarkdown label="工程目标" text={assignment.goal} />}
+        {node.goal && <DetailMarkdown label="子任务目标" text={node.goal} />}
       </> : <>
         <DetailMarkdown label="背景" text={background} />
         {assignment?.goal && <DetailMarkdown label="目标" text={assignment.goal} />}
@@ -207,6 +203,7 @@ export function NodeDetails({ node, role, organization, updatedAt, goal, onModel
           <li key={index}>{item}</li>)}</ul></dd></div>}
         {assignment?.preferences && <div><dt>工程偏好</dt><dd>{assignment.preferences}</dd></div>}
       </>}
+      {node.progress && <DetailMarkdown label="最近进展" text={node.progress} />}
       {summary && <DetailMarkdown label="摘要" text={summary} />}
     </dl>
   </section>;
@@ -227,6 +224,161 @@ export function ParticipantDetails({ participant, updatedAt, onModel }: {
       <span>{participant.turns} 轮发言</span>
       <span>最近活跃 {compactDuration(Math.max(0, updatedAt - participant.lastAt))} 前</span>
     </div>
-    {participant.summary && <dl><div><dt>本房间参与摘要</dt><dd><MessageMarkdown text={participant.summary} /></dd></div></dl>}
   </section>;
+}
+
+function compactLine(text?: string) {
+  return text?.trim().match(/[^\r\n]+/u)?.[0].slice(0, 120);
+}
+
+const historyTime = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "short" });
+const historyLabels: Record<AgentHistoryEntry["kind"], string> = {
+  agent_assigned: "派单目标", agent_message: "回复", agent_silent: "静默提醒", tool_denied: "工具请求被拒",
+  agent_artifact: "子任务产出", test_result: "任务验证",
+};
+
+function HistoryText({ text }: { text: string }) {
+  // Huge replies keep a single, scrollable text node while retaining the exact Markdown source.
+  return text.length > 24_000 ? <pre className="mh-history-text">{text}</pre> : <MessageMarkdown text={text} />;
+}
+
+function HistoryTools({ tools, toolCount }: AgentHistoryDetail) {
+  if (!tools?.length) return null;
+  return <details className="mh-history-tools">
+    <summary>工具活动 · {tools.length === toolCount ? toolCount : `${tools.length} / ${toolCount}`}</summary>
+    <ul>{tools.map(({ title, kind, status }, index) => <li key={index}>
+      <span>{title || kind || "工具调用"}</span>{status && <small>{status}</small>}
+    </li>)}</ul>
+  </details>;
+}
+
+function HistoryDetail({ path }: { path: string }) {
+  const [detail, setDetail] = useState<AgentHistoryDetail>();
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    void api<AgentHistoryDetail>(path, { signal: controller.signal }).then((value) => {
+      if (!controller.signal.aborted) setDetail(value);
+    }).catch((cause: unknown) => {
+      if (!controller.signal.aborted) setError(errorText(cause));
+    });
+    return () => controller.abort();
+  }, [path, attempt]);
+  if (error) return <p className="mh-inspector-error" role="alert">{error} <button type="button" className="mh-stage-expand"
+    onClick={() => { setError(""); setAttempt(attempt + 1); }}>重试</button></p>;
+  if (!detail) return <p className="mh-inspector-empty" role="status">正在读取记录…</p>;
+  return <>
+    {detail.text && <HistoryText text={detail.text} />}
+    <HistoryTools {...detail} />
+    {!detail.text && !detail.tools?.length && <p className="mh-inspector-empty">此回合没有公开回复。</p>}
+  </>;
+}
+
+function LiveHistory({ turns }: { turns: LiveTurn[] }) {
+  return turns.map(({ turnId, text, toolActivity, tool, toolCount }) => {
+    const tools = toolActivity?.length ? toolActivity : tool.map((title) => ({ title }));
+    return <details className="mh-live-history" key={turnId}>
+      <summary>进行中{compactLine(text || tools.at(-1)?.title) && ` · ${compactLine(text || tools.at(-1)?.title)}`}</summary>
+      {text && <HistoryText text={text} />}
+      <HistoryTools tools={tools} toolCount={toolCount ?? tools.length} />
+    </details>;
+  });
+}
+
+export function AgentHistory({ room, roleId, node, onLocateEvent, renderDiff }: {
+  room: RoomDetail; roleId: string; node?: ExecutionNode; onLocateEvent(id: number): void; renderDiff(path: string, label: string): ReactNode;
+}) {
+  const [requestedScope, setScope] = useState<"task" | "room">(node ? "task" : "room");
+  const taskId = room.taskState.taskSourceEventId;
+  const hasTask = !!node || !!taskId;
+  const scope = hasTask ? requestedScope : "room";
+  const nodeId = scope === "task" ? node?.id : undefined;
+  const path = roomPath(room.id) + "/agent-history";
+  const activityId = useMemo(() => room.events.findLast((event) => event.kind === "test_result" ||
+    event.actorId === roleId && event.actorType !== "human" ||
+    event.kind === "agent_silent" && (event.payload as { roleId?: string })?.roleId === roleId)?.id, [room.events, roleId]);
+  const turns = room.liveTurns.filter((turn) => turn.roleId === roleId &&
+    (scope === "room" || (nodeId ? turn.nodeId === nodeId : turn.requestEventId === taskId)));
+  return <section className="mh-agent-history" aria-label="Agent 历史">
+    <div className="mh-agent-history-header"><h3>历史</h3>
+      <div className="mh-inspector-view-toggle" role="group" aria-label="历史范围">
+        <button type="button" aria-pressed={scope === "task"} disabled={!hasTask} onClick={() => setScope("task")}>当前任务</button>
+        <button type="button" aria-pressed={scope === "room"} onClick={() => setScope("room")}>本房间全部</button>
+      </div>
+    </div>
+    <LiveHistory turns={turns} />
+    <HistoryPages key={JSON.stringify([scope, nodeId, scope === "task" && taskId])}
+      path={path} roleId={roleId} scope={scope} nodeId={nodeId} activityId={activityId} onLocateEvent={onLocateEvent} renderDiff={renderDiff} />
+  </section>;
+}
+
+function HistoryPages({ path, roleId, scope, nodeId, activityId, onLocateEvent, renderDiff }: {
+  path: string; roleId: string; scope: "task" | "room"; nodeId?: string; activityId?: number; onLocateEvent(id: number): void;
+  renderDiff(path: string, label: string): ReactNode;
+}) {
+  const [cursors, setCursors] = useState<number[]>([]);
+  const before = cursors.at(-1);
+  const [page, setPage] = useState<AgentHistoryPage>();
+  const [expanded, setExpanded] = useState<number>();
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const revision = before === undefined ? activityId : undefined;
+  useEffect(() => {
+    const controller = new AbortController();
+    const query = new URLSearchParams({ roleId, scope });
+    if (nodeId) query.set("nodeId", nodeId);
+    if (before) query.set("beforeId", String(before));
+    setLoading(true);
+    void api<AgentHistoryPage>(path + "?" + query, { signal: controller.signal }).then((value) => {
+      if (controller.signal.aborted) return;
+      setPage(value);
+      setError("");
+    }).catch((cause: unknown) => {
+      if (!controller.signal.aborted) setError(errorText(cause));
+    }).finally(() => {
+      if (!controller.signal.aborted) setLoading(false);
+    });
+    return () => controller.abort();
+  }, [path, roleId, scope, nodeId, before, revision, attempt]);
+  function changePage(next: number[]) {
+    setExpanded(undefined);
+    setPage(undefined);
+    setError("");
+    setLoading(true);
+    setCursors(next);
+  }
+  return <>
+    {error && <p className="mh-inspector-error" role="alert">{error} <button type="button" className="mh-stage-expand"
+      onClick={() => setAttempt(attempt + 1)}>重试</button></p>}
+    {!page && loading && <p className="mh-inspector-empty" role="status">正在读取历史…</p>}
+    {page?.entries.length === 0 && <p className="mh-inspector-empty">此范围暂无历史。</p>}
+    {!!page?.entries.length && <ul className="mh-history-list">{page.entries.map((entry) => {
+      const opened = expanded === entry.id;
+      const entryPath = path + "/" + entry.id;
+      const label = historyLabels[entry.kind];
+      return <li key={entry.id}>
+        <button type="button" className="mh-history-entry" aria-expanded={opened} onClick={() => setExpanded(opened ? undefined : entry.id)}>
+          {opened ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
+          <strong>{label}</strong>
+          {entry.exitCode !== undefined && <small>退出 {entry.exitCode}</small>}
+          {entry.stopReason && entry.stopReason !== "end_turn" && <small>{entry.stopReason}</small>}
+          {scope === "room" && entry.nodeId && <small title={entry.nodeId}>实例 {entry.nodeId.slice(0, 8)}</small>}
+          <time dateTime={new Date(entry.createdAt).toISOString()}>{historyTime.format(entry.createdAt)}</time>
+          <span className="mh-history-preview">{compactLine(entry.preview) || entry.commit?.slice(0, 12)}</span>
+        </button>
+        {opened && <div className="mh-history-detail">
+          {(entry.kind === "agent_message" || entry.kind === "test_result") && <button type="button" className="mh-stage-expand" onClick={() => onLocateEvent(entry.id)}>定位到对话</button>}
+          {entry.kind !== "agent_artifact" && <HistoryDetail path={entryPath} />}
+          {entry.hasDiff && renderDiff(entryPath + "/diff", entry.kind === "test_result" ? "验证 Diff" : "子任务 Diff")}
+        </div>}
+      </li>;
+    })}</ul>}
+    {!!(before || page?.beforeId) && <nav className="mh-history-pages" aria-label="历史分页">
+      <button type="button" className="button secondary" disabled={loading || !before} onClick={() => changePage(cursors.slice(0, -1))}>较新</button>
+      <button type="button" className="button secondary" disabled={loading || !page?.beforeId}
+        onClick={() => changePage([...cursors, page!.beforeId!])}>较早</button>
+    </nav>}
+  </>;
 }

@@ -10,7 +10,7 @@
     "typecheck": "tsc -p scripts && tsc -p scripts/probes && tsc -p scripts/integration && pnpm -r typecheck",
     "dev": "tsx scripts/dev.ts",
     "dev:server": "tsx packages/server/src/index.ts",
-    "p2:accept": "node --import tsx scripts/run-integration.ts",
+    "p2:accept": "pnpm --filter @myharness/web build && node --import tsx scripts/run-integration.ts",
     "v4:memory:accept": "node --import tsx scripts/integration/v4-markdown-chunker.ts && node --import tsx scripts/integration/v4-knowledge-memory.ts",
     "v6:memory:accept": "node --import tsx scripts/integration/v6-auto-memory.ts",
     "probe:acp": "node --import tsx scripts/probes/probe-acp.ts",
@@ -24,6 +24,7 @@
     "@agentclientprotocol/codex-acp": "2.13.0",
     "@agentclientprotocol/sdk": "^2.12.0",
     "@types/node": "^22.15.0",
+    "playwright": "1.61.1",
     "tsx": "^4.19.0",
     "typescript": "^5.8.0"
   }

@@ -1,0 +1,109 @@
+.mh-timeline:has(.mh-room-navigator) .mh-timeline-content { padding-inline-end: 35px; }
+.mh-process-history { display: grid; gap: 12px; padding-block-start: 10px; }
+.mh-room-navigator {
+  position: absolute;
+  inset-inline-end: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: grid;
+  justify-items: center;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  z-index: 2;
+}
+.mh-room-navigator .icon-button { width: 25px; height: 25px; }
+.mh-navigator-marks { display: grid; justify-items: center; }
+.mh-navigator-mark {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 25px;
+  height: 11px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--faint);
+}
+.mh-navigator-mark::before {
+  content: "";
+  width: 8px;
+  height: 2px;
+  border-radius: 2px;
+  background: currentColor;
+}
+.mh-navigator-mark[data-kind="decision_requested"] { color: var(--warning); }
+.mh-navigator-mark[data-kind="briefing"] { color: var(--good); }
+.mh-navigator-mark[aria-current="location"] { color: var(--accent-ink); }
+.mh-navigator-mark[aria-current="location"]::before { width: 16px; height: 3px; }
+.mh-room-navigator:has([aria-expanded="false"]) .mh-navigator-mark:is(:hover, :focus-visible)::after {
+  content: attr(data-label);
+  position: absolute;
+  inset-inline-end: calc(100% + 6px);
+  width: max-content;
+  max-width: min(220px, calc(100vw - 84px));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 4px 6px;
+  font-size: var(--fs-meta);
+  pointer-events: none;
+}
+.mh-navigator-popover {
+  position: absolute;
+  inset-inline-end: calc(100% + 6px);
+  top: 50%;
+  transform: translateY(-50%);
+  width: min(288px, calc(100cqw - 44px));
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: 0 8px 24px #0002;
+}
+.mh-timeline { container-type: inline-size; }
+.mh-navigator-header,
+.mh-navigator-status {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  overflow-wrap: anywhere;
+  font-size: var(--fs-meta);
+  color: var(--muted);
+}
+.mh-navigator-status[role="alert"] { color: var(--danger); }
+.mh-navigator-list {
+  max-height: min(240px, 42vh);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.mh-navigator-list:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.mh-navigator-items { position: relative; }
+.mh-navigator-option {
+  position: absolute;
+  inset-inline: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  padding-inline: 8px;
+  cursor: pointer;
+  color: var(--text);
+  font-size: var(--fs-meta);
+}
+.mh-navigator-option span { color: var(--muted); }
+.mh-navigator-option strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.mh-navigator-option:is(:hover, [data-active]) { background: var(--hover); }
+.mh-navigator-option[aria-selected="true"] { color: var(--accent-ink); box-shadow: inset 2px 0 var(--accent); }

@@ -6,7 +6,7 @@ import { roomActivityKinds, type MemoryContext, type MemoryScopeFilter, type Mem
   type RoomActivityUpdate, type WsEnvelope } from "@myharness/shared";
 import {
   decisionInput, deliveryHeadsInput, HttpError, memoryInput, memoryProfileSaveInput, memoryProfileTarget, memoryUndoInput, messageInput, overrideInput, revertInput, roleInput, roomInput,
-  processAcknowledgementInput, roomUpdateInput, workspaceInput, workspaceOpenInput, workspaceSettingsInput, worktreeRemovalInput,
+  processAcknowledgementInput, roomUpdateInput, workerExperienceInput, workspaceInput, workspaceOpenInput, workspaceSettingsInput, worktreeRemovalInput,
 } from "../runtime/inputs.js";
 import type { RoomRuntime } from "../runtime/room-runtime.js";
 import type { RoomEvent, RoomRecord } from "../storage/store.js";
@@ -272,6 +272,14 @@ async function handleApi(
       return respond(response, 200, await workspaceDirectories(url.searchParams.get("path")));
     }
     if (id) {
+      if (action === "worker-feedback" && key && parts.length === 5 && (get || request.method === "PUT")) {
+        if (!runtime.store.getWorkspace(id) || !runtime.store.getRole(key)) throw new HttpError(404, "Workspace or role not found");
+        if (get) return respond(response, 200, runtime.store.workerFeedback(id, key));
+        const { note, expectedRevision } = workerExperienceInput(await readJsonBody(request));
+        const saved = runtime.store.saveWorkerExperience(id, key, note, expectedRevision);
+        if (!saved) throw new HttpError(409, "Worker experience changed. Reopen the role settings to load the current note.");
+        return respond(response, 200, saved);
+      }
       if (request.method === "PATCH" && parts.length === 3) {
         return respond(response, 200, runtime.updateWorkspace(id, workspaceSettingsInput(await readJsonBody(request))));
       }
@@ -375,6 +383,29 @@ async function handleApi(
       const before = url.searchParams.get("beforeId");
       const limit = memoryNumber(url.searchParams.get("limit") ?? "50", "limit", 1, 100);
       return respond(response, 200, runtime.roomEvents(id, before === null ? undefined : memoryNumber(before, "beforeId", 1), limit));
+    }
+    if (get && action === "agent-history") {
+      if (parts.length === 4) {
+        const query = url.searchParams;
+        const roleId = memoryString(query.get("roleId"), "roleId", 128);
+        const scope = query.get("scope");
+        if (scope !== "room" && scope !== "task") throw new HttpError(400, "Invalid agent history scope");
+        const node = query.get("nodeId");
+        if (node !== null && scope !== "task") throw new HttpError(400, "nodeId requires task scope");
+        const before = query.get("beforeId");
+        const limit = memoryNumber(query.get("limit") ?? "12", "limit", 1, 30);
+        return respond(response, 200, runtime.agentHistory(id, roleId, scope,
+          node === null ? undefined : memoryString(node, "nodeId", 128),
+          before === null ? undefined : memoryNumber(before, "beforeId", 1), limit));
+      }
+      if (key && (parts.length === 5 || parts.length === 6 && subAction === "diff")) {
+        const eventId = memoryNumber(key, "eventId", 1);
+        return respond(response, 200, subAction === "diff" ? await runtime.agentHistoryDiff(id, eventId) : runtime.agentHistoryDetail(id, eventId));
+      }
+    }
+    if (get && action === "milestones" && parts.length === 4) {
+      const after = memoryNumber(url.searchParams.get("afterId") ?? "0", "afterId", 0);
+      return respond(response, 200, runtime.roomMilestones(id, after));
     }
     if (request.method === "DELETE" && action === "queue" && (parts.length === 4 || key && parts.length === 5)) {
       return respond(response, 200, runtime.cancelQueued(id, key));

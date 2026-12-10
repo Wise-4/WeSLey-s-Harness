@@ -1,11 +1,11 @@
-import type { AcpConfigOptionView, MessageImageInput,
+import type { AcpConfigOptionView, AgentParticipant, MessageImageInput,
   RoleProfile, RoomQueueItem, StoredEventKind, RoomFileReference, RoomRoleOverride, RoomStatus, TaskState, WorkspaceSettings } from "@myharness/shared";
 import type { LiveTurn } from "@myharness/shared";
 
 export type { LiveTurn };
 export type ConfigOption = AcpConfigOptionView;
-export type RoleInput = Omit<RoleProfile, "id" | "profileVersion" | "defaultAccess" | "avatar"> &
-  Partial<Pick<RoleProfile, "defaultAccess">> & { avatar?: string | null };
+export type RoleInput = Omit<RoleProfile, "id" | "profileVersion" | "defaultAccess" | "avatar" | "routing"> &
+  Partial<Pick<RoleProfile, "defaultAccess">> & { avatar?: string | null; routing?: RoleProfile["routing"] | null };
 export type OverrideInput = Pick<RoomRoleOverride, "model" | "effort" | "speedTier">;
 export interface RolePreset {
   id: "agy" | "codex-acp" | "claude-agent-acp";
@@ -92,7 +92,7 @@ export interface RoomDetail extends RoomSummary {
   retryableTurnIds?: string[];
   streamSeq: number;
   liveTurns: LiveTurn[];
-  subtaskGoals?: ReadonlyMap<string, string>;
+  agentParticipants?: AgentParticipant[];
   activeRoleIds?: string[];
   queue?: RoomQueueItem[];
   hasMoreEvents?: boolean;

@@ -29,8 +29,8 @@ export async function api<T>(
 }
 
 export const roomPath = (roomId: string) => "/rooms/" + encodeURIComponent(roomId);
-export const roomEventsPath = (roomId: string, beforeId: number) =>
-  roomPath(roomId) + "/events?" + new URLSearchParams({ beforeId: String(beforeId), limit: "50" });
+export const roomEventsPath = (roomId: string, beforeId: number, limit = 50) =>
+  roomPath(roomId) + "/events?" + new URLSearchParams({ beforeId: String(beforeId), limit: String(limit) });
 export const roomTerminalPath = (roomId: string, action: "state" | "run" | "stop") =>
   roomPath(roomId) + "/terminal/" + action;
 export const roomAttachmentUrl = (roomId: string, imageId: string) => "/api" + roomPath(roomId) + "/attachments/" + encodeURIComponent(imageId);

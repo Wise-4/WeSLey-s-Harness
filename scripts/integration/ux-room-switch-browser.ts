@@ -139,8 +139,11 @@ async function configure(page: any) {
 }
 
 function controls(page: any) {
+  const editor = page.getByRole("textbox", { name: "发消息" });
   return {
-    textarea: page.getByRole("textbox", { name: "发消息" }),
+    editor,
+    draft: () => editor.evaluate((input: HTMLElement) =>
+      input.querySelector(".cm-placeholder") ? "" : input.querySelector(".cm-line")?.textContent),
     room: (name: string) => page.getByRole("button", { name: new RegExp(`^${name}，`) }),
     message: (value: string) => page.getByText(value, { exact: true }),
     send: () => page.locator(".mh-send").click(),
@@ -163,34 +166,34 @@ try {
     const ui = controls(page);
     await page.goto(url);
     await ui.message("Alpha first message").waitFor();
-    await ui.textarea.fill("Alpha draft");
+    await ui.editor.fill("Alpha draft");
     await ui.addImage("old.png");
-    await ui.textarea.press("End");
-    await ui.textarea.press("Space");
-    await ui.textarea.pressSequentially("@README");
+    await ui.editor.press("End");
+    await ui.editor.press("Space");
+    await ui.editor.pressSequentially("@README");
     await page.getByRole("option", { name: /README\.md/ }).click();
-    assert.equal(await ui.textarea.inputValue(), "Alpha draft ");
+    assert.equal(await ui.draft(), "Alpha draft ");
 
     const cold = holdSnapshot("b");
     await ui.room("Beta").click();
     await cold.requested;
-    assert.equal(await ui.textarea.count(), 0);
+    assert.equal(await ui.editor.count(), 0);
     assert.equal(await ui.message("Alpha first message").count(), 0);
     cold.release(beta);
     await ui.message("Beta first message").waitFor();
-    await ui.textarea.fill("Beta draft");
+    await ui.editor.fill("Beta draft");
 
     const warm = holdSnapshot("a");
     const firstFrame = await ui.room("Alpha").evaluate((button: HTMLButtonElement) => {
       button.click();
       return new Promise((resolve) => requestAnimationFrame(() => resolve({
         message: document.querySelector(".room-panel")?.textContent?.includes("Alpha first message"),
-        draft: document.querySelector<HTMLTextAreaElement>(".mh-composer-input")?.value,
+        draft: document.querySelector(".mh-composer-input .cm-line")?.textContent,
       })));
     });
     assert.deepEqual(firstFrame, { message: true, draft: "Alpha draft " });
     await warm.requested;
-    assert.equal(await ui.textarea.inputValue(), "Alpha draft ");
+    assert.equal(await ui.draft(), "Alpha draft ");
     await ui.message("Alpha first message").waitFor({ timeout: 300 });
     await ui.image("old.png").waitFor({ timeout: 300 });
     await ui.image("old.png").click();
@@ -208,11 +211,11 @@ try {
     const stale = holdSnapshot("b");
     await ui.room("Beta").click();
     await stale.requested;
-    assert.equal(await ui.textarea.inputValue(), "Beta draft");
+    assert.equal(await ui.draft(), "Beta draft");
     await ui.room("Alpha").click();
     stale.release({ ...beta, events: [message("b", 201, "Stale Beta response")] });
     append(roomSockets.get("a")!, "b", 200, message("b", 200, "Foreign socket frame"));
-    assert.equal(await ui.textarea.inputValue(), "Alpha draft ");
+    assert.equal(await ui.draft(), "Alpha draft ");
     assert.equal(await ui.message("Stale Beta response").count(), 0);
     assert.equal(await ui.message("Foreign socket frame").count(), 0);
     assert.equal(openRoomSockets.size, 1);
@@ -253,22 +256,22 @@ try {
     assert.deepEqual(payload.fileReferences, [{ source: "repo", path: "README.md" }]);
     assert.equal(payload.attachments?.[0]?.name, "old.png");
     assert(payload.attachments?.[0]?.data);
-    await ui.textarea.fill("Alpha next draft");
+    await ui.editor.fill("Alpha next draft");
     await ui.addImage("next.png");
     await ui.room("Beta").click();
-    assert.equal(await ui.textarea.inputValue(), "Beta draft");
+    assert.equal(await ui.draft(), "Beta draft");
     const betaSend = holdPost("b");
     await ui.send();
     assert.equal((await betaSend.submitted).text, "Beta draft");
-    await ui.textarea.fill("");
-    await ui.textarea.fill("Beta draft");
+    await ui.editor.fill("");
+    await ui.editor.fill("Beta draft");
     betaSend.release(202);
     await page.waitForFunction(() => !document.querySelector<HTMLButtonElement>(".mh-send")?.disabled);
-    assert.equal(await ui.textarea.inputValue(), "Beta draft");
-    await ui.textarea.fill("Beta after send");
+    assert.equal(await ui.draft(), "Beta draft");
+    await ui.editor.fill("Beta after send");
     alphaSend.release(202);
     await ui.room("Alpha").click();
-    assert.equal(await ui.textarea.inputValue(), "Alpha next draft");
+    assert.equal(await ui.draft(), "Alpha next draft");
     await ui.image("old.png").waitFor({ state: "detached" });
     assert.equal(await page.getByRole("button", { name: /移除文件引用 README\.md/ }).count(), 0);
     await ui.image("next.png").waitFor();
@@ -277,7 +280,7 @@ try {
     assert.equal((await failed.submitted).attachments?.[0]?.name, "next.png");
     failed.release(409);
     await ui.message("Fixture rejected message").waitFor();
-    assert.equal(await ui.textarea.inputValue(), "Alpha next draft");
+    assert.equal(await ui.draft(), "Alpha next draft");
 
     const persisted = await page.evaluate(() => Object.entries(localStorage).filter(([key]) => key.includes("room-draft.")));
     assert.equal(persisted.length, 2);
@@ -293,7 +296,7 @@ try {
     assert.equal(await page.evaluate((url: string) => fetch(url).then(() => true, () => false), blobUrl), false);
     await page.reload();
     await ui.message("Beta first message").waitFor();
-    assert.equal(await ui.textarea.inputValue(), "Beta after send");
+    assert.equal(await ui.draft(), "Beta after send");
     for (const { title } of otherRooms) {
       await ui.room(title).click();
       await ui.message(`${title} first message`).waitFor();
@@ -301,10 +304,10 @@ try {
     const evicted = holdSnapshot("b");
     await ui.room("Beta").click();
     await evicted.requested;
-    assert.equal(await ui.textarea.count(), 0);
+    assert.equal(await ui.editor.count(), 0);
     evicted.release(beta);
     await ui.message("Beta first message").waitFor();
-    assert.equal(await ui.textarea.inputValue(), "Beta after send");
+    assert.equal(await ui.draft(), "Beta after send");
 
     rooms.set("a", alpha);
     const blocked = await browser.newPage(options);
@@ -317,12 +320,12 @@ try {
     const fallback = controls(blocked);
     await blocked.goto(url + "&room=a");
     await fallback.message("Alpha first message").waitFor();
-    await fallback.textarea.fill("Alpha storage fallback");
+    await fallback.editor.fill("Alpha storage fallback");
     await fallback.room("Beta").click();
     await fallback.message("Beta first message").waitFor();
-    assert.equal(await fallback.textarea.inputValue(), "");
+    assert.equal(await fallback.draft(), "");
     await fallback.room("Alpha").click();
-    assert.equal(await fallback.textarea.inputValue(), "Alpha storage fallback");
+    assert.equal(await fallback.draft(), "Alpha storage fallback");
     console.log("Room switch browser: cold and warm visits, eviction, HTTP/WS ordering and isolation, daemon reset, per-room sends, media, deletion, reload and blocked storage passed.");
   } finally {
     await browser.close();

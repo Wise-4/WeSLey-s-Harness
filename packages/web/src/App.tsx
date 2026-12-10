@@ -185,6 +185,7 @@ export function App() {
   const [stoppingTurns, setStoppingTurns] = useState<ReadonlySet<string>>(() => new Set());
   const [alert, setAlert] = useState<{ text: string; tone: "error" | "success"; roomId?: string; action?: { label: string; run(): void } }>();
   const [memoryOpen, setMemoryOpen] = useState(false);
+  const [historyTarget, setHistoryTarget] = useState<{ roomId: string; id: number }>();
   const [focusedSource, setFocusedSource] = useState<RoomEvent>();
   const sourceRequest = useRef<AbortController | undefined>(undefined);
   const workspace = workspaces.find(({ id }) => id === selection.workspaceId) ?? workspaces[0];
@@ -388,6 +389,7 @@ export function App() {
   function selectRoom(selection: Selection) {
     sourceRequest.current?.abort();
     setFocusedSource(undefined);
+    setHistoryTarget(undefined);
     setSelection(selection);
   }
 
@@ -412,6 +414,7 @@ export function App() {
         throw new Error("原话与该记忆的房间信息不一致。");
       }
       setMemoryOpen(false);
+      setHistoryTarget(undefined);
       setFocusedSource(event);
       setSelection({ workspaceId, roomId: event.roomId });
       if (!rooms.some(({ id }) => id === event.roomId)) setRoomsAttempt((value) => value + 1);
@@ -730,7 +733,7 @@ export function App() {
             onRecheck={() => { void roomAction("/recheck-processes", {}).catch(() => {}); }}
             onDetach={(acknowledgement) => setDialog({ kind: "detachProcesses", roomId: room.id, title: room.title, acknowledgement })} />
           <Suspense fallback={<div className="workspace-empty" role="status"><p>正在加载房间消息…</p></div>}>
-            <ChatTimeline key={"timeline-" + room.id} room={room} roles={roles} display={chatDisplay} operator={profile} focusedSource={source} onOpenSource={openMemoryBadge}
+            <ChatTimeline key={"timeline-" + room.id} room={room} roles={roles} display={chatDisplay} operator={profile} focusedSource={source} historyTarget={historyTarget} onOpenSource={openMemoryBadge}
               stoppingTurnIds={stoppingTurns} onStopTurn={stopTurn} onRetry={retryTurn} retryBusy={busy}
               onLoadHistory={loadHistory} onDecide={room.taskState.processCheck ? undefined : decide} onOpenStage={openTimelineStage} collapseAllSignal={collapseAll} />
             <Composer ref={composer} key={"composer-" + room.id} room={room} roles={roles} sending={busy} onSend={send}
@@ -753,7 +756,12 @@ export function App() {
       </main>
 
       {inspector && room && <Suspense fallback={null}>
-        <Inspector room={room} onClose={() => setInspector(false)} onRevert={revert} onOpenSource={openMemoryBadge}
+        <Inspector room={room} onLocateEvent={(id) => {
+          sourceRequest.current?.abort();
+          setFocusedSource(undefined);
+          setHistoryTarget({ roomId: room.id, id });
+          if (!wide) setInspector(false);
+        }} onClose={() => setInspector(false)} onRevert={revert} onOpenSource={openMemoryBadge}
           onOpenMemory={() => setMemoryOpen(true)} onModel={openRoleModel} busy={busy} collapsedSidebar={sidebarCollapsed}
           roles={roles} stageRequest={stageRequest} onRestored={refresh} onComposeReview={(text) => {
             composer.current?.insertReviewDraft(text, room.taskState.worktreePath ? room.taskState.finalCommitSha : undefined);
@@ -794,7 +802,7 @@ export function App() {
           onClose={() => setMemoryOpen(false)} onOpen={openMemorySource} />}
         {profileOpen && <ProfileDialog profile={profile} onClose={() => setProfileOpen(false)}
           onSave={(next) => { setProfile(saveOperatorProfile(next)); setProfileOpen(false); }} />}
-        {dialog && <Dialogs dialog={dialog} roles={roles} presets={presets} workspaces={workspaces} room={room} onClose={() => setDialog(undefined)}
+        {dialog && <Dialogs dialog={dialog} roles={roles} presets={presets} workspaces={workspaces} workspace={workspace} room={room} onClose={() => setDialog(undefined)}
             onRegisterWorkspace={registerWorkspace} onCreateRoom={createRoom} onSaveRole={saveRole} onOverrideRole={overrideRole} onResetRoleSession={resetRoleSession}
             onRenameRoom={renameRoom} onDeleteRoom={deleteRoom} onDeleteRole={deleteRole}
             onDetachProcesses={async (id, acknowledgement) => {
