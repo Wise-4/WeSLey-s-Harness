@@ -107,12 +107,27 @@ export async function registeredWorktrees(repoRoot: string): Promise<WorktreeReg
   });
 }
 
+export function managedTaskOwner(name: string, ref: string | undefined) {
+  const match = /^refs\/heads\/feat\/myharness-(([a-z0-9_-]+)-\d+)$/iu.exec(ref ?? "");
+  if (match && (name === match[1] || name === match[2])) return { id: match[1]!, roomId: match[2]! };
+}
+
 async function gitDirectory(cwd: string, field: "--show-toplevel" | "--git-common-dir"): Promise<string> {
   return realpath((await git(cwd, ["rev-parse", "--path-format=absolute", field])).trimEnd());
 }
 
 async function worktreeGitDir(cwd: string): Promise<string> {
   return realpath((await git(cwd, ["rev-parse", "--absolute-git-dir"])).trimEnd());
+}
+
+export async function checkNoGitOperation(cwd: string): Promise<void> {
+  const directory = await worktreeGitDir(cwd);
+  for (const name of ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "sequencer", "rebase-apply", "rebase-merge", "BISECT_START"]) {
+    const present = await lstat(join(directory, name)).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (present) throw new GitConflictError("Another Git operation is in progress in the worktree");
+  }
 }
 
 export async function protectedWorkspacePaths(cwd: string): Promise<string[]> {
@@ -123,6 +138,13 @@ function requireUntrackedPaths(names: string, paths: readonly string[]): void {
   if (names.split("\0").some((name) => !!name && isProtectedPath(name, paths))) {
     throw new WorktreeProtectionError("A protected workspace file is staged or tracked");
   }
+}
+
+export async function checkProtectedCommitRange(cwd: string, base: string, head: string): Promise<void> {
+  const paths = await protectedWorkspacePaths(cwd);
+  if (!paths.length) return;
+  const names = await git(cwd, ["log", "--format=", "--root", "-m", "--no-renames", "--name-only", "-z", base + ".." + head, "--"], { isolated: true });
+  requireUntrackedPaths(names, paths);
 }
 
 async function validateProtectedIndex(cwd: string, paths: readonly string[], indexFile?: string): Promise<void> {
@@ -141,13 +163,33 @@ export async function protectWorkspacePaths(cwd: string, paths: string[]): Promi
   await validateProtectedIndex(cwd, paths);
 }
 
-export async function copyProtectedWorkspaceFiles(repoRoot: string, cwd: string, paths: readonly string[], signal?: AbortSignal): Promise<void> {
-  if (paths.length) await copyLocalWorkspaceFiles(repoRoot, cwd, await worktreeGitDir(cwd), paths, signal);
+export async function copyProtectedWorkspaceFiles(sourceRoot: string, cwd: string, paths: readonly string[], signal?: AbortSignal, refresh = false): Promise<void> {
+  if (paths.length) await copyLocalWorkspaceFiles(sourceRoot, cwd, await worktreeGitDir(cwd), paths, signal, refresh);
 }
 
 export async function checkProtectedCleanupIndex(cwd: string): Promise<void> {
   try {
     await validateProtectedIndex(cwd, await protectedWorkspacePaths(cwd));
+  } catch (cause) {
+    if (cause instanceof WorktreeProtectionError) throw new GitConflictError(cause.message, { cause });
+    throw cause;
+  }
+}
+
+export async function checkRetainedWorkspaceFiles(cwd: string, expected: readonly string[], target: string): Promise<void> {
+  const directory = await worktreeGitDir(cwd);
+  try {
+    const paths = await readProtectedManifest(directory);
+    if (paths.length !== expected.length || paths.some((path) => !expected.includes(path))) {
+      throw new GitConflictError("Protected workspace settings changed. Clean the retained task worktree before starting a new task.");
+    }
+    await validateProtectedTree(cwd, target, paths);
+    const copies = await verifyWorkspaceCopies(cwd, directory, paths);
+    for (const path of paths) {
+      if (!copies.has(path) && await lstat(join(cwd, path)).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+      })) throw new GitConflictError("A protected workspace copy was changed in the retained task worktree");
+    }
   } catch (cause) {
     if (cause instanceof WorktreeProtectionError) throw new GitConflictError(cause.message, { cause });
     throw cause;
@@ -211,6 +253,7 @@ async function verifyRemovableWorktree(entry: WorktreeRegistration, expectedPath
   if (top !== expectedPath || common !== commonDir || branch.trim() !== entry.ref) {
     throw new GitConflictError(`Cannot verify ownership of task worktree ${name}`);
   }
+  await checkNoGitOperation(entry.path);
   if (dirty) {
     throw new GitConflictError(`Task worktree ${name} contains uncommitted files or hidden index entries`);
   }
@@ -235,16 +278,16 @@ export async function removeRoomWorktrees(repoRoot: string, dataDir: string, roo
       const name = basename(entry.path);
       const inside = [root, configuredRoot].includes(dirname(entry.path));
       const refName = entry.ref?.startsWith(managedRef) ? entry.ref.slice(managedRef.length) : "";
-      if (!(inside && matchesRoom(name)) && !matchesRoom(refName)) continue;
+      if (!(inside && (name === roomId || matchesRoom(name))) && !matchesRoom(refName)) continue;
       const archive = dirname(entry.path);
       if (dirname(archive) === join(canonicalData, "worktree-archive") && refName === name &&
           basename(archive).startsWith(name + "-") && await realpath(entry.path).catch(() => undefined) === entry.path) continue;
-      if (!inside || !matchesRoom(name) || refName !== name || owned.has(name)) {
+      if (!inside || managedTaskOwner(name, entry.ref)?.roomId !== roomId || owned.has(name)) {
         throw new GitConflictError(`Unsafe task worktree registration for room ${roomId}`);
       }
       owned.set(name, entry);
     }
-    if (directory && (await readdir(root)).some((name) => matchesRoom(name) && !owned.has(name))) {
+    if (directory && (await readdir(root)).some((name) => (name === roomId || matchesRoom(name)) && !owned.has(name))) {
       throw new GitConflictError(`Unregistered task worktree path for room ${roomId}`);
     }
     if (!owned.size) return;
@@ -269,20 +312,20 @@ export async function roomTaskFileRoot(
   const parent = join(await realpath(dataDir), "worktrees");
   const root = resolve(worktreePath);
   const name = basename(root);
-  const suffix = name.slice(roomId.length + 1);
-  if (dirname(root) !== parent || !name.startsWith(roomId + "-") || !/^\d+$/u.test(suffix) ||
-    taskBranch !== "feat/myharness-" + name || !(await lstat(root)).isDirectory() || await realpath(root) !== root) {
+  if (dirname(root) !== parent || managedTaskOwner(name, "refs/heads/" + taskBranch)?.roomId !== roomId ||
+    !(await lstat(root)).isDirectory() || await realpath(root) !== root) {
     throw new GitConflictError("Cannot verify the room task directory");
   }
   if (!(await lstat(join(root, ".git"))).isFile()) throw new GitConflictError("Cannot verify the room task worktree registration");
   const [entries, verification, expectedCommonDir] = await Promise.all([
     registeredWorktrees(repoRoot),
-    git(root, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"]),
+    git(root, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--symbolic-full-name", "HEAD"]),
     gitDirectory(repoRoot, "--git-common-dir"),
   ]);
   const entry = entries.find(({ path }) => path === root);
-  const [topLevel, commonDir] = verification.trimEnd().split(/\r?\n/u);
-  if (!entry || entry.blocked || entry.ref !== "refs/heads/" + taskBranch || !topLevel || !commonDir ||
+  const [topLevel, commonDir, actualRef] = verification.trimEnd().split(/\r?\n/u);
+  const expectedRef = "refs/heads/" + taskBranch;
+  if (!entry || entry.blocked || entry.ref !== expectedRef || actualRef !== expectedRef || !topLevel || !commonDir ||
     await realpath(topLevel) !== root || await realpath(commonDir) !== expectedCommonDir) {
     throw new GitConflictError("Cannot verify the room task worktree registration");
   }

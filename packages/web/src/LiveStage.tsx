@@ -183,7 +183,7 @@ export function NodeDetails({ node, role, organization, updatedAt, onModel }: {
   return <section className="mh-node-details" aria-label="执行节点详情">
     <header>
       <div><h2>{role?.displayName ?? node.roleId}</h2><small>{tierLabels[node.tier]} · @{role?.handle ?? node.roleId}</small></div>
-      {role && <button type="button" className="button secondary" onClick={() => onModel(role.id)}>本房间切模</button>}
+      {role && <button type="button" className="button secondary" onClick={() => onModel(role.id)}>会话设置</button>}
     </header>
     <div className="mh-stage-node-meta">
       <NodeStatus node={node} /><span>耗时 {elapsed(node, now, updatedAt)}</span>
@@ -217,7 +217,7 @@ export function ParticipantDetails({ participant, updatedAt, onModel }: {
   return <section className="mh-node-details mh-participant-details" aria-label="参与对话角色详情">
     <header>
       <div><h2>{role?.displayName ?? participant.roleId}</h2><small>参与对话 / 直聊 · @{handle}</small></div>
-      {role && <button type="button" className="button secondary" onClick={() => onModel(role.id)}>本房间切模</button>}
+      {role && <button type="button" className="button secondary" onClick={() => onModel(role.id)}>会话设置</button>}
     </header>
     <div className="mh-stage-node-meta">
       <span className="mh-participant-status" data-live={participant.live || undefined}><i aria-hidden="true" />{participant.live ? "正在回复" : "已参与对话"}</span>

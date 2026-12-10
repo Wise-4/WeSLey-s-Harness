@@ -63,7 +63,7 @@ async function loadEarlier(until, signal) {
 props = {
   room: room("A", history.slice(50), true), roles: [role], display: "timeline", onLoadHistory: loadEarlier,
   onOpenSource: () => {}, onStopTurn: () => {}, onRetry: () => {}, retryBusy: false,
-  onDecide: async (cardId, optionId) => { decision = { cardId, optionId }; },
+  onDecide: async (input) => { decision = input; },
 };
 async function update(next) {
   props = { ...props, ...next };

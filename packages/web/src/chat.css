@@ -527,6 +527,7 @@
   font-size: var(--fs-body);
   line-height: 1.6;
 }
+.mh-composer textarea:disabled { display: block; width: 100%; padding: 10px 12px; box-sizing: border-box; border: 0; background: transparent; resize: none; }
 .mh-composer-loading { min-height: calc(2 * 1.6em + 20px); }
 
 .mh-composer-route {
@@ -554,6 +555,8 @@
 }
 
 .mh-composer-bar .mh-send { margin-inline-start: 6px; min-height: 28px; padding: 4px 11px; border-radius: var(--radius-sm); box-shadow: var(--shadow-sm); }
+.mh-composer-bar .mh-steer { min-height: 28px; padding: 4px 8px; }
+.mh-composer-bar :is(.mh-send, .mh-steer) { flex: none; white-space: nowrap; }
 .mh-composer-bar .icon-button { width: 28px; height: 28px; }
 
 .mh-source-toggle[aria-pressed="true"] { color: var(--accent-ink); background: var(--accent-soft); }
@@ -693,6 +696,17 @@
 .mh-decision[data-active] .mh-evidence-header { color: var(--warning); }
 .mh-decision .mh-evidence-header > svg { color: inherit; }
 .mh-decision p { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.mh-decision-form, .mh-decision-form label { display: grid; gap: 6px; min-width: 0; }
+.mh-decision-form textarea {
+  width: 100%;
+  padding: 6px 8px;
+  resize: vertical;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--canvas);
+  color: inherit;
+  font: inherit;
+}
 .mh-decision-options { display: flex; flex-wrap: wrap; gap: 6px; }
 .mh-decision-options .button { max-width: 100%; white-space: normal; text-align: start; overflow-wrap: anywhere; }
 .mh-decision-options [aria-pressed="true"] {

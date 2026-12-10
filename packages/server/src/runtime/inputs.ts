@@ -1,5 +1,5 @@
-import { imageMimeTypes, isRoleHandle, messageMediaLimits, normalizeRoleHandle, routingCapabilityLimit, workerExperienceLimit, type CommandSpec,
-  type GitSnapshot, type ImageMimeType, type MemoryProfileTarget, type MessageImageInput, type MessageRouteInput, type PreviousProcessAcknowledgement, type RoleProfile, type RoomFileReference,
+import { decisionTextLimit, diffReviewBatchLimit, diffReviewBodyLimit, imageMimeTypes, isRoleHandle, messageMediaLimits, normalizeRoleHandle, routingCapabilityLimit, workerExperienceLimit, type CommandSpec, type DecisionInput, type DiffAnchor,
+  type GitSnapshot, type ImageMimeType, type MemoryProfileTarget, type MessageDelivery, type MessageImageInput, type MessageRouteInput, type PreviousProcessAcknowledgement, type RoleProfile, type RoomFileReference,
   type RoomRenameInput, type RoomRoleOverride, type RoomUpdateInput, type SpeedTier, type WorkspaceSettingsUpdate } from "@myharness/shared";
 import { mappedPathKey, validMappedPath } from "../git/worktree-environment.js";
 
@@ -32,12 +32,12 @@ export type RoleInput = Omit<RoleProfile, "id" | "profileVersion" | "defaultAcce
   Partial<Pick<RoleProfile, "defaultAccess">> & { avatar?: string | null; routing?: RoleProfile["routing"] | null };
 export type OverrideInput = Pick<RoomRoleOverride, "model" | "effort" | "speedTier">;
 
-export interface MessageInput extends MessageRouteInput {
+export type MessageInput = MessageRouteInput & MessageDelivery & {
   attachments?: MessageImageInput[];
   fileReferences?: RoomFileReference[];
   test?: CommandSpec;
   reviewTaskHead?: string;
-}
+};
 
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new HttpError(400, "Expected a JSON object");
@@ -201,9 +201,65 @@ export function roomUpdateInput(value: unknown): RoomUpdateInput {
     maxConcurrency: team.maxConcurrency === undefined ? 10 : number(team.maxConcurrency, "maxConcurrency") } };
 }
 
-export function decisionInput(value: unknown) {
+export function decisionInput(value: unknown): DecisionInput {
   const data = object(value);
-  return { cardId: required(data.cardId, "cardId"), optionId: required(data.optionId, "optionId") };
+  if (Object.keys(data).some(key => !["cardId", "optionId", "text"].includes(key))) {
+    throw new HttpError(400, "Expected cardId, optionId or text");
+  }
+  const cardId = required(data.cardId, "cardId");
+  const optionId = optional(data.optionId, "optionId");
+  const text = optional(data.text, "text");
+  if (text !== undefined && text.length > decisionTextLimit) {
+    throw new HttpError(400, `text must be at most ${decisionTextLimit} characters`);
+  }
+  if (optionId !== undefined) return { cardId, optionId, ...(text !== undefined && { text }) };
+  if (text === undefined) throw new HttpError(400, "Choose an option or enter a decision response");
+  return { cardId, text };
+}
+
+function diffVersion(value: unknown): string {
+  if (typeof value !== "string" || !/^[a-f0-9]{64}$/u.test(value)) throw new HttpError(400, "无效的 Diff 版本");
+  return value;
+}
+
+function diffReviewBody(value: unknown): string {
+  const body = required(value, "body").trim();
+  if (body.length > diffReviewBodyLimit) throw new HttpError(400, `批注最多 ${diffReviewBodyLimit} 字`);
+  return body;
+}
+
+export function diffReviewCreateInput(value: unknown) {
+  const { version, anchor, body } = object(value);
+  const { path: rawPath, side, line } = object(anchor);
+  const path = required(rawPath, "path");
+  if (Buffer.byteLength(path) > 4096 || (side !== "before" && side !== "after")) throw new HttpError(400, "无效的 Diff 行锚点");
+  const target: Omit<DiffAnchor, "code"> = { path, side, line: number(line, "line") };
+  return { version: diffVersion(version), anchor: target, body: diffReviewBody(body) };
+}
+
+export function diffReviewUpdateInput(value: unknown) {
+  const { revision, body } = object(value);
+  return { revision: number(revision, "revision"), body: diffReviewBody(body) };
+}
+
+export function diffReviewDeleteInput(value: unknown) {
+  return number(object(value).revision, "revision");
+}
+
+export function diffReviewDispatchInput(value: unknown) {
+  const { version, notes } = object(value);
+  if (!Array.isArray(notes) || !notes.length || notes.length > diffReviewBatchLimit) throw new HttpError(400, "无效的交办批注列表");
+  const selected = notes.map((item) => {
+    const { id, revision } = object(item);
+    return { id: required(id, "note id"), revision: number(revision, "revision") };
+  });
+  if (new Set(selected.map(({ id }) => id)).size !== selected.length) throw new HttpError(400, "重复选择了批注");
+  return { version: diffVersion(version), notes: selected };
+}
+
+export function diffReviewResolveInput(value: unknown) {
+  const { version, revision } = object(value);
+  return { version: diffVersion(version), revision: number(revision, "revision") };
 }
 
 export function processAcknowledgementInput(value: unknown): PreviousProcessAcknowledgement {
@@ -215,7 +271,7 @@ export function processAcknowledgementInput(value: unknown): PreviousProcessAckn
 
 export function messageInput(value: unknown): MessageInput {
   const data = object(value);
-  if (Object.keys(data).some((key) => !["text", "attachments", "fileReferences", "test", "reviewTaskHead"].includes(key))) {
+  if (Object.keys(data).some((key) => !["text", "attachments", "fileReferences", "test", "reviewTaskHead", "mode", "expectedEpoch"].includes(key))) {
     throw new HttpError(400, "Unsupported message field");
   }
   const attachments = mediaInputs(data.attachments, messageMediaLimits.images, "attachments", (item): MessageImageInput => {
@@ -234,7 +290,12 @@ export function messageInput(value: unknown): MessageInput {
   if (Buffer.byteLength(text) > 1024 * 1024) throw new HttpError(413, "Message text exceeds 1 MiB");
   const reviewTaskHead = optional(data.reviewTaskHead, "review task commit");
   if (reviewTaskHead && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(reviewTaskHead)) throw new HttpError(400, "Invalid review task commit");
-  return { text, attachments, fileReferences, reviewTaskHead, test: command(data.test) };
+  const input = { text, attachments, fileReferences, reviewTaskHead, test: command(data.test) };
+  if (data.mode === "steer") return { ...input, mode: "steer", expectedEpoch: number(data.expectedEpoch, "expectedEpoch") };
+  if ((data.mode !== undefined && data.mode !== "queue") || data.expectedEpoch !== undefined) {
+    throw new HttpError(400, "Expected queue or steer, with expectedEpoch required for steer");
+  }
+  return { ...input, mode: data.mode };
 }
 
 function mediaInputs<T>(value: unknown, limit: number, field: string, read: (item: Record<string, unknown>) => T): T[] | undefined {

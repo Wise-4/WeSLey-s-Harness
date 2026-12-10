@@ -5,7 +5,8 @@ import { WebSocket, WebSocketServer } from "ws";
 import { roomActivityKinds, type MemoryContext, type MemoryScopeFilter, type MemorySectionSelector,
   type RoomActivityUpdate, type WsEnvelope } from "@myharness/shared";
 import {
-  decisionInput, deliveryHeadsInput, HttpError, memoryInput, memoryProfileSaveInput, memoryProfileTarget, memoryUndoInput, messageInput, overrideInput, revertInput, roleInput, roomInput,
+  decisionInput, deliveryHeadsInput, diffReviewCreateInput, diffReviewDeleteInput, diffReviewDispatchInput, diffReviewResolveInput, diffReviewUpdateInput,
+  HttpError, memoryInput, memoryProfileSaveInput, memoryProfileTarget, memoryUndoInput, messageInput, overrideInput, revertInput, roleInput, roomInput,
   processAcknowledgementInput, roomUpdateInput, workerExperienceInput, workspaceInput, workspaceOpenInput, workspaceSettingsInput, worktreeRemovalInput,
 } from "../runtime/inputs.js";
 import type { RoomRuntime } from "../runtime/room-runtime.js";
@@ -300,9 +301,18 @@ async function handleApi(
       if (action === "rooms" && parts.length === 4) {
         if (get) {
           if (!runtime.store.getWorkspace(id)) throw new HttpError(404, "Workspace not found");
-          return respond(response, 200, runtime.store.listRooms(id).map(room => runtime.roomSummary(room)));
+          const archive = url.searchParams.get("archive") ?? "active";
+          if (archive !== "active" && archive !== "archived" && archive !== "all") throw new HttpError(400, "Invalid archive filter");
+          return respond(response, 200, runtime.store.listRooms(id, archive).map(room => runtime.roomSummary(room)));
         }
         if (post) return respond(response, 201, await runtime.createRoom(id, roomInput(await readJsonBody(request)).title));
+      }
+      if (get && action === "room-search" && parts.length === 4) {
+        if (!runtime.store.getWorkspace(id)) throw new HttpError(404, "Workspace not found");
+        const query = memoryString(url.searchParams.get("query"), "query", 512);
+        const beforeId = memoryNumber(url.searchParams.get("beforeId") ?? String(Number.MAX_SAFE_INTEGER), "beforeId", 1);
+        const limit = memoryNumber(url.searchParams.get("limit") ?? "20", "limit", 1, 50);
+        return respond(response, 200, runtime.store.searchRooms(id, query, beforeId, limit));
       }
       if (action === "memory") {
         if (get && parts.length === 4) {
@@ -353,6 +363,22 @@ async function handleApi(
       const ref = url.searchParams.get("ref");
       if (source !== "branch" && ref !== null) throw new HttpError(400, "ref is only supported for branch diffs");
       return respond(response, 200, await runtime.inspectDiff(id, source, ref ?? undefined));
+    }
+    if (action === "diff-review") {
+      if (parts.length === 4) {
+        if (get) return respond(response, 200, { notes: runtime.diffReviewNotes(id) });
+        if (post) return respond(response, 201, await runtime.createDiffReviewNote(id, diffReviewCreateInput(await readJsonBody(request))));
+      }
+      if (post && key === "dispatch" && parts.length === 5) {
+        return respond(response, 202, await runtime.dispatchDiffReview(id, diffReviewDispatchInput(await readJsonBody(request))));
+      }
+      if (key && parts.length === 5) {
+        if (request.method === "PATCH") return respond(response, 200, runtime.updateDiffReviewNote(id, key, diffReviewUpdateInput(await readJsonBody(request))));
+        if (request.method === "DELETE") return respond(response, 200, runtime.deleteDiffReviewNote(id, key, diffReviewDeleteInput(await readJsonBody(request))));
+      }
+      if (post && key && subAction === "resolve" && parts.length === 6) {
+        return respond(response, 200, await runtime.resolveDiffReviewNote(id, key, diffReviewResolveInput(await readJsonBody(request))));
+      }
     }
     if (get && action === "files" && (parts.length === 4 || parts.length === 5 && key === "content")) {
       const source = roomFileSource(url.searchParams.get("source"));
@@ -437,6 +463,9 @@ async function handleApi(
       return respond(response, 200, runtime.updateRoom(id, roomUpdateInput(await readJsonBody(request))));
     }
     if (request.method === "DELETE" && parts.length === 3) return respond(response, 200, await runtime.deleteRoom(id));
+    if (post && parts.length === 4 && (action === "archive" || action === "restore")) {
+      return respond(response, 200, runtime.setRoomArchived(id, action === "archive"));
+    }
     if (post && action === "turns" && key && subAction === "stop" && parts.length === 6) {
       return respond(response, 200, await runtime.stopTurn(id, key));
     }
@@ -466,8 +495,7 @@ async function handleApi(
       return respond(response, 200, runtime.recheckProcesses(id, processAcknowledgementInput(await readJsonBody(request))));
     }
     if (post && action === "decision" && parts.length === 4) {
-      const { cardId, optionId } = decisionInput(await readJsonBody(request));
-      return respond(response, 202, await runtime.decide(id, cardId, optionId));
+      return respond(response, 202, runtime.decide(id, decisionInput(await readJsonBody(request))));
     }
     if (post && action === "roles" && key && subAction === "override" && parts.length === 6) {
       return respond(response, 200, await runtime.overrideRole(id, key, overrideInput(await readJsonBody(request))));
@@ -520,8 +548,8 @@ export async function startHttpServer(runtime: RoomRuntime, onMcp: McpHandler, {
         if (room) {
           subscriptions.set(client, room.id);
           client.once("close", () => subscriptions.delete(client));
-          const { status, taskState } = runtime.roomSummary(room);
-          const initial: WsEnvelope = { type: "room.state_changed", roomId: room.id, seq: 0, ts: Date.now(), payload: { status, taskState } };
+          const { status, taskState, archivedAt } = runtime.roomSummary(room);
+          const initial: WsEnvelope = { type: "room.state_changed", roomId: room.id, seq: 0, ts: Date.now(), payload: { status, taskState, archivedAt } };
           client.send(JSON.stringify(initial));
         } else {
           workspaceSubscriptions.set(client, allWorkspaces ? null : workspaceId);
@@ -556,7 +584,8 @@ export async function startHttpServer(runtime: RoomRuntime, onMcp: McpHandler, {
     const activity: WsEnvelope<RoomActivityUpdate> = {
       ...envelope, type: "workspace.room_activity",
       payload: { workspaceId: room.workspaceId, title: room.title, status: room.status, inboxGroup: runtime.roomSummary(room).taskState.inboxGroup,
-        updatedAt: Math.max(room.updatedAt, event?.createdAt ?? 0), lastActivityId: event?.id, notice: activityNotice(room, event) },
+        archivedAt: room.archivedAt ?? null, updatedAt: Math.max(room.updatedAt, event?.createdAt ?? 0),
+        lastActivityId: event?.id, notice: activityNotice(room, event) },
     };
     let activityFrame: string | undefined;
     for (const [client, workspaceId] of workspaceSubscriptions) {

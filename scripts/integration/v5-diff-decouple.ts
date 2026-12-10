@@ -198,6 +198,7 @@ async function verify() {
     const secondBranch = second.taskState.taskBranch;
     const secondCommit = second.taskState.finalCommitSha;
     assert(secondBranch && secondCommit);
+    assert.equal(second.taskState.worktreePath, first.taskState.worktreePath);
     assert.notEqual(secondBranch, firstBranch);
     assert.notEqual(secondCommit, firstCommit);
     assert.match(secondBranch, new RegExp("^feat/myharness-" + room.id + "-\\d+$", "u"));

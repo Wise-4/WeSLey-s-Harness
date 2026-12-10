@@ -86,7 +86,16 @@ async function recordedCopies(directory: string, paths: readonly string[]): Prom
 
 export async function writeProtectedManifest(directory: string, paths: string[]): Promise<void> {
   if (!paths.length) return;
-  const output = await open(join(directory, manifest), "wx", 0o600);
+  const output = await open(join(directory, manifest), "wx", 0o600).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "EEXIST") throw error;
+  });
+  if (!output) {
+    const previous = new Set(await readProtectedManifest(directory));
+    if (previous.size !== paths.length || paths.some((path) => !previous.has(path))) {
+      throw new WorktreeProtectionError("Protected workspace file mappings changed since checkout");
+    }
+    return;
+  }
   try {
     await output.writeFile(JSON.stringify(paths));
     await output.sync();
@@ -149,10 +158,15 @@ function hasCopyMode(info: BigIntStats, copy: WorkspaceCopy): boolean {
 }
 
 export async function verifyWorkspaceCopies(cwd: string, directory: string, paths: readonly string[], remove = false): Promise<Set<string>> {
-  const verified = new Set<string>();
-  if (!paths.length) return verified;
+  if (!paths.length) return new Set();
+  return verifyCopies(cwd, await recordedCopies(directory, paths), remove);
+}
+
+async function verifyCopies(cwd: string, copies: WorkspaceCopy[], remove: boolean, signal?: AbortSignal): Promise<Set<string>> {
   if (await realpath(cwd) !== cwd) throw new WorktreeProtectionError("Cannot verify workspace file roots");
-  for (const copy of await recordedCopies(directory, paths)) {
+  const verified = new Set<string>();
+  for (const copy of copies) {
+    signal?.throwIfAborted();
     const target = await mappedFile(cwd, copy.path, false).catch((error: unknown) => {
       if (!(error instanceof WorktreeProtectionError)) throw error;
     });
@@ -165,7 +179,7 @@ export async function verifyWorkspaceCopies(cwd: string, directory: string, path
     if (!file) continue;
     try {
       const before = await file.stat({ bigint: true });
-      if (!matchesCopy(before, copy) || !hasCopyMode(before, copy) || await fileDigest(file) !== copy.sha256) continue;
+      if (!matchesCopy(before, copy) || !hasCopyMode(before, copy) || await fileDigest(file, undefined, signal) !== copy.sha256) continue;
       const after = await lstat(target.file, { bigint: true }).catch(missing);
       if (!after || !matchesCopy(after, copy) || before.ctimeNs !== after.ctimeNs || await realpath(target.file) !== target.file) continue;
       if (remove) await file.chmod(0o600);
@@ -190,14 +204,34 @@ export async function verifyWorkspaceCopies(cwd: string, directory: string, path
   return verified;
 }
 
-export async function copyLocalWorkspaceFiles(repoRoot: string, cwd: string, directory: string, paths: readonly string[], signal?: AbortSignal): Promise<void> {
+export async function copyLocalWorkspaceFiles(sourceRoot: string, cwd: string, directory: string, paths: readonly string[], signal?: AbortSignal, refresh = false): Promise<void> {
   if (!paths.length) return;
-  if (await realpath(repoRoot) !== repoRoot || await realpath(cwd) !== cwd) {
+  if (await realpath(sourceRoot) !== sourceRoot || await realpath(cwd) !== cwd) {
     throw new WorktreeProtectionError("Cannot verify workspace file roots");
   }
-  const identities = await open(join(directory, copyManifest), "wx", 0o600);
+  const copies = await recordedCopies(directory, paths);
+  const verified = copies.length ? await verifyCopies(cwd, copies, refresh, signal) : new Set<string>();
+  if (verified.size !== copies.length) {
+    for (const copy of copies) {
+      if (!verified.has(copy.path) && (!refresh || (await mappedFile(cwd, copy.path, false))?.info)) {
+        throw new WorktreeProtectionError("A previously copied workspace file changed or disappeared");
+      }
+    }
+  }
+  signal?.throwIfAborted();
+  const ledger = join(directory, copyManifest);
+  const previous = await lstat(ledger).catch(missing);
+  if (previous && (!previous.isFile() || previous.nlink !== 1)) throw new WorktreeProtectionError("Cannot verify workspace copy identities");
+  const identities = previous
+    ? await open(ledger, constants.O_WRONLY | constants.O_APPEND | noFollow)
+    : await open(ledger, "wx", 0o600);
   try {
-    for (const path of paths) await copyOneWorkspaceFile(repoRoot, cwd, path, identities, signal);
+    if (previous && !sameFile(previous, await identities.stat())) throw new WorktreeProtectionError("Cannot verify workspace copy identities");
+    // A new wave renews daemon-owned copies. An interrupted wave may already have removed some of them.
+    if (refresh) await identities.truncate(0);
+    for (const path of paths) {
+      if (refresh || !verified.has(path)) await copyOneWorkspaceFile(sourceRoot, cwd, path, identities, signal);
+    }
   } finally {
     await identities.close();
   }
@@ -206,7 +240,10 @@ export async function copyLocalWorkspaceFiles(repoRoot: string, cwd: string, dir
 async function copyOneWorkspaceFile(repoRoot: string, cwd: string, path: string, identities: FileHandle, signal?: AbortSignal) {
   signal?.throwIfAborted();
   const source = await mappedFile(repoRoot, path, false);
-  if (!source?.info) return;
+  if (!source?.info) {
+    if ((await mappedFile(cwd, path, false))?.info) throw new WorktreeProtectionError("An unverified protected workspace file already exists");
+    return;
+  }
   const { file } = (await mappedFile(cwd, path, true))!;
   const opened = await open(source.file, readFlags);
   try {

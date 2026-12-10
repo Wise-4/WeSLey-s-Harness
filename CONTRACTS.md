@@ -12,7 +12,9 @@
 
 ID 对应已注册角色，neon 与 astra 两个主脑须为不同角色。`subagentRoleIds: []` 表示向 neon 的小任务和 astra 的工程派单开放全部已注册角色。非空数组限定池内角色，允许包含主脑，ID 不重复。Neon 的花名册提供每个角色的 `id, handle, displayName, model, effort, rolePrompt` 和派单资格，未配置的模型或 effort 为 `null`。astra 可亲自实现，也可多次实例化同一角色。并发上限须为正安全整数，省略为 10。显式设置的进程级 `MYHARNESS_ACP_POOL_MAX` 仍约束所有房间。新房间按现有 neon、astra 句柄初始化开放执行池。未配团队时仍支持单角色直聊。
 
-`POST /rooms/:id/messages` 接受 `{text, attachments?, fileReferences?, test?, reviewTaskHead?}`，返回 202 和已记录的事件或排队项。开头的单个 `@handle` 进入直聊，正文提及、自然语言指令和模型回复均不触发隐式转派。其余请求交给 neon。neon 主对话和直聊以注册仓库为工作目录，可执行本地编辑与命令。Diff 批注通过 `reviewTaskHead` 核对原审阅提交。用户提供的 `test` 优先于角色提出的回归命令，命令形状为 `{command,args,timeoutMs?}`。
+`POST /rooms/:id/messages` 接受 `{text, attachments?, fileReferences?, test?, reviewTaskHead?, mode?, expectedEpoch?}`，返回 202 和已记录的事件或排队项。开头的单个 `@handle` 进入直聊，正文提及、自然语言指令和模型回复均不触发隐式转派。其余请求交给 neon。neon 主对话和直聊以注册仓库为工作目录，可执行本地编辑与命令。Diff 批注通过 `reviewTaskHead` 核对原审阅提交。用户提供的 `test` 优先于角色提出的回归命令，命令形状为 `{command,args,timeoutMs?}`。
+
+运行中显式传 `mode: "queue"` 将消息排在当前工作之后，按 FIFO 消费。普通组织消息传 `mode: "steer"` 时同时提交当前 `expectedEpoch`。服务端在同一事务保存操作者事件、媒体引用、验证命令与新的授权纪元，再撤销旧回合、核验进程退出并续跑。续跑从 `organization.steeringEventIds` 按顺序恢复纠偏内容，保留原任务来源、子任务产出、旁聊和队列。工作树初始化、待拍板、受管进程待核查、正在发布提交或纪元过期时，纠偏返回 409。
 
 ## 当轮 MCP
 
@@ -32,7 +34,7 @@ Astra 名册包含 `id,handle,model,eligibleForAssignment,routing?`，可派角�
 
 Astra 实现回合可调用 `save_worker_experience {nodeId,note,expectedRevision}`，依据本工程任务下已有结束记录的子节点写入工作区角色经验。同一回合仍能报告验收。经验为最多 400 字符的单行文本。操作者通过 `GET /workspaces/:wsId/worker-feedback/:roleId` 读取经验与该角色最近 20 个节点的尝试；`PUT` 接受 `{note,expectedRevision}`，空字符串清空笔记，版本冲突返回 409。独立测试按回合、命令、树与退出码归因，缺少独立测试记为 unknown。
 
-astra 的功能性问题先回到 neon。neon 可签发 `functional` 待决策卡。两次非功能返工后仍需修改时签发 `revision_limit` 卡。卡片带 `id,kind,question,options`；`POST /rooms/:id/decision` 消费 `{cardId,optionId}` 后沿原任务继续，重复或过期选择返回 409。显式恢复其他中断任务使用 `POST /rooms/:id/resume`。
+astra 的功能性问题先回到 neon。neon 可签发 `functional` 待决策卡。两次非功能返工后仍需修改时签发 `revision_limit` 卡。卡片带 `id,kind,question,options`。`POST /rooms/:id/decision` 接受 `{cardId,optionId}`、`{cardId,optionId,text}` 或 `{cardId,text}`。非空白答复最多 4,000 个 UTF-16 码元。答复事件与卡片消费在同一事务提交，重复提交、过期卡和无效选项返回 409。完整选项与原文进入续跑上下文。返工上限卡仅在显式选择 `revise` 时进入 Astra，其他答复进入 Neon 只读复审。复审中纠偏沿用此权限，新指定的验证命令须重新执行。显式恢复其他中断任务使用 `POST /rooms/:id/resume`。
 
 `list_knowledge_index`、`search_memory`、`read_memory_section` 和 `get_memory_source` 在本轮可见的知识范围内读取。`upsert_memory_entry` 以 `{target,section,key,action,content?,reason}` 写入或移除条目。全局偏好写入限定为房间的 neon 主脑回合。neon 自动读取 preference.md；派 astra 时通过 preferences 提供与工程相关的摘要。写入项目事实限于允许记忆写入的回合。
 
@@ -55,7 +57,7 @@ astra 的功能性问题先回到 neon。neon 可签发 `functional` 待决策�
 
 第二波 A 的执行树按节点 ID 区分同一角色的并行实例。新派单保留不可变的 `goal`。隔离编辑子任务的 `workerStage`、最近公开活动 `progress` 和产出 `commit` 随房间任务状态持久化；旧记录缺少字段时仍可读取。阶段包括 queued、running、committed、merged、conflict、interrupted 和 failed。committed 表示已有可核验的子任务产出，merged 表示改动已应用于主任务工作树。重连到同一数据目录时读取原房间；独立数据目录各自管理房间。
 
-工作台使用 `taskState.inboxGroup` 分组，在 Diff & 交付按 `organization.nodes[].parentId` 投影执行树。房间快照的 `agentParticipants` 按角色汇总发言数和最近活动时间，包含已翻出消息窗口的参与者。Web 结合实时回合与当前节点展示参与角色。节点详情渲染 Markdown 并折叠长文本。独立子任务 Diff 复用 `GET /rooms/:id/nodes/:nodeId/diff`。文件页复用目录、搜索和预览 API，支持主仓库与任务工作区切换及独立预览。当前拍板卡以快照为准，已选项从成功决策生成的 `human_message` 事件的 `cardId` 和 `optionId` 恢复。浏览器保存的新房间默认团队在创建成功后通过现有 `PATCH /rooms/:id` 应用。
+工作台使用 `taskState.inboxGroup` 分组，在 Diff & 交付按 `organization.nodes[].parentId` 投影执行树。房间快照的 `agentParticipants` 按角色汇总发言数和最近活动时间，包含已翻出消息窗口的参与者。Web 结合实时回合与当前节点展示参与角色。节点详情渲染 Markdown 并折叠长文本。独立子任务 Diff 复用 `GET /rooms/:id/nodes/:nodeId/diff`。文件页复用目录、搜索和预览 API，支持主仓库与任务工作区切换及独立预览。当前拍板卡以快照为准，已选项从成功决策生成的 `human_message` 事件的 `cardId`、可选的 `optionId` 与 `text` 恢复。浏览器保存的新房间默认团队在创建成功后通过现有 `PATCH /rooms/:id` 应用。
 
 - `GET /rooms/:id/agent-history?roleId=…&scope=task|room&nodeId=…&beforeId=…&limit=…` 返回按事件 ID 倒序的 `{entries,beforeId?}`，默认 12 条，上限 30。nodeId 只用于当前任务，区分同角色并行实例。taskSourceEventId 将同一任务的多次恢复连在一起。旧记录缺少归属时仍可按角色查看。
 - `GET /rooms/:id/agent-history/:eventId` 返回公开正文及已记录的工具摘要，`/diff` 按房间解析保留的子任务或验证引用。新事件 `agent_assigned`、`agent_artifact` 和对应节点状态在同一事务落库。`test_result` 记录可归属的节点。实时回合和首个增量帧可携带 nodeId、requestEventId。
@@ -67,15 +69,17 @@ astra 的功能性问题先回到 neon。neon 可签发 `functional` 待决策�
 
 统一通过 `@agentclientprotocol/sdk` 的 stdio 会话执行。初始化读取 `agentCapabilities`，配置采用适配器实际返回的 configOptions 和选项值。支持标准追加 systemPrompt、Antigravity 的追加扩展以及首轮角色上下文。角色记录保留 acpCommand、acpArgs、模型、effort、速度、头像和配置版本；房间 override 独立于全局配置。
 
-池的复用键包含房间、角色、节点身份、工作目录、配置版本、读写模式和模型设置。每次 prompt 使用本轮新的 MCP 绑定。Agent 的流式事件带 turnId，工具信息保留最近 500 条明细与全量计数。静默提醒写入 `agent_silent`。取得池槽位后，握手、配置和生成共用 `MYHARNESS_ACP_TURN_TIMEOUT_MS` 的截止时间，默认 30 分钟。达到截止时间即撤销当轮令牌并启动进程树终止。池保留等待退出核验的槽位，确认退出后唤醒等待者。
+池的复用键包含房间、角色、节点身份、工作目录、配置版本、读写模式和模型设置。每次 prompt 使用本轮新的 MCP 绑定。Agent 的流式事件带 turnId，工具信息保留最近 500 条明细与全量计数。静默提醒写入 `agent_silent`。取得池槽位后开始计算空闲时限 `MYHARNESS_ACP_TURN_IDLE_TIMEOUT_MS`（默认 600000 ms）和总上限 `MYHARNESS_ACP_TURN_TIMEOUT_MS`（默认 14400000 ms）。限值为 1 至 2147483647 的整数。仅当前 prompt 的有效活动续期，工具处于 `in_progress` 时只计算总时限。工具结束后恢复空闲计时。超时立即撤销本轮令牌，给 ACP 有界取消时间，再由 ProcessSupervisor 核验退出。池保留等待退出核验的槽位，确认退出后唤醒等待者。
 
-正常 `end_turn` 须有正文或已接受的正式组织动作。生成期间中止时，事件的 `payload.stopReason` 区分 `timeout`、操作者 `cancelled`、`adapter_cancelled` 与 `empty_reply`。握手或会话配置失败直接写入房间或直聊诊断。适配器要求的计划审批不会代替操作者拍板。工具失败后的显式重试入口仍可用。
+正常 `end_turn` 须有正文或已接受的正式组织动作。生成期间中止时，事件的 `payload.stopReason` 区分 `timeout`、操作者 `cancelled`、`adapter_cancelled` 与 `empty_reply`。生成期间发生超时另带 `timeoutKind: "idle" | "total"`。握手或会话配置失败直接写入房间或直聊诊断。适配器要求的计划审批不会代替操作者拍板。工具失败后的显式重试入口仍可用。
 
-`POST /rooms/:id/roles/:roleId/reset-session` 在房间无活跃任务和维护操作时回收此角色的进程，清空其持久会话 ID、工作目录及历史游标，并写入 `role_session_reset`。成功返回 `{roomId,roleId}`；角色覆盖、聊天历史和任务工作树保留。
+`POST /rooms/:id/roles/:roleId/reset-session` 在房间无活跃任务和维护操作时回收此角色的进程，清空其持久会话 ID、工作目录、路由上下文及历史游标，并写入 `role_session_reset`。成功返回 `{roomId,roleId}`；角色覆盖、聊天历史和任务工作树保留。
+
+同房间的 Neon 主对话绑定主仓，Astra 主对话绑定主任务树。复用要求适配器支持加载、角色配置版本、目录和路由上下文匹配。终审只读快照、子实例和对 Astra 的主仓直聊均使用独立会话。每次续接仍需新的 MCP 绑定。
 
 ## Git、权限与恢复
 
-- 主任务从已提交 HEAD 创建工作树。并行子任务对同一主任务快照独立修改，收回本地 Git 对象后合并。冲突版本及 Diff 交回 astra 处理。`GET /rooms/:id/nodes/:nodeId/diff` 按房间和执行节点读取子任务 Diff。
+- 主任务稳定目录为 `<dataDir>/worktrees/<roomId>`。新任务使用新的 epoch 分支和仓库 HEAD。复用前核验工作树注册及所属分支、提交可达性、暂存区与未交付修改，Git 安全切换保留忽略文件。旧 epoch 目录按原绑定继续。并行子任务对同一主任务快照独立修改，收回本地 Git 对象后合并。冲突版本及 Diff 交回 astra 处理。`GET /rooms/:id/nodes/:nodeId/diff` 按房间和执行节点读取子任务 Diff。
 - 工作树执行验证，前后快照必须匹配；终审提交再次核对受审的 HEAD、工作树及索引。自动提交仅更新本地任务分支。默认分支交付须经预检并提供预期两端 SHA。
 - ACP 工具请求按个人工作台直通策略执行：可写回合（`neon`、`astra`、`subagent` 与 `@直聊`）默认放行本地编辑与常规命令（含 `git push` / `gh` / `curl` / 包发布等，由提示词约束未获操作者要求前不主动远端推送）；文件和命令执行遵循三类结构保护：只读回合（`explore` / `review`）禁止写文件与非只读命令、禁止直接覆写 `.git/` 元数据、禁止绕过 `upsert_memory_entry` 直接写 `<dataDir>/memory/`。适配器自身工具和外部程序的操作系统权限由运行环境提供。
 - Stop 撤销当轮令牌并核验进程树。重启后，无未完成任务的房间可回到空闲，中断的组织任务等待恢复，待拍板卡继续有效。若旧 PID 仍存活，房间进入 `needs_check`；`taskState.processCheck` 保存复检通过后恢复的 `status,pauseReason?`。若启动检查时发现仍存活的旧 PID，同时签发 `recoveryId`；每次 daemon 重启重新签发。
@@ -85,7 +89,7 @@ astra 的功能性问题先回到 neon。neon 可签发 `functional` 待决策�
 
 ## 存储与知识
 
-`workspaces,roles,rooms,events,room_role_sessions` 保存工作区、角色、房间和消息。`rooms.task_state_json` 保存团队槽位、组织阶段、节点、验证证据、Git 绑定及卡片。子实例拥有独立 ACP 会话，避免覆盖同角色持久会话的游标。V7 数据原位迁移，保留事件、Git 绑定、角色覆盖、附件、已采纳方案的历史事件与记忆来源；旧工具信任和方案工作流表退役。
+`workspaces,roles,rooms,events,room_role_sessions` 保存工作区、角色、房间和消息。`rooms.task_state_json` 保存团队槽位、组织阶段、节点、验证证据、Git 绑定及卡片。隔离子工作树沿用工作区的 `symlinkFiles` 副本和 `setupCommand`。节点可选 `workerSetup` 记录初始化状态、退出码及诊断。已完成初始化的节点沿原树恢复。重试未完成的初始化前核对冻结基线和暂存区。新波次复用目录时从主仓更新已核验的受保护副本。同一任务内，子树从主任务树复制这些文件，主仓其后的变化随下一波生效。子实例拥有独立 ACP 会话，避免覆盖同角色持久会话的游标。V7 数据原位迁移，保留事件、Git 绑定、角色覆盖、附件、已采纳方案的历史事件与记忆来源；旧工具信任和方案工作流表退役。
 
 `rooms.task_state_json` 中的 `organization.workerBatch` 保存冻结基线、派单节点 ID、父树起始快照及可选应用计划。批次和全部节点先于 MCP 派单回执持久化。隔离子提交与所属引用原子发布，恢复时核对引用、父提交与父树快照。若父树现场已变化，保留修改、标记冲突并交回 Astra。旧版派单缺少批次证据时沿用原有恢复入口。`worker_attempts` 以 turnId 去重，`worker_experience` 按 workspaceId 和 roleId 保存笔记与版本。
 
@@ -106,10 +110,15 @@ astra 的功能性问题先回到 neon。neon 可签发 `functional` 待决策�
 - `DELETE /roles/:roleId`：删除未被运行任务或待续写任务使用的角色及其会话配置。历史事件保留原 actorId。
 - `GET /roles/presets`：返回本机角色预设 `[{id, label, acpCommand, acpArgs}]`。可用 ID 为 `agy`、`codex-acp`、`claude-agent-acp`，npm 适配器使用已安装的 Node 入口。
 - `GET /roles/presets/:presetId/options?model=<模型 ID>`：返回 `{configOptions}`，通过所选预设的临时 ACP 会话读取模型、思考深度和速度选项。传模型 ID 时先切换该屏选中的模型，再返回其可用选项。探测只连接预设，不发送模型消息或接触项目目录。成功结果按预设和模型短期缓存，`refresh=1` 强制重拉。
-- `GET/POST /workspaces/:wsId/rooms`：列出/新建任务房间
+- `GET/POST /workspaces/:wsId/rooms` 列出或新建房间。列表默认 `?archive=active`，另支持 `archived` 和 `all`。房间的 `archivedAt` 是毫秒时间戳或 null。
+- `POST /rooms/:id/archive` 和 `/restore` 更新房间归档状态。归档要求房间空闲且没有待处理的任务、队列或进程核查。重复请求幂等。房间与工作区活动推送同步归档变更。归档房内对话与 Diff 批注只读。发送消息（含点名、排队和纠偏）、新增或修改批注、删除批注、交办整改和核销均返回 409，并提示先点击「恢复房间」。恢复后可继续原任务的交互。
+- `GET /workspaces/:wsId/room-search?query=…&beforeId=…&limit=…` 搜索本工作区房名和已落盘的 `human_message` / `agent_message` 正文，包含归档房。回应 `{hits,beforeId?}`，条目含 `roomId,title,archivedAt,eventId,snippet`。房名命中时 `eventId` 为 null。查询最多 512 个 UTF-8 字节，默认每页 20 条，上限 50。SQLite 在迁移事务中回填 `room_search_entries` 与 FTS5 索引，后续随写入、改名和删除更新。
 - `DELETE /rooms/:id` 删除房间时先核查受管工作树与进程，脏工作树仍返回 409。删除成功后回收该房间未被检出、且 tip 已可从工作区注册默认分支到达的任务分支。归档工作树和含未合入提交的分支保留。新 checkpoint 引用按 `refs/myharness/checkpoints/<roomId>/<uuid>/{index,worktree}` 归属房间；旧版匿名 UUID 引用缺少归属记录，自动回收跳过。普通工作树清理、批量 prune 与删房相互独立。
 - `GET /rooms/:roomId/diffs?source=task|working_tree|branch&ref=<本地分支>`：只读对比源。`task` 返回当前房间任务 Worktree 相对 `baseCommitSha` 的 Diff，支持行内批注；`working_tree` 返回主仓库工作目录（暂存与未暂存）相对 `HEAD` 的 Diff；`branch` 返回主仓库默认分支（或 `HEAD`）与所选本地分支的三点 Diff。响应为 `DiffSourceResult`：`{source, base, target, stat, files, patch, reviewable}`。`ref` 仅用于 `branch`，先经 `check-ref-format --branch` 与 `--end-of-options` 校验，只接受本地分支名，拒绝选项注入与任意 rev 表达式。非 `task` 源 `reviewable: false`。
-- `POST /rooms/:roomId/task/reset`：无活跃任务时清空任务上下文并回到 `idle`。保留房间设置、聊天历史和记忆，递增 `mandateEpoch` 并广播空 `diff.updated`。若现存任务工作树包含未交付改动，返回 `409`。目录已从磁盘删除时允许解绑。
+- 任务 Diff 附 `review: {id,head,tree,dispatchable}`。版本绑定房间、任务分支、基线、HEAD、暂存区、工作树和补丁。SQLite 表 `diff_review_notes` 保存经补丁核实的原始行、批注版本和整改归属。旧版浏览器草稿仍可在匹配原锚点时填入消息。
+- `GET /rooms/:id/diff-review` 返回 `{notes}`。`POST` 接受 `{version,anchor:{path,side,line},body}`，side 为 before 或 after，正文最多 2,000 字符。`PATCH /:noteId` 接受 `{revision,body}`，`DELETE /:noteId` 接受 `{revision}`，已交办批注冻结。
+- 在同一批注路径下，`POST /dispatch` 接受 `{version,notes:[{id,revision}]}`，单批最多 20 条。要求当前任务 Diff 已验收且快照一致。交办事件与任务在 SQLite 中一起提交。整改回合可在原受管任务分支上产生中间提交。检查点核验新 HEAD 是回合开始时 HEAD 的后代。终审核验被验收的 HEAD 包含原交办提交，两次检查都覆盖新增提交历史中的受保护路径。提交归因使用房间和交办事件，比较原批注树与验收树后写入结果。`POST /:noteId/resolve` 接受 `{version,revision}`，操作者在同任务、包含整改产出的已验收版本上核销。重复、陈旧或整批无内容变化时返回 409。
+- `POST /rooms/:roomId/task/reset`：无活跃任务时清空任务上下文并回到 `idle`。保留房间设置、聊天历史和记忆，递增 `mandateEpoch` 并广播空 `diff.updated`。若现存任务工作树包含未交付改动，或稳定目录中的任务提交尚未合入注册默认分支，返回 `409`。目录已从磁盘删除时允许解绑。
 - `GET /rooms/:roomId/delivery/preflight`：对已审计的 `finalCommitSha` 和工作区默认分支执行 `git merge-tree` 预检，返回 `DeliveryPreview`（两端提交、合并方式、冲突路径）。
 - `POST /rooms/:roomId/delivery/merge`：接收 `{expectedDefaultHead, expectedTaskHead}`，重复预检并核对两端 ref、索引、默认分支检出状态与主目录现场，只在条件仍满足时执行本地快进或普通合并。冲突或现场变化返回 `409`，保留未提交改动。
 - `GET /rooms/:roomId/files?source=repo|task&path=<相对目录>&root=<预期根目录>` 与 `/files/content`：只读目录与源码预览，返回共享 `RoomFileDirectory` 或 `RoomFileContent`。根只能是已注册仓库或受管任务 worktree。拒绝越界、Git 元数据、嵌套仓库、符号链接、硬链接和忽略路径。源码只读 UTF-8 文本，限制 256 KiB。

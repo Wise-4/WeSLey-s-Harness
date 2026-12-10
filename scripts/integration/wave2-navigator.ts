@@ -200,6 +200,8 @@ try {
   }
   await page.getByRole("button", { name: "隐藏工作舞台" }).click();
   await page.getByRole("button", { name: "完整", exact: true }).click();
+  // Full mode expands the preceding test output. Bring the two recent worker replies into the virtual window.
+  await timeline.locator(".mh-timeline-scroll").evaluate((view: HTMLElement) => view.scrollTo({ top: view.scrollHeight }));
   await operatorMessage("内部过程 worker-A").waitFor();
   await operatorMessage("内部过程 worker-B").waitFor();
   await page.getByRole("button", { name: "简报", exact: true }).click();

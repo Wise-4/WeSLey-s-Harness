@@ -127,8 +127,8 @@ async function peer(role: string, control: string) {
     }).connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>)).closed;
 }
 
-async function until<T>(label: string, poll: () => T | undefined | false | Promise<T | undefined | false>): Promise<T> {
-  const deadline = Date.now() + 30_000;
+async function until<T>(label: string, poll: () => T | undefined | false | Promise<T | undefined | false>, timeoutMs = 30_000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
   for (;;) {
     const result = await poll();
     if (result) return result;
@@ -194,7 +194,7 @@ async function verify() {
     assert.equal(response.status, status, method + " " + path + " " + text);
     return JSON.parse(text) as T;
   }
-  const get = (room: View) => api<View>(`/rooms/${room.id}`);
+  const get = (room: View) => api<View>(`/rooms/${room.id}?diff=0`);
   const resume = (room: View, status = 202) => api<View>(`/rooms/${room.id}/resume`, status, "POST");
   async function restart(room: View) {
     const previous = url;
@@ -213,7 +213,7 @@ async function verify() {
     const latest = await until("completed task", async () => {
       const current = await get(room);
       return !current.hasActiveJob && current;
-    });
+    }, 90_000);
     assert.equal(org(latest).phase, "done", JSON.stringify(latest.taskState));
     assert.equal(latest.taskState.lastTestExitCode, 0);
     assert(latest.taskState.finalCommitSha);

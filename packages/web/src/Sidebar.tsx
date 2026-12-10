@@ -1,11 +1,12 @@
 import {
-  Check, ChevronDown, Ellipsis, FolderGit2, GitBranch, Network, Palette, PanelLeftClose, Pencil, Plus, Settings2,
+  Archive, ArchiveRestore, Check, ChevronDown, Ellipsis, FolderGit2, GitBranch, Network, Palette, PanelLeftClose, Pencil, Plus, Search, Settings2,
   SlidersHorizontal, Trash2, type LucideIcon,
 } from "lucide-react";
 import { useCallback, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
-import type { InboxGroup } from "@myharness/shared";
+import type { InboxGroup, RoomSearchHit } from "@myharness/shared";
 import { RoleAvatar } from "./Avatar.js";
+import { RoomSearch } from "./RoomSearch.js";
 import { type OperatorProfile } from "./preferences.js";
 import { themes, type Theme } from "./themes.js";
 import { statusLabels, type RoomSummary, type Workspace } from "./types.js";
@@ -19,6 +20,7 @@ interface SidebarProps {
   profile: OperatorProfile;
   workspaceId?: string;
   roomId?: string;
+  archivesOpen: boolean;
   onWorkspaceChange(id: string): void;
   onRoomChange(id: string): void;
   onAddWorkspace(): void;
@@ -28,6 +30,9 @@ interface SidebarProps {
   onManageRoles(): void;
   onRenameRoom(room: RoomSummary): void;
   onDeleteRoom(room: RoomSummary): void;
+  onArchiveRoom(room: RoomSummary): void;
+  onToggleArchives(): void;
+  onSearchResult(hit: RoomSearchHit): void;
   onOpenProfile(): void;
   onThemeChange(theme: Theme): void;
   onCollapseSidebar?(): void;
@@ -39,6 +44,7 @@ const inboxGroups: ReadonlyArray<{ id: InboxGroup; label: string }> = [
   { id: "merge", label: "待合入" },
   { id: "idle", label: "空闲" },
 ];
+const archiveGroup = { id: "archived", label: "已归档" } as const;
 
 type OpenMenu = { anchor: HTMLButtonElement; kind: "workspace" | "theme" } |
   { anchor: HTMLButtonElement; kind: "room"; roomId: string };
@@ -134,17 +140,19 @@ function StrataMark() {
 }
 
 export function Sidebar({
-  workspaces, rooms, readActivity, theme, profile, workspaceId, roomId,
+  workspaces, rooms, readActivity, theme, profile, workspaceId, roomId, archivesOpen,
   onWorkspaceChange, onRoomChange, onAddWorkspace, onWorkspaceSettings, onAddRoom, onManageRoles, onRenameRoom, onDeleteRoom,
-  onConfigureTeam, onOpenProfile, onThemeChange, onCollapseSidebar,
+  onArchiveRoom, onToggleArchives, onSearchResult, onConfigureTeam, onOpenProfile, onThemeChange, onCollapseSidebar,
 }: SidebarProps) {
   const [menu, setMenu] = useState<OpenMenu>();
+  const [searchWorkspace, setSearchWorkspace] = useState<string>();
   const closeMenu = useCallback(() => setMenu(undefined), []);
   const workspace = workspaces.find(({ id }) => id === workspaceId);
+  const searchOpen = !!workspaceId && searchWorkspace === workspaceId;
   const menuRoom = menu?.kind === "room" ? rooms.find(({ id }) => id === menu.roomId) : undefined;
   const themeName = themes.find(({ id }) => id === theme)?.label;
-  const grouped: Record<InboxGroup, RoomSummary[]> = { decision: [], running: [], merge: [], idle: [] };
-  for (const item of rooms) grouped[item.taskState.inboxGroup ?? "idle"].push(item);
+  const grouped: Record<InboxGroup | "archived", RoomSummary[]> = { decision: [], running: [], merge: [], idle: [], archived: [] };
+  for (const item of rooms) grouped[item.archivedAt != null ? "archived" : item.taskState.inboxGroup ?? "idle"].push(item);
 
   function toggle(next: OpenMenu) {
     setMenu((current) => current?.anchor === next.anchor ? undefined : next);
@@ -158,6 +166,8 @@ export function Sidebar({
   ] : menu?.kind === "theme" ? themes.map((item) => ({ key: item.id, label: item.label, swatch: item.swatch,
     selected: item.id === theme, run: () => onThemeChange(item.id) })) : menuRoom ? [
     { key: "rename", label: "重命名", Icon: Pencil, run: () => onRenameRoom(menuRoom) },
+    { key: "archive", label: menuRoom.archivedAt != null ? "恢复房间" : "归档房间",
+      Icon: menuRoom.archivedAt != null ? ArchiveRestore : Archive, run: () => onArchiveRoom(menuRoom) },
     { key: "delete", label: "删除房间", Icon: Trash2, danger: true, run: () => onDeleteRoom(menuRoom) },
   ] : [];
 
@@ -189,13 +199,27 @@ export function Sidebar({
       <section className="harness-rooms" aria-labelledby="room-section-title">
         <header className="harness-nav-heading">
           <h2 id="room-section-title">收件箱</h2>
-          <button className="icon-button harness-nav-icon" type="button" aria-label="新建房间" title="新建房间" onClick={onAddRoom} disabled={!workspaceId}>
-            <Plus size={16} aria-hidden="true" />
-          </button>
+          <div className="harness-nav-actions">
+            <button className="icon-button harness-nav-icon" type="button" aria-label="搜索房间与消息" title="搜索房间与消息"
+              aria-expanded={searchOpen} onClick={() => setSearchWorkspace(searchOpen ? undefined : workspaceId)} disabled={!workspaceId}>
+              <Search size={15} aria-hidden="true" />
+            </button>
+            <button className="icon-button harness-nav-icon" type="button" aria-label="查看归档房间" title="查看归档房间"
+              aria-pressed={!!archivesOpen} onClick={() => { setSearchWorkspace(undefined); onToggleArchives(); }} disabled={!workspaceId}>
+              <Archive size={15} aria-hidden="true" />
+            </button>
+            <button className="icon-button harness-nav-icon" type="button" aria-label="新建房间" title="新建房间" onClick={onAddRoom} disabled={!workspaceId}>
+              <Plus size={16} aria-hidden="true" />
+            </button>
+          </div>
         </header>
-        <div className="harness-inbox">
-          {inboxGroups.map(({ id, label }) => {
+        {searchOpen ? <RoomSearch key={workspaceId} workspaceId={workspaceId} onSelect={(hit) => {
+          setSearchWorkspace(undefined);
+          onSearchResult(hit);
+        }} /> : <div className="harness-inbox">
+          {(archivesOpen ? [...inboxGroups, archiveGroup] : inboxGroups).map(({ id, label }) => {
             const entries = grouped[id];
+            if (id === "archived" && !entries.length) return <p key={id} className="harness-sidebar-empty">暂无归档房间。</p>;
             if (!entries.length) return null;
             return <section key={id} className="harness-inbox-group" data-group={id} aria-labelledby={`inbox-${id}`}>
               <h3 id={`inbox-${id}`}>{label}<span className="harness-section-count">{entries.length}</span></h3>
@@ -209,7 +233,7 @@ export function Sidebar({
                       aria-label={`${item.title}，${status}${unread ? "，有未读消息" : ""}`} title={`${item.title} · ${status}`}
                       onClick={() => onRoomChange(item.id)}>
                       <span className="harness-room-indicator" aria-hidden="true">
-                        {id === "merge" ? <Check size={13} strokeWidth={2.5} /> : <i />}
+                        {id === "merge" ? <Check size={13} strokeWidth={2.5} /> : id === "archived" ? <Archive size={13} /> : <i />}
                       </span>
                       <strong>{item.title}</strong>
                       {unread && <i className="harness-room-unread" aria-hidden="true" />}
@@ -224,8 +248,10 @@ export function Sidebar({
               </ul>
             </section>;
           })}
-          {!rooms.length && <p className="harness-sidebar-empty">{workspaceId ? "此工作区还没有房间。" : "添加本地 Git 仓库后即可新建房间。"}</p>}
-        </div>
+          {!inboxGroups.some(({ id }) => grouped[id].length) && !archivesOpen && <p className="harness-sidebar-empty">
+            {workspaceId ? "收件箱没有房间。" : "添加本地 Git 仓库后即可新建房间。"}
+          </p>}
+        </div>}
       </section>
 
       <div className="harness-sidebar-footer">

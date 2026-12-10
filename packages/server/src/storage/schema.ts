@@ -36,6 +36,7 @@ export const schema = `
     task_state_json TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
+    archived_at INTEGER,
     UNIQUE (id, workspace_id)
   );
   CREATE TABLE IF NOT EXISTS events (
@@ -69,6 +70,25 @@ export const schema = `
     image_bytes INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS room_message_queue_order ON room_message_queue(room_id, position);
+  CREATE TABLE IF NOT EXISTS diff_review_notes (
+    room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
+    version TEXT NOT NULL,
+    head TEXT NOT NULL,
+    tree TEXT NOT NULL,
+    task_branch TEXT NOT NULL,
+    anchor_json TEXT NOT NULL,
+    body TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    dispatch_event_id INTEGER,
+    remediation_head TEXT,
+    unchanged INTEGER NOT NULL DEFAULT 0,
+    resolved_head TEXT,
+    PRIMARY KEY (room_id, id),
+    UNIQUE (room_id, version, anchor_json)
+  );
+  CREATE INDEX IF NOT EXISTS diff_review_dispatch ON diff_review_notes(room_id, dispatch_event_id)
+    WHERE dispatch_event_id IS NOT NULL;
   CREATE TABLE IF NOT EXISTS room_role_sessions (
     room_id TEXT NOT NULL REFERENCES rooms(id),
     role_id TEXT NOT NULL REFERENCES roles(id),
@@ -176,4 +196,52 @@ export const knowledgeIndexes = `
   CREATE INDEX IF NOT EXISTS knowledge_docs_room ON knowledge_docs(room_id) WHERE room_id IS NOT NULL;
   CREATE UNIQUE INDEX IF NOT EXISTS memory_items_doc_order ON memory_items(doc_id, section_order) WHERE doc_id IS NOT NULL;
   CREATE INDEX IF NOT EXISTS memory_items_room ON memory_items(room_id) WHERE room_id IS NOT NULL;
+`;
+
+const searchableMessage = (row: string) => `${row}.kind IN ('human_message', 'agent_message') AND ${row}.content_text <> ''`;
+
+export const roomSearchSchema = `
+  CREATE INDEX IF NOT EXISTS rooms_by_workspace ON rooms(workspace_id, archived_at, created_at, id);
+  CREATE TABLE IF NOT EXISTS room_search_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    event_id INTEGER UNIQUE REFERENCES events(id) ON DELETE CASCADE,
+    workspace_token TEXT NOT NULL,
+    indexed_text TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS room_search_by_room ON room_search_entries(room_id);
+  CREATE UNIQUE INDEX IF NOT EXISTS room_search_title ON room_search_entries(room_id) WHERE event_id IS NULL;
+  CREATE VIRTUAL TABLE IF NOT EXISTS room_search_fts USING fts5(
+    workspace_token, indexed_text, content='room_search_entries', content_rowid='id', tokenize='unicode61'
+  );
+  CREATE TRIGGER IF NOT EXISTS room_search_insert AFTER INSERT ON room_search_entries BEGIN
+    INSERT INTO room_search_fts (rowid, workspace_token, indexed_text) VALUES (new.id, new.workspace_token, new.indexed_text);
+  END;
+  CREATE TRIGGER IF NOT EXISTS room_search_update AFTER UPDATE OF indexed_text ON room_search_entries BEGIN
+    INSERT INTO room_search_fts (room_search_fts, rowid, workspace_token, indexed_text)
+      VALUES ('delete', old.id, old.workspace_token, old.indexed_text);
+    INSERT INTO room_search_fts (rowid, workspace_token, indexed_text) VALUES (new.id, new.workspace_token, new.indexed_text);
+  END;
+  CREATE TRIGGER IF NOT EXISTS room_search_delete AFTER DELETE ON room_search_entries BEGIN
+    INSERT INTO room_search_fts (room_search_fts, rowid, workspace_token, indexed_text)
+      VALUES ('delete', old.id, old.workspace_token, old.indexed_text);
+  END;
+  CREATE TRIGGER IF NOT EXISTS room_search_add_title AFTER INSERT ON rooms BEGIN
+    INSERT INTO room_search_entries (room_id, workspace_token, indexed_text)
+      VALUES (new.id, hex(new.workspace_id), search_text(new.title));
+  END;
+  CREATE TRIGGER IF NOT EXISTS room_search_rename AFTER UPDATE OF title ON rooms WHEN new.title IS NOT old.title BEGIN
+    UPDATE room_search_entries SET indexed_text = search_text(new.title) WHERE room_id = new.id AND event_id IS NULL;
+  END;
+  CREATE TRIGGER IF NOT EXISTS room_search_add_message AFTER INSERT ON events WHEN ${searchableMessage("new")} BEGIN
+    INSERT INTO room_search_entries (room_id, event_id, workspace_token, indexed_text)
+      VALUES (new.room_id, new.id, hex(new.workspace_id), search_text(new.content_text));
+  END;
+`;
+
+export const backfillRoomSearch = `
+  INSERT INTO room_search_entries (room_id, workspace_token, indexed_text)
+    SELECT id, hex(workspace_id), search_text(title) FROM rooms ORDER BY created_at, id;
+  INSERT INTO room_search_entries (room_id, event_id, workspace_token, indexed_text)
+    SELECT room_id, id, hex(workspace_id), search_text(content_text) FROM events WHERE ${searchableMessage("events")} ORDER BY id;
 `;

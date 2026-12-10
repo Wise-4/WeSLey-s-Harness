@@ -3,16 +3,16 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { workerFeedbackSampleSize, type RoomMilestone, type AgentHistoryDetail, type AgentHistoryEntry, type AgentHistoryPage,
-  type AgentParticipant, type TurnActivity, type KnowledgeDoc, type KnowledgeDocIndex, type MemoryContext, type MemoryScopeFilter, type MemorySectionResult, type MemorySectionSelector,
-  type MessageImage, type RoleProfile, type RoomEventKind, type RoomQueueItem, type RoomRoleOverride, type RoomStatus,
+  type AgentParticipant, type DiffReviewNote, type TurnActivity, type KnowledgeDoc, type KnowledgeDocIndex, type MemoryContext, type MemoryScopeFilter, type MemorySectionResult, type MemorySectionSelector,
+  type MessageImage, type RoleProfile, type RoomEventKind, type RoomQueueItem, type RoomRoleOverride, type RoomSearchPage, type RoomStatus,
   type ScopedMemoryHit, type StoredEventKind, type TaskState, type TeamConfig, type WorkerAttempt, type WorkerExperience,
   type WorkerFeedback, type WorkerOutcome, type WorkerTestEvidence, type WorkspaceSettings } from "@myharness/shared";
 import { decodeKnowledgeDoc, decodeKnowledgeIndex, decodeKnowledgeSource, decodeScopedMemory, globalMemoryWorkspace, indexResult,
   memoryOwner, memoryProfileDocPrefix, sectionResult, visibleMemory, type KnowledgeDocInput, type KnowledgeDocRow, type KnowledgeDocSource,
   type ScopedMemoryRow, type SectionIndexItem } from "./knowledge.js";
-import { tokenizeForMemory } from "./memory-tokenizer.js";
+import { buildSearchMatch, indexSearchText } from "./memory-tokenizer.js";
 import { roomActivityKinds, roomMilestoneLabels } from "@myharness/shared";
-import { knowledgeIndexes, memoryItemColumns, schema } from "./schema.js";
+import { backfillRoomSearch, knowledgeIndexes, memoryItemColumns, roomSearchSchema, schema } from "./schema.js";
 
 export type { KnowledgeDocInput, KnowledgeDocSource } from "./knowledge.js";
 
@@ -33,6 +33,7 @@ export interface RoomRecord {
   taskState: TaskState;
   createdAt: number;
   updatedAt: number;
+  archivedAt?: number | null;
 }
 
 export interface RoomEvent {
@@ -95,10 +96,18 @@ const roleColumns = `id, handle, display_name AS displayName, avatar, acp_comman
   model, effort, speed_tier AS speedTier, role_prompt AS rolePrompt, profile_version AS profileVersion,
   default_access AS defaultAccess, isolate_host_plugins AS isolateHostPlugins, routing_json AS routingJson`;
 const roomColumns = `id, workspace_id AS workspaceId, title, status, task_state_json AS taskStateJson,
-  created_at AS createdAt, updated_at AS updatedAt`;
+  created_at AS createdAt, updated_at AS updatedAt, archived_at AS archivedAt`;
 const eventColumns = `id, room_id AS roomId, workspace_id AS workspaceId, seq, kind, actor_type AS actorType,
   actor_id AS actorId, mandate_epoch AS mandateEpoch, content_text AS contentText, payload_json AS payloadJson,
   created_at AS createdAt`;
+const diffReviewColumns = `id, version, head, task_branch AS taskBranch, anchor_json AS anchorJson, body, revision,
+  dispatch_event_id AS dispatchEventId, remediation_head AS remediationHead, unchanged, resolved_head AS resolvedHead`;
+type DiffReviewRow = Pick<DiffReviewNote, "id" | "version" | "head" | "taskBranch" | "body" | "revision"> & {
+  anchorJson: string; dispatchEventId: number | null; remediationHead: string | null; unchanged: number; resolvedHead: string | null;
+};
+const decodeDiffReviewNote = ({ anchorJson, dispatchEventId, remediationHead, unchanged, resolvedHead, ...note }: DiffReviewRow): DiffReviewNote =>
+  ({ ...note, anchor: JSON.parse(anchorJson) as DiffReviewNote["anchor"], dispatchEventId: dispatchEventId ?? undefined,
+    remediationHead: remediationHead ?? undefined, unchanged: unchanged ? true : undefined, resolvedHead: resolvedHead ?? undefined });
 const agentHistoryKinds = "'agent_message', 'agent_assigned', 'agent_artifact', 'tool_denied'";
 const agentHistorySystemKinds = "'agent_silent', 'test_result'";
 const sessionColumns = `room_id AS roomId, role_id AS roleId, acp_session_id AS acpSessionId, cwd,
@@ -112,8 +121,6 @@ const knowledgeDocColumns = `doc.id AS docId, doc.scope, doc.workspace_id AS wor
   doc.content_hash AS contentHash, doc.updated_at AS updatedAt,
   (SELECT COUNT(*) FROM memory_items WHERE doc_id = doc.id) AS sectionCount`;
 const memoryPageSize = (limit: number) => Math.max(0, Math.min(100, limit));
-const memoryIndexText = (text: string) => tokenizeForMemory(text).map(({ indexed }) => indexed).join(" ");
-const memoryMatch = (query: string) => tokenizeForMemory(query).map(({ match }) => match).join(" AND ");
 
 type RoleRow = Omit<RoleProfile, "avatar" | "isolateHostPlugins" | "acpArgs" | "model" | "effort" | "speedTier"> & {
   routingJson: string | null;
@@ -179,6 +186,7 @@ export class Store {
     this.db = new DatabaseSync(dbPath);
     try {
       this.db.exec("PRAGMA busy_timeout = 3000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
+      this.db.function("search_text", { deterministic: true }, (text) => indexSearchText(text as string));
       this.transaction(() => {
         this.db.exec(schema);
         if (!this.db.prepare("PRAGMA table_info(workspaces)").all().some(({ name }) => name === "settings_json")) {
@@ -195,7 +203,9 @@ export class Store {
         if (!this.db.prepare("PRAGMA table_info(room_role_sessions)").all().some(({ name }) => name === "routing_context")) {
           this.db.exec("ALTER TABLE room_role_sessions ADD COLUMN routing_context TEXT");
         }
-        if (this.db.prepare("PRAGMA table_info(rooms)").all().some(({ name }) => name === "active_plan_version")) {
+        const roomFields = new Set(this.db.prepare("PRAGMA table_info(rooms)").all().map(({ name }) => name));
+        if (!roomFields.has("archived_at")) this.db.exec("ALTER TABLE rooms ADD COLUMN archived_at INTEGER");
+        if (roomFields.has("active_plan_version")) {
           // Keep event history, FTS sources, checkpoints and delivered Git refs when retiring V7 mandates.
           this.db.exec(`
             DROP TABLE IF EXISTS workspace_tool_grants;
@@ -218,6 +228,9 @@ export class Store {
           if (!fields.has(name)) this.db.exec(`ALTER TABLE memory_items ADD COLUMN ${name} ${definition}`);
         }
         this.db.exec(knowledgeIndexes);
+        const needsRoomSearchBackfill = !this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'room_search_entries'").get();
+        this.db.exec(roomSearchSchema);
+        if (needsRoomSearchBackfill) this.db.exec(backfillRoomSearch);
         this.db.prepare(`INSERT INTO workspaces (id, name, repo_root, default_branch, created_at)
           VALUES (?, ?, ?, '', 0) ON CONFLICT (id) DO NOTHING`).run(globalMemoryWorkspace, globalMemoryWorkspace, globalMemoryWorkspace);
       });
@@ -389,8 +402,8 @@ export class Store {
   }
 
   listRooms(): RoomRecord[];
-  listRooms(workspaceId: string): Array<RoomRecord & { lastActivityId: number }>;
-  listRooms(workspaceId?: string): RoomRecord[] {
+  listRooms(workspaceId: string, archive?: "active" | "archived" | "all"): Array<RoomRecord & { lastActivityId: number }>;
+  listRooms(workspaceId?: string, archive: "active" | "archived" | "all" = "active"): RoomRecord[] {
     if (workspaceId === undefined) {
       return this.all<RoomRow>(`SELECT ${roomColumns} FROM rooms ORDER BY created_at, id`).map(decodeRoom);
     }
@@ -398,8 +411,33 @@ export class Store {
     type ListedRoom = RoomRow & { lastActivityId: number };
     const activity = `COALESCE((SELECT id FROM events WHERE room_id = rooms.id AND kind IN
       (${roomActivityKinds.map(() => "?").join(",")}) ORDER BY id DESC LIMIT 1), 0) AS lastActivityId`;
-    return this.all<ListedRoom>(`SELECT ${roomColumns}, ${activity} FROM rooms WHERE workspace_id = ? ORDER BY created_at, id`,
+    const archiveClause = archive === "all" ? "" : archive === "active" ? " AND archived_at IS NULL" : " AND archived_at IS NOT NULL";
+    return this.all<ListedRoom>(`SELECT ${roomColumns}, ${activity} FROM rooms WHERE workspace_id = ?${archiveClause} ORDER BY created_at, id`,
       ...roomActivityKinds, workspaceId).map(({ lastActivityId, ...room }) => ({ ...decodeRoom(room), lastActivityId }));
+  }
+
+  searchRooms(workspaceId: string, query: string, beforeId: number, limit: number): RoomSearchPage {
+    const terms = buildSearchMatch(query);
+    if (!terms) return { hits: [] };
+    // Intersect workspace postings inside FTS before fetching bounded snippets.
+    const match = `workspace_token : "${Buffer.from(workspaceId).toString("hex")}" AND indexed_text : (${terms})`;
+    const rows = this.all<RoomSearchPage["hits"][number] & { id: number }>(`
+      WITH matches AS MATERIALIZED (
+        SELECT rowid AS id FROM room_search_fts WHERE room_search_fts MATCH ? AND rowid < ?
+        ORDER BY rowid DESC LIMIT ?
+      )
+      SELECT matches.id, room.id AS roomId, room.title, room.archived_at AS archivedAt, entry.event_id AS eventId,
+        substr(ltrim(event.content_text), 1, 160) AS snippet
+      FROM matches
+      JOIN room_search_entries AS entry ON entry.id = matches.id
+      JOIN rooms AS room ON room.id = entry.room_id AND room.workspace_id = ?
+      LEFT JOIN events AS event ON event.id = entry.event_id AND event.room_id = room.id
+      ORDER BY matches.id DESC`, match, beforeId, limit + 1, workspaceId);
+    const page = rows.slice(0, limit);
+    return {
+      hits: page.map(({ id: _id, ...hit }) => hit),
+      ...(rows.length > limit && { beforeId: page.at(-1)!.id }),
+    };
   }
 
   getRoom(id: string): RoomRecord | undefined {
@@ -407,13 +445,61 @@ export class Store {
     return row && decodeRoom(row);
   }
 
-  createRoom({ id, workspaceId, title, status, taskState, createdAt, updatedAt }: RoomRecord): void {
+  listDiffReviewNotes(roomId: string): DiffReviewNote[] {
+    return this.all<DiffReviewRow>(`SELECT ${diffReviewColumns} FROM diff_review_notes WHERE room_id = ? ORDER BY rowid`, roomId)
+      .map(decodeDiffReviewNote);
+  }
+
+  getDiffReviewNote(roomId: string, id: string): DiffReviewNote | undefined {
+    const row = this.get<DiffReviewRow>(`SELECT ${diffReviewColumns} FROM diff_review_notes WHERE room_id = ? AND id = ?`, roomId, id);
+    return row && decodeDiffReviewNote(row);
+  }
+
+  addDiffReviewNote(roomId: string, note: DiffReviewNote, tree: string): boolean {
+    return this.statement(`INSERT INTO diff_review_notes (room_id, id, version, head, tree, task_branch, anchor_json, body)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (room_id, version, anchor_json) DO NOTHING`)
+      .run(roomId, note.id, note.version, note.head, tree, note.taskBranch, JSON.stringify(note.anchor), note.body).changes === 1;
+  }
+
+  updateDiffReviewNote(roomId: string, id: string, revision: number, body: string): boolean {
+    return this.statement(`UPDATE diff_review_notes SET body = ?, revision = revision + 1
+      WHERE room_id = ? AND id = ? AND revision = ? AND dispatch_event_id IS NULL`).run(body, roomId, id, revision).changes === 1;
+  }
+
+  deleteDiffReviewNote(roomId: string, id: string, revision: number): boolean {
+    return this.statement(`DELETE FROM diff_review_notes WHERE room_id = ? AND id = ? AND revision = ? AND dispatch_event_id IS NULL`)
+      .run(roomId, id, revision).changes === 1;
+  }
+
+  dispatchDiffReviewNote(roomId: string, id: string, revision: number, eventId: number): boolean {
+    return this.statement(`UPDATE diff_review_notes SET dispatch_event_id = ?, revision = revision + 1
+      WHERE room_id = ? AND id = ? AND revision = ? AND dispatch_event_id IS NULL`).run(eventId, roomId, id, revision).changes === 1;
+  }
+
+  diffReviewBaseHead(roomId: string, eventId: number): string | undefined {
+    return this.get<{ head: string }>("SELECT head FROM diff_review_notes WHERE room_id = ? AND dispatch_event_id = ? LIMIT 1", roomId, eventId)?.head;
+  }
+
+  recordDiffRemediation(roomId: string, eventId: number, tree: string, commit: string): void {
+    this.statement(`UPDATE diff_review_notes SET remediation_head = CASE WHEN tree <> ? THEN ? END,
+      unchanged = tree = ?, revision = revision + 1
+      WHERE room_id = ? AND dispatch_event_id = ? AND remediation_head IS NULL AND unchanged = 0`)
+      .run(tree, commit, tree, roomId, eventId);
+  }
+
+  resolveDiffReviewNote(roomId: string, id: string, revision: number, head: string): boolean {
+    return this.statement(`UPDATE diff_review_notes SET resolved_head = ?, revision = revision + 1 WHERE room_id = ?
+      AND id = ? AND revision = ? AND remediation_head IS NOT NULL AND resolved_head IS NULL`)
+      .run(head, roomId, id, revision).changes === 1;
+  }
+
+  createRoom({ id, workspaceId, title, status, taskState, createdAt, updatedAt, archivedAt }: RoomRecord): void {
     if (workspaceId === globalMemoryWorkspace) throw new Error("Reserved workspace ID");
     this.statement(`INSERT INTO rooms (id, workspace_id, title, status, mandate_epoch, task_branch,
-      worktree_path, base_commit_sha, task_state_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      worktree_path, base_commit_sha, task_state_json, created_at, updated_at, archived_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(id, workspaceId, title, status, taskState.mandateEpoch,
         taskState.taskBranch ?? null, taskState.worktreePath ?? null, taskState.baseCommitSha ?? null,
-        JSON.stringify(taskState), createdAt, updatedAt);
+        JSON.stringify(taskState), createdAt, updatedAt, archivedAt ?? null);
   }
 
   updateRoom({ id, title, status, taskState, updatedAt }: RoomRecord): void {
@@ -421,6 +507,10 @@ export class Store {
       worktree_path = ?, base_commit_sha = ?, task_state_json = ?, updated_at = ? WHERE id = ?`)
       .run(title, status, taskState.mandateEpoch, taskState.taskBranch ?? null,
         taskState.worktreePath ?? null, taskState.baseCommitSha ?? null, JSON.stringify(taskState), updatedAt, id);
+  }
+
+  setRoomArchived(id: string, archivedAt: number | null, updatedAt: number): void {
+    this.statement("UPDATE rooms SET archived_at = ?, updated_at = ? WHERE id = ?").run(archivedAt, updatedAt, id);
   }
 
   deleteRoom(roomId: string): void {
@@ -642,7 +732,7 @@ export class Store {
       }
       roomId = source.roomId;
     }
-    const indexedText = memoryIndexText(`${item.title}\n${item.rawText}`);
+    const indexedText = indexSearchText(`${item.title}\n${item.rawText}`);
     const row = this.statement(`INSERT INTO memory_items (workspace_id, room_id, source_event_id, source_kind, title,
       raw_text, indexed_text, file_refs_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (workspace_id, source_event_id, source_kind) DO UPDATE SET title = excluded.title,
@@ -721,7 +811,7 @@ export class Store {
         .run(docId, workspaceId, roomId, scope, title, summary, tagsJson, sourcePath ?? null, importRoot, contentHash, updatedAt);
 
       const keywords = `${title}\n${tags.join(" ")}\n`;
-      const indexedSection = (path: string, heading: string, text: string) => memoryIndexText(`${keywords}${path}\n${heading}\n${text}`);
+      const indexedSection = (path: string, heading: string, text: string) => indexSearchText(`${keywords}${path}\n${heading}\n${text}`);
       if (!sameContent) {
         if (prior) this.statement("DELETE FROM memory_items WHERE doc_id = ?").run(docId);
         const insert = this.statement(`INSERT INTO memory_items (workspace_id, room_id, source_kind, title, raw_text,
@@ -763,7 +853,7 @@ export class Store {
   }
 
   searchScopedMemory(context: MemoryContext, query: string, scope: MemoryScopeFilter, limit = 20, offset = 0): ScopedMemoryHit[] {
-    const match = memoryMatch(query);
+    const match = buildSearchMatch(query);
     if (!match) return [];
     const visible = visibleMemory(context, scope, "item");
     return this.all<ScopedMemoryRow>(`SELECT ${scopedMemoryColumns} FROM memory_fts

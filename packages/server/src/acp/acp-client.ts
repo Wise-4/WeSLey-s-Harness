@@ -1,5 +1,6 @@
 import { extname } from "node:path";
 import { Readable, Writable } from "node:stream";
+import { isDeepStrictEqual } from "node:util";
 import {
   PROTOCOL_VERSION,
   RequestError,
@@ -22,6 +23,7 @@ import {
   type SessionNotification,
   type SystemPrompt,
   type ToolCallContent,
+  type ToolCallUpdate,
 } from "@agentclientprotocol/sdk/unstable";
 import { toolCategory, type AgentToolActivity, type ImageMimeType, type ToolCategory } from "@myharness/shared";
 import { ProcessSupervisor } from "../process/process-supervisor.js";
@@ -40,6 +42,7 @@ export type { AcpConfigOptionView, AcpSessionSettings } from "./options.js";
 
 const methodsSession = methods.agent.session;
 const setupTimeout = 45_000;
+const cancelGraceMs = 300;
 
 export interface AcpCapabilitiesNormalized {
   supportsLoadSession: boolean;
@@ -88,6 +91,7 @@ export interface AcpPromptOptions {
   text: string;
   images?: Array<{ mimeType: ImageMimeType; data: string }>;
   onEvent: (event: AcpStreamEvent) => void;
+  onActivity?: (toolInProgress: boolean) => void;
   onSilence?: (ms: number) => void;
   onPermissionRequest: (request: AcpPermissionRequest) => Promise<"allow" | "deny">;
 }
@@ -115,10 +119,19 @@ interface Turn {
   options: AcpPromptOptions;
   activity: () => void;
   permissions: AbortController;
+  settled: Promise<void>;
   chunks: string[];
   toolCalls: Map<string, AcpPermissionRequest["toolCall"]>;
   toolCategories: Map<string, ToolCategory>;
+  toolProgress: Map<string, ToolProgress>;
+  runningTools: Set<string>;
   lastChannel?: AcpStreamEvent["channel"];
+}
+
+interface ToolProgress {
+  status: NonNullable<AgentToolActivity["status"]>;
+  content?: ToolCallContent[];
+  rawOutput?: unknown;
 }
 
 interface SessionState {
@@ -130,10 +143,6 @@ interface SessionState {
 }
 
 const textBlock = (text: string) => ({ type: "text" as const, text });
-
-function requestOptions() {
-  return { cancellationSignal: AbortSignal.timeout(setupTimeout), stopWaitingOnCancel: true };
-}
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -195,6 +204,21 @@ function claudeMcpIdentity(meta: unknown, fallbackName?: string | null): AcpPerm
 
 function fileChanges(content?: ToolCallContent[] | null) {
   return content?.flatMap((item) => item.type === "diff" ? [{ path: item.path, kind: item._meta?.kind }] : []);
+}
+
+function recordToolOutput(progress: ToolProgress, { content, rawOutput }: ToolCallUpdate): boolean {
+  let changed = false;
+  if (content?.some((item) => item.type !== "content" || item.content.type !== "text" || item.content.text.trim())
+    && !isDeepStrictEqual(content, progress.content)) {
+    progress.content = content;
+    changed = true;
+  }
+  if ((typeof rawOutput === "string" ? rawOutput.trim() : rawOutput != null)
+    && !isDeepStrictEqual(rawOutput, progress.rawOutput)) {
+    progress.rawOutput = rawOutput;
+    changed = true;
+  }
+  return changed;
 }
 
 function enrichPermission(request: RequestPermissionRequest, observed?: AcpPermissionRequest["toolCall"]): AcpPermissionRequest {
@@ -275,6 +299,7 @@ export class AcpClient implements AcpAdapter {
     args: string[];
     cwd: string;
     env?: NodeJS.ProcessEnv;
+    setupTimeoutMs?: number | null;
     onProcessStart?: (pid: number) => void;
   }) {}
 
@@ -293,6 +318,12 @@ export class AcpClient implements AcpAdapter {
   start(): Promise<AcpCapabilitiesNormalized> {
     if (this.retired) return Promise.reject(new AcpProviderError("provider_error", "ACP process has been retired"));
     return this.startup ??= this.open();
+  }
+
+  private setupRequestOptions() {
+    const { setupTimeoutMs = setupTimeout } = this.launch;
+    if (setupTimeoutMs === null) return undefined;
+    return { cancellationSignal: AbortSignal.timeout(setupTimeoutMs), stopWaitingOnCancel: true };
   }
 
   private async open(): Promise<AcpCapabilitiesNormalized> {
@@ -328,7 +359,7 @@ export class AcpClient implements AcpAdapter {
         protocolVersion: PROTOCOL_VERSION,
         clientCapabilities: { session: { configOptions: { boolean: {} } } },
         clientInfo: { name: "myharness", version: "0.1.0" },
-      }, requestOptions());
+      }, this.setupRequestOptions());
       if (response.protocolVersion !== PROTOCOL_VERSION) throw new Error(`Unsupported ACP version ${response.protocolVersion}`);
       return this.capabilities = capabilitiesFrom(response);
     } catch (error) {
@@ -356,9 +387,9 @@ export class AcpClient implements AcpAdapter {
     try {
       if (sessionId !== undefined) {
         if (!capabilities.supportsLoadSession) throw new Error("ACP provider does not support session/load");
-        response = await agent.request<LoadSessionResponse, LoadSessionRequest>(methodsSession.load, { ...payload, sessionId }, requestOptions());
+        response = await agent.request<LoadSessionResponse, LoadSessionRequest>(methodsSession.load, { ...payload, sessionId }, this.setupRequestOptions());
       } else {
-        const created = await agent.request<NewSessionResponse, NewSessionRequest>(methodsSession.new, payload, requestOptions());
+        const created = await agent.request<NewSessionResponse, NewSessionRequest>(methodsSession.new, payload, this.setupRequestOptions());
         response = created;
         sessionId = created.sessionId;
       }
@@ -397,7 +428,7 @@ export class AcpClient implements AcpAdapter {
             sessionId,
             configId: raw.id,
             ...(typeof value === "boolean" ? { type: "boolean" as const, value } : { value }),
-          }, requestOptions()).catch(async (error: unknown) => {
+          }, this.setupRequestOptions()).catch(async (error: unknown) => {
             if (error instanceof RequestError && error.code === RequestError.invalidParams().code) {
               throw new AcpConfigurationError(key, desired, configViews(state.options, state.modes));
             }
@@ -408,7 +439,7 @@ export class AcpClient implements AcpAdapter {
           if (views.find(({ id }) => id === raw.id)?.currentValue !== value) throw new AcpConfigurationError(key, desired, views);
         } else {
           if (!state.modes || typeof value !== "string") throw new AcpConfigurationError(key, desired, views);
-          await agent.request(methodsSession.setMode, { sessionId, modeId: value }, requestOptions())
+          await agent.request(methodsSession.setMode, { sessionId, modeId: value }, this.setupRequestOptions())
             .catch(async (error: unknown) => { throw await this.failure(error); });
           state.modes.currentModeId = value;
         }
@@ -429,6 +460,8 @@ export class AcpClient implements AcpAdapter {
       throw new AcpProviderError("provider_error", "ACP provider did not advertise image prompts");
     }
     const controller = new AbortController();
+    const completion = deferred<void>();
+    const runningTools = new Set<string>();
     const configuredSilence = Number(process.env.MYHARNESS_ACP_QUIET_NOTICE_MS ?? 180_000);
     const silenceMs = Number.isSafeInteger(configuredSilence) && configuredSilence > 0 &&
       configuredSilence <= 2_147_483_647 ? configuredSilence : 180_000;
@@ -436,18 +469,23 @@ export class AcpClient implements AcpAdapter {
     let watchdog: NodeJS.Timeout | undefined;
     let fired = false;
     const clearWatchdog = () => { if (watchdog) clearTimeout(watchdog); };
-    const activity = () => {
+    const watchSilence = () => {
       clearWatchdog();
-      if (!onSilence || fired || controller.signal.aborted) return;
+      if (!onSilence || fired || runningTools.size || controller.signal.aborted) return;
       watchdog = setTimeout(() => {
         if (controller.signal.aborted) return;
         fired = true;
         onSilence(silenceMs);
       }, silenceMs).unref();
     };
-    const turn: Turn = { options, activity, permissions: controller, chunks: [], toolCalls: new Map(), toolCategories: new Map() };
+    const activity = () => {
+      options.onActivity?.(runningTools.size > 0);
+      watchSilence();
+    };
+    const turn: Turn = { options, activity, permissions: controller, settled: completion.promise, chunks: [],
+      toolCalls: new Map(), toolCategories: new Map(), toolProgress: new Map(), runningTools };
     state.turn = turn;
-    activity();
+    watchSilence();
     const prefix = state.firstTurnRole ? `<role_profile>\n${state.firstTurnRole}\n</role_profile>\n\n` : "";
     try {
       const result = await agent.request<PromptResponse, PromptRequest>(methodsSession.prompt, {
@@ -462,6 +500,7 @@ export class AcpClient implements AcpAdapter {
       clearWatchdog();
       turn.permissions.abort();
       state.turn = undefined;
+      completion.resolve();
     }
   }
 
@@ -469,7 +508,8 @@ export class AcpClient implements AcpAdapter {
     const turn = this.sessions.get(sessionId)?.turn;
     if (!turn) return;
     turn.permissions.abort();
-    await this.agent().notify(methodsSession.cancel, { sessionId });
+    const cancelled = this.agent().notify(methodsSession.cancel, { sessionId }).then(() => turn.settled);
+    await waitWithin(cancelled, cancelGraceMs, "ACP prompt did not settle after cancellation");
   }
 
   forceKillTree(): Promise<{ verifiedExited: boolean }> {
@@ -546,7 +586,7 @@ export class AcpClient implements AcpAdapter {
     if (update.sessionUpdate === "current_mode_update" && state.modes) state.modes.currentModeId = update.currentModeId;
 
     const turn = state.turn;
-    if (!turn) return;
+    if (!turn || turn.permissions.signal.aborted) return;
     if (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") {
       const channel = update.sessionUpdate === "agent_message_chunk" ? "text" : "thought";
       const delta = update.content.type === "text" ? update.content.text : "";
@@ -556,7 +596,7 @@ export class AcpClient implements AcpAdapter {
           turn.chunks.push(delta);
         }
         turn.lastChannel = channel;
-        turn.activity();
+        if (delta.trim()) turn.activity();
       }
       turn.options.onEvent({ channel, delta });
     } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
@@ -590,7 +630,22 @@ export class AcpClient implements AcpAdapter {
           fileChanges: changes?.length ? changes : previous?.fileChanges,
         });
       }
-      turn.activity();
+      const previousProgress = turn.toolProgress.get(toolCallId);
+      const previousStatus = previousProgress?.status;
+      if (toolCallId.trim() && (previousProgress || update.sessionUpdate === "tool_call")
+        && previousStatus !== "completed" && previousStatus !== "failed") {
+        const nextStatus = previousStatus === "in_progress" && status === "pending"
+          ? previousStatus : status ?? previousStatus ?? "pending";
+        const progress = previousProgress?.status === nextStatus ? previousProgress : { status: nextStatus };
+        turn.toolProgress.set(toolCallId, progress);
+        if (nextStatus === "in_progress") turn.runningTools.add(toolCallId);
+        else turn.runningTools.delete(toolCallId);
+        // ACP tool updates replace the previous output snapshot.
+        const newOutput = nextStatus === "pending" && recordToolOutput(progress, update);
+        if (nextStatus !== previousStatus || newOutput) {
+          turn.activity();
+        }
+      }
       turn.options.onEvent({ channel: "tool", delta: toolUpdate.title ?? "", toolUpdate, previousToolCategory });
     }
   }

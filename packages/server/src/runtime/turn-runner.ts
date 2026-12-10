@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { appendTurnChunk, type AgentChunk, type AgentToolActivity, type CommandSpec, type DeniedTool,
+import { appendTurnChunk, type AgentChunk, type AgentToolActivity, type CommandSpec, type DecisionInput, type DeniedTool,
   type EmptyFailure, type LiveTurn, type MessageMedia, type RoleProfile, type StopTurnResult,
   type WorkerExperience, type WorkerOutcome } from "@myharness/shared";
 import { AcpClient, AcpProviderError, type AcpPermissionRequest } from "../acp/acp-client.js";
@@ -45,6 +45,7 @@ export interface Job {
   created?: Awaited<ReturnType<typeof createTaskWorktree>>;
   setupRequested?: boolean;
   protectionFailed?: boolean;
+  publishingCommit?: boolean;
   finished: Promise<void>;
 }
 
@@ -99,9 +100,21 @@ export class TurnCancelledError extends Error {
 }
 
 class AcpTurnTimeoutError extends Error {
-  constructor(timeoutMs: number) {
-    super(`ACP turn exceeded its ${timeoutMs} ms deadline. Check any partial edits before continuing.`);
+  constructor(readonly kind: "idle" | "total", timeoutMs: number) {
+    super(kind === "idle"
+      ? `ACP 回合空闲超时（${timeoutMs} 毫秒）。可检查已保留的改动后继续。`
+      : `ACP 回合达到总时限（${timeoutMs} 毫秒）。可检查已保留的改动后继续。`);
   }
+}
+
+function turnTimeout(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const value = Number(raw);
+  if (!/^[0-9]+$/u.test(raw) || value < 1 || value > 2_147_483_647) {
+    throw new Error(`${name} must be an integer between 1 and 2147483647`);
+  }
+  return value;
 }
 
 class EmptyTurnError extends Error {
@@ -125,14 +138,8 @@ interface TurnContext extends RoomStateOperations {
 }
 
 export class TurnRunner {
-  private readonly timeoutMs = (() => {
-    const raw = process.env.MYHARNESS_ACP_TURN_TIMEOUT_MS;
-    const value = Number(raw ?? 30 * 60_000);
-    if (raw !== undefined && (!/^[0-9]+$/u.test(raw) || value < 1 || value > 2_147_483_647)) {
-      throw new Error("MYHARNESS_ACP_TURN_TIMEOUT_MS must be an integer between 1 and 2147483647");
-    }
-    return value;
-  })();
+  private readonly totalTimeoutMs = turnTimeout("MYHARNESS_ACP_TURN_TIMEOUT_MS", 4 * 60 * 60_000);
+  private readonly idleTimeoutMs = turnTimeout("MYHARNESS_ACP_TURN_IDLE_TIMEOUT_MS", 10 * 60_000);
   private readonly pool = new AcpSessionPool((key, pid, outcome) => this.processRetired(key, pid, outcome.verifiedExited));
   private readonly commands = new Map<number, { roomId: string; supervisor: ProcessSupervisor }>();
 
@@ -169,13 +176,13 @@ export class TurnRunner {
   }
 
   cancelAgent(agent: LiveAgent): ReturnType<AcpClient["forceKillTree"]> {
-    if (agent.cancellation) return agent.cancellation;
-    // Cancellation is advisory. A blocked adapter must not delay process retirement.
-    if (agent.sessionId) void agent.client.cancel(agent.sessionId).catch(() => {});
-    return agent.cancellation = agent.lease.retire();
+    return agent.cancellation ??= (async () => {
+      if (agent.sessionId) await agent.client.cancel(agent.sessionId).catch(() => {});
+      return agent.lease.retire();
+    })();
   }
 
-  async execute(job: Job, cwd: string, command: CommandSpec) {
+  async execute(job: Job, cwd: string, command: CommandSpec, env?: NodeJS.ProcessEnv) {
     this.room.current(job);
     if (prohibitedCommand([command.command, ...command.args].join(" "), join(this.dataDir, "memory"))) throw new Error("Prohibited verification or setup command");
     const executable = await workspaceSetupCommand(command);
@@ -183,7 +190,7 @@ export class TurnRunner {
     let pid: number | undefined;
     try {
       return await runCommand(executable.command, executable.args, {
-        cwd, signal, timeoutMs: command.timeoutMs ?? 120_000,
+        cwd, env, signal, timeoutMs: command.timeoutMs ?? 120_000,
         onProcessStart: (id, supervisor) => {
           this.ownProcess(job, id);
           this.commands.set(id, { roomId: job.roomId, supervisor });
@@ -300,11 +307,15 @@ export class TurnRunner {
     const room = this.room.current(job);
     const state = room.taskState;
     const roleSession = this.store.getRoomRoleSession(room.id, role.id);
-    const key = { roomId: room.id, roleId: role.id, instanceId: options.instanceId, tier: options.tier ?? "direct", cwd: await realpath(cwd), profileVersion: role.profileVersion, mode,
+    const tier = options.tier ?? "direct";
+    // Astra's direct chat runs in the main checkout, separate from its routing conversation in the task tree.
+    const persistentSession = !options.instanceId && (tier !== "direct" || role.id !== state.team?.astraRoleId);
+    cwd = await realpath(cwd);
+    const key = { roomId: room.id, roleId: role.id, instanceId: options.instanceId, tier, cwd, profileVersion: role.profileVersion, mode,
       ...acpConfig(role, roleSession?.override) };
     const { model, effort, speedTier } = key;
     const lease = await this.pool.acquire(key, () => new AcpClient({ command: role.acpCommand,
-      args: roleLaunchArgs(role, join(this.dataDir, "agy-isolation", role.id)), cwd,
+      args: roleLaunchArgs(role, join(this.dataDir, "agy-isolation", role.id)), cwd, setupTimeoutMs: null,
       onProcessStart: (id) => this.ownProcess(job, id),
     }), job.controller.signal, state.team?.maxConcurrency);
     const { client } = lease;
@@ -322,7 +333,37 @@ export class TurnRunner {
     const signal = AbortSignal.any([job.controller.signal, active.controller.signal]);
     const turnActive = () => !signal.aborted && this.room.active(job);
     const interruption = () => signal.reason instanceof AcpTurnTimeoutError ? signal.reason : new TurnCancelledError();
+    const totalDeadline = attemptStarted + this.totalTimeoutMs;
+    let idleDeadline = attemptStarted + this.idleTimeoutMs;
+    let scheduledDeadline = Infinity;
+    let deadline: NodeJS.Timeout | undefined;
+    const checkDeadline = () => {
+      if (signal.aborted || performance.now() < Math.min(totalDeadline, idleDeadline)) return;
+      const error = totalDeadline <= idleDeadline
+        ? new AcpTurnTimeoutError("total", this.totalTimeoutMs)
+        : new AcpTurnTimeoutError("idle", this.idleTimeoutMs);
+      active.controller.abort(error);
+    };
+    const scheduleDeadline = () => {
+      const next = Math.min(totalDeadline, idleDeadline);
+      // An earlier timer can recheck the new deadline without rearming on every chunk.
+      if (signal.aborted || next >= scheduledDeadline) return;
+      clearTimeout(deadline);
+      scheduledDeadline = next;
+      deadline = setTimeout(() => {
+        scheduledDeadline = Infinity;
+        checkDeadline();
+        scheduleDeadline();
+      }, Math.ceil(next - performance.now())).unref();
+    };
+    const recordActivity = (toolInProgress: boolean) => {
+      checkDeadline();
+      if (signal.aborted) return;
+      idleDeadline = toolInProgress ? Infinity : performance.now() + this.idleTimeoutMs;
+      scheduleDeadline();
+    };
     const currentTurn = () => {
+      checkDeadline();
       if (signal.aborted) throw interruption();
       return this.room.current(job);
     };
@@ -342,7 +383,7 @@ export class TurnRunner {
     };
     signal.addEventListener("abort", onAbort, { once: true });
     if (signal.aborted) onAbort();
-    const deadline = setTimeout(() => active.controller.abort(new AcpTurnTimeoutError(this.timeoutMs)), this.timeoutMs).unref();
+    scheduleDeadline();
     const currentToolTurn = () => {
       if (!prompting) throw new Error("The MCP turn is no longer active");
       return currentTurn();
@@ -362,7 +403,7 @@ export class TurnRunner {
       const capabilities = await Promise.race([lease.ready, interrupted]);
       currentTurn();
       const uniqueMcpName = capabilities.systemPromptStrategy === "antigravity_meta";
-      let resumed = !options.instanceId && capabilities.supportsLoadSession &&
+      let resumed = persistentSession && capabilities.supportsLoadSession &&
         roleSession?.profileVersion === role.profileVersion && roleSession.cwd === cwd &&
         roleSession.routingContext === routingContext ? roleSession.acpSessionId : undefined;
       let dispatched = false;
@@ -429,24 +470,39 @@ export class TurnRunner {
       const checkpointCursor = this.store.roomEventCursor(room.id);
       const delta = this.store.promptEvents(room.id, cursor, job.epoch);
       const redact = options.astraRouting?.redact;
-      const history = delta.map(({ id, actorType, contentText }) =>
-        "[" + id + " " + actorType + "] " + (redact && actorType !== "human" ? redact(contentText ?? "") : contentText)).join("\n").slice(-24000);
+      const history = delta.map(({ id, kind, actorType, contentText, payload }) => {
+        const answer = kind === "human_message" ? payload as DecisionInput | undefined : undefined;
+        // A multiline decision response stays inside the room delta as quoted data.
+        const text = answer?.cardId && answer.text !== undefined
+          ? JSON.stringify(contentText).replaceAll("<", "\\u003c")
+          : redact && actorType !== "human" ? redact(contentText ?? "") : contentText;
+        return `[${id} ${actorType}] ${text}`;
+      }).join("\n").slice(-24000);
       const taskHeader = JSON.stringify({
         mandateEpoch: state.mandateEpoch, tier: options.tier ?? "direct",
         taskBranch: state.taskBranch, baseCommitSha: state.baseCommitSha, openingTree: state.lastShadowTreeSha,
         lastTestCommand: state.lastTestCommand, lastTestExitCode: state.lastTestExitCode, auditedTree: state.lastAuditedTreeSha,
       });
-      const source = job.sourceEventId && this.store.getEvent(room.workspaceId, job.sourceEventId);
-      const media = source && source.roomId === room.id && source.kind === "human_message" ? source.payload as MessageMedia | undefined : undefined;
-      const imageDescriptors = media?.attachments ?? [];
+      const sourceIds = [job.sourceEventId, ...(!job.side ? state.organization?.steeringEventIds ?? [] : [])];
+      const media = sourceIds.flatMap((id) => {
+        const event = id === undefined ? undefined : this.store.getEvent(room.workspaceId, id);
+        return event?.roomId === room.id && event.kind === "human_message"
+          ? [{ id: event.id, media: event.payload as MessageMedia | undefined }] : [];
+      });
+      const imageDescriptors = media.flatMap(({ media }) => media?.attachments ?? []);
+      const fileReferences = media.flatMap(({ media }) => media?.fileReferences ?? []);
       const context: string[] = [];
-      if (media?.fileReferences?.length) {
+      if (fileReferences.length) {
         context.push("User-selected file paths, relative to the project. Read paths from the assigned worktree only. " +
-          "If paths from the main repository are missing in this snapshot, tell the user.\n" + JSON.stringify(media.fileReferences));
+          "If paths from the main repository are missing in this snapshot, tell the user.\n" + JSON.stringify(fileReferences));
       }
       if (imageDescriptors.length && !capabilities.supportsImages) {
-        this.room.append(currentTurn(), system("attachment_notice", `@${role.handle} 的 ACP 适配器不支持图片，本轮只接收文字与文件路径。`,
-          { roleId: role.id, turnId, sourceEventId: job.sourceEventId, attachmentIds: imageDescriptors.map(({ id }) => id) }));
+        for (const { id, media: message } of media) {
+          if (message?.attachments?.length) {
+            this.room.append(currentTurn(), system("attachment_notice", `@${role.handle} 的 ACP 适配器不支持图片，本轮只接收文字与文件路径。`,
+              { roleId: role.id, turnId, sourceEventId: id, attachmentIds: message.attachments.map(({ id }) => id) }));
+          }
+        }
         context.push("The user attached these images, but your ACP adapter cannot receive image blocks. Tell the user if the images are required.\n" +
           JSON.stringify(imageDescriptors.map(({ name }) => name)));
       }
@@ -467,7 +523,7 @@ export class TurnRunner {
         ...roleSession, roomId: room.id, roleId: role.id, profileVersion: role.profileVersion,
         acpSessionId: created.sessionId, cwd, routingContext, sessionStatus: "running", updatedAt: Date.now(),
       };
-      if (!options.instanceId) this.store.putRoomRoleSession(checkpoint);
+      if (persistentSession) this.store.putRoomRoleSession(checkpoint);
       const turn: LiveTurn = {
         turnId, roleId: role.id, nodeId: options.nodeId, requestEventId: job.sourceEventId, startedAt: Date.now(), lastSeq: 0,
         text: "", thought: "", tool: [], configOptions: created.configOptions,
@@ -478,7 +534,9 @@ export class TurnRunner {
       let promptFailure: unknown;
       const result = await Promise.race([client.prompt({
         sessionId: created.sessionId, text: prompt, images,
+        onActivity: recordActivity,
         onSilence: (silentMs) => {
+          checkDeadline();
           if (!turnActive()) return;
           this.room.append(this.room.current(job), system("agent_silent", `@${role.handle} 已 ${Math.round(silentMs / 1000)} 秒无 ACP 更新。可继续等待，或点击停止。`,
             { turnId, roleId: role.id, nodeId: options.nodeId, requestEventId: job.sourceEventId, silentMs, startedAt: turn.startedAt }));
@@ -499,9 +557,11 @@ export class TurnRunner {
           this.room.emit(room.id, "agent.chunk", chunk);
         },
         onPermissionRequest: async (request) => {
+          checkDeadline();
           if (request.sessionId !== created.sessionId || !turnActive()) return "deny";
           const checked = await inspectToolPermission(request.toolCall, cwd, mode, mcpServer.name, permittedMcpTools,
             join(this.dataDir, "memory"));
+          checkDeadline();
           if (!turnActive()) return "deny";
           if (checked.decision === "allow") return "allow";
           const label = permissionLabel(request);
@@ -513,6 +573,7 @@ export class TurnRunner {
       }), interrupted]).catch((error: unknown) => {
         promptFailure = error;
       }).finally(() => {
+        checkDeadline();
         clearTimeout(deadline);
         prompting = false;
       });
@@ -537,10 +598,11 @@ export class TurnRunner {
         payload: { turnId, nodeId: options.nodeId, instanceId: options.instanceId, stopReason, durationMs,
           requestEventId: job.sourceEventId, configOptions: created.configOptions, memorySources: [...sources.values()],
           ...(job.side && { sideDiscussion: true }),
+          ...(interruptedTurn instanceof AcpTurnTimeoutError && { timeoutKind: interruptedTurn.kind }),
           ...(acpStopReason === "cancelled" && !interruptedTurn && { acpStopReason }),
           ...(emptyFailure && { emptyFailure }),
           ...(blocks?.length || tool.length ? { activity: { thought, tool, toolActivity, toolCount, toolCounts, blocks } } : {}) } };
-      if (!options.instanceId && this.room.active(job)) this.store.putRoomRoleSession({
+      if (persistentSession && this.room.active(job)) this.store.putRoomRoleSession({
         ...checkpoint, lastSeenEventId: checkpointCursor || cursor || undefined,
         ...(empty && { acpSessionId: undefined }),
         sessionStatus: complete ? "idle" : "interrupted", updatedAt: Date.now(),
@@ -556,7 +618,7 @@ export class TurnRunner {
           : "Unexpected ACP stop reason " + acpStopReason + ".";
         throw new Error(client.diagnostic(message + " Check any partial edits before continuing."));
       }
-      retainProcess = !options.instanceId && capabilities.supportsLoadSession;
+      retainProcess = persistentSession && capabilities.supportsLoadSession;
       workerOutcome = "completed";
       return { text: finalText, turnId };
     } catch (error) {
@@ -579,7 +641,7 @@ export class TurnRunner {
           active.unverified = job.unverified = true;
           throw new ProcessExitUnconfirmedError("Could not verify ACP process tree exited");
         }
-        const last = !options.instanceId && this.store.getRoomRoleSession(room.id, role.id);
+        const last = persistentSession && this.store.getRoomRoleSession(room.id, role.id);
         if (this.room.active(job) && last && last.sessionStatus === "running" && last.acpSessionId === active.sessionId) {
           this.store.putRoomRoleSession({ ...last, sessionStatus: "interrupted", updatedAt: Date.now() });
         }

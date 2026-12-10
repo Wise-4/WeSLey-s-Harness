@@ -1,4 +1,4 @@
-import type { AcpConfigOptionView, AgentParticipant, MessageImageInput,
+import type { AcpConfigOptionView, AgentParticipant, DiffReviewVersion, MessageDelivery, MessageImageInput,
   RoleProfile, RoomQueueItem, StoredEventKind, RoomFileReference, RoomRoleOverride, RoomStatus, TaskState, WorkspaceSettings } from "@myharness/shared";
 import type { LiveTurn } from "@myharness/shared";
 
@@ -40,6 +40,7 @@ export interface RoomSummary {
   taskState: TaskState;
   createdAt: number;
   updatedAt: number;
+  archivedAt?: number | null;
   lastActivityId?: number;
 }
 
@@ -77,6 +78,7 @@ export interface GitDiff {
   files: string[];
   stat: string;
   patch: string;
+  review?: DiffReviewVersion;
 }
 
 export interface RoomHistoryPage {
@@ -98,12 +100,12 @@ export interface RoomDetail extends RoomSummary {
   hasMoreEvents?: boolean;
 }
 
-export interface MessageDraft {
+export type MessageDraft = MessageDelivery & {
   text: string;
   reviewTaskHead?: string;
   attachments?: MessageImageInput[];
   fileReferences?: RoomFileReference[];
-}
+};
 
 export function roleOptions(room: RoomDetail | undefined, roleId: string): ConfigOption[] {
   const active = room?.liveTurns.find((turn) => turn.roleId === roleId);

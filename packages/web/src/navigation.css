@@ -81,6 +81,11 @@
 }
 .harness-nav-heading h2 { margin: 0; color: var(--muted); font-size: var(--fs-meta); font-weight: 640; letter-spacing: .04em; }
 .harness-nav-heading .harness-nav-icon { width: 26px; height: 26px; }
+.harness-nav-actions { display: flex; gap: 2px; }
+.harness-nav-actions [aria-pressed="true"], .harness-nav-actions [aria-expanded="true"] {
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+}
 .harness-inbox {
   overflow: auto;
   padding: 0 8px 14px;
@@ -146,6 +151,12 @@
   .harness-room-row:not(:hover, :focus-within) .harness-room-menu { opacity: 0; }
 }
 .harness-sidebar-empty { margin: 10px 5px; color: var(--muted); font-size: var(--fs-control); line-height: 1.6; }
+.harness-room-search { display: flex; flex-direction: column; min-height: 0; padding-top: 8px; }
+.harness-room-search > input { min-width: 0; margin: 0 12px 8px; padding: 6px 8px; }
+.harness-search-hit { display: grid; gap: 3px; width: 100%; }
+.harness-search-hit > span { color: var(--muted); font-size: var(--fs-meta); overflow-wrap: anywhere; }
+.harness-search-hit small { margin-inline-end: 6px; color: var(--accent-ink); }
+.harness-search-more { margin: 8px 5px; }
 
 .harness-sidebar-footer { display: grid; gap: 4px; border-top: 1px solid var(--line); padding: 8px 10px; background: color-mix(in srgb, var(--sidebar-bg) 88%, var(--surface)); }
 .harness-footer-actions, .harness-account { display: flex; gap: 3px; }

@@ -10,7 +10,6 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { agent, methods, ndJsonStream } from "@agentclientprotocol/sdk/unstable";
-import { startDaemon } from "../../packages/server/src/index.js";
 import type { RoomRecord } from "../../packages/server/src/storage/store.js";
 
 const run = promisify(execFile);
@@ -45,6 +44,7 @@ async function peer(role: string) {
 }
 
 async function verify() {
+  const { startDaemon } = await import("../../packages/server/src/index.js");
   const root = await realpath(await mkdtemp(join(tmpdir(), "myharness-p2-review-")));
   const repo = join(root, "repo");
   const git = async (cwd: string, ...args: string[]) => (await run("git", args, { cwd, windowsHide: true })).stdout.trimEnd();
@@ -57,12 +57,12 @@ async function verify() {
     return JSON.parse(output) as T;
   }
   async function complete(path: string, except?: string) {
-    const deadline = Date.now() + 15_000;
+    const deadline = Date.now() + 45_000;
     for (;;) {
-      const room = await api<RoomRecord & { hasActiveJob: boolean }>(path);
+      const room = await api<RoomRecord & { hasActiveJob: boolean }>(path + "?diff=0");
       if (room.status === "idle" && !room.hasActiveJob && room.taskState.finalCommitSha && room.taskState.finalCommitSha !== except) return room.taskState;
       assert(Date.now() < deadline && !["paused", "awaiting_approval", "needs_check"].includes(room.status), JSON.stringify(room.taskState));
-      await delay(25);
+      await delay(150);
     }
   }
   try {

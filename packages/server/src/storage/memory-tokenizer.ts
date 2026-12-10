@@ -14,3 +14,6 @@ export function tokenizeForMemory(text: string) {
     };
   });
 }
+
+export const indexSearchText = (text: string) => tokenizeForMemory(text).map(({ indexed }) => indexed).join(" ");
+export const buildSearchMatch = (query: string) => tokenizeForMemory(query).map(({ match }) => match).join(" AND ");

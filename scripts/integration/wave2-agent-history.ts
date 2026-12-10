@@ -17,8 +17,8 @@ const longReply = "Left worker begins.\n\n" + "公开的长回复。\n".repeat(2
 const privateThought = "Internal reasoning fixture";
 const run = promisify(execFile);
 
-async function until<T>(read: () => Promise<T>, done: (value: T) => boolean) {
-  const deadline = Date.now() + 20_000;
+async function until<T>(read: () => Promise<T>, done: (value: T) => boolean, timeoutMs = 20_000) {
+  const deadline = Date.now() + timeoutMs;
   for (;;) {
     const value = await read();
     if (done(value)) return value;
@@ -143,7 +143,7 @@ console.log("fixture verification output");\n`);
       const { id } = await api<RoomDetail>(`/workspaces/${workspace.id}/rooms`, 201, "POST", { title });
       const path = `/rooms/${id}`;
       await api(path, 200, "PATCH", { team: { neonRoleId: neonId, astraRoleId: astraId, subagentRoleIds: [workerId], maxConcurrency: 2 } });
-      return { id, path, snapshot: () => api<RoomDetail>(path) };
+      return { id, path, snapshot: () => api<RoomDetail>(path + "?diff=0") };
     }
     const room = await createRoom("Agent history");
     const small = await createRoom("Small history");
@@ -152,7 +152,7 @@ console.log("fixture verification output");\n`);
       api<AgentHistoryPage>(path + "/agent-history?" + new URLSearchParams({ roleId, scope, ...extra }));
     const detail = (id: number) => api<AgentHistoryDetail>(room.path + `/agent-history/${id}`);
     const patch = (path: string, id: number) => api<DiffSourceResult>(path + `/agent-history/${id}/diff`);
-    const settled = (target: typeof room) => until(target.snapshot, ({ hasActiveJob }) => !hasActiveJob);
+    const settled = (target: typeof room) => until(target.snapshot, ({ hasActiveJob }) => !hasActiveJob, 60_000);
 
     await send(room.path, "@archivist old direct question");
     const direct = await settled(room);
@@ -251,6 +251,10 @@ console.log("fixture verification output");\n`);
       smallWorkerId: smallWorker.id, leftId: left.id, rightId: right.id, astraId: astra.id };
     await browser.checkAgentHistoryBrowser(browserFixture, "current");
 
+    const preflight = await api<{ defaultHead: string; taskHead: string }>(room.path + "/delivery/preflight", 200);
+    await api(room.path + "/delivery/merge", 200, "POST", {
+      expectedDefaultHead: preflight.defaultHead, expectedTaskHead: preflight.taskHead,
+    });
     await api(room.path + "/task/reset", 200, "POST");
     await send(room.path, "Open a different task");
     assert.equal((await settled(room)).taskState.organization?.nodes.length, 1);

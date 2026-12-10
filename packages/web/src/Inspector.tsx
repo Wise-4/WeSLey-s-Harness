@@ -3,7 +3,7 @@ import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, use
   type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
 import { type DiffSourceKind, type DiffSourceResult, type ExecutionNode, type GitSnapshot, type LocalBranches, type RoleProfile, type TaskCheckpoint } from "@myharness/shared";
 import { api, errorText, roomPath, workspacePath } from "./api.js";
-import { DiffReviewActions, PatchView, readDiffView, saveDiffView, useDiffComments, type DiffView } from "./DiffReview.js";
+import { DiffReviewActions, PatchView, PersistentDiffReview, readDiffView, saveDiffView, useDiffComments, usePersistentDiffReview, type DiffView } from "./DiffReview.js";
 import { AgentHistory, ExecutionTree, NodeDetails, ParticipantDetails, roomParticipants, Verification } from "./LiveStage.js";
 import { MemorySourceBadges, memorySources } from "./MemorySourceBadges.js";
 import { parsePatch, type PatchFile } from "./patch.js";
@@ -80,11 +80,11 @@ function DiffSourcePicker({ source, onSourceChange, hasTask, branches, branch, o
             onClick={() => onSourceChange(id)}>{label}</button>
         ))}
       </div>
-      {source !== "task" && <button type="button" className="icon-button mh-diff-refresh-icon"
+      <button type="button" className="icon-button mh-diff-refresh-icon"
         aria-label="刷新 Diff" title="刷新 Diff"
         disabled={loading || (source === "branch" && !branch && !branchesError)} onClick={onRefresh}>
         <RefreshCw size={14} aria-hidden="true" />
-      </button>}
+      </button>
     </div>
     {source === "branch" && <div className="mh-diff-branch-bar">
       <GitBranch size={13} aria-hidden="true" />
@@ -97,15 +97,15 @@ function DiffSourcePicker({ source, onSourceChange, hasTask, branches, branch, o
   </>;
 }
 
-function DiffPanel({ files, error, loading, empty, meta, scroller, onComposeReview, review, sourcePicker, children }: {
+function DiffPanel({ files, error, loading, empty, meta, scroller, actions, review, sourcePicker, children }: {
   files: PatchFile[];
   error?: string;
   loading?: boolean;
   empty: string;
   meta?: string;
   scroller: RefObject<HTMLDivElement | null>;
-  onComposeReview?(text: string): void;
-  review?: ReturnType<typeof useDiffComments>;
+  actions?: ReactNode;
+  review?: React.ComponentProps<typeof PatchView>["review"];
   sourcePicker: ReactNode;
   children?: ReactNode;
 }) {
@@ -153,7 +153,6 @@ function DiffPanel({ files, error, loading, empty, meta, scroller, onComposeRevi
     }
   }, [focusFile, scroller]);
 
-  const actions = review && onComposeReview && <DiffReviewActions files={files} review={review} onCompose={onComposeReview} />;
   const header = <>
     <div className="mh-inspector-diff-toolbar">
       {sourcePicker}
@@ -344,6 +343,7 @@ function TaskCheckpoints({ room, roles, busy, onRestored }: {
 }
 
 interface StageProps {
+  archived?: boolean;
   deliveryActions?: ReactNode;
   room: RoomDetail;
   onOpenSource(hit: MemoryHit): void;
@@ -360,7 +360,7 @@ interface StageProps {
 
 const noNodes: ExecutionNode[] = [];
 
-function InspectorTabs({ room, onLocateEvent, onOpenSource, onOpenMemory, onModel, onClose, roles, onComposeReview, deliveryActions, stageRequest, busy, onRestored }: StageProps) {
+function InspectorTabs({ room, archived = room.archivedAt != null, onLocateEvent, onOpenSource, onOpenMemory, onModel, onClose, roles, onComposeReview, deliveryActions, stageRequest, busy, onRestored }: StageProps) {
   const id = useId();
   const scroller = useRef<HTMLDivElement>(null);
   const tabButtons = useRef<Array<HTMLButtonElement | null>>([]);
@@ -380,16 +380,22 @@ function InspectorTabs({ room, onLocateEvent, onOpenSource, onOpenMemory, onMode
   const [branch, setBranch] = useState<string>();
   const [branches, setBranches] = useState<LocalBranches>();
   const [branchesError, setBranchesError] = useState("");
-  const [remote, setRemote] = useState<{ source: DiffSourceKind; ref?: string; value: DiffSourceResult }>();
+  const [remote, setRemote] = useState<{ source: DiffSourceKind; ref?: string; taskStamp?: string; value: DiffSourceResult }>();
   const [remoteError, setRemoteError] = useState("");
   const [remoteLoading, setRemoteLoading] = useState(false);
   const [remoteAttempt, setRemoteAttempt] = useState(0);
-  const review = useDiffComments(room.id);
+  const legacyReview = useDiffComments(room.id);
   const taskDiff = room.diff && "patch" in room.diff ? room.diff : undefined;
   const taskError = room.diff && "error" in room.diff ? room.diff.error : undefined;
-  const remoteMatches = remote?.source === source && (source !== "branch" || remote.ref === branch);
-  const activeDiff = source === "task" ? taskDiff : remoteMatches ? remote.value : undefined;
-  const activeError = source === "task" ? taskError : remoteError;
+  const taskVersionId = taskDiff?.review?.id;
+  const taskStamp = [archived, task.taskBranch, task.mandateEpoch, task.finalCommitSha, room.status, room.hasActiveJob, taskVersionId].join(":");
+  const requestTaskStamp = source === "task" ? taskStamp : undefined;
+  const remoteMatches = remote?.source === source && remote.taskStamp === requestTaskStamp && (source !== "branch" || remote.ref === branch);
+  const activeDiff = remoteMatches ? remote.value : source === "task" ? taskDiff : undefined;
+  const activeError = remoteError || (source === "task" && !remoteMatches ? taskError : undefined);
+  const version = source === "task" && !activeError ? activeDiff?.review : undefined;
+  const reviewRefresh = [task.mandateEpoch, task.finalCommitSha, room.status, remoteAttempt].join(":");
+  const persistentReview = usePersistentDiffReview(room.id, version, tab === "diff", reviewRefresh);
   const files = useMemo(() => activeDiff ? parsePatch(activeDiff.patch, activeDiff.files) : [], [activeDiff]);
   const sources = useMemo(() => room.events.flatMap(memorySources), [room.events]);
   const memoryActivity = room.events.findLast(({ kind }) => kind === "memory.updated" || kind === "memory.undone")?.id;
@@ -419,13 +425,7 @@ function InspectorTabs({ room, onLocateEvent, onOpenSource, onOpenMemory, onMode
 
   useEffect(() => {
     if (tab !== "diff") return;
-    if (source === "task") {
-      setRemote(undefined);
-      setRemoteError("");
-      setRemoteLoading(false);
-      return;
-    }
-    if (source === "branch" && !branch) {
+    if ((source === "task" && (!hasTask || taskVersionId)) || (source === "branch" && !branch)) {
       setRemote(undefined);
       setRemoteError("");
       setRemoteLoading(false);
@@ -438,7 +438,7 @@ function InspectorTabs({ room, onLocateEvent, onOpenSource, onOpenMemory, onMode
     if (source === "branch" && branch) query.set("ref", branch);
     void api<DiffSourceResult>(roomPath(room.id) + "/diffs?" + query, { signal: controller.signal })
       .then((value) => {
-        if (!controller.signal.aborted) setRemote({ source, ref: branch, value });
+        if (!controller.signal.aborted) setRemote({ source, ref: branch, taskStamp: requestTaskStamp, value });
       })
       .catch((error: unknown) => {
         if (!controller.signal.aborted) {
@@ -450,7 +450,7 @@ function InspectorTabs({ room, onLocateEvent, onOpenSource, onOpenMemory, onMode
         if (!controller.signal.aborted) setRemoteLoading(false);
       });
     return () => controller.abort();
-  }, [room.id, tab, source, branch, remoteAttempt]);
+  }, [room.id, tab, source, branch, hasTask, taskVersionId, requestTaskStamp, remoteAttempt]);
 
   useLayoutEffect(() => {
     if (scroller.current) scroller.current.scrollTop = 0;
@@ -496,11 +496,21 @@ function InspectorTabs({ room, onLocateEvent, onOpenSource, onOpenMemory, onMode
       {tabs.map(({ id: value }) => <div key={value} hidden={tab !== value} role="tabpanel"
         className="mh-inspector-content" data-panel={value} id={`${id}-panel-${value}`} aria-labelledby={`${id}-tab-${value}`}>
         {value === "diff" && <DiffPanel key={source === "branch" ? "branch:" + (branch ?? "") : source}
-          files={files} error={activeError} loading={source !== "task" && remoteLoading}
-          empty={empty} meta={sourceMeta} scroller={scroller} onComposeReview={onComposeReview}
-          review={source === "task" ? review : undefined} sourcePicker={<DiffSourcePicker source={source} onSourceChange={setSource} hasTask={hasTask}
+          files={files} error={activeError} loading={remoteLoading && !activeDiff}
+          empty={empty} meta={sourceMeta} scroller={scroller}
+          actions={<>
+            <PersistentDiffReview archived={archived} review={persistentReview} version={version} files={files} taskBranch={task.taskBranch}
+              busy={busy || room.status !== "idle" || task.finalCommitSha !== version?.head ||
+                !!room.hasActiveJob || !!room.queue?.length || remoteLoading} onLocateEvent={onLocateEvent} />
+            {source === "task" && !archived && <DiffReviewActions files={files} review={legacyReview} onCompose={onComposeReview}
+              showAll={!!persistentReview.draft} stale={!!version && (!version.dispatchable || version.head !== task.finalCommitSha)} />}
+          </>}
+          review={source === "task" && !archived ? persistentReview.draft ?? legacyReview : undefined} sourcePicker={<DiffSourcePicker source={source} onSourceChange={setSource} hasTask={hasTask}
             branches={branches} branch={branch} onBranchChange={setBranch} branchesError={branchesError}
-            loading={remoteLoading} onRefresh={() => setRemoteAttempt((attempt) => attempt + 1)} />}>
+            loading={remoteLoading} onRefresh={() => {
+              setRemoteAttempt((attempt) => attempt + 1);
+              if (source === "task" && taskVersionId) onRestored?.();
+            }} />}>
           <section className="mh-stage-delivery" aria-label="本地交付">
             {(task.taskBranch || task.finalCommitSha || task.setup) && <div className="mh-stage-delivery-meta">
               {task.taskBranch && <code title={task.taskBranch}>{task.taskBranch}</code>}

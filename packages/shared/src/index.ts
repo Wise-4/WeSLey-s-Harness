@@ -189,8 +189,22 @@ export interface RoomActivityUpdate {
   status: RoomStatus;
   inboxGroup: InboxGroup;
   updatedAt: number;
+  archivedAt?: number | null;
   lastActivityId?: number;
   notice?: "approval" | "completed" | "delivery" | "failure" | "reply" | "reply_failed";
+}
+
+export interface RoomSearchHit {
+  roomId: string;
+  title: string;
+  archivedAt: number | null;
+  eventId: number | null;
+  snippet: string | null;
+}
+
+export interface RoomSearchPage {
+  hits: RoomSearchHit[];
+  beforeId?: number;
 }
 
 export interface DeliveryPreview {
@@ -224,6 +238,7 @@ export interface DiffSourceResult {
   files: string[];
   patch: string;
   reviewable: boolean;
+  review?: import("./diff-review.js").DiffReviewVersion;
 }
 
 export type RoomFileSource = "repo" | "task";
@@ -262,6 +277,8 @@ export interface RoomFileSearch {
 export const imageMimeTypes = ["image/png", "image/jpeg", "image/webp", "image/gif"] as const;
 export type ImageMimeType = typeof imageMimeTypes[number];
 export const messageMediaLimits = { imageBytes: 5 * 1024 * 1024, images: 3, fileReferences: 12 } as const;
+
+export type MessageDelivery = { mode?: "queue"; expectedEpoch?: never } | { mode: "steer"; expectedEpoch: number };
 
 export interface MessageImageInput {
   name: string;
@@ -403,6 +420,7 @@ export interface ExecutionNode {
   goal?: string;
   /** Durable dispatch phase for isolated editing workers. */
   workerStage?: "queued" | "running" | "committed" | "merged" | "conflict" | "interrupted" | "failed";
+  workerSetup?: WorktreeSetup;
   workerTest?: CommandSpec;
   reworkOf?: string;
   /** Most recent public activity summary for this worker. */
@@ -453,6 +471,13 @@ export interface DecisionCard {
   options: Array<{ id: string; label: string }>;
 }
 
+export const decisionTextLimit = 4000;
+
+// Also stored as the payload of the operator's decision event.
+export type DecisionInput = { cardId: string } & (
+  { optionId: string; text?: string } | { optionId?: undefined; text: string }
+);
+
 export interface WorkerBatch {
   id: string;
   nodeIds: string[];
@@ -463,12 +488,15 @@ export interface WorkerBatch {
 
 export interface OrganizationState {
   nodes: ExecutionNode[];
+  diffReview?: { eventId: number; opening?: GitSnapshot };
   workerBatch?: WorkerBatch;
+  steeringEventIds?: number[];
   request: string;
   revisionCount: number;
   phase: "neon" | "small" | "astra" | "review" | "decision" | "done";
-  small?: { roleId: string; task: string; test: CommandSpec };
+  small?: { roleId: string; task: string; test: CommandSpec; nodeId?: string };
   resumePhase?: "neon" | "astra" | "review";
+  revisionLimitReview?: boolean;
   briefing?: { summary: string; files: string[]; verification: string };
   decision?: DecisionCard;
   assignment?: { background: string; goal: string; constraints: string[]; preferences: string };
@@ -525,6 +553,7 @@ export interface PreviousProcessAcknowledgement {
 export interface RoomStateChanged {
   status: RoomStatus;
   taskState: TaskState;
+  archivedAt?: number | null;
   hasActiveJob?: boolean;
   activeRoleIds?: string[];
   activeTurnIds?: string[];
@@ -727,3 +756,4 @@ export { findRoleMentions, maskRoleMentionCode, isRoleHandle, normalizeRoleHandl
 export { resolveMessageRoutePreview, type MessageRouteInput, type MessageRoutePreview } from "./message-route.js";
 
 export { parsePatch, type PatchFile, type PatchLine } from "./patch.js";
+export * from "./diff-review.js";

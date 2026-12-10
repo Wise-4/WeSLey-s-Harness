@@ -66,6 +66,8 @@ try {
         json = pathname.endsWith("/alpha") ? alpha : beta;
       } else if (pathname.endsWith("/diffs")) {
         json = pathname.includes("/alpha/") ? alpha.diff : { files: [], stat: "", patch: "" };
+      } else if (pathname.endsWith("/diff-review")) {
+        json = { notes: [] };
       } else if (pathname.endsWith("/milestones")) {
         json = { milestones: [], throughId: 1 };
       } else if (pathname.endsWith("/files")) {

@@ -23,7 +23,8 @@ pnpm dev
 | `MYHARNESS_ACP_POOL_MAX` | `6` | 显式设置时限制全局 ACP 活跃数；缺省随房间并发上限扩容 |
 | `MYHARNESS_ACP_POOL_IDLE_MS` | `600000` | 空闲 ACP 进程回收时长（毫秒） |
 | `MYHARNESS_ACP_QUIET_NOTICE_MS` | `180000` | ACP 静默无输出提醒阈值（毫秒） |
-| `MYHARNESS_ACP_TURN_TIMEOUT_MS` | `1800000` | 取得 ACP 槽位后，握手、会话配置与生成的总时限（毫秒） |
+| `MYHARNESS_ACP_TURN_IDLE_TIMEOUT_MS` | `600000` | 取得槽位后的空闲时限（10 分钟）。有效输出与工具进度续期，工具执行中暂停空闲计时 |
+| `MYHARNESS_ACP_TURN_TIMEOUT_MS` | `14400000` | 握手、配置与生成共用的总上限（4 小时）。已有显式配置继续生效 |
 | `MYHARNESS_AGY_EXECUTABLE` / `MYHARNESS_CLAUDE_EXECUTABLE` | 按平台查找 | 覆盖本机 CLI 启动入口 |
 
 ---
@@ -47,6 +48,15 @@ pnpm dev
 
 同一数据目录换端口后，重新打开原房间即可查看各子任务的状态。点击继续，守护进程核对已有 Git 产出，沿用中断实例的工作树。在「角色管理」中可以设置能力与成本标签，查看该工作区的实绩、编辑或清空经验。
 
+### 长任务和历史房间
+
+- 执行中选择「立即纠偏」，可带上新要求、图片和文件引用，在原任务树继续。选择「排在当前轮后」会保留当前执行。空闲或总时限触发后，可先查看已保留的改动，再点继续。
+- 拍板时可以直接点选项，也可以填写补充说明后点选项，或提交纯自定义答复。达到返工上限时，授权继续修改有单独的选项。
+- 在任务 Diff 的行上保存批注。当前版本通过验收后可一键交办，整改在同一任务分支完成，代理可在终审前提交局部改动。重新打开批注可对照代码，逐条核销。
+- 新波次按主仓配置准备环境文件。子工作树从主任务树复制这些文件并执行工作区初始化，每个实例使用自己的依赖文件。工作区和暂存区有待处理的修改时，恢复会保留现场。
+- 侧栏房间菜单提供归档和恢复。搜索覆盖同工作区的房名和历史消息，也能定位到归档房间中的原文。在归档房间可查看历史消息和 Diff 批注，点击「恢复房间」后即可继续发消息或交办整改。
+- 同房间跨波次复用 Astra 的工作目录。支持 ACP `loadSession` 的适配器可续接 Astra 和 Neon 各自的主对话。终审使用独立的只读快照会话。想开新对话时，在角色的「会话设置」中重置。
+
 | 快捷键 | 功能 |
 | --- | --- |
 | `Cmd+K` / `Ctrl+K` | 全局命令面板 |
@@ -63,14 +73,14 @@ pnpm dev
 packages/shared   # 跨端纯 TypeScript 类型、路由、点名与补丁解析（零 Node 依赖）
 packages/server   # 本地守护进程：ACP 进程池、三层组织状态机、Git Guard、SQLite/FTS5、内置 MCP、终端
 packages/web      # React + Vite 三栏工作台（HTTP + WebSocket）
-scripts/          # M0 底层探针（probes/）与 32 套 4 并发集成测试（integration/ + run-integration.ts）
+scripts/          # M0 底层探针（probes/）与 38 套 4 并发集成测试（integration/ + run-integration.ts）
 docs/             # 系统架构说明（ARCHITECTURE.md）与历史归档（history/）
 ```
 
 ```bash
 pnpm typecheck
 pnpm --filter @myharness/web build
-pnpm p2:accept        # 需本机 Chrome 或 pnpm exec playwright install chromium。 默认 4 并发运行 32 套全量回归；支持 --serial / --concurrency=N
+pnpm p2:accept        # 需本机 Chrome 或 pnpm exec playwright install chromium。 默认 4 并发运行 38 套全量回归；支持 --serial / --concurrency=N
 pnpm v8:accept        # 定向运行 V8 三层组织全场景闭环
 ```
 

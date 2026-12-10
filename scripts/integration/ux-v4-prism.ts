@@ -215,7 +215,7 @@ try {
   const participantDetails = renderToStaticMarkup(createElement(ParticipantDetails, {
     participant: participants.find(({ roleId }: { roleId: string }) => roleId === "worker"), updatedAt: now, onModel: () => {},
   }));
-  assert(participantDetails.includes("本房间切模") && participantDetails.includes("1 轮发言"));
+  assert(participantDetails.includes("会话设置") && participantDetails.includes("1 轮发言"));
   const files = renderToStaticMarkup(createElement(FileBrowser, { room: timelineProps.room }));
   assert(files.includes("主仓库") && files.includes("任务工作区") && files.includes('aria-label="搜索文件名"'));
   assert(files.includes('aria-label="刷新文件树"') && !files.includes("<select"));

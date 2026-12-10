@@ -1,5 +1,5 @@
 import type { DiffSourceKind, DiffSourceResult } from "@myharness/shared";
-import { compareDiff, diff, git, GitConflictError, workingTreeDiff } from "./git-guard.js";
+import { compareDiff, git, GitConflictError, workingTreeDiff } from "./git-guard.js";
 
 export type DiffSourceFailure = "invalid_ref" | "missing_ref" | "invalid_source";
 
@@ -10,8 +10,7 @@ export class DiffSourceError extends Error {
 }
 
 export interface DiffSourceOptions {
-  source: DiffSourceKind;
-  task?: { worktreePath: string; baseCommitSha: string };
+  source: Exclude<DiffSourceKind, "task">;
   ref?: string;
   baseRef?: string;
 }
@@ -61,11 +60,6 @@ export async function listLocalBranches(repoRoot: string): Promise<{ current?: s
 
 export async function inspectDiffSource(repoRoot: string, options: DiffSourceOptions): Promise<DiffSourceResult> {
   switch (options.source) {
-    case "task": {
-      if (!options.task) throw new DiffSourceError("invalid_source", "Task diff requires a task worktree");
-      const change = await diff(options.task.worktreePath, options.task.baseCommitSha);
-      return { source: "task", base: options.task.baseCommitSha, target: "worktree", ...change, reviewable: true };
-    }
     case "working_tree": {
       const head = await headCommit(repoRoot);
       const change = await workingTreeDiff(repoRoot, head);

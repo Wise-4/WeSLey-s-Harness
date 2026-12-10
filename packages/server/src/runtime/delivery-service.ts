@@ -1,20 +1,21 @@
-import { randomUUID } from "node:crypto";
-import { lstat, mkdir, realpath } from "node:fs/promises";
-import { join } from "node:path";
-import { type DiffSourceKind, type DiffSourceResult, type GitSnapshot,
+import { createHash, randomUUID } from "node:crypto";
+import { lstat, realpath } from "node:fs/promises";
+import { basename, join } from "node:path";
+import { type DiffReviewVersion, type DiffSourceKind, type DiffSourceResult, type GitSnapshot,
   type LocalBranches, type ManagedWorktree, type RoomFileSource, type TaskCheckpoint, type TaskState,
   type WorktreePruneResult, type WorktreeSetup } from "@myharness/shared";
-import { copyProtectedWorkspaceFiles, createExperimentWorktree, createTaskWorktree, currentHead, diff, GitConflictError,
+import { checkNoGitOperation, checkProtectedCommitRange, copyProtectedWorkspaceFiles, createExperimentWorktree, createTaskWorktree, currentHead, diff, GitConflictError,
   inspectRepository, protectWorkspacePaths, removeRoomWorktrees, restore, roomTaskFileRoot, snapshot, updateCheckpointRefs, worktreeHasUnprotectedChanges } from "../git/git-guard.js";
 import { DiffSourceError, inspectDiffSource, listLocalBranches } from "../git/diff-sources.js";
 import { WorktreeProtectionError } from "../git/worktree-environment.js";
-import { cleanOwnedWorktree, deliveryPreflight, isGitAncestor, mergeDelivery, openWorkspacePath, ownedWorktrees, registeredDefaultHead, removeRoomRefs,
-  type DeliveryHeads, type OwnedWorktree } from "../git/delivery.js";
+import { cleanOwnedWorktree, deliveryPreflight, isGitAncestor, mergeDelivery, openWorkspacePath, ownedWorktrees,
+  prepareRoomTaskWorktree, registeredDefaultHead, removeRoomRefs, type DeliveryHeads, type OwnedWorktree } from "../git/delivery.js";
 import { processTreeIsAlive, ProcessExitUnconfirmedError } from "../process/process-supervisor.js";
 import type { RoomEvent, RoomRecord, Store, WorkspaceRecord } from "../storage/store.js";
 import { HttpError } from "./inputs.js";
 import { conflict, errorMessage, system, type RoomStateOperations } from "./room-state.js";
 import type { Job, TurnRunner } from "./turn-runner.js";
+import { runWorkspaceSetup } from "./workspace-setup.js";
 
 export interface ExperimentScene {
   repoRoot: string;
@@ -77,10 +78,24 @@ export class DeliveryService {
   async taskDiff(room: RoomRecord) {
     const { worktreePath, baseCommitSha } = room.taskState;
     try {
-      if (worktreePath && baseCommitSha && await worktreeExists(worktreePath)) return await diff(worktreePath, baseCommitSha);
+      if (worktreePath && baseCommitSha && await worktreeExists(worktreePath)) {
+        return await this.reviewDiff(room, worktreePath, baseCommitSha);
+      }
     } catch (error) {
       return { error: errorMessage(error) };
     }
+  }
+
+  private async reviewDiff(room: RoomRecord, root: string, base: string) {
+    const scene = await snapshot(root);
+    const change = await diff(root, base, scene);
+    const { taskBranch, finalCommitSha, lastAuditedTreeSha, team } = room.taskState;
+    const { head, indexTree, worktreeTree: tree } = scene;
+    const id = createHash("sha256").update(JSON.stringify([room.id, taskBranch, base, head, indexTree, tree]))
+      .update(change.patch).digest("hex");
+    const review: DiffReviewVersion = { id, head, tree, dispatchable: room.archivedAt == null && room.status === "idle" && !!team &&
+      head === finalCommitSha && indexTree === tree && tree === lastAuditedTreeSha };
+    return { ...change, review };
   }
 
   async taskSnapshot(path: string | undefined): Promise<GitSnapshot | undefined> {
@@ -147,8 +162,11 @@ export class DeliveryService {
 
   private cleanableWorktree(target: OwnedWorktree, room: RoomRecord | undefined): boolean {
     if (this.room.closing() || this.room.job(target.roomId) || this.maintenance.has(target.roomId)) return false;
-    if (room?.status === "paused") return room.taskState.worktreePath !== target.path &&
-      room.taskState.organization?.nodes.some(node => node.tier === "subagent" && node.worktree === target.path) === true;
+    if (room?.status === "paused") {
+      const { worktreePath, organization } = room.taskState;
+      return worktreePath !== target.path && (!worktreePath && basename(target.path) === room.id ||
+        organization?.nodes.some(node => node.tier === "subagent" && node.worktree === target.path) === true);
+    }
     return !room || room.status === "idle" &&
       (room.taskState.worktreePath !== target.path || !!room.taskState.finalCommitSha);
   }
@@ -293,7 +311,8 @@ export class DeliveryService {
         const { worktreePath, baseCommitSha } = room.taskState;
         if (!worktreePath || !baseCommitSha) throw new HttpError(404, "Room has no task worktree");
         const root = await this.fileRoot(roomId, "task");
-        return await inspectDiffSource(workspace.repoRoot, { source, task: { worktreePath: root, baseCommitSha } });
+        const change = await this.reviewDiff(room, root, baseCommitSha);
+        return { source, base: baseCommitSha, target: "worktree", ...change, reviewable: true };
       }
       if (source === "working_tree") return await inspectDiffSource(workspace.repoRoot, { source });
       if (source === "branch") {
@@ -320,9 +339,17 @@ export class DeliveryService {
       if (worktreePath && await worktreeExists(worktreePath)) {
         try {
           const root = await this.fileRoot(roomId, "task");
+          await checkNoGitOperation(root);
           const [dirty, head] = await Promise.all([worktreeHasUnprotectedChanges(root, { includeIgnored: false }), currentHead(root)]);
           if (dirty || head !== (finalCommitSha ?? baseCommitSha)) {
             conflict("The task worktree has undelivered changes. Deliver or save these changes before resetting the task.");
+          }
+          const workspace = this.room.workspace(current.workspaceId);
+          if (head !== baseCommitSha && root === join(await realpath(this.dataDir), "worktrees", roomId)) {
+            const defaultHead = await registeredDefaultHead(workspace);
+            if (!defaultHead || !await isGitAncestor(workspace.repoRoot, head, defaultHead)) {
+              conflict("The task worktree has undelivered commits. Deliver them before resetting the task.");
+            }
           }
         } catch (error) {
           if (await worktreeExists(worktreePath)) throw error;
@@ -391,9 +418,20 @@ export class DeliveryService {
     }
   }
 
+  async checkRemediationHistory(room: RoomRecord, base: string, head: string): Promise<void> {
+    if (base === head) return;
+    const cwd = await this.fileRoot(room.id, "task");
+    if (!await isGitAncestor(cwd, base, head)) throw new GitConflictError("整改提交必须沿原任务分支向前推进。");
+    await checkProtectedCommitRange(cwd, base, head);
+  }
+
   async recordCheckpoint(job: Job, roleId: string, text: string, before: GitSnapshot, after: GitSnapshot): Promise<void> {
     const room = this.room.current(job);
-    if (before.head !== after.head) throw new GitConflictError("Task HEAD changed during the writer turn");
+    if (before.head !== after.head) {
+      if (!room.taskState.organization?.diffReview) throw new GitConflictError("Task HEAD changed during the writer turn");
+      await this.checkRemediationHistory(room, before.head, after.head);
+      this.room.current(job);
+    }
     if (sameSnapshot(before, after)) return;
     const summary = text.trim().split(/\r?\n/u, 1)[0]!.slice(0, 160) || "Writer checkpoint";
     await this.persistCheckpoint(room, roleId, summary, before, after, job.epoch, () => this.room.current(job));
@@ -497,43 +535,39 @@ export class DeliveryService {
     };
   }
 
-  private async initializeTaskWorktree(job: Job, workspace: WorkspaceRecord, created: NonNullable<Job["created"]>): Promise<RoomRecord> {
+  private async initializeTaskWorktree(job: Job, workspace: WorkspaceRecord,
+    created: Awaited<ReturnType<typeof prepareRoomTaskWorktree>>): Promise<RoomRecord> {
     const location = taskLocation(created);
     if (!job.setupRequested) return this.room.change(this.room.current(job), "coding", location);
 
     const paths = workspace.settings?.symlinkFiles ?? [];
     const setupCommand = workspace.settings?.setupCommand;
     const signal = job.controller.signal;
-    try {
-      await protectWorkspacePaths(created.worktreePath, paths);
-    } catch {
-      job.protectionFailed = true;
-      throw new WorkspaceProvisioningError();
+    if (!created.reused) {
+      try {
+        await protectWorkspacePaths(created.worktreePath, paths);
+      } catch {
+        job.protectionFailed = true;
+        throw new WorkspaceProvisioningError();
+      }
     }
     this.room.change(this.room.current(job), "coding", { ...location, setup: { status: "running" } });
     try {
-      await copyProtectedWorkspaceFiles(workspace.repoRoot, created.worktreePath, paths, signal);
+      await copyProtectedWorkspaceFiles(workspace.repoRoot, created.worktreePath, paths, signal, created.reused);
     } catch (error) {
       if (signal.aborted && !(error instanceof WorktreeProtectionError)) throw error;
       job.protectionFailed = true;
       throw new WorkspaceProvisioningError();
     }
 
-    let setup: WorktreeSetup = { status: "passed" };
-    if (setupCommand) {
-      try {
-        const result = await this.turns.execute(job, created.worktreePath, setupCommand);
-        setup = result.timedOut ? { status: "failed", detail: "Workspace initialization timed out" }
-          : result.code === 0 ? { status: "passed", exitCode: 0 }
-          : { status: "failed", exitCode: result.code ?? undefined, detail: "Workspace initialization command failed" };
-      } catch (error) {
-        if (signal.aborted) throw error;
-        setup = { status: "failed", detail: "Workspace initialization command could not run" };
-        if (error instanceof ProcessExitUnconfirmedError) {
-          this.room.change(this.room.current(job), "coding", { setup });
-          throw error;
-        }
+    let setup: WorktreeSetup;
+    try {
+      setup = await runWorkspaceSetup(this.turns, job, created.worktreePath, setupCommand);
+    } catch (error) {
+      if (!signal.aborted && error instanceof ProcessExitUnconfirmedError) {
+        this.room.change(this.room.current(job), "coding", { setup: { status: "failed", detail: "Workspace initialization process did not exit" } });
       }
+      throw error;
     }
     const room = this.room.change(this.room.current(job), "coding", { setup });
     if (setup.status === "failed") throw new Error(setup.detail);
@@ -541,18 +575,18 @@ export class DeliveryService {
   }
 
   async ensureTaskWorktree(job: Job): Promise<RoomRecord> {
-    let room = this.room.current(job);
+    const room = this.room.current(job);
     const workspace = this.room.workspace(room.workspaceId);
-    if (!room.taskState.worktreePath) {
-      job.setupRequested = !!(workspace.settings?.symlinkFiles?.length || workspace.settings?.setupCommand);
-      const parent = join(this.dataDir, "worktrees");
-      await mkdir(parent, { recursive: true });
-      this.room.current(job);
-      const name = room.id + "-" + job.epoch;
-      job.created = await createTaskWorktree(workspace.repoRoot, join(parent, name), "feat/myharness-" + name);
-      room = await this.initializeTaskWorktree(job, workspace, job.created);
+    const { worktreePath, taskBranch } = room.taskState;
+    if (worktreePath && taskBranch) {
+      await roomTaskFileRoot(workspace.repoRoot, this.dataDir, room.id, worktreePath, taskBranch);
+      return this.room.current(job);
     }
-    return room;
+    const paths = workspace.settings?.symlinkFiles ?? [];
+    job.setupRequested = !!(paths.length || workspace.settings?.setupCommand);
+    const created = await prepareRoomTaskWorktree(workspace, this.dataDir, room.id, job.epoch, paths, () => this.room.current(job));
+    job.created = created;
+    return this.initializeTaskWorktree(job, workspace, created);
   }
 
   private reportMissingWorktree(room: RoomRecord, worktreePath: string) {

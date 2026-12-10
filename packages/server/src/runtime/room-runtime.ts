@@ -1,18 +1,19 @@
 import { randomUUID } from "node:crypto";
-import { resolveMessageRoutePreview, type DeleteResult, type DiffSourceKind, type GitSnapshot, type MessageMedia,
+import { findDiffAnchor, formatDiffReview, parsePatch, resolveMessageRoutePreview, type DecisionInput, type DeleteResult, type DiffReviewNote, type DiffSourceKind, type GitSnapshot, type MessageMedia,
   type PreviousProcessAcknowledgement, type RoleProfile, type RoomStatus, type RoomUpdateInput, type RoomFileReference, type RoomFileSource,
   type RoomQueueItem, type StopTurnResult, type TaskState, type RoomStateChanged, type WorkspaceSettingsUpdate, type WsEnvelope } from "@myharness/shared";
 import { AcpConfigurationError, AcpProviderError } from "../acp/acp-client.js";
-import { currentHead, diff, GitConflictError, inspectRepository } from "../git/git-guard.js";
-import type { DeliveryHeads } from "../git/delivery.js";
+import { diff, GitConflictError, inspectRepository } from "../git/git-guard.js";
+import { isGitAncestor, type DeliveryHeads } from "../git/delivery.js";
 import { processIdMayBeActive, ProcessExitUnconfirmedError } from "../process/process-supervisor.js";
 import { AttachmentStore, attachmentIdPattern } from "../storage/attachments.js";
 import { MemoryProfiles } from "../storage/memory-profiles.js";
 import type { MemoryItemInput, RoomEvent, RoomEventInput, RoomRecord, Store } from "../storage/store.js";
 import type { McpBridge } from "../transport/mcp-bridge.js";
 import { roomFileError, validateRoomFileReference } from "../transport/room-files.js";
-import { HttpError, type MessageInput, type OverrideInput, type RoleInput } from "./inputs.js";
-import { interruptOrganization, Organization, type VerificationHistory } from "./organization.js";
+import { HttpError, type diffReviewCreateInput, type diffReviewDispatchInput, type diffReviewResolveInput,
+  type diffReviewUpdateInput, type MessageInput, type OverrideInput, type RoleInput } from "./inputs.js";
+import { interruptOrganization, Organization, smallWorker, type VerificationHistory } from "./organization.js";
 import { DeliveryService, taskLocation, WorkspaceProvisioningError } from "./delivery-service.js";
 import { acpConfig, acpConfigKeys, TurnCancelledError, TurnRunner, type Job, type LiveAgent } from "./turn-runner.js";
 import { conflict, errorMessage, system } from "./room-state.js";
@@ -25,6 +26,7 @@ type MessageRoute = Extract<ReturnType<typeof resolveMessageRoutePreview>, { rol
 type QueueDrain = { rerun: boolean; roleId?: string; finished: Promise<void> };
 const maximumQueueSize = 16;
 const maximumQueuedImageBytes = 24 * 1024 * 1024;
+const executing = new Set<RoomStatus>(["discussing", "coding", "auditing"]);
 const interrupted = new Set<RoomStatus>(["discussing", "coding", "auditing", "stopping", "awaiting_approval"]);
 const legacyProcessNotice = /^(?:Could not verify .+ exited|Could not confirm process tree \d+ exited|An owned process is still alive)$/u;
 type ProcessCheck = NonNullable<TaskState["processCheck"]>;
@@ -39,10 +41,15 @@ function processCheckReason(previousPids: number[]): string {
     : "当前守护进程仍在核查受管进程树。进程退出后可重新核对。";
 }
 
+function requireUnarchived(room: RoomRecord): void {
+  if (room.archivedAt != null) conflict("房间已归档，请先点击「恢复房间」。");
+}
+
 export class RoomRuntime {
   private readonly jobs = new Map<string, Job>();
   private readonly sideJobs = new Map<string, Set<Job>>();
   private readonly drainingQueues = new Map<string, QueueDrain>();
+  private readonly steering = new Map<string, Promise<void>>();
   private readonly maintenance = new Set<string>();
   private readonly changingRoles = new Set<string>();
   private readonly roomRoleChanges = new Map<string, string>();
@@ -195,7 +202,7 @@ export class RoomRuntime {
     const id = randomUUID();
     const now = Date.now();
     const room: RoomRecord = {
-      id, workspaceId, title, status: "idle", createdAt: now, updatedAt: now,
+      id, workspaceId, title, status: "idle", createdAt: now, updatedAt: now, archivedAt: null,
       taskState: { roomId: id, mandateEpoch: 0, inboxGroup: "idle", team: this.store.defaultTeam() },
     };
     this.store.createRoom(room);
@@ -215,6 +222,25 @@ export class RoomRuntime {
       taskState: { ...room.taskState, team: input.team ?? room.taskState.team } };
     this.store.updateRoom(updated);
     this.publishState(updated);
+    return updated;
+  }
+
+  setRoomArchived(roomId: string, archived: boolean): RoomRecord {
+    const room = this.getRoom(roomId);
+    if ((room.archivedAt != null) === archived) return room;
+    if (archived) {
+      this.available(room);
+      if (room.status !== "idle" || room.taskState.inboxGroup !== "idle" || hasUnfinishedTask(room.taskState) || this.roomJobs(roomId).length ||
+        this.drainingQueues.has(roomId) || this.store.hasQueuedMessage(roomId)) {
+        conflict("房间仍有进行中或待处理的工作，请处理后再归档。");
+      }
+    }
+    const updatedAt = Date.now();
+    const archivedAt = archived ? updatedAt : null;
+    this.store.setRoomArchived(roomId, archivedAt, updatedAt);
+    const updated = { ...room, archivedAt, updatedAt };
+    this.publishState(updated, archivedAt);
+    if (!archived) this.drainQueue(roomId);
     return updated;
   }
 
@@ -328,6 +354,145 @@ export class RoomRuntime {
     return { milestones: this.store.roomMilestones(roomId, afterId), throughId: this.store.roomEventCursor(roomId) };
   }
 
+  diffReviewNotes(roomId: string): DiffReviewNote[] {
+    this.getRoom(roomId);
+    return this.store.listDiffReviewNotes(roomId);
+  }
+
+  private diffReviewNote(roomId: string, id: string, revision: number): DiffReviewNote {
+    const note = this.store.getDiffReviewNote(roomId, id);
+    if (!note) throw new HttpError(404, "批注不存在");
+    if (note.revision !== revision) conflict("批注已更新，请刷新");
+    return note;
+  }
+
+  private async currentReviewDiff(room: RoomRecord, version: string) {
+    const source = await this.delivery.inspectDiff(room.id, "task").catch((error: unknown) => {
+      if (error instanceof HttpError && [403, 404].includes(error.status)) conflict("原任务工作树已不可用，请刷新 Diff");
+      throw error;
+    });
+    const current = this.getRoom(room.id);
+    const review = source.review;
+    if (review?.id !== version || this.messageContextChanged(room, current) ||
+      room.taskState.taskBranch !== current.taskState.taskBranch) conflict("任务 Diff 已变化，请刷新并重新确认");
+    return { source, review, current };
+  }
+
+  async createDiffReviewNote(roomId: string, input: ReturnType<typeof diffReviewCreateInput>): Promise<DiffReviewNote> {
+    const room = this.getRoom(roomId);
+    requireUnarchived(room);
+    this.available(room);
+    const { source, review, current } = await this.currentReviewDiff(room, input.version);
+    requireUnarchived(current);
+    this.available(current);
+    const anchor = findDiffAnchor(parsePatch(source.patch, source.files), input.anchor);
+    if (!anchor) throw new HttpError(400, "当前 Diff 没有这条行锚点");
+    if (Buffer.byteLength(anchor.code) > 8192) throw new HttpError(400, "Diff 行超过 8 KiB");
+    const note: DiffReviewNote = { id: randomUUID(), version: review.id, head: review.head,
+      taskBranch: current.taskState.taskBranch!, revision: 1, anchor, body: input.body };
+    if (!this.store.addDiffReviewNote(roomId, note, review.tree)) conflict("此行已有批注，请刷新");
+    return note;
+  }
+
+  updateDiffReviewNote(roomId: string, id: string, { body, revision }: ReturnType<typeof diffReviewUpdateInput>): DiffReviewNote {
+    const room = this.getRoom(roomId);
+    requireUnarchived(room);
+    this.available(room);
+    const note = this.diffReviewNote(roomId, id, revision);
+    if (!this.store.updateDiffReviewNote(roomId, id, revision, body)) conflict("批注已交办");
+    return { ...note, body, revision: revision + 1 };
+  }
+
+  deleteDiffReviewNote(roomId: string, id: string, revision: number): DeleteResult {
+    const room = this.getRoom(roomId);
+    requireUnarchived(room);
+    this.available(room);
+    this.diffReviewNote(roomId, id, revision);
+    if (!this.store.deleteDiffReviewNote(roomId, id, revision)) conflict("批注已交办");
+    return { id, deleted: true };
+  }
+
+  private requireDiffRemediationRoom(room: RoomRecord): void {
+    requireUnarchived(room);
+    this.available(room);
+    this.requireRoomIdle(room, "请等待当前房间任务结束");
+    if (room.status !== "idle" || hasUnfinishedTask(room.taskState)) conflict("请先完成当前房间任务");
+  }
+
+  async dispatchDiffReview(roomId: string, input: ReturnType<typeof diffReviewDispatchInput>): Promise<RoomEvent> {
+    const room = this.getRoom(roomId);
+    this.requireDiffRemediationRoom(room);
+    if (this.store.hasQueuedMessage(roomId)) conflict("请等待已排队的消息处理完成");
+    this.maintenance.add(roomId);
+    try {
+      const { review, current } = await this.currentReviewDiff(room, input.version);
+      if (this.closing) conflict("守护进程正在关闭");
+      const state = current.taskState;
+      if (current.status !== "idle" || !review.dispatchable || state.finalCommitSha !== review.head || state.lastAuditedTreeSha !== review.tree) {
+        conflict("交办需要当前任务已通过验收，且工作树和暂存区匹配该提交");
+      }
+      const team = state.team;
+      if (!team) conflict("请先配置房间主脑");
+      this.role(team.neonRoleId);
+      this.role(team.astraRoleId);
+      const notes = input.notes.map(({ id, revision }) => this.diffReviewNote(roomId, id, revision));
+      if (notes.some((note) => note.dispatchEventId || note.version !== review.id || note.taskBranch !== state.taskBranch)) {
+        conflict("选中的批注已交办或属于旧 Diff");
+      }
+      const request = formatDiffReview(notes);
+      const { next, event } = this.store.transaction(() => {
+        const event = this.store.appendEvent(current, { kind: "human_message", actorType: "human", actorId: "operator",
+          contentText: request, payload: { diffReview: { noteIds: notes.map(({ id }) => id), version: review.id, head: review.head } } });
+        for (const { id, revision } of notes) {
+          if (!this.store.dispatchDiffReviewNote(roomId, id, revision, event.id)) conflict("批注已更新，请刷新");
+        }
+        const next = this.updatedRoom(current, "coding", {
+          ...state, mandateEpoch: state.mandateEpoch + 1, taskSourceEventId: event.id,
+          pauseReason: undefined, stoppedSnapshot: undefined,
+          organization: { request, phase: "astra", nodes: [], revisionCount: 0,
+            diffReview: { eventId: event.id, opening: { head: review.head, indexTree: review.tree, worktreeTree: review.tree } },
+            assignment: {
+              background: state.organization?.request ?? current.title, goal: request, preferences: state.organization?.assignment?.preferences ?? "",
+              constraints: ["Use the current task worktree. Compare the original anchors and address the selected comments. Run verification before reporting."],
+            },
+          },
+        });
+        this.store.updateRoom(next);
+        return { next, event };
+      });
+      this.emit(roomId, "event.appended", event);
+      this.begin(next, (job) => this.organization.run(job), [team.neonRoleId, team.astraRoleId], event.id);
+      return event;
+    } finally {
+      this.releaseMaintenance(roomId);
+    }
+  }
+
+  async resolveDiffReviewNote(roomId: string, id: string, input: ReturnType<typeof diffReviewResolveInput>): Promise<DiffReviewNote> {
+    const room = this.getRoom(roomId);
+    this.requireDiffRemediationRoom(room);
+    const note = this.diffReviewNote(roomId, id, input.revision);
+    if (!note.remediationHead || note.resolvedHead || note.taskBranch !== room.taskState.taskBranch) {
+      conflict("只有原任务中已产出验证提交的批注可核销");
+    }
+    // Choose the observed audited version, including any later audited changes on this task branch.
+    this.maintenance.add(roomId);
+    try {
+      const repo = this.workspace(room.workspaceId).repoRoot;
+      const head = room.taskState.finalCommitSha;
+      if (!head || (head !== note.remediationHead && !await isGitAncestor(repo, note.remediationHead, head))) {
+        conflict("当前提交未包含这条批注的整改产出");
+      }
+      const { review, current } = await this.currentReviewDiff(room, input.version);
+      if (this.closing || current.status !== "idle" || !review.dispatchable || review.head !== head ||
+        current.taskState.finalCommitSha !== head) conflict("请刷新并检查当前已验收 Diff");
+      if (!this.store.resolveDiffReviewNote(roomId, id, input.revision, head)) conflict("批注已更新，请刷新");
+      return { ...note, resolvedHead: head, revision: note.revision + 1 };
+    } finally {
+      this.releaseMaintenance(roomId);
+    }
+  }
+
   roomSummary<T extends RoomRecord>(room: T): T {
     // Direct chats do not change a suspended task or its persisted delivery state.
     if (room.status === "idle" && this.sideJobs.has(room.id)) {
@@ -340,9 +505,11 @@ export class RoomRuntime {
     const room = this.getRoom(roomId);
     const openingDiff = includeDiff ? await this.delivery.taskDiff(room) : undefined;
     const latest = this.getRoom(roomId);
-    const currentDiff = latest.taskState.worktreePath === room.taskState.worktreePath &&
-      latest.taskState.baseCommitSha === room.taskState.baseCommitSha ? openingDiff : undefined;
-    const jobs = this.roomJobs(roomId).filter((job) => job.epoch === latest.taskState.mandateEpoch);
+    const currentDiff = !this.messageContextChanged(room, latest) &&
+      latest.taskState.taskBranch === room.taskState.taskBranch &&
+      latest.taskState.baseCommitSha === room.taskState.baseCommitSha &&
+      latest.taskState.finalCommitSha === room.taskState.finalCommitSha ? openingDiff : undefined;
+    const jobs = this.roomJobs(roomId).filter((job) => this.active(job, latest.taskState.mandateEpoch));
     const page = this.store.roomEventPage(roomId, undefined, 60);
     return {
       ...this.roomSummary(latest), ...page, agentParticipants: this.store.agentParticipants(roomId),
@@ -473,17 +640,17 @@ export class RoomRuntime {
       .some((job) => job.roleIds.has(roleId));
   }
 
-  private activeRoles(room: RoomRecord, jobs = this.roomJobs(room.id)): string[] {
-    const active = jobs.filter((job) => job.epoch === room.taskState.mandateEpoch);
-    const nodes = active.some((job) => !job.side) ? room.taskState.organization?.nodes.filter((node) => node.status === "running") ?? [] : [];
-    return [...new Set([...nodes.map((node) => node.roleId), ...active.flatMap((job) => job.side || !nodes.length ? [...job.roleIds] : [])])];
+  private activeRoles(room: RoomRecord, jobs = this.roomJobs(room.id).filter((job) => this.active(job, room.taskState.mandateEpoch))): string[] {
+    const nodes = jobs.some((job) => !job.side) ? room.taskState.organization?.nodes.filter((node) => node.status === "running") ?? [] : [];
+    return [...new Set([...nodes.map((node) => node.roleId), ...jobs.flatMap((job) => job.side || !nodes.length ? [...job.roleIds] : [])])];
   }
 
-  private publishState(room: RoomRecord): void {
-    const jobs = this.roomJobs(room.id).filter((job) => job.epoch === room.taskState.mandateEpoch);
+  private publishState(room: RoomRecord, archivedAt?: number | null): void {
+    const jobs = this.roomJobs(room.id).filter((job) => this.active(job, room.taskState.mandateEpoch));
     const hasActiveJob = !!jobs.length || ["discussing", "coding", "auditing", "stopping"].includes(room.status);
     this.emit(room.id, "room.state_changed", {
       status: room.status, taskState: this.roomSummary(room).taskState, hasActiveJob,
+      ...(archivedAt !== undefined && { archivedAt }),
       activeRoleIds: this.activeRoles(room, jobs), activeTurnIds: jobs.flatMap((job) => [...job.liveTurns.keys()]),
     } satisfies RoomStateChanged);
   }
@@ -494,10 +661,13 @@ export class RoomRuntime {
 
   private busy(room: RoomRecord, route: MessageRoute) {
     const jobs = this.roomJobs(room.id);
-    return jobs.length > 0 && (route.kind === "neon" || this.activeRoles(room, jobs).includes(route.roleId));
+    return jobs.length > 0 && (route.kind === "neon" || this.activeRoles(room).includes(route.roleId));
   }
 
-  private shouldQueue(room: RoomRecord, route: MessageRoute): boolean {
+  private shouldQueue(room: RoomRecord, route: MessageRoute, input: MessageInput): boolean {
+    if (input.mode === "queue") {
+      return room.status !== "idle" || this.roomJobs(room.id).length > 0 || this.store.hasQueuedMessage(room.id);
+    }
     return this.busy(room, route) || (route.kind === "neon" ? this.store.hasQueuedMessage(room.id)
       : this.drainingQueues.get(room.id)?.roleId === route.roleId);
   }
@@ -535,11 +705,12 @@ export class RoomRuntime {
   }
 
   private canDrain(room: RoomRecord): boolean {
-    return !this.closing && !this.maintenance.has(room.id) && !room.taskState.organization?.decision &&
+    return room.archivedAt == null && !this.closing && !this.maintenance.has(room.id) && !room.taskState.organization?.decision &&
       ["idle", "discussing", "coding", "auditing"].includes(room.status) && !this.previousProcessIds(room).length;
   }
 
-  private queueBlockedByTurn(room: RoomRecord, route: MessageRoute): boolean {
+  private queueBlockedByTurn(room: RoomRecord, route: MessageRoute, input: MessageInput): boolean {
+    if (input.mode === "queue") return room.status !== "idle" || this.roomJobs(room.id).length > 0;
     return this.busy(room, route) || route.kind === "neon" && room.status !== "idle";
   }
 
@@ -558,9 +729,9 @@ export class RoomRuntime {
         const head = this.store.queueHead(roomId);
         if (!head) return;
         const route = this.preview(room, head);
-        if (route.kind !== "invalid" && this.queueBlockedByTurn(room, route)) return;
-        drain.roleId = route.kind === "invalid" ? undefined : route.roleId;
         const input = JSON.parse(this.store.queuedInput(roomId, head.id)) as MessageInput;
+        if (route.kind !== "invalid" && this.queueBlockedByTurn(room, route, input)) return;
+        drain.roleId = route.kind === "invalid" ? undefined : route.roleId;
         try {
           if (!await this.send(room, input, head.id) && this.store.hasQueuedMessage(roomId, head.id)) return;
         } catch (error) {
@@ -589,8 +760,11 @@ export class RoomRuntime {
     this.drainingQueues.set(roomId, drain);
   }
 
-  private active(job: Job): boolean {
-    return !job.controller.signal.aborted && this.getRoom(job.roomId).taskState.mandateEpoch === job.epoch;
+  private active(job: Job, epoch?: number): boolean {
+    if (job.controller.signal.aborted) return false;
+    // Direct turns have their own lifetime. Room Stop still revokes each of them.
+    if (job.side) return this.sideJobs.get(job.roomId)?.has(job) === true;
+    return job.epoch === (epoch ?? this.getRoom(job.roomId).taskState.mandateEpoch);
   }
 
   private current(job: Job): RoomRecord {
@@ -599,7 +773,7 @@ export class RoomRuntime {
   }
 
   private begin(room: RoomRecord, work: (job: Job) => Promise<void>, roleIds: string[], sourceEventId?: number, side = false): void {
-    if (!side && this.roomJobs(room.id).length) conflict("A room turn is already running");
+    if (!side && this.jobs.has(room.id)) conflict("A room turn is already running");
     const job: Job = {
       roomId: room.id, sourceEventId, side, epoch: room.taskState.mandateEpoch, controller: new AbortController(), roleIds: new Set(roleIds),
       agents: new Map(), liveTurns: new Map(), retries: new Map(), unverified: false, finished: Promise.resolve(),
@@ -665,6 +839,10 @@ export class RoomRuntime {
 
   async sendMessage(roomId: string, input: MessageInput): Promise<MessageResult> {
     const room = this.getRoom(roomId);
+    requireUnarchived(room);
+    if (input.mode === "queue" && !this.closing && this.steering.has(roomId) && room.status !== "needs_check") {
+      return this.enqueue(roomId, input, this.messageRoute(room, input).roleId);
+    }
     this.available(room);
     return (await this.send(room, input))!;
   }
@@ -686,13 +864,15 @@ export class RoomRuntime {
     const roomId = opening.id;
     const { fileReferences, attachments, reviewTaskHead } = input;
     const route = this.messageRoute(opening, input);
-    if (queuedId === undefined && this.shouldQueue(opening, route)) return this.enqueue(roomId, input, route.roleId);
+    if (input.mode !== "steer" && queuedId === undefined && this.shouldQueue(opening, route, input)) return this.enqueue(roomId, input, route.roleId);
     if (!fileReferences?.length && !attachments?.length && !reviewTaskHead) {
       return this.dispatchMessage(opening, input, route, {}, queuedId);
     }
     if (reviewTaskHead) {
       const root = await this.fileRoot(roomId, "task").catch(roomFileError);
-      if (await currentHead(root) !== reviewTaskHead) conflict("The task branch changed after review");
+      const actual = await this.delivery.taskSnapshot(root);
+      if (actual?.head !== reviewTaskHead || actual.worktreeTree !== opening.taskState.lastAuditedTreeSha ||
+        actual.indexTree !== actual.worktreeTree) conflict("The task branch, worktree or index changed after review");
     }
     if (fileReferences) {
       for (const reference of fileReferences) await this.validateFileReference(roomId, reference);
@@ -705,8 +885,10 @@ export class RoomRuntime {
         if (queuedId !== undefined) return;
         conflict("Room changed while preparing attachment or file references. Send the message again.");
       }
-      if (queuedId === undefined) this.available(current);
-      else if (!this.canDrain(current)) return;
+      if (queuedId === undefined) {
+        requireUnarchived(current);
+        this.available(current);
+      } else if (!this.canDrain(current)) return;
       const route = this.messageRoute(current, input);
       const media = { ...(saved.length && { attachments: saved }), ...(fileReferences?.length && { fileReferences }) };
       return this.dispatchMessage(current, input, route, media, queuedId, () => { recorded = true; });
@@ -717,10 +899,11 @@ export class RoomRuntime {
 
   private dispatchMessage(room: RoomRecord, input: MessageInput, route: MessageRoute, media: MessageMedia,
     queuedId?: string, onRecord?: () => void): MessageResult | undefined {
+    if (input.mode === "steer") return this.steer(room, input, route, media, onRecord);
     if (queuedId !== undefined) {
-      if (this.queueBlockedByTurn(room, route)) return;
-    } else if (this.shouldQueue(room, route)) return this.enqueue(room.id, input, route.roleId);
-    if (route.kind === "neon" && room.taskState.organization?.decision) conflict("Select an option on the open decision card");
+      if (this.queueBlockedByTurn(room, route, input)) return;
+    } else if (this.shouldQueue(room, route, input)) return this.enqueue(room.id, input, route.roleId);
+    if (route.kind === "neon" && room.taskState.organization?.decision) conflict("Respond on the open decision card");
     const role = this.role(route.roleId);
     // The queue row owns the input until the event and its resumable task state commit.
     const accepted = this.store.transaction(() => {
@@ -751,6 +934,57 @@ export class RoomRuntime {
     return event;
   }
 
+  private steer(room: RoomRecord, input: MessageInput & { mode: "steer" }, route: MessageRoute, media: MessageMedia, onRecord?: () => void): RoomEvent {
+    const job = this.jobs.get(room.id);
+    const org = room.taskState.organization;
+    if (route.kind !== "neon" || input.reviewTaskHead) conflict("纠偏仅适用于当前组织任务。");
+    if (input.expectedEpoch !== room.taskState.mandateEpoch || !job || !this.active(job) || job.publishingCommit ||
+      !executing.has(room.status) || !org || org.phase === "done" || org.decision || room.taskState.processCheck) {
+      conflict("当前回合已变更，刷新后可重新选择发送方式。");
+    }
+    if (org.nodes.some(node => node.workerSetup?.status === "running") || (job.setupRequested && room.taskState.setup?.status !== "passed")) {
+      conflict("工作树正在初始化，可先将消息排队。");
+    }
+    const reason = "纠偏已记录，等待继续。";
+    const mandateEpoch = input.expectedEpoch + 1;
+    const taskSourceEventId = room.taskState.taskSourceEventId;
+    const reconsidering = org.phase === "review" && org.revisionLimitReview;
+    const phase = (org.phase === "review" && !reconsidering) || (org.phase === "small" && smallWorker(org)?.commit) ? "astra" : org.phase;
+    const revoked = interruptOrganization(org)!;
+    const { event, next } = this.store.transaction(() => {
+      const event = this.store.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", mandateEpoch,
+        contentText: input.text, payload: { ...media, mode: input.mode, taskSourceEventId, ...(input.test && { test: input.test }) } });
+      const next = this.updatedRoom(room, "stopping", {
+        ...room.taskState, mandateEpoch, pauseReason: reason, stoppedSnapshot: undefined,
+        ...(org.phase !== "neon" && !reconsidering && {
+          lastTestCommand: undefined, lastTestExitCode: undefined, lastAuditedTreeSha: undefined, finalCommitSha: undefined,
+        }),
+        organization: { ...revoked, phase, evidence: reconsidering ? org.evidence : undefined, steeringEventIds: [...(org.steeringEventIds ?? []), event.id] },
+        ...(input.test && { test: input.test }),
+      });
+      this.store.updateRoom(next);
+      return { event, next };
+    });
+    onRecord?.();
+    this.maintenance.add(room.id);
+    this.turns.signalRevocation(job);
+    this.publishState(next);
+    this.emit(room.id, "event.appended", event);
+    const continuation = this.seal(room.id, job, reason, undefined, "paused", true).then(() => {
+      const current = this.getRoom(room.id);
+      if (current.status !== "stopping") return;
+      if (this.closing) this.change(current, "paused", {});
+      else this.restartOrganization(current, {});
+    }).catch((error: unknown) => {
+      this.backgroundFailure(room.id, error);
+    }).finally(() => {
+      this.steering.delete(room.id);
+      this.releaseMaintenance(room.id);
+    });
+    this.steering.set(room.id, continuation);
+    return event;
+  }
+
   resume(roomId: string): RoomRecord {
     const room = this.getRoom(roomId);
     this.available(room);
@@ -763,7 +997,7 @@ export class RoomRuntime {
   dismissNotice(roomId: string): RoomRecord {
     const room = this.getRoom(roomId);
     this.requireRoomIdle(room, "Stop the active task before dismissing this notice");
-    if (room.taskState.organization?.decision) conflict("Select an option on the open decision card");
+    if (room.taskState.organization?.decision) conflict("Respond on the open decision card");
     if (room.taskState.processCheck || this.previousProcessIds(room).length) conflict("Recheck the room processes before dismissing this notice");
     if (!["interrupted_on_restart", "paused", "needs_check", "awaiting_approval"].includes(room.status)) conflict("There is no room notice to dismiss");
     const status = !hasUnfinishedTask(room.taskState) ? "idle" : room.status === "needs_check" ? "paused" : room.status;
@@ -803,16 +1037,26 @@ export class RoomRuntime {
     if (this.roomJobs(room.id).length) conflict(busyMessage);
   }
 
-  decide(roomId: string, cardId: string, optionId: string): RoomRecord {
+  decide(roomId: string, input: DecisionInput): RoomRecord {
     const room = this.getRoom(roomId);
     this.available(room);
     const org = room.taskState.organization;
     const card = org?.decision;
-    const selected = card?.options.find((option) => option.id === optionId);
-    if (this.roomJobs(roomId).length || !card || !selected || card.id !== cardId || org?.phase !== "decision") conflict("Decision is obsolete or the option is invalid");
-    return this.restartOrganization(room, { phase: card.kind === "revision_limit" && optionId === "revise" ? "astra" : org.resumePhase ?? "astra", decision: undefined, resumePhase: undefined,
-      feedback: [org.feedback, "Operator decision: " + card.question, selected.id + ": " + selected.label].filter(Boolean).join("\n") },
-      { kind: "human_message", actorType: "human", actorId: "operator", contentText: selected.label, payload: { cardId, optionId } });
+    if (this.roomJobs(roomId).length || org?.phase !== "decision" || !card || card.id !== input.cardId) {
+      conflict("Decision is obsolete or the room is still active");
+    }
+    const selected = card.options.find((option) => option.id === input.optionId);
+    if (input.optionId !== undefined && !selected) conflict("Decision option is invalid");
+    const phase = card.kind === "revision_limit"
+      ? selected?.id === "revise" ? "astra" : "review"
+      : org.resumePhase ?? "astra";
+    const response = JSON.stringify({ kind: card.kind, question: card.question, option: selected, text: input.text })
+      .replaceAll("<", "\\u003c");
+    return this.restartOrganization(room, { phase, decision: undefined, resumePhase: undefined,
+      revisionLimitReview: card.kind === "revision_limit" ? (phase === "review" || undefined) : org.revisionLimitReview,
+      feedback: [org.feedback, "Operator decision: " + response].filter(Boolean).join("\n") },
+      { kind: "human_message", actorType: "human", actorId: "operator",
+        contentText: [selected?.label, input.text].filter(Boolean).join("\n"), payload: input });
   }
 
   private restartOrganization(room: RoomRecord, patch: Partial<NonNullable<TaskState["organization"]>>, event?: RoomEventInput) {
@@ -869,7 +1113,7 @@ export class RoomRuntime {
       if (this.closing) conflict("The daemon is closing");
       const previous = this.store.getRoomRoleSession(roomId, roleId);
       const event = this.store.transaction(() => {
-        if (previous) this.store.putRoomRoleSession({ ...previous, acpSessionId: undefined, cwd: undefined,
+        if (previous) this.store.putRoomRoleSession({ ...previous, acpSessionId: undefined, cwd: undefined, routingContext: undefined,
           lastSeenEventId: undefined, sessionStatus: "idle", updatedAt: Date.now() });
         return this.store.appendEvent(this.getRoom(roomId), system("role_session_reset", "Room role ACP session reset", { roleId }));
       });
@@ -919,18 +1163,19 @@ export class RoomRuntime {
     return updated;
   }
 
-  private async seal(roomId: string, job: Job | undefined, reason: string, target?: LiveAgent, status: "idle" | "paused" = "paused"): Promise<RoomRecord> {
+  private async seal(roomId: string, job: Job | undefined, reason: string, target?: LiveAgent, status: "idle" | "paused" = "paused", preserveDirect = false): Promise<RoomRecord> {
     const writerWasActive = job && (target?.writesTask || [...job.agents.values()].some((agent) => agent.writesTask));
-    const active = this.roomJobs(roomId);
+    const active = this.roomJobs(roomId).filter((candidate) => !preserveDirect || !candidate.side);
     if (job && !active.includes(job)) active.push(job);
     await Promise.all(active.map((candidate) => this.drain(candidate)));
-    await this.turns.retirePool((key) => key.roomId === roomId);
-    if (this.turns.hasUnverifiedProcess(roomId)) throw new ProcessExitUnconfirmedError("An owned process is still alive");
+    await this.turns.retirePool((key) => key.roomId === roomId && (!preserveDirect || key.tier !== "direct"));
+    // Steering has already checked the revoked job and its leases. A direct turn may be retiring normally.
+    if (!preserveDirect && this.turns.hasUnverifiedProcess(roomId)) throw new ProcessExitUnconfirmedError("An owned process is still alive");
     const room = this.getRoom(roomId);
     const location = !room.taskState.worktreePath && job?.created ? taskLocation(job.created) : {};
     const state = { ...room.taskState, ...location };
     if (job?.protectionFailed) throw new WorkspaceProvisioningError();
-    if (state.ownedProcessIds?.some(processIdMayBeActive)) {
+    if ((preserveDirect ? this.previousProcessIds(room).length : state.ownedProcessIds?.some(processIdMayBeActive))) {
       throw new ProcessExitUnconfirmedError("An owned process is still alive");
     }
     const organization = await this.reconcileWorkers(room, state.organization, true);
@@ -941,12 +1186,20 @@ export class RoomRuntime {
         this.append(this.getRoom(roomId), system("stopped", "Could not capture the stopped writer checkpoint: " + errorMessage(error)));
       });
     }
-    const sealed = this.change(room, status, { ...location, organization, stoppedSnapshot, pauseReason: status === "paused" ? reason : undefined, ownedProcessIds: undefined,
+    const current = this.getRoom(roomId);
+    if (preserveDirect && current.taskState.processCheck) throw new ProcessExitUnconfirmedError(processCheckReason(this.previousProcessIds(current)));
+    const sealed = this.change(current, preserveDirect ? "stopping" : status, {
+      ...location, organization, stoppedSnapshot, pauseReason: status === "paused" ? reason : undefined,
+      ...(!preserveDirect && { ownedProcessIds: undefined }),
       ...(state.setup === undefined && job?.created && job.setupRequested && { setup: { status: "interrupted", detail: reason } }),
-    },
-      status === "paused" ? system("paused", reason, stoppedSnapshot) : undefined, () => { this.retireSessions(roomId); });
+    }, status === "paused" && !preserveDirect ? system("paused", reason, stoppedSnapshot) : undefined,
+    () => { this.retireSessions(roomId, preserveDirect); });
     if (state.worktreePath && state.baseCommitSha && stoppedSnapshot) {
-      this.emit(roomId, "diff.updated", await diff(state.worktreePath, state.baseCommitSha, stoppedSnapshot));
+      const changes = await diff(state.worktreePath, state.baseCommitSha, stoppedSnapshot).catch((error: unknown) => {
+        if (!preserveDirect) throw error;
+        this.append(this.getRoom(roomId), system("stopped", "纠偏后未能刷新 Diff：" + errorMessage(error)));
+      });
+      if (changes) this.emit(roomId, "diff.updated", changes);
     }
     return sealed;
   }
@@ -1014,7 +1267,7 @@ export class RoomRuntime {
   }
 
   private async reconcileWorkers(room: RoomRecord, organization: TaskState["organization"], inspectParent: boolean) {
-    if (!organization?.workerBatch) return organization;
+    if (!organization || (!organization.workerBatch && organization.phase !== "small")) return organization;
     try {
       return await this.organization.reconcileWorkers(room, organization, inspectParent);
     } catch (error) {
@@ -1057,15 +1310,19 @@ export class RoomRuntime {
     }
   }
 
-  private retireSessions(roomId: string): void {
+  private retireSessions(roomId: string, preserveDirect = false): void {
+    const directRoles = new Set(preserveDirect ? [...(this.sideJobs.get(roomId) ?? [])].flatMap((job) => [...job.roleIds]) : []);
     for (const session of this.store.listRoomRoleSessions(roomId)) {
-      if (session.sessionStatus === "running") this.store.putRoomRoleSession({ ...session, sessionStatus: "interrupted", updatedAt: Date.now() });
+      if (session.sessionStatus === "running" && !directRoles.has(session.roleId)) {
+        this.store.putRoomRoleSession({ ...session, sessionStatus: "interrupted", updatedAt: Date.now() });
+      }
     }
   }
 
   async close(): Promise<void> {
     this.closing = true;
     await this.terminal.close();
+    await Promise.all(this.steering.values());
     await Promise.all([
       ...[...this.drainingQueues.values()].map(({ finished }) => finished),
       ...[...new Set([...this.jobs.keys(), ...this.sideJobs.keys()])].map((roomId) =>

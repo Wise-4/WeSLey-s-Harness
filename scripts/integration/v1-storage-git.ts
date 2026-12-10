@@ -104,7 +104,7 @@ function verifyStorage(root: string): void {
     database.exec(`CREATE TRIGGER reject_room_delete BEFORE DELETE ON rooms
       WHEN old.id = 'remove-room' BEGIN SELECT RAISE(ABORT, 'test rollback'); END;`);
     assert.throws(() => store.deleteRoom(removed.id), /test rollback/u);
-    assert.deepEqual(store.getRoom(removed.id), removed);
+    assert.deepEqual(store.getRoom(removed.id), { ...removed, archivedAt: null });
     assert.deepEqual(ftsRows(), [erased]);
     assert.deepEqual(store.listEvents(removed.id).at(-1), decision);
     database.exec("DROP TRIGGER reject_room_delete");

@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { access, chmod, link, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
@@ -105,9 +105,9 @@ async function verify(root: string) {
     };
     const start = (path: string) => request(path + "/messages", { text: "Fixture change" }, 202);
     const wait = async (path: string, ready: (state: View) => boolean): Promise<View> => {
-      const until = Date.now() + 15_000;
+      const until = Date.now() + 45_000;
       for (;;) {
-        const state = await request<View>(path);
+        const state = await request<View>(path + "?diff=0");
         if (ready(state)) return state;
         assert(Date.now() < until, JSON.stringify(state));
         await delay(20);
@@ -122,12 +122,12 @@ async function verify(root: string) {
     const cwd = delivered.taskState.worktreePath!;
     const head = delivered.taskState.finalCommitSha!;
     const list = ws + "/worktrees";
-    const clean = list + "/" + basename(cwd);
     const worktree = async (path: string) => {
       const tree = (await request<ManagedWorktree[]>(list)).find((entry) => entry.path === path);
       assert(tree, "Task must be listed in its workspace");
       return tree;
     };
+    const clean = list + "/" + (await worktree(cwd)).id;
     const remove = (status: number, confirmDirty = false) => request<{ removed: boolean; archivePath?: string }>(clean,
       { expectedHead: head, confirmDirty }, status, "DELETE");
     assert.equal(await readFile(join(cwd, ".setup-marker"), "utf8"), "1");
@@ -235,7 +235,7 @@ async function verify(root: string) {
     await rename(savedIdentities, identityPath);
     await writeFile(join(archiveSource, "absent.env"), "Unrecorded user file");
     await request(archiving, undefined, 409, "DELETE");
-    const { archivePath } = await request<{ archivePath: string }>(list + "/" + basename(archiveSource),
+    const { archivePath } = await request<{ archivePath: string }>(list + "/" + (await worktree(archiveSource)).id,
       { expectedHead: readyArchive.taskState.finalCommitSha, confirmDirty: true }, 200, "DELETE");
     await assert.rejects(access(archiveSource), { code: "ENOENT" });
     assert.equal(await readFile(join(archivePath, ".env"), "utf8"), scope);

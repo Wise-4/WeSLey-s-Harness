@@ -1150,7 +1150,7 @@ function DialogView({ dialog, roles, presets, workspaces, workspace, room, onClo
             <SettingFields values={override} options={roleOptions(room, role.id)} inherit={role} />
             <details className="harness-command-panel">
               <summary>重置角色会话</summary>
-              <p className="harness-dialog-hint">下次发消息时建立新会话，房间聊天记录、模型设置和任务都会保留。</p>
+              <p className="harness-dialog-hint">此角色下次使用持久会话时会新建会话。房间聊天记录、模型设置和任务都会保留。</p>
               <button type="button" className="button secondary" disabled={actions.pending || room.hasActiveJob || room.status === "needs_check" || room.status === "stopping"}
                 onClick={() => actions.execute(() => onResetRoleSession(role.id))}><RotateCcw size={14} aria-hidden="true" />确认重置会话</button>
             </details>

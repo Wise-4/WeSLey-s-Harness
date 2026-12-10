@@ -6,8 +6,9 @@ import { basename, delimiter, dirname, isAbsolute, join, relative, sep } from "n
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import type { DeliveryPreview, DeliveryResult, ManagedWorktree, WorkspaceSettings } from "@myharness/shared";
-import { checkProtectedCleanupIndex, currentHead, git, GitConflictError, gitProcess, registeredWorktrees, removeProtectedWorkspaceFiles,
-  roomTaskFileRoot, temporaryDirectory, updateRefs, withLockedIndex, worktreeHasUnprotectedChanges } from "./git-guard.js";
+import { checkNoGitOperation, checkProtectedCleanupIndex, checkRetainedWorkspaceFiles, createTaskWorktree, currentHead, git, GitConflictError, gitProcess,
+  managedTaskOwner, registeredWorktrees, removeProtectedWorkspaceFiles, roomTaskFileRoot, temporaryDirectory, updateRefs, withLockedIndex,
+  worktreeHasUnprotectedChanges } from "./git-guard.js";
 
 interface DeliveryRepository {
   repoRoot: string;
@@ -76,6 +77,75 @@ export async function registeredDefaultHead(workspace: DeliveryRepository): Prom
     if (code(error) === 128) return undefined;
     throw error;
   });
+}
+
+export async function prepareRoomTaskWorktree(workspace: DeliveryRepository, dataDir: string, roomId: string, epoch: number,
+  protectedPaths: readonly string[], checkTurn: () => void) {
+  const { repoRoot } = workspace;
+  await checkedRoot(repoRoot);
+  const parent = join(await realpath(dataDir), "worktrees");
+  await mkdir(parent, { recursive: true });
+  if (!(await lstat(parent)).isDirectory() || await realpath(parent) !== parent) {
+    throw new GitConflictError("Task worktree directory is not a real directory");
+  }
+  const path = join(parent, roomId);
+  const branch = `feat/myharness-${roomId}-${epoch}`;
+  const [baseCommitSha, entries, present] = await Promise.all([
+    readCommit(repoRoot, "HEAD"),
+    registeredWorktrees(repoRoot),
+    lstat(path).catch((error: unknown) => {
+      if (code(error) !== "ENOENT") throw error;
+    }),
+  ]);
+  const entry = entries.find((candidate) => candidate.path === path);
+  if (entry && managedTaskOwner(roomId, entry.ref)?.roomId !== roomId) {
+    throw new GitConflictError("Cannot verify ownership of the retained task worktree");
+  }
+  if (!present) {
+    checkTurn();
+    // Remove only this missing registration. Git preserves the old branch and refuses locked worktrees.
+    if (entry) await git(repoRoot, ["worktree", "remove", "--", path], { isolated: true });
+    checkTurn();
+    return { ...await createTaskWorktree(repoRoot, path, branch, baseCommitSha), reused: false };
+  }
+  if (!entry?.ref) throw new GitConflictError("Unregistered task worktree path");
+
+  const previousBranch = entry.ref.slice("refs/heads/".length);
+  await roomTaskFileRoot(repoRoot, dataDir, roomId, path, previousBranch);
+  await checkGitDrivers(path);
+  if ((await git(path, ["config", "--bool", "--default", "false", "--get", "core.sparseCheckout"], { isolated: true })).trim() === "true") {
+    throw new GitConflictError("The retained task worktree uses sparse checkout");
+  }
+  const head = await readCommit(path, "HEAD");
+  if (!await isGitAncestor(repoRoot, head, baseCommitSha)) {
+    const defaultHead = await registeredDefaultHead(workspace);
+    if (!defaultHead || !await isGitAncestor(repoRoot, head, defaultHead)) {
+      throw new GitConflictError("The retained task worktree contains undelivered commits");
+    }
+  }
+  async function checkClean() {
+    await checkNoGitOperation(path);
+    if (await worktreeHasUnprotectedChanges(path, { includeIgnored: false, isolated: true })) {
+      throw new GitConflictError("The retained task worktree contains undelivered changes");
+    }
+    await checkRetainedWorkspaceFiles(path, protectedPaths, baseCommitSha);
+  }
+  await checkClean();
+  if (previousBranch !== branch) {
+    await temporaryDirectory(async (hooksPath) => {
+      await roomTaskFileRoot(repoRoot, dataDir, roomId, path, previousBranch);
+      if (await readCommit(path, "HEAD") !== head) throw new GitConflictError("The retained task worktree HEAD changed");
+      checkTurn();
+      await git(path, ["switch", "--no-overwrite-ignore", "--no-recurse-submodules", "-c", branch, baseCommitSha],
+        { hooksPath, isolated: true }).catch((cause: unknown) => {
+          throw new GitConflictError("Git refused to switch the retained task worktree safely", { cause });
+        });
+    });
+    await checkClean();
+  }
+  await roomTaskFileRoot(repoRoot, dataDir, roomId, path, branch);
+  if (await readCommit(path, "HEAD") !== baseCommitSha) throw new GitConflictError("The retained task worktree HEAD changed");
+  return { worktreePath: path, branch, baseCommitSha, reused: true };
 }
 
 export async function removeRoomRefs(workspace: DeliveryRepository, roomId: string): Promise<void> {
@@ -154,12 +224,7 @@ async function checkoutIsDefault(root: string, ref: string): Promise<void> {
   if (headRef.trim() !== ref || sparse.trim() === "true" || !gitDirectory?.isDirectory()) {
     throw new GitConflictError("Registered checkout must be on its default branch with a full primary worktree");
   }
-  for (const name of ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "sequencer", "rebase-apply", "rebase-merge"]) {
-    const present = await lstat(join(root, ".git", name)).catch((error: unknown) => {
-      if (code(error) !== "ENOENT") throw error;
-    });
-    if (present) throw new GitConflictError("Another Git operation is in progress in the registered checkout");
-  }
+  await checkNoGitOperation(root);
 }
 
 async function checkMainChanges(root: string, indexFile: string, before: string, after: string): Promise<void> {
@@ -290,10 +355,10 @@ export async function ownedWorktrees(repoRoot: string, dataDir: string, onlyId?:
   const parent = join(await realpath(dataDir), "worktrees");
   const result: OwnedWorktree[] = [];
   for (const entry of await registeredWorktrees(repoRoot)) {
-    const id = basename(entry.path);
-    const roomId = /^([a-z0-9_-]+)-\d+$/iu.exec(id)?.[1];
+    const owner = managedTaskOwner(basename(entry.path), entry.ref);
+    if (!owner || onlyId && owner.id !== onlyId || dirname(entry.path) !== parent || entry.blocked) continue;
+    const { id, roomId } = owner;
     const branch = "feat/myharness-" + id;
-    if (onlyId && id !== onlyId || !roomId || dirname(entry.path) !== parent || entry.ref !== "refs/heads/" + branch || entry.blocked) continue;
     const path = await roomTaskFileRoot(repoRoot, dataDir, roomId, entry.path, branch).catch(() => undefined);
     if (path) result.push({ id, path, branch, head: await currentHead(path), dirty: await hasWorktreeChanges(path), roomId });
   }
@@ -305,6 +370,7 @@ export async function cleanOwnedWorktree(repoRoot: string, dataDir: string, targ
   const { id, branch, roomId } = target;
   const path = await roomTaskFileRoot(repoRoot, dataDir, roomId, target.path, branch);
   if (await currentHead(path) !== expectedHead) throw new GitConflictError("Task worktree HEAD changed");
+  await checkNoGitOperation(path);
   await checkProtectedCleanupIndex(path);
   const dirty = await hasWorktreeChanges(path);
   if (dirty && !confirmDirty) throw new GitConflictError("Task worktree contains uncommitted or ignored files. Confirm to archive it.");

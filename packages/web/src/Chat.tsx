@@ -11,8 +11,8 @@ import type { EditorView } from "@codemirror/view";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
-  findRoleMentions, maskRoleMentionCode, normalizeRoleHandle, resolveMessageRoutePreview, roleHandlePattern,
-  type CommandSpec, type DecisionCard, type EmptyFailure, type MemoryUndonePayload, type MemoryUpdatedPayload, type MessageMedia,
+  decisionTextLimit, findRoleMentions, maskRoleMentionCode, normalizeRoleHandle, resolveMessageRoutePreview, roleHandlePattern,
+  type CommandSpec, type DecisionCard, type DecisionInput, type EmptyFailure, type MemoryUndonePayload, type MemoryUpdatedPayload, type MessageMedia,
   type OrganizationState, type RoleProfile, type RoomFileReference,
 } from "@myharness/shared";
 import { ActivityRail, ThoughtStep, ToolSteps } from "./ActivityRail.js";
@@ -416,28 +416,47 @@ function BriefingCard({ event, focused, omitSummary, roles, folds, collapseAllSi
   </EvidenceCard>;
 }
 
-type DecisionChoice = { cardId: string; optionId: string };
-type Decide = (cardId: string, optionId: string) => Promise<void>;
+type Decide = (input: DecisionInput) => Promise<void>;
 type OpenStage = (nodeId?: string) => void;
 
-function DecisionNotice({ card, event, focused, active, selected, disabled, onDecide }: {
-  card: DecisionCard; event?: RoomEvent; focused?: boolean; active: boolean; selected?: string; disabled: boolean; onDecide: Decide;
+function DecisionNotice({ card, event, focused, active, answer, disabled, onDecide }: {
+  card: DecisionCard; event?: RoomEvent; focused?: boolean; active: boolean; answer?: DecisionInput; disabled: boolean; onDecide: Decide;
 }) {
+  const [text, setText] = useState("");
+  const hasText = !!text.trim();
+  const editable = active && !answer;
   return <article id={event && `event-${event.id}`} tabIndex={-1} data-memory-target={focused || undefined}
     className="mh-decision" data-active={active || undefined}>
     <header className="mh-evidence-header">
-      {selected ? <Check size={15} aria-hidden="true" /> : <ListChecks size={15} aria-hidden="true" />}
-      <strong>{selected ? "已拍板" : active ? "待我拍板" : "拍板记录"}</strong>
+      {answer ? <Check size={15} aria-hidden="true" /> : <ListChecks size={15} aria-hidden="true" />}
+      <strong>{answer ? "已拍板" : active ? "待我拍板" : "拍板记录"}</strong>
       {event && <Timestamp at={event.createdAt} />}
     </header>
     <p>{card.question}</p>
-    <div className="mh-decision-options" role="group" aria-label="拍板选项">
-      {card.options.map(({ id, label }) => <button key={id} type="button" className="button secondary"
-        aria-pressed={selected === id} disabled={!active || disabled || !!selected}
-        onClick={() => { void onDecide(card.id, id); }}>
-        {selected === id && <Check size={14} aria-hidden="true" />}{label}
-      </button>)}
-    </div>
+    <form className="mh-decision-form" onSubmit={(event) => {
+      event.preventDefault();
+      if (editable && !disabled && hasText) void onDecide({ cardId: card.id, text });
+    }}>
+      {editable && <label>
+        补充说明（可选）
+        <textarea value={text} rows={2} maxLength={decisionTextLimit} disabled={disabled}
+          onChange={(event) => setText(event.target.value)} />
+      </label>}
+      <div className="mh-decision-options" role="group" aria-label="拍板选项">
+        {card.options.map(({ id, label }) => <button key={id} type="button" className="button secondary"
+          aria-pressed={answer?.optionId === id} disabled={!editable || disabled}
+          onClick={() => { void onDecide({ cardId: card.id, optionId: id, ...(hasText && { text }) }); }}>
+          {answer?.optionId === id && <Check size={14} aria-hidden="true" />}{label}
+        </button>)}
+        {editable && <button type="submit" className="button secondary" disabled={disabled || !hasText}>
+          {card.kind === "revision_limit" ? "提交自定义答复给 Neon 复审" : "提交自定义答复"}
+        </button>}
+      </div>
+    </form>
+    {answer?.text && <div>
+      <strong>{answer.optionId ? "补充说明" : "自定义答复"}</strong>
+      <p>{answer.text}</p>
+    </div>}
   </article>;
 }
 
@@ -473,7 +492,7 @@ const TimelineEvent = memo(function TimelineEvent({ event, roles, rolesByHandle,
   onRetry: RetryTurn;
   retryBusy: boolean;
   undoneMemory: boolean;
-  decision?: Pick<Parameters<typeof DecisionNotice>[0], "active" | "selected" | "disabled" | "onDecide">;
+  decision?: Pick<Parameters<typeof DecisionNotice>[0], "active" | "answer" | "disabled" | "onDecide">;
   omitBriefingSummary?: boolean;
   folds: MessageFolds;
   collapseAllSignal?: CollapseAllSignal;
@@ -608,28 +627,33 @@ function RoomTimeline({ room, roles, display = "briefing", operator = defaultOpe
   const roleByHandle = useMemo(() => new Map(roles.map((role) => [normalizeRoleHandle(role.handle), role])), [roles]);
   const { organization, team, mandateEpoch, taskSourceEventId, finalCommitSha, taskBranch } = room.taskState;
   const activeCard = organization?.decision;
-  const [accepted, setAccepted] = useState<DecisionChoice>();
+  const [accepted, setAccepted] = useState<DecisionInput>();
+  const [submitting, setSubmitting] = useState(false);
   const deciding = useRef(false);
-  const choose = useCallback(async (cardId: string, optionId: string) => {
+  const choose = useCallback(async (input: DecisionInput) => {
     if (!onDecide || deciding.current) return;
     deciding.current = true;
+    setSubmitting(true);
     try {
-      await onDecide(cardId, optionId);
-      setAccepted({ cardId, optionId });
+      await onDecide(input);
+      setAccepted(input);
     } catch { /* The room reports the failed request. */ }
-    finally { deciding.current = false; }
+    finally {
+      deciding.current = false;
+      setSubmitting(false);
+    }
   }, [onDecide]);
 
-  const { events, undoneMemory, choices, activeCardEvent } = useMemo(() => {
+  const { events, undoneMemory, answers, activeCardEvent } = useMemo(() => {
     const list: RoomEvent[] = [];
     const undoneMemory = new Set<number>();
-    const choices = new Map<string, string>();
+    const answers = new Map<string, DecisionInput>();
     let activeCardEvent: RoomEvent | undefined;
     for (const event of room.events) {
       if (event.kind === "memory.undone") undoneMemory.add((event.payload as MemoryUndonePayload).eventId);
       if (event.kind === "human_message") {
-        const choice = event.payload as DecisionChoice | undefined;
-        if (choice?.cardId && choice.optionId) choices.set(choice.cardId, choice.optionId);
+        const answer = event.payload as DecisionInput | undefined;
+        if (answer?.cardId && (answer.optionId || answer.text)) answers.set(answer.cardId, answer);
       }
       if (activeCard && event.kind === "decision_requested" && (event.payload as DecisionCard).id === activeCard.id) {
         activeCardEvent = event;
@@ -642,7 +666,7 @@ function RoomTimeline({ room, roles, display = "briefing", operator = defaultOpe
         list.sort((left, right) => left.seq - right.seq);
       }
     }
-    return { events: list, undoneMemory, choices, activeCardEvent };
+    return { events: list, undoneMemory, answers, activeCardEvent };
   }, [room.events, target, activeCard]);
 
   const { entries, omitBriefingIds } = useMemo(() => {
@@ -747,15 +771,15 @@ function RoomTimeline({ room, roles, display = "briefing", operator = defaultOpe
     if (timeline.trackScroll(currentTarget) && currentTarget.scrollTop < 72 && !historyError && until === undefined) void readMore();
   }
 
-  const disabled = retryBusy || !!room.hasActiveJob || !onDecide;
+  const disabled = submitting || retryBusy || !!room.hasActiveJob || !onDecide;
   const decisionProps = useCallback((cardId: string) => {
     return {
       active: activeCard?.id === cardId,
-      selected: choices.get(cardId) ?? (accepted?.cardId === cardId ? accepted.optionId : undefined),
+      answer: answers.get(cardId) ?? (accepted?.cardId === cardId ? accepted : undefined),
       disabled,
       onDecide: choose,
     };
-  }, [activeCard?.id, accepted, choices, disabled, choose]);
+  }, [activeCard?.id, accepted, answers, disabled, choose]);
   const { start, end } = timeline.range;
   const { retryableTurnIds } = room;
   const toggleProcess = useCallback((id: number) => setExpandedProcesses((previous) => {
@@ -819,7 +843,7 @@ function RoomTimeline({ room, roles, display = "briefing", operator = defaultOpe
           {historyRows}
           {timeline.after > 0 && <div style={{ height: timeline.after }} aria-hidden="true" />}
         </div>
-        {activeCard && <DecisionNotice card={activeCard} event={activeCardEvent}
+        {activeCard && <DecisionNotice key={activeCard.id} card={activeCard} event={activeCardEvent}
           focused={!!activeCardEvent && activeCardEvent.id === target?.id} {...decisionProps(activeCard.id)} />}
         {room.liveTurns.map((turn) => {
           const role = roleById.get(turn.roleId);
@@ -918,13 +942,18 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
   const staleReview = !!reviewTaskHead && reviewTaskHead !== room.taskState.finalCommitSha;
   const directReview = !!reviewTaskHead && route?.kind === "direct";
   const invalidRoute = staleReview || directReview || route?.kind === "invalid";
+  const org = room.taskState.organization;
+  const queueSend = room.hasActiveJob && route?.kind === "neon" && !org?.decision;
+  const canSteer = queueSend && org && org.phase !== "done" && !reviewTaskHead &&
+    !org.nodes.some(node => node.workerSetup?.status === "running") && room.taskState.setup?.status !== "running" && ["discussing", "coding", "auditing"].includes(room.status);
+  const sendDisabled = sending || !!phase || composing || !hasContent || invalidRoute || room.status === "stopping";
   const recipient = route && route.kind !== "invalid" ? roles.find(({ id }) => id === route.roleId) : undefined;
   const routeLabel = route?.kind === "direct" && recipient ? `直聊 @${recipient.handle}` : "neon";
   const hint = staleReview ? "批注所基于的提交已变更，请核对后重新选择。"
     : directReview ? "任务批注由主脑接收。移除开头的点名，或取消沿用原提交。"
     : route?.kind === "invalid" ? route.message : "";
   const lastHumanText = useMemo(() =>
-    room.events.findLast((event) => event.kind === "human_message" && !(event.payload as DecisionChoice | undefined)?.cardId && !!event.contentText?.trim())?.contentText ?? "", [room.events]);
+    room.events.findLast((event) => event.kind === "human_message" && !(event.payload as DecisionInput | undefined)?.cardId && !!event.contentText?.trim())?.contentText ?? "", [room.events]);
 
   function positionMentions() {
     const view = editor.current;
@@ -1006,11 +1035,12 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
     draftStore.update({ content: { text } });
   }
 
-  async function submit() {
+  async function submit(steer = false) {
     const submitted = draftStore.read();
-    if (!hasContent || invalidRoute || sending || composing || editor.current?.compositionStarted || submitted.phase) return;
+    if (sendDisabled || editor.current?.compositionStarted || submitted.phase || (steer && !canSteer)) return;
     const draft: MessageDraft = {
       ...submitted.content,
+      ...(steer ? { mode: "steer", expectedEpoch: room.taskState.mandateEpoch } : queueSend ? { mode: "queue" } : {}),
       ...(submitted.references.length > 0 && { fileReferences: submitted.references }),
     };
     if (!draftStore.update({ phase: submitted.images.length ? "encoding" : "sending", error: undefined })) return;
@@ -1160,9 +1190,12 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
         <span className="mh-composer-route" role="status" aria-label="消息接收方" title={routeLabel}>
           {route?.kind !== "direct" && <ArrowRight size={13} aria-hidden="true" />}{routeLabel}
         </span>
-        <button type="submit" className="button primary mh-send" disabled={sending || !!phase || composing || !hasContent || invalidRoute}
+        {canSteer && <button type="button" className="button secondary mh-steer" disabled={sendDisabled} onClick={() => { void submit(true); }}>
+          立即纠偏
+        </button>}
+        <button type="submit" className="button primary mh-send" disabled={sendDisabled}
           aria-keyshortcuts="Control+Enter Meta+Enter" title="⌘ / Ctrl + Enter 发送">
-          {encoding ? "读取图片中" : sending || phase ? "发送中" : "发送"} <ArrowUp size={15} aria-hidden="true" />
+          {encoding ? "读取图片中" : sending || phase ? "发送中" : queueSend ? "排在当前轮后" : "发送"} <ArrowUp size={15} aria-hidden="true" />
         </button>
       </div>
     </form>

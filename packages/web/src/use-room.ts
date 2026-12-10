@@ -32,12 +32,13 @@ export function roomUpdate(view: RoomDetail, envelope: WsEnvelope): RoomDetail {
   const next = { ...view, streamSeq: envelope.seq };
   switch (envelope.type) {
     case "room.state_changed": {
-      const { status, taskState, hasActiveJob, activeRoleIds, activeTurnIds } = envelope.payload as RoomStateChanged;
+      const { status, taskState, archivedAt, hasActiveJob, activeRoleIds, activeTurnIds } = envelope.payload as RoomStateChanged;
       const clear = taskState.mandateEpoch !== view.taskState.mandateEpoch;
       const routing = hasActiveJob === undefined ? {} : { hasActiveJob };
-      const liveTurns = clear ? [] : activeTurnIds ? view.liveTurns.filter(({ turnId }) => activeTurnIds.includes(turnId)) : view.liveTurns;
+      const liveTurns = activeTurnIds ? view.liveTurns.filter(({ turnId }) => activeTurnIds.includes(turnId)) : clear ? [] : view.liveTurns;
       return { ...next, status, taskState, updatedAt: Math.max(view.updatedAt, envelope.ts),
-        ...routing, ...(activeRoleIds && { activeRoleIds }), liveTurns };
+        ...routing, ...(archivedAt !== undefined && { archivedAt }),
+        ...(archivedAt !== undefined && archivedAt !== (view.archivedAt ?? null) && { diff: undefined }), ...(activeRoleIds && { activeRoleIds }), liveTurns };
     }
     case "event.appended": {
       const event = envelope.payload as RoomEvent;
@@ -199,12 +200,12 @@ export function useRoom(id: string | undefined, watchDiff: boolean) {
       const { worktreePath, mandateEpoch } = current.taskState;
       if (!worktreePath) return;
       const revision = diffRevision;
-      const { files, stat, patch } = await api<DiffSourceResult>(roomPath(id!) + "/diffs?source=task", { signal });
+      const { files, stat, patch, review } = await api<DiffSourceResult>(roomPath(id!) + "/diffs?source=task", { signal });
       if (disposed || signal.aborted || revision !== diffRevision || !current || current.status !== "coding" ||
         current.taskState.worktreePath !== worktreePath || current.taskState.mandateEpoch !== mandateEpoch) return;
       const previous = current.diff;
-      if (previous && "patch" in previous && previous.patch === patch && previous.stat === stat) return;
-      current = { ...current, diff: { files, stat, patch } };
+      if (previous && "patch" in previous && previous.patch === patch && previous.stat === stat && previous.review?.id === review?.id) return;
+      current = { ...current, diff: { files, stat, patch, review } };
       publish();
     }
 

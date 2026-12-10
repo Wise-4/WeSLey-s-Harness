@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Check, ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleAlert, Command, Ellipsis, FolderGit2, FolderOpen, GitBranch, GitMerge, Menu, MessageSquare, Network, PanelLeftOpen, PanelRight, Play, RefreshCw, RotateCcw, Search, Square, Terminal, X } from "lucide-react";
-import { roomActivityKinds, type DeleteResult, type DiffSourceKind, type GitSnapshot, type PreviousProcessAcknowledgement, type RoleProfile,
-  type DeliveryPreview, type DeliveryResult, type RoomActivityUpdate, type RoomStatus, type StopTurnResult, type TeamConfig, type WorkspaceSettingsUpdate, type WsEnvelope } from "@myharness/shared";
+import { roomActivityKinds, type DecisionInput, type DeleteResult, type DiffSourceKind, type GitSnapshot, type PreviousProcessAcknowledgement, type RoleProfile,
+  type DeliveryPreview, type DeliveryResult, type RoomActivityUpdate, type RoomSearchHit, type RoomStatus, type StopTurnResult, type TeamConfig, type WorkspaceSettingsUpdate, type WsEnvelope } from "@myharness/shared";
 import { api, ApiError, errorText, roomPath, workspacePath, workspaceRooms } from "./api.js";
 import type { ChatDisplay, CollapseAllSignal, ComposerHandle } from "./Chat.js";
 import type { StageRequest } from "./Inspector.js";
@@ -39,7 +39,7 @@ const Composer = lazy(() => import("./Chat.js").then(({ Composer }) => ({ defaul
 const Inspector = lazy(() => import("./Inspector.js").then(({ Inspector }) => ({ default: Inspector })));
 const CommandPalette = lazy(() => import("./CommandPalette.js"));
 const TerminalDrawer = lazy(() => import("./TerminalDrawer.js"));
-interface Selection { workspaceId?: string; roomId?: string }
+interface Selection { workspaceId?: string; roomId?: string; archived?: boolean; searchResult?: boolean }
 const readActivityKey = "myharness.rooms.read-activity";
 
 function readRoomActivity(): Record<string, number> {
@@ -50,6 +50,7 @@ function readRoomActivity(): Record<string, number> {
 function mergeRoomActivity(room: RoomSummary, activity: RoomActivityUpdate | undefined): RoomSummary {
   if (!activity) return room;
   return { ...room, ...(activity.updatedAt >= room.updatedAt && { title: activity.title, status: activity.status, updatedAt: activity.updatedAt,
+    ...(activity.archivedAt !== undefined && { archivedAt: activity.archivedAt }),
     taskState: { ...room.taskState, inboxGroup: activity.inboxGroup } }),
     lastActivityId: Math.max(room.lastActivityId ?? 0, activity.lastActivityId ?? 0) };
 }
@@ -88,7 +89,7 @@ function savedSelection(): Selection {
   const query = new URLSearchParams(window.location.search);
   const workspaceId = query.get("workspace") ?? undefined;
   const roomId = query.get("room") ?? undefined;
-  if (workspaceId || roomId) return { workspaceId, roomId };
+  if (workspaceId || roomId) return { workspaceId, roomId, archived: query.get("archive") === "1" };
   try { return (JSON.parse(localStorage.getItem(selectionKey) ?? "{}") ?? {}) as Selection; } catch { return {}; }
 }
 
@@ -102,6 +103,8 @@ function storeSelection(selection: Selection) {
   else url.searchParams.delete("workspace");
   if (selection.roomId) url.searchParams.set("room", selection.roomId);
   else url.searchParams.delete("room");
+  if (selection.archived) url.searchParams.set("archive", "1");
+  else url.searchParams.delete("archive");
   window.history.replaceState(null, "", url);
   try { localStorage.setItem(selectionKey, JSON.stringify(selection)); } catch { /* URL remains usable. */ }
 }
@@ -153,11 +156,12 @@ function Notices({ room, busy, onResume, onTeam, onModel, onDismiss, onRecheck, 
 export function App() {
   const [chatDisplay, setChatDisplay] = useState(readChatDisplay);
   const [selection, setSelection] = useState(savedSelection);
+  const [archiveWorkspace, setArchiveWorkspace] = useState(selection.archived ? selection.workspaceId : undefined);
   const [theme, setTheme] = useState<Theme>(readTheme);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [roles, setRoles] = useState<RoleProfile[]>([]);
   const [presets, setPresets] = useState<RolePreset[]>([]);
-  const [roomLists, setRoomLists] = useState<{ workspaceId: string; rooms: RoomSummary[] }>();
+  const [roomLists, setRoomLists] = useState<{ workspaceId: string; includesArchive: boolean; rooms: RoomSummary[] }>();
   const workspaceActivity = useRef(new Map<string, RoomActivityUpdate>());
   const [catalogReady, setCatalogReady] = useState(false);
   const [catalogError, setCatalogError] = useState("");
@@ -190,10 +194,16 @@ export function App() {
   const sourceRequest = useRef<AbortController | undefined>(undefined);
   const workspace = workspaces.find(({ id }) => id === selection.workspaceId) ?? workspaces[0];
   const workspaceId = workspace?.id;
-  const rooms = roomLists?.workspaceId === workspaceId ? roomLists?.rooms ?? [] : [];
-  const selectedRoom = rooms.find(({ id }) => id === selection.roomId) ?? rooms[0];
+  const archivesOpen = !!workspaceId && archiveWorkspace === workspaceId;
+  const roomList = roomLists?.workspaceId === workspaceId ? roomLists : undefined;
+  const rooms = roomList?.rooms ?? [];
+  const roomListReady = roomList !== undefined;
+  const archivedSelectionLoading = selection.archived && archivesOpen && !roomList?.includesArchive;
+  const selectedRoom = rooms.find(({ id, archivedAt }) => id === selection.roomId && (archivesOpen || archivedAt == null)) ??
+    (archivedSelectionLoading ? undefined : rooms.find(({ archivedAt }) => archivedAt == null));
   const source = focusedSource?.workspaceId === workspaceId && focusedSource?.roomId === selection.roomId ? focusedSource : undefined;
-  const roomId = source?.roomId ?? selectedRoom?.id;
+  const searchRoomId = selection.workspaceId === workspaceId && selection.searchResult ? selection.roomId : undefined;
+  const roomId = source?.roomId ?? searchRoomId ?? selectedRoom?.id;
   const { room, connection, error: roomError, refresh, forgetRoom, loadHistory, terminalUpdate } = useRoom(roomId, inspector);
   const documentTitle = room?.title ?? selectedRoom?.title;
   const notifications = useRoomNotifications(roomId, documentTitle ? `${documentTitle} · Strata` : "Strata", readActivity, openRoomNotice);
@@ -299,9 +309,11 @@ export function App() {
       const controller = new AbortController();
       const revision = roomListRevision.current;
       request = controller;
-      void api<RoomSummary[]>(workspaceRooms(workspaceId!), { signal: controller.signal }).then((values) => {
+      const path = workspaceRooms(workspaceId!) + (archivesOpen ? "?archive=all" : "");
+      void api<RoomSummary[]>(path, { signal: controller.signal }).then((values) => {
         if (!controller.signal.aborted && roomListRevision.current === revision) {
-          setRoomLists({ workspaceId: workspaceId!, rooms: values.map((room) => mergeRoomActivity(room, workspaceActivity.current.get(room.id))) });
+          setRoomLists({ workspaceId: workspaceId!, includesArchive: archivesOpen,
+            rooms: values.map((room) => mergeRoomActivity(room, workspaceActivity.current.get(room.id))) });
           setRoomsError("");
         }
       }).catch((error: unknown) => {
@@ -325,13 +337,15 @@ export function App() {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", updatePolling);
     };
-  }, [workspaceId, roomsAttempt]);
+  }, [workspaceId, archivesOpen, roomsAttempt]);
 
+  const listedRoom = rooms.find(({ id }) => id === roomId);
+  const selectedArchived = (room && (!listedRoom || room.updatedAt > listedRoom.updatedAt) ? room : listedRoom)?.archivedAt != null;
   useEffect(() => {
-    if (catalogReady && (!workspaceId || roomLists?.workspaceId === workspaceId)) {
-      storeSelection({ workspaceId, roomId });
+    if (catalogReady && !archivedSelectionLoading && (!workspaceId || roomListReady)) {
+      storeSelection({ workspaceId, roomId, archived: selectedArchived });
     }
-  }, [catalogReady, workspaceId, roomId, roomLists?.workspaceId]);
+  }, [catalogReady, workspaceId, roomId, roomListReady, archivedSelectionLoading, selectedArchived]);
 
   useEffect(() => {
     setAlert((current) => current?.roomId === roomId ? current : undefined);
@@ -398,6 +412,19 @@ export function App() {
     if (workspaceId === targetWorkspace && !rooms.some(({ id }) => id === targetRoom)) setRoomsAttempt((value) => value + 1);
     selectRoom({ workspaceId: targetWorkspace, roomId: targetRoom });
     setNav(false);
+  }
+
+  function openRoomSearchResult(hit: RoomSearchHit) {
+    if (hit.archivedAt != null) setArchiveWorkspace(workspaceId);
+    selectRoom({ workspaceId, roomId: hit.roomId, searchResult: true, archived: hit.archivedAt != null });
+    if (hit.eventId !== null) setHistoryTarget({ roomId: hit.roomId, id: hit.eventId });
+    setNav(false);
+    if (!wide) setInspector(false);
+  }
+
+  function toggleArchives() {
+    if (archivesOpen && selectedArchived) selectRoom({ workspaceId });
+    setArchiveWorkspace(archivesOpen ? undefined : workspaceId);
   }
 
   const openMemorySource = useCallback(async (hit: MemoryHit, callerSignal?: AbortSignal): Promise<void> => {
@@ -504,7 +531,8 @@ export function App() {
       }
     }
     setRoomLists((current) => ({
-      workspaceId, rooms: [created, ...(current?.workspaceId === workspaceId ? current.rooms.filter(({ id }) => id !== created.id) : [])],
+      workspaceId, includesArchive: current?.workspaceId === workspaceId && current.includesArchive,
+      rooms: [created, ...(current?.workspaceId === workspaceId ? current.rooms.filter(({ id }) => id !== created.id) : [])],
     }));
     setRoomsAttempt((value) => value + 1);
     selectRoom({ workspaceId, roomId: created.id });
@@ -521,6 +549,26 @@ export function App() {
     setRoomLists((current) => current && ({ ...current, rooms: current.rooms.map((item) => item.id === id ? renamed : item) }));
     if (visibleRoom.current === id) refresh();
     setRoomsAttempt((value) => value + 1);
+  }
+
+  async function archiveRoom(item: RoomSummary, archiving = item.archivedAt == null) {
+    if (!beginRoomAction(item.id)) return;
+    try {
+      const updated = await api<RoomSummary>(roomPath(item.id) + (archiving ? "/archive" : "/restore"), { method: "POST" });
+      roomListRevision.current++;
+      setRoomLists((current) => current?.workspaceId === item.workspaceId ? {
+        ...current, rooms: current.rooms.map((room) => room.id === item.id ? { ...room, ...updated } : room),
+      } : current);
+      if (visibleRoom.current === item.id) {
+        if (archiving && !archivesOpen) selectRoom({ workspaceId: item.workspaceId });
+        else refresh();
+      }
+      setRoomsAttempt((value) => value + 1);
+    } catch (error) {
+      setAlert({ tone: "error", text: errorText(error), roomId: visibleRoom.current });
+    } finally {
+      endRoomAction(item.id);
+    }
   }
 
   async function saveTeam(id: string, team: TeamConfig) {
@@ -635,20 +683,21 @@ export function App() {
   const retryTurn = useCallback((turnId: string) => { void roomAction(`/turns/${encodeURIComponent(turnId)}/retry`, {}).catch(() => {}); }, [roomAction]);
   const stop = () => { void roomAction("/stop", {}).catch(() => {}); };
   const revert = (expected: GitSnapshot) => { void roomAction("/revert-turn", { expected }, "已退回本轮修改前。").catch(() => {}); };
-  const decide = useCallback((cardId: string, optionId: string) => roomAction("/decision", { cardId, optionId }), [roomAction]);
+  const decide = useCallback((input: DecisionInput) => roomAction("/decision", input), [roomAction]);
   const headerRoom = room ?? (selectedRoom?.id === roomId ? selectedRoom : undefined);
   const running = room?.hasActiveJob || headerRoom?.status === "stopping";
   const headerStatus = headerRoom && (headerRoom.taskState.organization?.decision && !headerRoom.taskState.processCheck ? "待拍板"
     : room?.retryableTurnIds?.length ? "等待重试" : headerRoom.taskState.inboxGroup === "merge" ? "待合入" : statusLabels[headerRoom.status]);
   const sidebarRooms = room && !rooms.some(({ id }) => id === room.id)
-    ? [room, ...rooms] : rooms.map((listed) => room?.id === listed.id ? room : listed);
+    ? [room, ...rooms] : rooms.map((listed) => room?.id === listed.id && room.updatedAt > listed.updatedAt ? room : listed);
+  const activeSidebarRooms = sidebarRooms.filter(({ archivedAt }) => archivedAt == null);
   const loadError = catalogError || roomsError || roomError;
   const connecting = roomId ? connection : catalogReady ? "online" : "connecting";
   const connectionText = { online: "本地已连接", connecting: "连接中", reconnecting: "重连中" }[connecting];
 
   return (
     <div className={"workspace-shell" + (sidebarCollapsed ? " sidebar-collapsed" : "") + (inspector && room ? " inspector-open" : "") + (nav ? " nav-open" : "")}>
-      <Sidebar workspaces={workspaces} rooms={sidebarRooms} workspaceId={workspaceId} roomId={roomId}
+      <Sidebar workspaces={workspaces} rooms={sidebarRooms} workspaceId={workspaceId} roomId={roomId} archivesOpen={archivesOpen}
         readActivity={readActivity} theme={theme} profile={profile} onThemeChange={changeTheme}
         onWorkspaceChange={(id) => { if (id !== workspaceId) selectRoom({ workspaceId: id }); }}
         onRoomChange={(id) => { selectRoom({ workspaceId, roomId: id }); setNav(false); }}
@@ -657,6 +706,9 @@ export function App() {
         onAddRoom={() => setDialog({ kind: "room" })}
         onRenameRoom={(room) => setDialog({ kind: "renameRoom", room })}
         onDeleteRoom={(room) => setDialog({ kind: "deleteRoom", room })}
+        onArchiveRoom={(room) => { void archiveRoom(room); }}
+        onToggleArchives={toggleArchives}
+        onSearchResult={openRoomSearchResult}
         onConfigureTeam={openTeam}
         onOpenProfile={() => setProfileOpen(true)}
         onManageRoles={() => setDialog({ kind: "roles" })}
@@ -675,6 +727,7 @@ export function App() {
           {workspace && <span className="room-path" title={workspace.repoRoot}>{workspace.name}</span>}
           {workspace && headerRoom && <ChevronRight size={11} aria-hidden="true" />}
           <h1>{headerRoom?.title ?? "工作台"}</h1>
+          {selectedArchived && <span className="room-path">已归档</span>}
         </div>
         <div className="header-controls">
           <span className="connection" data-connected={connecting === "online"} role="status"><i />{connectionText}</span>
@@ -736,8 +789,14 @@ export function App() {
             <ChatTimeline key={"timeline-" + room.id} room={room} roles={roles} display={chatDisplay} operator={profile} focusedSource={source} historyTarget={historyTarget} onOpenSource={openMemoryBadge}
               stoppingTurnIds={stoppingTurns} onStopTurn={stopTurn} onRetry={retryTurn} retryBusy={busy}
               onLoadHistory={loadHistory} onDecide={room.taskState.processCheck ? undefined : decide} onOpenStage={openTimelineStage} collapseAllSignal={collapseAll} />
-            <Composer ref={composer} key={"composer-" + room.id} room={room} roles={roles} sending={busy} onSend={send}
-              onCancelQueued={cancelQueued} />
+            {selectedArchived ? <div className="mh-composer-wrap">
+              <div className="mh-composer">
+                <textarea className="mh-composer-input" rows={1} aria-label="发消息" disabled placeholder="房间已归档，请先点击「恢复房间」。" />
+                <div className="mh-composer-bar"><button type="button" className="button secondary" disabled={busy}
+                  onClick={() => { void archiveRoom(room, false); }}>恢复房间</button></div>
+              </div>
+            </div> : <Composer ref={composer} key={"composer-" + room.id} room={room} roles={roles} sending={busy} onSend={send}
+              onCancelQueued={cancelQueued} />}
           </Suspense>
         </> : (
           <div className="workspace-empty">
@@ -756,7 +815,7 @@ export function App() {
       </main>
 
       {inspector && room && <Suspense fallback={null}>
-        <Inspector room={room} onLocateEvent={(id) => {
+        <Inspector room={room} archived={selectedArchived} onLocateEvent={(id) => {
           sourceRequest.current?.abort();
           setFocusedSource(undefined);
           setHistoryTarget({ roomId: room.id, id });
@@ -771,7 +830,7 @@ export function App() {
             {room.taskState.inboxGroup === "merge" && <button type="button" className="button primary mh-stage-merge-btn" disabled={busy || room.hasActiveJob}
               onClick={() => setDialog({ kind: "delivery", room })}><GitMerge size={14} aria-hidden="true" />合入默认分支</button>}
             <button type="button" className="mh-stage-ghost-btn" title="在本地打开目录" onClick={() => {
-              const id = room.taskState.worktreePath?.split(/[\\/]/u).at(-1);
+              const id = room.taskState.worktreePath && room.taskState.taskBranch?.slice("feat/myharness-".length);
               void openDirectory(workspace.id, id).catch((error: unknown) => setAlert({ tone: "error", text: errorText(error) }));
             }}><FolderOpen size={13} aria-hidden="true" />打开目录</button>
             <button type="button" className="mh-stage-ghost-btn" title="管理任务 Worktree"
@@ -783,7 +842,7 @@ export function App() {
           </div>} />
       </Suspense>}
       <Suspense fallback={null}>
-        {paletteOpen && <CommandPalette workspaces={workspaces} workspaceId={workspaceId} rooms={sidebarRooms} roomId={roomId}
+        {paletteOpen && <CommandPalette workspaces={workspaces} workspaceId={workspaceId} rooms={activeSidebarRooms} roomId={roomId}
           theme={theme} inspector={inspector && !!room} sidebarCollapsed={sidebarCollapsed} roles={roles}
           onClose={() => setPaletteOpen(false)}
           onWorkspaceChange={(id) => { if (id !== workspaceId) selectRoom({ workspaceId: id }); }}

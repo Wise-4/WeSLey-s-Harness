@@ -9,17 +9,26 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { agent, methods, ndJsonStream, RequestError } from "@agentclientprotocol/sdk/unstable";
-import { startDaemon } from "../../packages/server/src/index.js";
-import { processTreeIsAlive } from "../../packages/server/src/process/process-supervisor.js";
+import { processIdMayBeActive, processTreeIsAlive } from "../../packages/server/src/process/process-supervisor.js";
 import type { RoomRuntime } from "../../packages/server/src/runtime/room-runtime.js";
 import type { RoomEvent } from "../../packages/server/src/storage/store.js";
 
 const flag = "--acp-turn-fixture";
-const deadlineMs = 1_800;
-const quietMs = 350;
+const idleMs = 3_500;
+const deadlineMs = 12_000;
+const quietMs = 800;
+const pulseMs = 150;
 const run = promisify(execFile);
 type View = Awaited<ReturnType<RoomRuntime["readRoom"]>>;
-type TurnPayload = { stopReason: string; acpStopReason?: string; turnId: string; durationMs: number; emptyFailure?: { reason: string } };
+type TurnPayload = {
+  stopReason: string;
+  timeoutKind?: "idle" | "total";
+  acpStopReason?: string;
+  turnId: string;
+  durationMs: number;
+  emptyFailure?: { reason: string };
+};
+type FixtureRecord = { endpoint: string; cwd: string; tokenStatus?: number; childPid?: number };
 
 function rpc(endpoint: string, method: string, params: object) {
   return fetch(endpoint, { method: "POST", signal: AbortSignal.timeout(5_000),
@@ -31,7 +40,9 @@ async function fixture(root: string, role: string, workerId: string) {
   const sessionId = randomUUID();
   let endpoint = "";
   let cwd = "";
-  const record = (key: string) => appendFile(join(root, key), JSON.stringify({ endpoint }) + "\n");
+  let onCancel: (() => Promise<void>) | undefined;
+  const record = (key: string, extra?: Pick<FixtureRecord, "tokenStatus" | "childPid">) =>
+    appendFile(join(root, key), JSON.stringify({ endpoint, cwd, ...extra } satisfies FixtureRecord) + "\n");
   const hang = async (): Promise<never> => { await delay(60_000); throw new Error("Fixture was not stopped"); };
   async function action(name: string, args: object) {
     const response = await rpc(endpoint, "tools/call", { name, arguments: args });
@@ -40,9 +51,13 @@ async function fixture(root: string, role: string, workerId: string) {
     assert(body.result && !body.result.isError && !body.error, JSON.stringify(body));
   }
   await agent()
-    .onRequest(methods.agent.initialize, ({ params }) => ({
-      protocolVersion: params.protocolVersion, agentCapabilities: { mcpCapabilities: { http: true } },
-    }))
+    .onRequest(methods.agent.initialize, async ({ params }) => {
+      if (role === "initialize") {
+        await record("INITIALIZE");
+        await hang();
+      }
+      return { protocolVersion: params.protocolVersion, agentCapabilities: { mcpCapabilities: { http: true } } };
+    })
     .onRequest(methods.agent.session.new, async ({ params }) => {
       const server = params.mcpServers[0];
       assert(server && "url" in server);
@@ -52,23 +67,45 @@ async function fixture(root: string, role: string, workerId: string) {
         await record("ATTACH");
         await hang();
       }
-      return { sessionId, modes: { currentModeId: "edit", availableModes: [
+      return { sessionId, modes: { currentModeId: role === "configure" ? "readonly" : "edit", availableModes: [
         { id: "readonly", name: "Read only" }, { id: "edit", name: "Edit" },
       ] } };
     })
-    .onRequest(methods.agent.session.setMode, () => ({}))
-    .onNotification(methods.agent.session.cancel, () => {})
+    .onRequest(methods.agent.session.setMode, async ({ client }) => {
+      if (role !== "configure") return {};
+      await record("CONFIGURE");
+      for (;;) {
+        await client.notify(methods.client.session.update, { sessionId, update: {
+          sessionUpdate: "agent_message_chunk", content: { type: "text", text: "setup replay" },
+        } });
+        await delay(50);
+      }
+    })
+    .onNotification(methods.agent.session.cancel, async ({ params }) => {
+      assert.equal(params.sessionId, sessionId);
+      await onCancel?.();
+    })
     .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
       const prompt = params.prompt.map((block) => block.type === "text" ? block.text : "").join("");
       const key = prompt.trimEnd().split(/[\s\n]/u).at(-1)!;
-      const emit = (text: string) => client.notify(methods.client.session.update, { sessionId, update: {
-        sessionUpdate: "agent_message_chunk", content: { type: "text", text },
+      const emit = (text: string, thought = false, id: string = sessionId) => client.notify(methods.client.session.update, { sessionId: id, update: {
+        sessionUpdate: thought ? "agent_thought_chunk" : "agent_message_chunk", content: { type: "text", text },
       } });
+      const startTool = (toolCallId: string, status: "pending" | "in_progress" = "in_progress") =>
+        client.notify(methods.client.session.update, { sessionId, update: {
+          sessionUpdate: "tool_call", toolCallId, title: "Fixture command", kind: "execute", status,
+        } });
+      const updateTool = (toolCallId: string, status?: "pending" | "in_progress" | "completed") =>
+        client.notify(methods.client.session.update, { sessionId, update: { sessionUpdate: "tool_call_update", toolCallId, status } });
+      const toolOutput = (toolCallId: string, text: string) => client.notify(methods.client.session.update, {
+        sessionId, update: { sessionUpdate: "tool_call_update", toolCallId,
+          content: [{ type: "content", content: { type: "text", text } }], rawOutput: { text } },
+      });
       if (role === "neon" && prompt.includes("You are neon in final review.")) {
         await action("review", { verdict: "approve", summary: "Approved with no text chunk" });
       } else if (role === "neon") {
         await action("assign_small", {
-          roleId: workerId, task: key === "BLANK_WORKER" ? "WORKER_EMPTY" : "WORKER_EDIT",
+          roleId: workerId, task: key === "BLANK_WORKER" ? "WORKER_EMPTY" : key === "TIMEOUT_WORKER" ? "WORKER_TIMEOUT" : "WORKER_EDIT",
           test: { command: "git", args: ["diff", "--check"] },
         });
         if (key === "ABORT_ACTION") return { stopReason: "cancelled" };
@@ -76,14 +113,84 @@ async function fixture(root: string, role: string, workerId: string) {
         await writeFile(join(cwd, "sample.txt"), "Edited by fixture\n");
         await record(key);
         if (key === "WORKER_EDIT") await emit("Implementation complete");
-      } else if (key === "SILENCE" || key === "PULSE" || key === "STOP") {
+      } else if (key === "WORKER_TIMEOUT") {
+        const sample = join(cwd, "sample.txt");
+        const previous = await readFile(sample, "utf8");
+        if (previous === "Original\n") {
+          await writeFile(sample, "Partial fixture edit\n");
+          await record(key);
+          return hang();
+        }
+        assert.equal(previous, "Partial fixture edit\n");
+        await appendFile(sample, "Recovered fixture edit\n");
+        await record(key);
+        await emit("Resumed in the original worktree");
+      } else if (key === "SILENCE" || key === "STOP") {
+        const cancelled = new Promise<void>((resolve) => {
+          onCancel = async () => {
+            await delay(60);
+            const status = (await rpc(endpoint, "tools/list", {})).status;
+            await record(key + "_CANCEL", { tokenStatus: status });
+            resolve();
+          };
+        });
         await record(key);
         if (key === "STOP") await emit("STOP_READY");
-        if (key !== "PULSE") return hang();
-        for (;;) {
-          await emit("x");
-          await delay(20);
+        await cancelled;
+        return { stopReason: "cancelled" };
+      } else if (key === "PULSE" || key === "PULSE_FINITE") {
+        await record(key);
+        const pulses = Math.ceil((2 * idleMs + 300) / pulseMs);
+        for (let index = 0; key === "PULSE" || index < pulses; index++) {
+          await emit("x", index % 2 === 0);
+          await delay(pulseMs);
         }
+        await emit("Finished streaming");
+      } else if (key === "TOOL_OUTPUT") {
+        await startTool("incremental", "pending");
+        await record(key);
+        for (const output of ["Started", "Working", "Finished"]) {
+          await delay(idleMs / 2);
+          await toolOutput("incremental", output);
+        }
+        await emit("Finished tools");
+      } else if (key === "TOOL_FINITE" || key === "TOOL_THEN_IDLE" || key === "TOOL_TOTAL") {
+        await startTool("slow");
+        const commandMs = key === "TOOL_TOTAL" ? deadlineMs * 2 : idleMs + quietMs;
+        const command = run(process.execPath, ["-e", "setTimeout(() => {}, Number(process.argv[1]))", String(commandMs)], { cwd });
+        void command.catch(() => {});
+        await record(key, { childPid: command.child.pid });
+        if (key === "TOOL_TOTAL") return hang();
+        if (key === "TOOL_FINITE") {
+          await startTool("short");
+          await delay(quietMs / 2);
+          await updateTool("short", "completed");
+        }
+        await command;
+        await updateTool("slow", "completed");
+        if (key === "TOOL_THEN_IDLE") {
+          await updateTool("slow", "in_progress");
+          return hang();
+        }
+        await emit("Finished tools");
+      } else if (key === "NOISE") {
+        await startTool("pending", "pending");
+        await record(key);
+        for (;;) {
+          await emit("unrelated session output", false, "previous-session");
+          await emit(" \t");
+          await updateTool("orphan", "in_progress");
+          await client.notify(methods.client.session.update, { sessionId, update: {
+            sessionUpdate: "tool_call_update", toolCallId: "pending", status: "pending",
+            content: [{ type: "content", content: { type: "text", text: " \t" } }], rawOutput: " \t",
+          } });
+          await toolOutput("pending", "unchanged tool output");
+          await delay(50);
+        }
+      } else if (key === "EXIT") {
+        await record(key);
+        await emit("Exiting");
+        process.exit(17);
       } else if (key === "BLANK") {
         await emit(" \n\t");
       } else if (key === "CANCELLED") {
@@ -109,8 +216,11 @@ async function fixture(root: string, role: string, workerId: string) {
 }
 
 async function verify() {
+  const { startDaemon } = await import("../../packages/server/src/index.js");
   const root = await realpath(await mkdtemp(join(tmpdir(), "myharness-acp-turn-")));
   const repo = join(root, "repo");
+  const dataDir = join(root, "data");
+  process.env.MYHARNESS_ACP_TURN_IDLE_TIMEOUT_MS = String(idleMs);
   process.env.MYHARNESS_ACP_TURN_TIMEOUT_MS = String(deadlineMs);
   process.env.MYHARNESS_ACP_QUIET_NOTICE_MS = String(quietMs);
   let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
@@ -120,7 +230,7 @@ async function verify() {
     await run("git", ["-C", repo, "add", "sample.txt"]);
     await run("git", ["-C", repo, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
       "-c", "commit.gpgsign=false", "commit", "-m", "Initial"]);
-    daemon = await startDaemon(join(root, "data"), 0);
+    daemon = await startDaemon(dataDir, 0);
     async function api<T = unknown>(route: string, body?: object, status = body ? 202 : 200): Promise<T> {
       const response = await fetch(daemon!.url + "/api" + route, { signal: AbortSignal.timeout(7_000),
         ...(body && { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
@@ -137,12 +247,14 @@ async function verify() {
     const { id: workerId } = await register("worker");
     await register("neon", workerId);
     await register("astra");
+    await register("initialize");
     await register("attach");
+    await register("configure");
     const create = async (title: string) => "/rooms/" + (await api<{ id: string }>(`/workspaces/${workspace}/rooms`, { title }, 201)).id;
     const send = (path: string, text: string) => api(path + "/messages", { text });
     const snapshot = (path: string) => api<View>(path + "?diff=0");
     async function wait(path: string, ready: (view: View) => boolean = (view) => !view.hasActiveJob) {
-      const end = Date.now() + 10_000;
+      const end = Date.now() + deadlineMs + 10_000;
       for (;;) {
         const view = await snapshot(path);
         if (ready(view)) return view;
@@ -152,16 +264,23 @@ async function verify() {
     }
     const last = (view: View, kind: RoomEvent["kind"]) => view.events.findLast((event) => event.kind === kind);
     const lastTurn = (view: View) => last(view, "agent_message")?.payload as TurnPayload;
-    const endpoint = async (key: string) => (JSON.parse((await readFile(join(root, key), "utf8")).trim().split("\n").at(-1)!) as { endpoint: string }).endpoint;
+    const fixtureRecord = async (key: string) =>
+      JSON.parse((await readFile(join(root, key), "utf8")).trim().split("\n").at(-1)!) as FixtureRecord;
+    const endpoint = async (key: string) => (await fixtureRecord(key)).endpoint;
     const revoked = async (key: string) => assert.equal((await rpc(await endpoint(key), "tools/list", {})).status, 404);
     const expectPaused = (view: View, message: RegExp) => {
       assert.match(last(view, "paused")?.contentText ?? "", message);
       assert.deepEqual(view.taskState.ownedProcessIds ?? [], []);
     };
 
-    for (const key of ["SILENCE", "PULSE", "ATTACH", "STOP"]) {
+    for (const group of [
+      ["INITIALIZE", "ATTACH", "CONFIGURE"],
+      ["SILENCE", "NOISE", "STOP", "TOOL_OUTPUT"],
+      ["PULSE", "PULSE_FINITE", "TOOL_FINITE", "TOOL_THEN_IDLE", "TOOL_TOTAL", "EXIT"],
+    ]) await Promise.all(group.map(async (key) => {
       const path = await create(key);
-      await send(path, (key === "ATTACH" ? "@attach " : "@worker ") + key);
+      const setup = key === "INITIALIZE" || key === "ATTACH" || key === "CONFIGURE";
+      await send(path, `@${setup ? key.toLowerCase() : "worker"} ${key}`);
       const active = await wait(path, (view) => !!view.taskState.ownedProcessIds?.length &&
         (key !== "STOP" || view.liveTurns.some((turn) => turn.text === "STOP_READY")));
       const pids = active.taskState.ownedProcessIds!;
@@ -172,19 +291,66 @@ async function verify() {
       }
       const view = await wait(path);
       assert(pids.every((pid) => !processTreeIsAlive(pid)), key);
-      await revoked(key);
+      if (key !== "INITIALIZE") await revoked(key);
+      else await fixtureRecord(key);
       if (key === "STOP") {
         assert.equal(lastTurn(view).stopReason, "cancelled");
         assert.equal(last(view, "paused"), undefined);
+      } else if (["PULSE_FINITE", "TOOL_FINITE", "TOOL_OUTPUT"].includes(key)) {
+        assert.equal(lastTurn(view).stopReason, "end_turn");
+        assert(lastTurn(view).durationMs > (key === "PULSE_FINITE" ? idleMs * 2 : idleMs), key);
+        assert.match(last(view, "agent_message")!.contentText!, /Finished (streaming|tools)$/u);
+      } else if (key === "EXIT") {
+        assert.equal(lastTurn(view).stopReason, "provider_error");
+        assert(last(view, "paused")?.contentText);
       } else {
-        expectPaused(view, /ACP turn exceeded its 1800 ms deadline/u);
-        assert.equal(view.events.filter(({ kind }) => kind === "agent_silent").length, key === "SILENCE" ? 1 : 0, key);
-        if (key !== "ATTACH") assert.equal(lastTurn(view).stopReason, "timeout");
+        const total = key === "PULSE" || key === "TOOL_TOTAL";
+        expectPaused(view, new RegExp(total ? `ACP 回合达到总时限（${deadlineMs} 毫秒）` : `ACP 回合空闲超时（${idleMs} 毫秒）`, "u"));
+        if (setup) assert.equal(lastTurn(view), undefined);
+        else {
+          assert.equal(lastTurn(view).stopReason, "timeout");
+          assert.equal(lastTurn(view).timeoutKind, total ? "total" : "idle");
+        }
         if (key === "PULSE") assert((last(view, "agent_message")?.contentText?.length ?? 0) > 15);
+        if (key === "TOOL_THEN_IDLE") assert(lastTurn(view).durationMs > idleMs * 2);
       }
-      await send(path, "@worker RECOVER");
-      assert.equal(last(await wait(path), "agent_message")?.contentText, "Recovered");
-    }
+      const notices = view.events.filter(({ kind }) => kind === "agent_silent").length;
+      if (["SILENCE", "NOISE", "TOOL_THEN_IDLE"].includes(key)) assert.equal(notices, 1, key);
+      else if (setup || key === "TOOL_FINITE" || key === "TOOL_TOTAL") assert.equal(notices, 0, key);
+      if (key === "STOP" || key === "SILENCE") assert.equal((await fixtureRecord(key + "_CANCEL")).tokenStatus, 404);
+      if (key === "TOOL_TOTAL") {
+        const { childPid } = await fixtureRecord(key);
+        assert(childPid && !processIdMayBeActive(childPid), "Timed-out tool process still alive");
+      }
+      if (["SILENCE", "PULSE", "ATTACH", "STOP"].includes(key)) {
+        await send(path, "@worker RECOVER");
+        assert.equal(last(await wait(path), "agent_message")?.contentText, "Recovered");
+      }
+    }));
+
+    const timeoutWorker = await create("Worker timeout and recovery");
+    await send(timeoutWorker, "TIMEOUT_WORKER");
+    const timedOut = await wait(timeoutWorker);
+    expectPaused(timedOut, /ACP 回合空闲超时/u);
+    assert.equal(timedOut.taskState.organization?.phase, "small");
+    const worktree = timedOut.taskState.worktreePath!;
+    assert.equal((await fixtureRecord("WORKER_TIMEOUT")).cwd, worktree);
+    assert.equal(await readFile(join(worktree, "sample.txt"), "utf8"), "Partial fixture edit\n");
+    assert.equal(timedOut.taskState.finalCommitSha, undefined);
+    await revoked("WORKER_TIMEOUT");
+    await daemon.close();
+    daemon = await startDaemon(dataDir, 0);
+    const restored = await snapshot(timeoutWorker);
+    assert.equal(restored.taskState.worktreePath, worktree);
+    assert.equal(restored.taskState.organization?.phase, "small");
+    await api(timeoutWorker + "/resume", {});
+    const resumed = await wait(timeoutWorker);
+    assert.equal(resumed.taskState.organization?.phase, "done", resumed.taskState.pauseReason);
+    assert.equal((await fixtureRecord("WORKER_TIMEOUT")).cwd, worktree);
+    assert(resumed.taskState.finalCommitSha);
+    const committed = await run("git", ["-C", worktree, "show", `${resumed.taskState.finalCommitSha}:sample.txt`]);
+    assert.equal(committed.stdout, "Partial fixture edit\nRecovered fixture edit\n");
+    assert.equal(await readFile(join(repo, "sample.txt"), "utf8"), "Original\n");
 
     const direct = await create("Incomplete direct turns");
     for (const [key, reason, message] of [
@@ -235,7 +401,7 @@ async function verify() {
     assert.equal(last(paused, "test_result"), undefined);
     assert.equal(await readFile(join(paused.taskState.worktreePath!, "sample.txt"), "utf8"), "Edited by fixture\n");
     assert.equal((await readFile(join(root, "WORKER_EMPTY"), "utf8")).trim().split("\n").length, 1);
-    console.log("ACP turn deadline: silent and streaming timeouts, session setup, Stop, token revocation, fresh turns, incomplete replies, explicit retry and action-only delivery passed");
+    console.log("ACP turn deadline: setup, trusted activity, quiet tools, idle/total limits, Stop, real exit, token revocation, retained-worktree recovery and existing reply cases passed");
   } finally {
     await daemon?.close();
     await rm(root, { recursive: true, force: true });
