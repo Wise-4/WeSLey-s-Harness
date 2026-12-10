@@ -78,10 +78,10 @@ export function useTimelineWindow(roomId: string, display: string, entries: Time
     remember(roomId, next);
   }
 
-  const updateWindow = useCallback((element: HTMLElement, top: number) => {
-    const relative = element.scrollTop - top;
-    const first = Math.max(0, Math.min(ids.length - 1, firstGreater(offsets, relative - overscan) - 1));
-    const end = Math.min(ids.length, first + maxRows, firstGreater(offsets, relative + element.clientHeight + overscan));
+  const updateWindow = useCallback((element: HTMLElement, relative: number) => {
+    const clamped = Math.max(0, Math.min(relative, Math.max(0, offsets.at(-1)! - element.clientHeight)));
+    const first = Math.max(0, Math.min(ids.length - 1, firstGreater(offsets, clamped - overscan) - 1));
+    const end = Math.min(ids.length, first + maxRows, firstGreater(offsets, clamped + element.clientHeight + overscan));
     setWindow((previous) => previous?.ids === ids && previous.range.start === first && previous.range.end === end
       ? previous : { ids, range: { start: first, end } });
     setShowLatest(element.scrollHeight - element.scrollTop - element.clientHeight >= tailThreshold);
@@ -107,7 +107,7 @@ export function useTimelineWindow(roomId: string, display: string, entries: Time
     const top = historyTop(element, history.current);
     const nearTail = element.scrollHeight - element.scrollTop - element.clientHeight < tailThreshold;
     save(nearTail ? undefined : readPosition(element, top));
-    updateWindow(element, top);
+    updateWindow(element, nearTail ? offsets.at(-1)! - element.clientHeight : element.scrollTop - top);
     return true;
   }
 
@@ -120,13 +120,14 @@ export function useTimelineWindow(roomId: string, display: string, entries: Time
     const element = view.current;
     if (!element || !history.current) return;
     applyScroll(element, element.scrollHeight);
-    updateWindow(element, historyTop(element, history.current));
+    updateWindow(element, offsets.at(-1)! - element.clientHeight);
   }
 
   const restore = useCallback(() => {
     const element = view.current;
     if (!element || !history.current) return;
     const top = historyTop(element, history.current);
+    let logicalRelative = offsets.at(-1)! - element.clientHeight;
     if (!target) shownTarget.current = undefined;
     if (target && shownTarget.current !== target) {
       const article = document.getElementById(`event-${target.id}`);
@@ -140,19 +141,22 @@ export function useTimelineWindow(roomId: string, display: string, entries: Time
         position.current = next;
         remember(roomId, next);
         shownTarget.current = target;
+        logicalRelative = next ? (offsets[indexFor(next.eventId)] ?? 0) + next.offset : element.scrollTop - top;
       } else {
-        applyScroll(element, top + (offsets[indexFor(target.id)] ?? 0));
+        logicalRelative = offsets[indexFor(target.id)] ?? 0;
+        applyScroll(element, top + logicalRelative);
       }
     } else if (position.current && ids.length) {
       const { eventId, offset, beyondHistory } = position.current;
       const index = indexFor(eventId);
       // A folded row may now be shorter than the offset captured while it was expanded.
       const distance = beyondHistory ? offset : Math.min(offset, offsets[index + 1]! - offsets[index]! - 1);
-      applyScroll(element, top + offsets[index]! + distance);
+      logicalRelative = offsets[index]! + distance;
+      applyScroll(element, top + logicalRelative);
     } else if (!position.current) {
       applyScroll(element, element.scrollHeight);
     }
-    updateWindow(element, top);
+    updateWindow(element, logicalRelative);
   }, [applyScroll, ids, indexFor, offsets, readPosition, roomId, target, updateWindow]);
 
   useLayoutEffect(restore, [restore, range.start, range.end]);
