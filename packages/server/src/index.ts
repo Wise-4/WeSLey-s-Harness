@@ -41,6 +41,7 @@ export async function startDaemon(dataDir: string, port: number) {
     await runtime.recover();
     const server = await startHttpServer(runtime, (token, request, response) => mcp.handle(token, request, response), { port });
     mcp.setBaseUrl(server.url);
+    runtime.startQueuedMessages();
     return {
       url: server.url,
       async close() {

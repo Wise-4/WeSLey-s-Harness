@@ -4,14 +4,14 @@ import {
   GitCommitHorizontal, ListChecks, MessageSquare, PanelRight, RotateCcw, ShieldX, Square, Terminal, X,
 } from "lucide-react";
 import {
-  memo, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState,
+  memo, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
   type FormEvent, type KeyboardEvent, type ReactNode, type Ref, type UIEvent,
 } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
   findRoleMentions, maskRoleMentionCode, normalizeRoleHandle, resolveMessageRoutePreview, roleHandlePattern,
-  type CommandSpec, type DecisionCard, type EmptyFailure, type MemoryUndonePayload, type MemoryUpdatedPayload, type MessageMedia, type MessageImageInput,
+  type CommandSpec, type DecisionCard, type EmptyFailure, type MemoryUndonePayload, type MemoryUpdatedPayload, type MessageMedia,
   type OrganizationState, type RoleProfile, type RoomFileReference,
 } from "@myharness/shared";
 import { ActivityRail, ThoughtStep, ToolSteps } from "./ActivityRail.js";
@@ -22,15 +22,17 @@ import { errorText } from "./api.js";
 import { MarkdownLink } from "./MarkdownLink.js";
 import { MemorySourceBadges, memorySources } from "./MemorySourceBadges.js";
 import { MemoryWriteNotice } from "./MemoryWriteNotice.js";
-import { AddImagesButton, DraftMedia, StoredMessageMedia, fileSourceLabel, useComposerMedia, useFileSuggestions } from "./MessageMedia.js";
+import { AddImagesButton, DraftMedia, StoredMessageMedia, encodeDraftImages, fileSourceLabel, useComposerMedia, useFileSuggestions } from "./MessageMedia.js";
 import { defaultOperatorProfile, type OperatorProfile } from "./preferences.js";
+import { roomDraft } from "./room-drafts.js";
 import type { ConfigOption, LiveTurn, MemoryHit, MessageDraft, RoomDetail, RoomEvent } from "./types.js";
+import { timelineEntryId, useTimelineWindow, type TimelineEntry } from "./use-timeline-window.js";
 import "./chat.css";
 
 const timeFormat = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
 const visibleEvents = new Set<RoomEvent["kind"]>([
   "human_message", "agent_message", "test_result", "commit_created", "decision_requested", "briefing",
-  "restart_detected", "quota_exhausted", "paused",
+  "restart_detected", "previous_processes_detached", "quota_exhausted", "paused",
   "tool_denied", "attachment_notice", "worktree_missing", "memory.updated", "agent_silent",
 ]);
 const markdownPlugins = [remarkGfm];
@@ -111,6 +113,20 @@ function CollapseToggle({ collapsed, onToggle }: { collapsed: boolean; onToggle:
 }
 
 export interface CollapseAllSignal { collapsed: boolean; version: number }
+
+type MessageFolds = Map<number, CollapseAllSignal>;
+
+function useMessageFold(folds: MessageFolds, id: number, signal?: CollapseAllSignal) {
+  const [local, setLocal] = useState(() => folds.get(id));
+  const version = signal?.version ?? 0;
+  const collapsed = local?.version === version ? local.collapsed : signal?.collapsed ?? false;
+  function setCollapsed(value: boolean | ((current: boolean) => boolean)) {
+    const fold = { version, collapsed: typeof value === "function" ? value(collapsed) : value };
+    folds.set(id, fold);
+    setLocal(fold);
+  }
+  return [collapsed, setCollapsed] as const;
+}
 
 async function writeClipboard(text: string): Promise<boolean> {
   try {
@@ -208,8 +224,8 @@ function AgentBody({ text, activity, display, roles, live, startedAt, durationMs
   return <>{hasActivity || live ? <>{rail}{steps}</> : <>{steps}{rail}</>}</>;
 }
 
-function LiveMessage({ turn, role, rolesByHandle, display, stopping, onStop, collapseAllSignal }: {
-  turn: LiveTurn; role?: RoleProfile; display: ChatDisplay; rolesByHandle: ReadonlyMap<string, RoleProfile>; stopping: boolean; onStop: () => void;
+const LiveMessage = memo(function LiveMessage({ turn, role, rolesByHandle, display, stopping, onStop, collapseAllSignal }: {
+  turn: LiveTurn; role?: RoleProfile; display: ChatDisplay; rolesByHandle: ReadonlyMap<string, RoleProfile>; stopping: boolean; onStop: (turnId: string) => void;
   collapseAllSignal?: CollapseAllSignal;
 }) {
   const [collapsed, setCollapsed] = useState(false);
@@ -224,7 +240,7 @@ function LiveMessage({ turn, role, rolesByHandle, display, stopping, onStop, col
         <CopyMarkdown text={turn.text} />
         <CollapseToggle collapsed={collapsed} onToggle={() => setCollapsed((value) => !value)} />
         <button className="mh-turn-stop" type="button" aria-label={role ? `停止 @${role.handle}` : "停止回合"}
-          title="仅停止此回合" disabled={stopping} onClick={onStop}>
+          title="仅停止此回合" disabled={stopping} onClick={() => onStop(turn.turnId)}>
           <Square size={11} aria-hidden="true" /> {stopping ? "停止中" : "停止"}
         </button>
       </MessageHeading>
@@ -235,7 +251,7 @@ function LiveMessage({ turn, role, rolesByHandle, display, stopping, onStop, col
         : <AgentBody text={turn.text} activity={turn} display={display} roles={rolesByHandle} live startedAt={turn.startedAt} />}
     </div>
   </article>;
-}
+});
 
 function MentionText({ text, roles }: { text: string; roles: ReadonlyMap<string, RoleProfile> }) {
   const parts: ReactNode[] = [];
@@ -270,7 +286,7 @@ function FailedReply({ failure, turnId, onRetry, busy }: { failure: EmptyFailure
   </div>;
 }
 
-function ChatMessage({ event, role, rolesByHandle, display, operator, focused, onOpenSource, retryableTurnIds, onRetry, retryBusy, collapseAllSignal }: {
+function ChatMessage({ event, role, rolesByHandle, display, operator, focused, onOpenSource, retryableTurnIds, onRetry, retryBusy, folds, collapseAllSignal }: {
   event: RoomEvent;
   role?: RoleProfile;
   rolesByHandle: ReadonlyMap<string, RoleProfile>;
@@ -281,14 +297,11 @@ function ChatMessage({ event, role, rolesByHandle, display, operator, focused, o
   retryableTurnIds?: string[];
   onRetry: RetryTurn;
   retryBusy: boolean;
+  folds: MessageFolds;
   collapseAllSignal?: CollapseAllSignal;
 }) {
-  const [collapsed, setCollapsed] = useState(false);
   const human = event.kind === "human_message";
-  useEffect(() => {
-    // Human bubbles stay readable so the conversation outline remains scannable.
-    if (!human && collapseAllSignal) setCollapsed(collapseAllSignal.collapsed);
-  }, [collapseAllSignal?.version, human]);
+  const [collapsed, setCollapsed] = useMessageFold(folds, event.id, human ? undefined : collapseAllSignal);
   const payload = event.payload as (MessageMedia & {
     configOptions?: ConfigOption[]; stopReason?: string; activity?: TurnActivity; emptyFailure?: EmptyFailure; turnId?: string; durationMs?: number;
   }) | undefined;
@@ -344,41 +357,61 @@ function CommandEvidence({ event, focused }: { event: RoomEvent; focused: boolea
   </EvidenceCard>;
 }
 
-function EvidenceCard({ event, focused, Icon, title, result, tone, collapsible, preview, copyText, collapseAllSignal, children }: {
+function EvidenceCard({ event, focused, Icon, title, result, tone, folded, controls, children }: {
   event: RoomEvent;
   focused: boolean;
   Icon: typeof Terminal;
   title: string;
   result?: string;
   tone?: "good" | "warn";
-  collapsible?: boolean;
-  preview?: string;
-  copyText?: string;
-  collapseAllSignal?: CollapseAllSignal;
+  folded?: boolean;
+  controls?: ReactNode;
   children?: ReactNode;
 }) {
-  const [collapsed, setCollapsed] = useState(false);
-  useEffect(() => {
-    if (collapseAllSignal) setCollapsed(collapseAllSignal.collapsed);
-  }, [collapseAllSignal?.version]);
-  const folded = !!collapsible && collapsed && !focused;
   return <article id={`event-${event.id}`} tabIndex={-1} data-memory-target={focused || undefined}
-    data-collapsed={folded || undefined}
-    className={`mh-evidence${tone ? ` mh-evidence--${tone}` : ""}`}>
+    data-collapsed={folded || undefined} className={`mh-evidence${tone ? ` mh-evidence--${tone}` : ""}`}>
     <div className="mh-evidence-header">
       <Icon size={15} aria-hidden="true" />
       <strong>{title}</strong>
       {result && <span className="mh-evidence-result">{result}</span>}
       <Timestamp at={event.createdAt} />
-      {copyText && <CopyMarkdown text={copyText} />}
-      {collapsible && <CollapseToggle collapsed={folded} onToggle={() => setCollapsed((value) => !value)} />}
+      {controls}
     </div>
+    {children}
+  </article>;
+}
+
+function BriefingCard({ event, focused, omitSummary, roles, folds, collapseAllSignal }: {
+  event: RoomEvent;
+  focused: boolean;
+  omitSummary?: boolean;
+  roles: ReadonlyMap<string, RoleProfile>;
+  folds: MessageFolds;
+  collapseAllSignal?: CollapseAllSignal;
+}) {
+  const brief = event.payload as NonNullable<OrganizationState["briefing"]>;
+  const title = omitSummary ? "交付验证与改动" : "neon 简报";
+  const preview = omitSummary ? `${brief.files.length} 个改动文件` : brief.summary;
+  const [collapsed, setCollapsed] = useMessageFold(folds, event.id, collapseAllSignal);
+  const folded = collapsed && !focused;
+  return <EvidenceCard event={event} focused={focused} Icon={ListChecks} title={title} tone="good" folded={folded}
+    controls={<>
+      {brief.summary && <CopyMarkdown text={brief.summary} />}
+      <CollapseToggle collapsed={folded} onToggle={() => setCollapsed((value) => !value)} />
+    </>}>
     {folded
       ? <button type="button" className="mh-message-collapsed" onClick={() => setCollapsed(false)}>
         {collapseSummary(preview, `${title}（点击展开）`)}
       </button>
-      : children}
-  </article>;
+      : <>
+        {!omitSummary && <MessageMarkdown text={brief.summary} roles={roles} />}
+        {(brief.verification || brief.files.length > 0) && <details className="mh-stream-detail mh-command-output" open={omitSummary || undefined}>
+          <summary><ChevronDown size={13} aria-hidden="true" />{brief.verification ? "验证结果 · " : ""}{brief.files.length} 个改动文件</summary>
+          {brief.verification && <pre>{brief.verification}</pre>}
+          {!!brief.files.length && <ul>{brief.files.map((file) => <li key={file}><code>{file}</code></li>)}</ul>}
+        </details>}
+      </>}
+  </EvidenceCard>;
 }
 
 type DecisionChoice = { cardId: string; optionId: string };
@@ -420,7 +453,7 @@ function ProcessCapsule({ label, live, nodeId, onOpenStage, children }: {
   </div>;
 }
 
-function TimelineEvent({ event, roles, rolesByHandle, display, operator, currentBranch, focused, onOpenSource, retryableTurnIds, onRetry, retryBusy, undoneMemory, decision, omitBriefingSummary, collapseAllSignal }: {
+const TimelineEvent = memo(function TimelineEvent({ event, roles, rolesByHandle, display, operator, currentBranch, focused, onOpenSource, retryableTurnIds, onRetry, retryBusy, undoneMemory, decision, omitBriefingSummary, folds, collapseAllSignal }: {
   event: RoomEvent;
   roles: Map<string, RoleProfile>;
   rolesByHandle: ReadonlyMap<string, RoleProfile>;
@@ -433,8 +466,9 @@ function TimelineEvent({ event, roles, rolesByHandle, display, operator, current
   onRetry: RetryTurn;
   retryBusy: boolean;
   undoneMemory: boolean;
-  decision: Pick<Parameters<typeof DecisionNotice>[0], "active" | "selected" | "disabled" | "onDecide">;
+  decision?: Pick<Parameters<typeof DecisionNotice>[0], "active" | "selected" | "disabled" | "onDecide">;
   omitBriefingSummary?: boolean;
+  folds: MessageFolds;
   collapseAllSignal?: CollapseAllSignal;
 }) {
   const role = roles.get(event.actorId);
@@ -446,7 +480,7 @@ function TimelineEvent({ event, roles, rolesByHandle, display, operator, current
     case "agent_message":
       return <ChatMessage event={event} role={role} rolesByHandle={rolesByHandle} display={display} operator={operator} focused={focused}
         onOpenSource={onOpenSource} retryableTurnIds={retryableTurnIds} onRetry={onRetry} retryBusy={retryBusy}
-        collapseAllSignal={collapseAllSignal} />;
+        folds={folds} collapseAllSignal={collapseAllSignal} />;
     case "test_result":
       return <CommandEvidence event={event} focused={focused} />;
     case "commit_created": {
@@ -457,20 +491,10 @@ function TimelineEvent({ event, roles, rolesByHandle, display, operator, current
       </EvidenceCard>;
     }
     case "decision_requested":
-      return <DecisionNotice card={event.payload as DecisionCard} event={event} focused={focused} {...decision} />;
-    case "briefing": {
-      const brief = event.payload as NonNullable<OrganizationState["briefing"]>;
-      return <EvidenceCard event={event} focused={focused} Icon={ListChecks} title={omitBriefingSummary ? "交付验证与改动" : "neon 简报"}
-        tone="good" collapsible preview={omitBriefingSummary ? `${brief.files.length} 个改动文件` : brief.summary}
-        copyText={brief.summary} collapseAllSignal={collapseAllSignal}>
-        {!omitBriefingSummary && <MessageMarkdown text={brief.summary} roles={rolesByHandle} />}
-        {(brief.verification || brief.files.length > 0) && <details className="mh-stream-detail mh-command-output" open={omitBriefingSummary || undefined}>
-          <summary><ChevronDown size={13} aria-hidden="true" />{brief.verification ? "验证结果 · " : ""}{brief.files.length} 个改动文件</summary>
-          {brief.verification && <pre>{brief.verification}</pre>}
-          {!!brief.files.length && <ul>{brief.files.map((file) => <li key={file}><code>{file}</code></li>)}</ul>}
-        </details>}
-      </EvidenceCard>;
-    }
+      return <DecisionNotice card={event.payload as DecisionCard} event={event} focused={focused} {...decision!} />;
+    case "briefing":
+      return <BriefingCard event={event} focused={focused} omitSummary={omitBriefingSummary} roles={rolesByHandle}
+        folds={folds} collapseAllSignal={collapseAllSignal} />;
     case "tool_denied":
       return <EvidenceCard event={event} focused={focused} Icon={ShieldX} title="工具请求已拒绝" tone="warn"
         result={role ? `@${role.handle}` : undefined}>
@@ -491,6 +515,10 @@ function TimelineEvent({ event, roles, rolesByHandle, display, operator, current
       </EvidenceCard>;
     case "restart_detected":
       return <EvidenceCard event={event} focused={focused} Icon={RotateCcw} title="守护进程重启，等待继续" tone="warn" />;
+    case "previous_processes_detached":
+      return <EvidenceCard event={event} focused={focused} Icon={Check} title="操作者已核对并解除旧进程关联">
+        <p>{event.contentText}</p>
+      </EvidenceCard>;
     case "paused":
     case "quota_exhausted":
       return <EvidenceCard event={event} focused={focused} Icon={CircleAlert} title={event.kind === "paused" ? "任务已暂停" : "模型额度受限"} tone="warn">
@@ -501,9 +529,9 @@ function TimelineEvent({ event, roles, rolesByHandle, display, operator, current
         {event.contentText && <MessageMarkdown text={event.contentText} />}
       </EvidenceCard>;
   }
-}
+});
 
-export function ChatTimeline({ room, roles, display = "briefing", operator = defaultOperatorProfile, focusedSource, onOpenSource, onStopTurn, stoppingTurnIds, onRetry, retryBusy, onLoadHistory, onDecide, onOpenStage, collapseAllSignal }: {
+interface ChatTimelineProps {
   room: RoomDetail;
   roles: RoleProfile[];
   display?: ChatDisplay;
@@ -518,100 +546,30 @@ export function ChatTimeline({ room, roles, display = "briefing", operator = def
   onDecide?: Decide;
   onOpenStage?: OpenStage;
   collapseAllSignal?: CollapseAllSignal;
-}) {
-  const scroller = useRef<HTMLDivElement>(null);
-  const followTail = useRef(true);
-  const [showLatest, setShowLatest] = useState(false);
+}
+
+export function ChatTimeline(props: ChatTimelineProps) {
+  return <RoomTimeline key={props.room.id} {...props} />;
+}
+
+function RoomTimeline({ room, roles, display = "briefing", operator = defaultOperatorProfile, focusedSource, onOpenSource, onStopTurn, stoppingTurnIds, onRetry, retryBusy, onLoadHistory, onDecide, onOpenStage, collapseAllSignal }: ChatTimelineProps) {
   const [loadingHistory, setLoadingHistory] = useState(false);
-  const [historyError, setHistoryError] = useState("");
-  const anchor = useRef<{ first?: number; height: number } | undefined>(undefined);
+  const [historyError, setHistoryError] = useState<{ message: string; until?: number }>();
   const historyRequest = useRef<AbortController | undefined>(undefined);
+  const autoHistory = useRef<number | undefined>(undefined);
+  const [folds] = useState<MessageFolds>(() => new Map());
   const firstEventId = room.events[0]?.id;
   const source = focusedSource?.roomId === room.id ? focusedSource : undefined;
   const seekingSource = source !== undefined && firstEventId !== undefined && source.id < firstEventId &&
     room.hasMoreEvents && !!onLoadHistory;
-  const target = !seekingSource || historyError ? source : undefined;
+  const target = !seekingSource || historyError?.until === source?.id ? source : undefined;
   const roleById = useMemo(() => new Map(roles.map((role) => [role.id, role])), [roles]);
   const roleByHandle = useMemo(() => new Map(roles.map((role) => [normalizeRoleHandle(role.handle), role])), [roles]);
-
-  function jumpToLatest() {
-    followTail.current = true;
-    setShowLatest(false);
-    const view = scroller.current;
-    if (view) view.scrollTop = view.scrollHeight;
-  }
-
-  async function readMore() {
-    if (!onLoadHistory || !room.hasMoreEvents || historyRequest.current || seekingSource && !historyError) return;
-    const view = scroller.current;
-    if (!view) return;
-    const request = new AbortController();
-    historyRequest.current = request;
-    if (!seekingSource) anchor.current = { first: firstEventId, height: view.scrollHeight };
-    followTail.current = false;
-    setLoadingHistory(true);
-    setHistoryError("");
-    try {
-      const added = await onLoadHistory(seekingSource ? source.id : undefined, request.signal);
-      if (!added) anchor.current = undefined;
-      else if (anchor.current) anchor.current.height = view.scrollHeight;
-    } catch (error) {
-      if (!request.signal.aborted) setHistoryError(errorText(error));
-      anchor.current = undefined;
-    } finally {
-      if (historyRequest.current === request) historyRequest.current = undefined;
-      if (!request.signal.aborted) setLoadingHistory(false);
-    }
-  }
-
-  useEffect(() => () => historyRequest.current?.abort(), []);
-  useEffect(() => {
-    if (!seekingSource || !onLoadHistory || !source) return;
-    const request = new AbortController();
-    setHistoryError("");
-    void onLoadHistory(source.id, request.signal).catch((error: unknown) => {
-      if (!request.signal.aborted) setHistoryError(errorText(error));
-    });
-    return () => request.abort();
-  }, [seekingSource, onLoadHistory, source, firstEventId]);
-
-  useLayoutEffect(() => {
-    followTail.current = true;
-    setShowLatest(false);
-  }, [room.id]);
-  useLayoutEffect(() => {
-    const view = scroller.current;
-    if (!view) return;
-    if (anchor.current && anchor.current.first !== firstEventId) {
-      view.scrollTop += view.scrollHeight - anchor.current.height;
-      anchor.current = undefined;
-    } else if (followTail.current && !seekingSource) view.scrollTop = view.scrollHeight;
-  }, [room.id, room.events, room.liveTurns, room.retryableTurnIds, room.taskState.organization?.decision, display, firstEventId, seekingSource]);
-
-  useLayoutEffect(() => {
-    if (!target) return;
-    const view = scroller.current;
-    const element = document.getElementById(`event-${target.id}`);
-    if (!view || !element || !view.contains(element)) return;
-    followTail.current = false;
-    const bounds = element.getBoundingClientRect();
-    view.scrollTop += bounds.top - view.getBoundingClientRect().top - Math.max(12, (view.clientHeight - bounds.height) / 3);
-    element.focus({ preventScroll: true });
-    setShowLatest(view.scrollHeight - view.scrollTop - view.clientHeight >= 64);
-  }, [target, room.id]);
-
-  function trackScroll({ currentTarget }: UIEvent<HTMLDivElement>) {
-    if (currentTarget.scrollTop < 72 && !historyError) void readMore();
-    const nearTail = currentTarget.scrollHeight - currentTarget.scrollTop - currentTarget.clientHeight < 64;
-    followTail.current = nearTail;
-    setShowLatest(!nearTail);
-  }
-
-  const organization = room.taskState.organization;
+  const { organization, team, mandateEpoch, taskSourceEventId, finalCommitSha, taskBranch } = room.taskState;
   const activeCard = organization?.decision;
   const [accepted, setAccepted] = useState<DecisionChoice>();
   const deciding = useRef(false);
-  async function choose(cardId: string, optionId: string) {
+  const choose = useCallback(async (cardId: string, optionId: string) => {
     if (!onDecide || deciding.current) return;
     deciding.current = true;
     try {
@@ -619,23 +577,32 @@ export function ChatTimeline({ room, roles, display = "briefing", operator = def
       setAccepted({ cardId, optionId });
     } catch { /* The room reports the failed request. */ }
     finally { deciding.current = false; }
-  }
+  }, [onDecide]);
 
-  const { events, undoneMemory, choices } = useMemo(() => {
+  const { events, undoneMemory, choices, activeCardEvent } = useMemo(() => {
     const list: RoomEvent[] = [];
     const undoneMemory = new Set<number>();
     const choices = new Map<string, string>();
+    let activeCardEvent: RoomEvent | undefined;
     for (const event of room.events) {
       if (event.kind === "memory.undone") undoneMemory.add((event.payload as MemoryUndonePayload).eventId);
       if (event.kind === "human_message") {
         const choice = event.payload as DecisionChoice | undefined;
         if (choice?.cardId && choice.optionId) choices.set(choice.cardId, choice.optionId);
       }
-      if (visibleEvents.has(event.kind) || event.id === target?.id) list.push(event);
+      if (activeCard && event.kind === "decision_requested" && (event.payload as DecisionCard).id === activeCard.id) {
+        activeCardEvent = event;
+      } else if (visibleEvents.has(event.kind) || event.id === target?.id) list.push(event);
     }
-    if (target && !list.some(({ id }) => id === target.id)) list.push(target);
-    return { events: target ? list.sort((left, right) => left.seq - right.seq) : list, undoneMemory, choices };
-  }, [room.events, target]);
+    if (target && target.id !== activeCardEvent?.id && !list.some(({ id }) => id === target.id)) {
+      if (activeCard && target.kind === "decision_requested" && (target.payload as DecisionCard).id === activeCard.id) activeCardEvent = target;
+      else {
+        list.push(target);
+        list.sort((left, right) => left.seq - right.seq);
+      }
+    }
+    return { events: list, undoneMemory, choices, activeCardEvent };
+  }, [room.events, target, activeCard]);
 
   const { entries, omitBriefingIds } = useMemo(() => {
     const omitBriefingIds = new Set<number>();
@@ -652,9 +619,9 @@ export function ChatTimeline({ room, roles, display = "briefing", operator = def
         omitBriefingIds.add(event.id);
         return true;
       });
-      return { entries: filtered as Array<RoomEvent | RoomEvent[]>, omitBriefingIds };
+      return { entries: filtered as TimelineEntry[], omitBriefingIds };
     }
-    const result: Array<RoomEvent | RoomEvent[]> = [];
+    const result: TimelineEntry[] = [];
     const directRequests = new Set(events.filter((event) => event.kind === "human_message" &&
       findRoleMentions(event.contentText?.trimStart() ?? "")[0]?.start === 0).map(({ id }) => id));
     const briefTexts = new Set(events.filter(({ kind }) => kind === "briefing")
@@ -665,9 +632,9 @@ export function ChatTimeline({ room, roles, display = "briefing", operator = def
       const isAgent = event.kind === "agent_message";
       const role = roleById.get(event.actorId);
       if (!focused && (event.kind === "human_message" && payload?.cardId ||
-        isAgent && event.actorId === room.taskState.team?.neonRoleId && !payload?.emptyFailure &&
+        isAgent && event.actorId === team?.neonRoleId && !payload?.emptyFailure &&
           briefTexts.has(`${event.mandateEpoch}:${(event.contentText ?? "").trim()}`))) continue;
-      const astra = event.actorId === room.taskState.team?.astraRoleId || role?.handle === "astra";
+      const astra = event.actorId === team?.astraRoleId || role?.handle === "astra";
       const process = event.kind === "test_result" || event.kind === "commit_created" ||
         isAgent && !payload?.emptyFailure && (payload?.instanceId || astra && payload?.requestEventId !== undefined && !directRequests.has(payload.requestEventId));
       if (process && !focused) {
@@ -677,25 +644,94 @@ export function ChatTimeline({ room, roles, display = "briefing", operator = def
       } else result.push(event);
     }
     return { entries: result, omitBriefingIds };
-  }, [display, events, roleById, room.taskState.team, target]);
+  }, [display, events, roleById, team, target]);
 
-  const hasCardEvent = events.some(({ kind, payload }) => kind === "decision_requested" && (payload as DecisionCard).id === activeCard?.id);
-  function decisionProps(cardId?: string) {
+  const timeline = useTimelineWindow(room.id, display, entries, target);
+  const destination = source?.id ?? timeline.restoreEventId;
+  const until = onLoadHistory && room.hasMoreEvents && destination !== undefined &&
+    firstEventId !== undefined && destination < firstEventId ? destination : undefined;
+  async function readMore(to?: number) {
+    if (!onLoadHistory || !room.hasMoreEvents || historyRequest.current) return;
+    const request = new AbortController();
+    historyRequest.current = request;
+    if (to === undefined) timeline.holdPosition();
+    setLoadingHistory(true);
+    setHistoryError(undefined);
+    try {
+      await onLoadHistory(to, request.signal);
+    } catch (error) {
+      if (!request.signal.aborted) setHistoryError({ message: errorText(error), until: to });
+    } finally {
+      if (historyRequest.current === request) historyRequest.current = undefined;
+      if (!request.signal.aborted) setLoadingHistory(false);
+    }
+  }
+
+  useEffect(() => () => historyRequest.current?.abort(), []);
+  useEffect(() => {
+    if (until === undefined) {
+      autoHistory.current = undefined;
+      return;
+    }
+    if (loadingHistory || autoHistory.current === until) return;
+    const timer = window.setTimeout(() => {
+      autoHistory.current = until;
+      void readMore(until);
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [until, loadingHistory, onLoadHistory]);
+
+  function trackScroll({ currentTarget }: UIEvent<HTMLDivElement>) {
+    if (timeline.trackScroll(currentTarget) && currentTarget.scrollTop < 72 && !historyError && until === undefined) void readMore();
+  }
+
+  const disabled = retryBusy || !!room.hasActiveJob || !onDecide;
+  const decisionProps = useCallback((cardId: string) => {
     return {
-      active: !!cardId && activeCard?.id === cardId,
-      selected: cardId ? choices.get(cardId) ?? (accepted?.cardId === cardId ? accepted.optionId : undefined) : undefined,
-      disabled: retryBusy || !!room.hasActiveJob || !onDecide,
+      active: activeCard?.id === cardId,
+      selected: choices.get(cardId) ?? (accepted?.cardId === cardId ? accepted.optionId : undefined),
+      disabled,
       onDecide: choose,
     };
-  }
+  }, [activeCard?.id, accepted, choices, disabled, choose]);
+  const { start, end } = timeline.range;
+  const { retryableTurnIds } = room;
+  const historyRows = useMemo(() => entries.slice(start, end).map((entry) => {
+    const id = timelineEntryId(entry);
+    if (Array.isArray(entry)) {
+      const names = [...new Set(entry.filter(({ kind }) => kind === "agent_message").map(({ actorId }) => roleById.get(actorId)?.handle ?? actorId))];
+      const label = names.length ? names.map((name) => `@${name}`).join("、") : "验证与交付";
+      const last = entry.at(-1)!;
+      const payload = last.payload as { instanceId?: string; requestEventId?: number } | undefined;
+      const node = organization?.nodes.find(({ id, tier, roleId }) => payload?.instanceId
+        ? id === payload.instanceId : tier === "astra" && roleId === last.actorId);
+      const currentTask = last.mandateEpoch === mandateEpoch || (payload?.requestEventId !== undefined &&
+        payload.requestEventId === taskSourceEventId);
+      return <div key={id} data-timeline-row={id} className="mh-timeline-row">
+        <ProcessCapsule label={`${label} · ${entry.length} 条执行记录`}
+          onOpenStage={currentTask && organization ? onOpenStage : undefined} nodeId={node?.id} />
+      </div>;
+    }
+    return <div key={id} data-timeline-row={id} className="mh-timeline-row">
+      <TimelineEvent event={entry} roles={roleById} rolesByHandle={roleByHandle} display={display}
+        operator={operator} focused={id === target?.id}
+        currentBranch={entry.kind === "commit_created" && entry.contentText === finalCommitSha ? taskBranch : undefined}
+        onOpenSource={onOpenSource} retryableTurnIds={retryableTurnIds} onRetry={onRetry} retryBusy={retryBusy}
+        undoneMemory={undoneMemory.has(id)} decision={entry.kind === "decision_requested" ? decisionProps((entry.payload as DecisionCard).id) : undefined}
+        omitBriefingSummary={omitBriefingIds.has(id)} folds={folds} collapseAllSignal={collapseAllSignal} />
+    </div>;
+  }), [entries, start, end, roleById, roleByHandle, organization, mandateEpoch, taskSourceEventId, onOpenStage,
+    display, operator, target?.id, finalCommitSha, taskBranch, onOpenSource, retryableTurnIds, onRetry, retryBusy,
+    undoneMemory, decisionProps, omitBriefingIds, folds, collapseAllSignal]);
+  const historyBusy = loadingHistory || until !== undefined && autoHistory.current !== until;
   return <section className="mh-timeline" aria-label="房间消息" data-display={display}>
-    <div className="mh-timeline-scroll" ref={scroller} onScroll={trackScroll} tabIndex={0}>
-      <div className="mh-timeline-content">
+    <div className="mh-timeline-scroll" ref={timeline.view} onScroll={trackScroll} tabIndex={0}>
+      <div className="mh-timeline-content" ref={timeline.content}>
         {room.hasMoreEvents && onLoadHistory && <div className="mh-history-start">
-          <button type="button" className="button secondary" disabled={loadingHistory || !!seekingSource && !historyError} onClick={() => { void readMore(); }}>
-            {loadingHistory || seekingSource && !historyError ? "正在加载历史…" : "加载更早消息"}
+          <button type="button" className="button secondary" disabled={historyBusy} onClick={() => { void readMore(until); }}>
+            {historyBusy ? "正在加载历史…" : "加载更早消息"}
           </button>
-          {historyError && <p role="alert">{historyError}</p>}
+          {historyError && <p role="alert">{historyError.message}</p>}
         </div>}
         {entries.length === 0 && !activeCard && room.liveTurns.length === 0 && <div className="mh-chat-empty">
           <span><MessageSquare size={22} aria-hidden="true" /></span>
@@ -707,34 +743,19 @@ export function ChatTimeline({ room, roles, display = "briefing", operator = def
             <span><kbd>Shift</kbd> + <kbd>Enter</kbd> 换行</span>
           </div>
         </div>}
-        {entries.map((entry) => {
-          if (Array.isArray(entry)) {
-            const names = [...new Set(entry.filter(({ kind }) => kind === "agent_message").map(({ actorId }) => roleById.get(actorId)?.handle ?? actorId))];
-            const label = names.length ? names.map((name) => `@${name}`).join("、") : "验证与交付";
-            const last = entry.at(-1)!;
-            const payload = last.payload as { instanceId?: string; requestEventId?: number } | undefined;
-            const node = organization?.nodes.find(({ id, tier, roleId }) => payload?.instanceId
-              ? id === payload.instanceId : tier === "astra" && roleId === last.actorId);
-            const currentTask = last.mandateEpoch === room.taskState.mandateEpoch || (payload?.requestEventId !== undefined &&
-              payload.requestEventId === room.taskState.taskSourceEventId);
-            return <ProcessCapsule key={entry[0]!.id} label={`${label} · ${entry.length} 条执行记录`}
-              onOpenStage={currentTask && organization ? onOpenStage : undefined} nodeId={node?.id} />;
-          }
-          const cardId = entry.kind === "decision_requested" ? (entry.payload as DecisionCard).id : undefined;
-          return <TimelineEvent key={entry.id} event={entry} roles={roleById} rolesByHandle={roleByHandle}
-            display={display} operator={operator} focused={entry.id === target?.id}
-            currentBranch={entry.kind === "commit_created" && entry.contentText === room.taskState.finalCommitSha ? room.taskState.taskBranch : undefined}
-            onOpenSource={onOpenSource} retryableTurnIds={room.retryableTurnIds} onRetry={onRetry} retryBusy={retryBusy}
-            undoneMemory={undoneMemory.has(entry.id)} decision={decisionProps(cardId)}
-            omitBriefingSummary={omitBriefingIds.has(entry.id)} collapseAllSignal={collapseAllSignal} />;
-        })}
-        {activeCard && !hasCardEvent && <DecisionNotice card={activeCard} {...decisionProps(activeCard.id)} />}
+        <div className="mh-timeline-history" ref={timeline.history}>
+          {timeline.before > 0 && <div style={{ height: timeline.before }} aria-hidden="true" />}
+          {historyRows}
+          {timeline.after > 0 && <div style={{ height: timeline.after }} aria-hidden="true" />}
+        </div>
+        {activeCard && <DecisionNotice card={activeCard} event={activeCardEvent}
+          focused={!!activeCardEvent && activeCardEvent.id === target?.id} {...decisionProps(activeCard.id)} />}
         {room.liveTurns.map((turn) => {
           const role = roleById.get(turn.roleId);
           const stopping = stoppingTurnIds?.has(turn.turnId) ?? false;
           const onStop = () => onStopTurn(turn.turnId);
           const nodes = organization?.nodes.filter(({ tier, roleId, status }) => tier !== "neon" && roleId === turn.roleId && status === "running");
-          if (display === "briefing" && nodes?.length && turn.roleId !== room.taskState.team?.neonRoleId) {
+          if (display === "briefing" && nodes?.length && turn.roleId !== team?.neonRoleId) {
             return <ProcessCapsule key={turn.turnId} label={`@${role?.handle ?? turn.roleId} · 执行中`} live
               onOpenStage={onOpenStage} nodeId={nodes.length === 1 ? nodes[0]?.id : undefined}>
               <button type="button" className="icon-button" disabled={stopping} onClick={onStop}
@@ -742,11 +763,11 @@ export function ChatTimeline({ room, roles, display = "briefing", operator = def
             </ProcessCapsule>;
           }
           return <LiveMessage key={turn.turnId} turn={turn} role={role} rolesByHandle={roleByHandle} display={display}
-            stopping={stopping} onStop={onStop} collapseAllSignal={collapseAllSignal} />;
+            stopping={stopping} onStop={onStopTurn} collapseAllSignal={collapseAllSignal} />;
         })}
       </div>
     </div>
-    {showLatest && <button type="button" className="button secondary mh-latest-button" onClick={jumpToLatest}>
+    {timeline.showLatest && <button type="button" className="button secondary mh-latest-button" onClick={timeline.jumpToLatest}>
       <ArrowDown size={14} aria-hidden="true" /> 滚动到底部
     </button>}
   </section>;
@@ -788,23 +809,22 @@ export function Composer(props: ComposerProps) {
 }
 
 function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: ComposerProps) {
-  const [text, setText] = useState("");
-  const [reviewTaskHead, setReviewTaskHead] = useState<string>();
+  const [draftStore] = useState(() => roomDraft(room.id));
+  const { content: { text, reviewTaskHead }, images, references, phase, error } =
+    useSyncExternalStore(draftStore.subscribe, draftStore.read, draftStore.read);
   const [caret, setCaret] = useState(0);
   const [index, setIndex] = useState(0);
   const [focused, setFocused] = useState(false);
   const [dismissed, setDismissed] = useState(false);
   const [composing, setComposing] = useState(false);
   const [preview, setPreview] = useState(false);
-  const [encoding, setEncoding] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [mentionLeft, setMentionLeft] = useState(0);
   const selection = useRef({ start: 0, end: 0 });
   const textarea = useRef<HTMLTextAreaElement>(null);
   const measure = useRef<CanvasRenderingContext2D | undefined>(undefined);
-  const draftRevision = useRef(0);
-  const submitting = useRef(false);
-  const media = useComposerMedia(() => { draftRevision.current++; });
+  const media = useComposerMedia(draftStore);
+  const encoding = phase === "encoding";
   const listId = useId();
   const currentMention = !dismissed && !composing && focused && !preview ? mentionAt(text, caret) : undefined;
   const query = currentMention?.query ?? "";
@@ -817,12 +837,7 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
   const expanded = !!currentMention;
   const activeOptionId = optionCount ? `${listId}-${highlight}` : undefined;
   const byHandle = new Map(roles.map((role) => [normalizeRoleHandle(role.handle), role]));
-  const hasContent = !!text.trim() || media.images.length > 0;
-  const draft: MessageDraft = {
-    text,
-    ...(reviewTaskHead && { reviewTaskHead }),
-    ...(media.references.length > 0 && { fileReferences: media.references }),
-  };
+  const hasContent = !!text.trim() || images.length > 0;
   const route = hasContent && !composing ? resolveMessageRoutePreview({ text }, roles, room) : undefined;
   const staleReview = !!reviewTaskHead && reviewTaskHead !== room.taskState.finalCommitSha;
   const directReview = !!reviewTaskHead && route?.kind === "direct";
@@ -870,10 +885,11 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
     if (activeOptionId) document.getElementById(activeOptionId)?.scrollIntoView({ block: "nearest" });
   }, [activeOptionId]);
 
-  function updateText(value: string, position: number) {
-    draftRevision.current++;
-    setText(value);
-    if (!value.trim()) setReviewTaskHead(undefined);
+  function updateText(value: string, position: number, review = { reviewTaskHead }) {
+    const taskHead = value.trim() ? review.reviewTaskHead : undefined;
+    if (value !== text || taskHead !== reviewTaskHead) {
+      draftStore.update({ content: { text: value, reviewTaskHead: taskHead }, error: undefined });
+    }
     setCaret(position);
     setIndex(0);
     setDismissed(false);
@@ -927,40 +943,45 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
 
   function insertReviewDraft(value: string, taskHead?: string) {
     const next = text.startsWith(value) ? text : text.trim() ? `${value}\n\n---\n\n${text}` : value;
-    setReviewTaskHead(taskHead);
-    updateText(next, value.length);
+    updateText(next, value.length, { reviewTaskHead: taskHead });
     placeCaret(value.length);
   }
 
   useImperativeHandle(ref, () => ({ insertReviewDraft, focus: () => textarea.current?.focus() }));
 
   function cancelReviewBase() {
-    draftRevision.current++;
-    setReviewTaskHead(undefined);
+    draftStore.update({ content: { text } });
   }
 
   async function submit() {
-    if (!hasContent || invalidRoute || sending || composing || submitting.current) return;
-    const revision = draftRevision.current;
-    submitting.current = true;
-    let attachments: MessageImageInput[] = [];
+    const submitted = draftStore.read();
+    if (!hasContent || invalidRoute || sending || composing || submitted.phase) return;
+    const draft: MessageDraft = {
+      ...submitted.content,
+      ...(submitted.references.length > 0 && { fileReferences: submitted.references }),
+    };
+    if (!draftStore.update({ phase: submitted.images.length ? "encoding" : "sending", error: undefined })) return;
     try {
-      if (media.images.length) {
-        setEncoding(true);
-        try { attachments = await media.encodeImages(); }
-        catch (cause) { media.setWarning(errorText(cause)); return; }
-        finally { setEncoding(false); }
+      if (submitted.images.length) {
+        draft.attachments = await encodeDraftImages(submitted.images);
+        if (!draftStore.update({ phase: "sending" })) return;
       }
-      await onSend(attachments.length ? { ...draft, attachments } : draft);
-      if (draftRevision.current === revision) {
-        updateText("", 0);
-        media.reset();
+      await onSend(draft);
+      const latest = draftStore.read();
+      const unchanged = latest.content === submitted.content;
+      draftStore.update({
+        content: unchanged ? { text: "" } : latest.content,
+        images: latest.images.filter((image) => !submitted.images.includes(image)),
+        references: latest.references.filter((reference) => !submitted.references.includes(reference)),
+      });
+      if (unchanged) {
+        setCaret(0);
         setPreview(false);
       }
-    } catch {
-      // The room reports the failed request. Keep the submitted draft available.
+    } catch (cause) {
+      draftStore.update({ error: errorText(cause) });
     } finally {
-      submitting.current = false;
+      draftStore.update({ phase: undefined });
     }
   }
 
@@ -1028,20 +1049,20 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
           const file = item.getAsFile();
           if (file) files.push(file);
         }
-        if (!files.length || sending || encoding) return;
+        if (!files.length) return;
         if (!clipboardData.getData("text/plain")) event.preventDefault();
         media.addImages(files);
       }} onDragOver={(event) => {
         if (!event.dataTransfer.types.includes("Files")) return;
         event.preventDefault();
-        if (!sending && !encoding) setDragging(true);
+        setDragging(true);
       }} onDragLeave={(event) => {
         if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDragging(false);
       }} onDrop={(event) => {
         if (!event.dataTransfer.types.includes("Files")) return;
         event.preventDefault();
         setDragging(false);
-        if (!sending && !encoding) media.addImages(Array.from(event.dataTransfer.files));
+        media.addImages(Array.from(event.dataTransfer.files));
       }}>
       {reviewTaskHead && <div className="mh-review-base" data-stale={staleReview || undefined}>
         <span>{staleReview ? "原批注提交 " : "基于本任务提交 "}<code title={reviewTaskHead}>{reviewTaskHead.slice(0, 12)}</code>{staleReview ? " 已失效" : " 修订"}</span>
@@ -1095,10 +1116,10 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
           {fileOptions.truncated && <p className="mh-file-suggestion-status" role="status">输入更具体的路径以缩小结果</p>}
         </div>}
       </div>}
-      <DraftMedia images={media.images} references={media.references} warning={media.warning}
+      <DraftMedia images={images} references={references} warning={[error, media.warning].filter(Boolean).join("\n")}
         onRemoveImage={media.removeImage} onRemoveReference={media.removeReference} />
       <div className="mh-composer-bar">
-        <AddImagesButton disabled={sending || encoding} onAdd={media.addImages} />
+        <AddImagesButton onAdd={media.addImages} />
         <button type="button" className="icon-button mh-mention-button" onClick={() => insertAtCaret("@")}
           aria-label={roles.length ? "点名角色" : "引用文件"} title="点名角色或查找文件">
           <AtSign size={16} aria-hidden="true" />
@@ -1110,9 +1131,9 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
         <span className="mh-composer-route" role="status" aria-label="消息接收方" title={routeLabel}>
           {route?.kind !== "direct" && <ArrowRight size={13} aria-hidden="true" />}{routeLabel}
         </span>
-        <button type="submit" className="button primary mh-send" disabled={sending || encoding || composing || !hasContent || invalidRoute}
+        <button type="submit" className="button primary mh-send" disabled={sending || !!phase || composing || !hasContent || invalidRoute}
           title="Enter 发送，Shift + Enter 换行">
-          {encoding ? "读取图片中" : sending ? "发送中" : "发送"} <ArrowUp size={15} aria-hidden="true" />
+          {encoding ? "读取图片中" : sending || phase ? "发送中" : "发送"} <ArrowUp size={15} aria-hidden="true" />
         </button>
       </div>
     </form>

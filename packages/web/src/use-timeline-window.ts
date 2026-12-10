@@ -1,0 +1,190 @@
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { RoomEvent } from "./types.js";
+
+export type TimelineEntry = RoomEvent | RoomEvent[];
+type Position = { eventId: number; offset: number; beyondHistory?: boolean } | undefined;
+type Range = { start: number; end: number };
+
+const estimatedHeight = 84;
+const initialRows = 48;
+const maxRows = 96;
+const overscan = 480;
+const tailThreshold = 64;
+const positions = new Map<string, NonNullable<Position>>();
+
+export function timelineEntryId(entry: TimelineEntry): number {
+  return Array.isArray(entry) ? entry[0]!.id : entry.id;
+}
+
+function remember(roomId: string, position: Position) {
+  positions.delete(roomId);
+  if (!position) return;
+  positions.set(roomId, position);
+  if (positions.size > 100) positions.delete(positions.keys().next().value!);
+}
+
+function firstGreater(values: readonly number[], target: number): number {
+  let low = 0;
+  let high = values.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (values[middle]! <= target) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
+function historyTop(view: HTMLElement, history: HTMLElement) {
+  return view.scrollTop + history.getBoundingClientRect().top - view.getBoundingClientRect().top;
+}
+
+export function useTimelineWindow(roomId: string, display: string, entries: TimelineEntry[], target?: RoomEvent) {
+  const view = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLDivElement>(null);
+  const history = useRef<HTMLDivElement>(null);
+  const initial = useRef(positions.get(roomId)).current;
+  // An absent position follows the tail. Otherwise the offset is relative to the top of the event row.
+  const position = useRef<Position>(initial);
+  const shownTarget = useRef<RoomEvent | undefined>(undefined);
+  const appliedScroll = useRef<number | undefined>(undefined);
+  const heights = useMemo(() => new Map<number, number>(), [display]);
+  const [revision, setRevision] = useState(0);
+  const [showLatest, setShowLatest] = useState(false);
+  const { ids, byEvent } = useMemo(() => {
+    const byEvent = new Map<number, number>();
+    const ids = entries.map((entry, index) => {
+      if (Array.isArray(entry)) for (const event of entry) byEvent.set(event.id, index);
+      else byEvent.set(entry.id, index);
+      return timelineEntryId(entry);
+    });
+    return { ids, byEvent };
+  }, [entries]);
+  const offsets = useMemo(() => {
+    const result = [0];
+    for (const id of ids) result.push(result.at(-1)! + (heights.get(id) ?? estimatedHeight));
+    return result;
+  }, [ids, heights, revision]);
+  const indexFor = useCallback((eventId: number) => byEvent.get(eventId) ??
+    Math.min(ids.length - 1, firstGreater(ids, eventId)), [byEvent, ids]);
+  const requestedTarget = target === shownTarget.current ? undefined : target;
+  const anchorId = requestedTarget?.id ?? position.current?.eventId;
+  const anchorIndex = anchorId === undefined ? ids.length - 1 : indexFor(anchorId);
+  const start = Math.max(0, Math.min(anchorIndex - (anchorId === undefined ? initialRows - 1 : initialRows / 2), ids.length - initialRows));
+  const [windowState, setWindow] = useState<{ ids: number[]; range: Range }>();
+  const range = windowState?.ids === ids ? windowState.range : { start, end: Math.min(start + initialRows, ids.length) };
+
+  function save(next: Position) {
+    position.current = next;
+    remember(roomId, next);
+  }
+
+  const updateWindow = useCallback((element: HTMLElement, top: number) => {
+    const relative = element.scrollTop - top;
+    const first = Math.max(0, Math.min(ids.length - 1, firstGreater(offsets, relative - overscan) - 1));
+    const end = Math.min(ids.length, first + maxRows, firstGreater(offsets, relative + element.clientHeight + overscan));
+    setWindow((previous) => previous?.ids === ids && previous.range.start === first && previous.range.end === end
+      ? previous : { ids, range: { start: first, end } });
+    setShowLatest(element.scrollHeight - element.scrollTop - element.clientHeight >= tailThreshold);
+  }, [ids, offsets]);
+
+  const readPosition = useCallback((element: HTMLElement, top: number): Position => {
+    if (!ids.length) return;
+    const relative = element.scrollTop - top;
+    const index = Math.min(ids.length - 1, Math.max(0, firstGreater(offsets, relative) - 1));
+    return { eventId: ids[index]!, offset: relative - offsets[index]!, beyondHistory: relative >= offsets.at(-1)! };
+  }, [ids, offsets]);
+
+  const applyScroll = useCallback((element: HTMLElement, top: number) => {
+    const clamped = Math.max(0, Math.min(top, element.scrollHeight - element.clientHeight));
+    if (Math.abs(clamped - element.scrollTop) < 1) return;
+    element.scrollTop = clamped;
+    appliedScroll.current = element.scrollTop;
+  }, []);
+
+  function trackScroll(element: HTMLDivElement): boolean {
+    if (!history.current || Math.abs(element.scrollTop - (appliedScroll.current ?? -1)) < 1) return false;
+    appliedScroll.current = undefined;
+    const top = historyTop(element, history.current);
+    const nearTail = element.scrollHeight - element.scrollTop - element.clientHeight < tailThreshold;
+    save(nearTail ? undefined : readPosition(element, top));
+    updateWindow(element, top);
+    return true;
+  }
+
+  function holdPosition() {
+    if (view.current && history.current) save(readPosition(view.current, historyTop(view.current, history.current)));
+  }
+
+  function jumpToLatest() {
+    save(undefined);
+    const element = view.current;
+    if (!element || !history.current) return;
+    applyScroll(element, element.scrollHeight);
+    updateWindow(element, historyTop(element, history.current));
+  }
+
+  const restore = useCallback(() => {
+    const element = view.current;
+    if (!element || !history.current) return;
+    const top = historyTop(element, history.current);
+    if (!target) shownTarget.current = undefined;
+    if (target && shownTarget.current !== target) {
+      const article = document.getElementById(`event-${target.id}`);
+      if (article && element.contains(article)) {
+        const bounds = article.getBoundingClientRect();
+        applyScroll(element, element.scrollTop + bounds.top - element.getBoundingClientRect().top - Math.max(12, (element.clientHeight - bounds.height) / 3));
+        article.focus({ preventScroll: true });
+        const row = article.closest<HTMLElement>("[data-timeline-row]");
+        const next = row ? { eventId: target.id, offset: element.getBoundingClientRect().top - row.getBoundingClientRect().top }
+          : readPosition(element, top);
+        position.current = next;
+        remember(roomId, next);
+        shownTarget.current = target;
+      } else {
+        applyScroll(element, top + (offsets[indexFor(target.id)] ?? 0));
+      }
+    } else if (position.current && ids.length) {
+      const { eventId, offset, beyondHistory } = position.current;
+      const index = indexFor(eventId);
+      // A folded row may now be shorter than the offset captured while it was expanded.
+      const distance = beyondHistory ? offset : Math.min(offset, offsets[index + 1]! - offsets[index]! - 1);
+      applyScroll(element, top + offsets[index]! + distance);
+    } else if (!position.current) {
+      applyScroll(element, element.scrollHeight);
+    }
+    updateWindow(element, top);
+  }, [applyScroll, ids, indexFor, offsets, readPosition, roomId, target, updateWindow]);
+
+  useLayoutEffect(restore, [restore, range.start, range.end]);
+  useLayoutEffect(() => {
+    if (!view.current || !content.current) return;
+    const observer = new ResizeObserver(restore);
+    observer.observe(view.current);
+    observer.observe(content.current);
+    return () => observer.disconnect();
+  }, [restore]);
+  useLayoutEffect(() => {
+    const observer = new ResizeObserver((changed) => {
+      let resized = false;
+      for (const { target, borderBoxSize } of changed) {
+        const id = Number((target as HTMLElement).dataset.timelineRow);
+        const height = borderBoxSize[0]!.blockSize;
+        if (height === heights.get(id)) continue;
+        heights.set(id, height);
+        resized = true;
+      }
+      if (resized) setRevision((value) => value + 1);
+    });
+    for (const row of history.current!.querySelectorAll("[data-timeline-row]")) {
+      observer.observe(row, { box: "border-box" });
+    }
+    return () => observer.disconnect();
+  }, [ids, heights, range.start, range.end]);
+
+  return {
+    view, content, history, range, trackScroll, holdPosition, jumpToLatest, showLatest,
+    before: offsets[range.start]!,
+    after: offsets.at(-1)! - offsets[range.end]!,
+    restoreEventId: initial?.eventId,
+  };
+}

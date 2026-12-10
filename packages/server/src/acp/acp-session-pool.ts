@@ -34,6 +34,7 @@ export interface AcpLease {
 
 const poolId = ({ roomId, roleId, instanceId, tier, cwd, profileVersion, mode, model, effort, speedTier }: AcpPoolKey) =>
   JSON.stringify([roomId, roleId, instanceId, tier, cwd, profileVersion, mode, model, effort, speedTier]);
+const exitRecheckMs = 250;
 
 function poolLimit(name: string, fallback: number, maximum = Number.MAX_SAFE_INTEGER): number {
   const configured = process.env[name];
@@ -67,7 +68,6 @@ export class AcpSessionPool {
       const existing = entries.find((entry) => entry.id === id);
       if (existing) {
         if (existing.usable && !existing.busy) return this.lease(existing, true);
-        if (!existing.usable && !existing.retirement) throw new Error("An ACP process must exit before its session can be reused");
       } else if (entries.length < (process.env.MYHARNESS_ACP_POOL_MAX ? this.limits.maximum : Math.max(this.limits.maximum, roomCapacity))) {
         const client = launch();
         const ready = client.start();
@@ -80,11 +80,7 @@ export class AcpSessionPool {
       } else {
         const oldest = entries.filter((entry) => entry.usable && !entry.busy)
           .sort((first, second) => first.idleSince! - second.idleSince!)[0];
-        if (oldest) {
-          await this.retire(oldest);
-          continue;
-        }
-        if (!entries.some((entry) => entry.usable || entry.retirement)) throw new Error("ACP process exits could not be verified");
+        if (oldest) void this.retire(oldest);
       }
       await this.wait(signal);
     }
@@ -97,6 +93,14 @@ export class AcpSessionPool {
 
   owns(roomId: string, pid: number): boolean {
     return [...this.entries].some(({ key, client }) => key.roomId === roomId && client.pid === pid);
+  }
+
+  hasUnverifiedProcess(roomId: string): boolean {
+    let unverified = false;
+    for (const entry of this.entries) {
+      if (entry.key.roomId === roomId && !entry.usable && (entry.retirement || !this.recheck(entry))) unverified = true;
+    }
+    return unverified;
   }
 
   close(): Promise<boolean> {
@@ -122,15 +126,53 @@ export class AcpSessionPool {
   }
 
   private retire(entry: Entry): Promise<Exit> {
-    entry.usable = false;
+    if (!this.entries.has(entry)) return Promise.resolve({ verifiedExited: true });
     clearTimeout(entry.timer);
-    return entry.retirement ??= entry.client.forceKillTree().then((outcome) => {
-      this.onRetired(entry.key, entry.client.pid, outcome);
-      if (outcome.verifiedExited) this.entries.delete(entry);
-      else entry.retirement = undefined;
-      this.notify();
+    if (entry.retirement) return entry.retirement;
+    if (!entry.usable) {
+      const verifiedExited = this.recheck(entry);
+      if (!verifiedExited) this.scheduleRecheck(entry);
+      return Promise.resolve({ verifiedExited });
+    }
+    entry.usable = false;
+    return entry.retirement = Promise.resolve().then(async () => {
+      let outcome: Exit;
+      try {
+        outcome = await entry.client.forceKillTree();
+      } catch {
+        outcome = { verifiedExited: false };
+      }
+      entry.retirement = undefined;
+      if (outcome.verifiedExited) this.finishRetirement(entry);
+      else {
+        this.scheduleRecheck(entry);
+        this.onRetired(entry.key, entry.client.pid, outcome);
+      }
       return outcome;
     });
+  }
+
+  private finishRetirement(entry: Entry): void {
+    clearTimeout(entry.timer);
+    this.entries.delete(entry);
+    try {
+      this.onRetired(entry.key, entry.client.pid, { verifiedExited: true });
+    } finally {
+      this.notify();
+    }
+  }
+
+  private recheck(entry: Entry): boolean {
+    if (!entry.client.hasProcessTreeExited()) return false;
+    this.finishRetirement(entry);
+    return true;
+  }
+
+  private scheduleRecheck(entry: Entry): void {
+    if (this.closing) return;
+    entry.timer = setTimeout(() => {
+      if (!this.recheck(entry)) this.scheduleRecheck(entry);
+    }, exitRecheckMs);
   }
 
   private wait(signal: AbortSignal): Promise<void> {

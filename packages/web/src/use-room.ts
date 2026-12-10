@@ -1,11 +1,22 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { appendTurnChunk, roomActivityKinds, type AgentChunk, type DiffSourceResult, type LiveTurn, type RoomQueueItem, type RoomStateChanged, type TaskState, type TerminalState, type WsEnvelope } from "@myharness/shared";
-import { api, errorText, roomEventsPath, roomPath } from "./api.js";
+import { api, ApiError, errorText, roomEventsPath, roomPath } from "./api.js";
 import type { GitDiff, RoomDetail, RoomEvent, RoomHistoryPage } from "./types.js";
 
 type Connection = "connecting" | "online" | "reconnecting";
-export type RoomObservation = { room: RoomDetail } | { envelope: WsEnvelope };
 export type TerminalUpdate = { roomId: string; seq: number; state: TerminalState };
+
+const cachedRooms = 8;
+const cachedEvents = 120;
+const bufferedFrames = 512;
+
+function rememberRoom(cache: Map<string, RoomDetail>, room: RoomDetail) {
+  cache.delete(room.id);
+  cache.set(room.id, room.events.length > cachedEvents
+    ? { ...room, events: room.events.slice(-cachedEvents), hasMoreEvents: true }
+    : room);
+  if (cache.size > cachedRooms) cache.delete(cache.keys().next().value!);
+}
 
 function subtaskGoals(task: TaskState, previous?: RoomDetail) {
   if (!task.organization) return;
@@ -23,9 +34,11 @@ function subtaskGoals(task: TaskState, previous?: RoomDetail) {
 export function retainHistory(previous: RoomDetail | undefined, snapshot: RoomDetail): RoomDetail {
   const first = snapshot.events[0]?.id;
   snapshot = { ...snapshot, subtaskGoals: subtaskGoals(snapshot.taskState, previous) };
-  if (!previous || first === undefined || !previous.events.some((event) => event.id >= first)) return snapshot;
-  const earlier = previous.events.filter((event) => event.id < first);
-  return earlier.length ? { ...snapshot, events: [...earlier, ...snapshot.events], hasMoreEvents: previous.hasMoreEvents } : snapshot;
+  if (!previous || first === undefined) return snapshot;
+  const overlap = previous.events.findIndex((event) => event.id === first);
+  return overlap > 0
+    ? { ...snapshot, events: [...previous.events.slice(0, overlap), ...snapshot.events], hasMoreEvents: previous.hasMoreEvents }
+    : snapshot;
 }
 
 export function roomUpdate(view: RoomDetail, envelope: WsEnvelope): RoomDetail {
@@ -72,30 +85,36 @@ export function roomUpdate(view: RoomDetail, envelope: WsEnvelope): RoomDetail {
   }
 }
 
-export function useRoom(id: string | undefined, watchDiff: boolean, observe?: (observation: RoomObservation) => void) {
+export function useRoom(id: string | undefined, watchDiff: boolean) {
   const [view, setView] = useState<RoomDetail>();
   const [connection, setConnection] = useState<Connection>("connecting");
   const [error, setError] = useState("");
   const [terminalUpdate, setTerminalUpdate] = useState<TerminalUpdate>();
+  const cache = useRef(new Map<string, RoomDetail>());
+  const forgetActiveRoom = useRef<((roomId: string) => void) | undefined>(undefined);
   const terminalSequence = useRef(0);
-  const refreshRef = useRef<() => void>(() => {});
+  const refreshRef = useRef<((force: boolean) => void) | undefined>(undefined);
   const refreshDiffRef = useRef<((signal: AbortSignal) => Promise<void>) | undefined>(undefined);
-  const refresh = useCallback(() => refreshRef.current(), []);
+  const refresh = useCallback(() => refreshRef.current?.(true), []);
+  const forgetRoom = useCallback((roomId: string) => {
+    cache.current.delete(roomId);
+    forgetActiveRoom.current?.(roomId);
+  }, []);
   const historyRef = useRef<((until?: number, signal?: AbortSignal) => Promise<boolean>) | undefined>(undefined);
   const loadHistory = useCallback((until?: number, signal?: AbortSignal) =>
     historyRef.current?.(until, signal) ?? Promise.resolve(false), []);
-  const room = view?.id === id ? view : undefined;
-  const observer = useRef(observe);
+  const room = view?.id === id ? view : id ? cache.current.get(id) : undefined;
 
-  useLayoutEffect(() => { observer.current = observe; }, [observe]);
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     setConnection("connecting");
     setError("");
+    setTerminalUpdate(undefined);
+    let current = id ? cache.current.get(id) : undefined;
+    setView(current);
     if (!id) return;
 
     let disposed = false;
-    let current: RoomDetail | undefined;
+    let synced = false;
     let frames: WsEnvelope[] = [];
     let request: AbortController | undefined;
     let historyRequest: AbortController | undefined;
@@ -124,16 +143,26 @@ export function useRoom(id: string | undefined, watchDiff: boolean, observe?: (o
         if (disposed || request !== controller) return;
         current = frames.reduce(roomUpdate, retainHistory(current, snapshot));
         frames = [];
-        observer.current?.({ room: current });
+        synced = socket?.readyState === WebSocket.OPEN;
         setError("");
         publish();
       }).catch((failure: unknown) => {
         if (disposed || request !== controller) return;
         setError(errorText(failure));
-        if (current) {
+        if (failure instanceof ApiError && failure.status === 404) {
+          cache.current.delete(id!);
+          dispose(false);
+          setView(undefined);
+        } else if (current && synced) {
           current = frames.reduce(roomUpdate, current);
           frames = [];
           publish();
+        } else if (socket?.readyState === WebSocket.OPEN) {
+          window.clearTimeout(scheduled);
+          scheduled = window.setTimeout(() => {
+            scheduled = undefined;
+            replaceSnapshot();
+          }, 2000);
         }
       }).finally(() => {
         if (request === controller) request = undefined;
@@ -170,7 +199,7 @@ export function useRoom(id: string | undefined, watchDiff: boolean, observe?: (o
     }
 
     async function refreshDiff(signal: AbortSignal): Promise<void> {
-      if (disposed || request || !current || current.status !== "coding") return;
+      if (disposed || !synced || request || !current || current.status !== "coding") return;
       const { worktreePath, mandateEpoch } = current.taskState;
       if (!worktreePath) return;
       const revision = diffRevision;
@@ -201,6 +230,8 @@ export function useRoom(id: string | undefined, watchDiff: boolean, observe?: (o
         if (disposed || socket !== client) return;
         delay = 400;
         setConnection("online");
+        window.clearTimeout(scheduled);
+        scheduled = undefined;
         frames = [];
         replaceSnapshot(true);
       };
@@ -218,35 +249,44 @@ export function useRoom(id: string | undefined, watchDiff: boolean, observe?: (o
           setTerminalUpdate({ roomId: id!, seq: ++terminalSequence.current, state: envelope.payload as TerminalState });
           return;
         }
-        if (envelope.type === "event.appended" || envelope.type === "room.state_changed") observer.current?.({ envelope });
-        if (!current || request) frames.push(envelope);
-        else {
+        if (!synced || request) {
+          if (frames.length === bufferedFrames) {
+            frames = [];
+            synced = false;
+            replaceSnapshot(true);
+          }
+          frames.push(envelope);
+        } else if (current && envelope.seq > current.streamSeq) {
           current = roomUpdate(current, envelope);
           publish();
         }
         if (envelope.type === "event.appended") {
           const kind = (envelope.payload as RoomEvent).kind;
-          if (kind === "model_switched" || kind === "commit_created") refreshSoon();
+          if (kind === "model_switched" || kind === "role_session_reset" || kind === "commit_created") refreshSoon();
         }
       };
       client.onclose = () => {
         if (disposed || socket !== client) return;
+        socket = undefined;
+        synced = false;
+        frames = [];
+        historyRequest?.abort();
+        setTerminalUpdate(undefined);
         setConnection("reconnecting");
-        replaceSnapshot();
+        replaceSnapshot(true);
         retry = window.setTimeout(connect, delay);
         delay = Math.min(delay * 2, 5000);
       };
     }
 
-    refreshRef.current = replaceSnapshot;
-    refreshDiffRef.current = refreshDiff;
-    historyRef.current = loadEarlier;
-    connect();
-    return () => {
+    function dispose(save: boolean) {
+      if (disposed) return;
       disposed = true;
-      refreshRef.current = () => {};
+      if (save && current) rememberRoom(cache.current, current);
+      refreshRef.current = undefined;
       refreshDiffRef.current = undefined;
       historyRef.current = undefined;
+      forgetActiveRoom.current = undefined;
       historyRequest?.abort();
       request?.abort();
       window.clearTimeout(retry);
@@ -254,10 +294,21 @@ export function useRoom(id: string | undefined, watchDiff: boolean, observe?: (o
       if (paint !== undefined) window.cancelAnimationFrame(paint);
       if (socket) {
         socket.onclose = null;
-        if (socket.readyState === WebSocket.CONNECTING) socket.onopen = () => socket?.close();
-        else socket.close();
+        socket.onmessage = null;
+        socket.close();
       }
+    }
+    refreshRef.current = replaceSnapshot;
+    refreshDiffRef.current = refreshDiff;
+    historyRef.current = loadEarlier;
+    forgetActiveRoom.current = (roomId) => {
+      if (roomId !== id) return;
+      dispose(false);
+      setView(undefined);
     };
+    connect();
+    refreshSoon();
+    return () => dispose(true);
   }, [id]);
 
   useEffect(() => {
@@ -292,5 +343,6 @@ export function useRoom(id: string | undefined, watchDiff: boolean, observe?: (o
     };
   }, [id, room?.status, room?.taskState.worktreePath, watchDiff]);
 
-  return { room, connection, error, refresh, loadHistory, terminalUpdate: terminalUpdate?.roomId === id ? terminalUpdate : undefined };
+  return { room, connection, error, refresh, forgetRoom, loadHistory,
+    terminalUpdate: terminalUpdate?.roomId === id ? terminalUpdate : undefined };
 }

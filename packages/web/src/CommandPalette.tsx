@@ -91,8 +91,8 @@ export default function CommandPalette({
       keywords: "workspace repo 仓库 " + workspace.repoRoot, Icon: FolderGit2, run: () => onWorkspaceChange(workspace.id),
     }));
     const modelCommands: Command[] = roomId ? roles.map((role) => ({
-      id: "model:" + role.id, group: "本房间模型", label: `切换 @${role.handle} 的模型`,
-      hint: role.displayName, keywords: "role model", Icon: SlidersHorizontal, run: () => onOverrideRole(role.id),
+      id: "model:" + role.id, group: "本房间角色", label: `设置 @${role.handle} 的会话`,
+      hint: role.displayName, keywords: "role model reset 切换模型 重置会话", Icon: SlidersHorizontal, run: () => onOverrideRole(role.id),
     })) : [];
     return [...actions, ...roomCommands, ...workspaceCommands, ...modelCommands];
   }, [workspaces, workspaceId, rooms, roomId, theme, inspector, sidebarCollapsed, roles,

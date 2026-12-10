@@ -5,9 +5,9 @@ import {
   type RoomFileReference, type RoomFileSearch,
 } from "@myharness/shared";
 import { api, errorText, roomAttachmentUrl, roomPath } from "./api.js";
+import { availableDraftImageBytes, type DraftImage, type RoomDraft } from "./room-drafts.js";
 import "./message-media.css";
 
-interface DraftImage { id: string; name: string; mimeType: ImageMimeType; file: File; url: string }
 type ImageTile = Pick<DraftImage, "id" | "name" | "url">;
 const extensions: Record<ImageMimeType, string> = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" };
 const encoder = new TextEncoder();
@@ -27,19 +27,13 @@ function encodedImage(image: DraftImage): Promise<MessageImageInput> {
   });
 }
 
-export function useComposerMedia(onChange: () => void) {
-  const [images, setImages] = useState<DraftImage[]>([]);
-  const [references, setReferences] = useState<RoomFileReference[]>([]);
+export function useComposerMedia(draft: RoomDraft) {
   const [warning, setWarning] = useState("");
-  const imagesRef = useRef<DraftImage[]>([]);
-  const referencesRef = useRef<RoomFileReference[]>([]);
-
-  useEffect(() => () => {
-    for (const { url } of imagesRef.current) URL.revokeObjectURL(url);
-  }, []);
 
   function addImages(files: File[]) {
-    const next = [...imagesRef.current];
+    const { images } = draft.read();
+    const next = [...images];
+    let available = availableDraftImageBytes();
     const rejected: string[] = [];
     for (const file of files) {
       if (next.length >= messageMediaLimits.images) { rejected.push(`每条消息最多 ${messageMediaLimits.images} 张图片。`); break; }
@@ -48,58 +42,41 @@ export function useComposerMedia(onChange: () => void) {
       if (!mimeType) { rejected.push(`${name}：支持 PNG、JPEG、WebP、GIF。`); continue; }
       if (!file.size || file.size > messageMediaLimits.imageBytes) { rejected.push(`${name}：图片须小于或等于 5 MiB，且包含内容。`); continue; }
       if (encoder.encode(name).length > 255 || /[\p{Cc}\\/]/u.test(name)) { rejected.push(`${name}：文件名无法作为附件名称。`); continue; }
+      if (file.size > available) { rejected.push("已达到本标签页的草稿图片容量上限，请先发送或移除部分草稿图片。"); break; }
+      available -= file.size;
       next.push({ id: crypto.randomUUID(), name, mimeType, file, url: URL.createObjectURL(file) });
     }
     setWarning(rejected.join("\n"));
-    if (next.length !== imagesRef.current.length) {
-      imagesRef.current = next;
-      setImages(next);
-      onChange();
+    if (next.length > images.length && !draft.update({ images: next })) {
+      for (const image of next.slice(images.length)) URL.revokeObjectURL(image.url);
     }
   }
 
   function removeImage(id: string) {
-    const item = imagesRef.current.find((image) => image.id === id);
-    if (!item) return;
-    URL.revokeObjectURL(item.url);
-    imagesRef.current = imagesRef.current.filter((image) => image.id !== id);
-    setImages(imagesRef.current);
+    draft.update({ images: draft.read().images.filter((image) => image.id !== id) });
     setWarning("");
-    onChange();
   }
 
   function addReference(reference: RoomFileReference) {
-    if (referencesRef.current.some(({ source, path }) => source === reference.source && path === reference.path)) return true;
-    if (referencesRef.current.length >= messageMediaLimits.fileReferences) {
+    const { references } = draft.read();
+    if (references.some(({ source, path }) => source === reference.source && path === reference.path)) return true;
+    if (references.length >= messageMediaLimits.fileReferences) {
       setWarning(`每条消息最多 ${messageMediaLimits.fileReferences} 个文件引用。`);
       return false;
     }
-    referencesRef.current = [...referencesRef.current, reference];
-    setReferences(referencesRef.current);
     setWarning("");
-    onChange();
-    return true;
+    return draft.update({ references: [...references, { ...reference }] });
   }
 
   function removeReference(reference: RoomFileReference) {
-    referencesRef.current = referencesRef.current.filter(({ source, path }) => source !== reference.source || path !== reference.path);
-    setReferences(referencesRef.current);
-    setWarning("");
-    onChange();
-  }
-
-  function reset() {
-    for (const { url } of imagesRef.current) URL.revokeObjectURL(url);
-    imagesRef.current = [];
-    referencesRef.current = [];
-    setImages([]);
-    setReferences([]);
+    draft.update({ references: draft.read().references.filter((item) => item !== reference) });
     setWarning("");
   }
 
-  return { images, references, warning, setWarning, addImages, removeImage, addReference, removeReference, reset,
-    encodeImages: () => Promise.all(imagesRef.current.map(encodedImage)) };
+  return { warning, addImages, removeImage, addReference, removeReference };
 }
+
+export const encodeDraftImages = (images: DraftImage[]) => Promise.all(images.map(encodedImage));
 
 export function fileSourceLabel(source: RoomFileReference["source"]): string {
   return source === "task" ? "任务工作区" : "注册仓库";
@@ -150,12 +127,13 @@ function ImagePreview({ image, onClose }: { image: ImageTile; onClose(): void })
 }
 
 function ImageGallery({ images, onRemove }: { images: ImageTile[]; onRemove?(id: string): void }) {
-  const [preview, setPreview] = useState<ImageTile>();
+  const [previewId, setPreview] = useState<string>();
   if (!images.length) return null;
+  const preview = images.find(({ id }) => id === previewId);
   return <>
     <ul className="mh-image-gallery" aria-label="图片附件">
       {images.map((image) => <li key={image.id}>
-        <button className="mh-image-thumbnail" type="button" aria-label={`预览图片 ${image.name}`} title={image.name} onClick={() => setPreview(image)}>
+        <button className="mh-image-thumbnail" type="button" aria-label={`预览图片 ${image.name}`} title={image.name} onClick={() => setPreview(image.id)}>
           <img src={image.url} alt="" loading="lazy" /><span>{image.name}</span>
         </button>
         {onRemove && <button type="button" className="icon-button mh-image-remove" aria-label={`移除图片 ${image.name}`} onClick={() => onRemove(image.id)}>
@@ -189,14 +167,14 @@ export function DraftMedia({ images, references, warning, onRemoveImage, onRemov
   </div>;
 }
 
-export function AddImagesButton({ disabled, onAdd }: { disabled?: boolean; onAdd(files: File[]): void }) {
+export function AddImagesButton({ onAdd }: { onAdd(files: File[]): void }) {
   const input = useRef<HTMLInputElement>(null);
   return <>
     <input type="file" ref={input} hidden accept={imageMimeTypes.join(",")} multiple onChange={(event) => {
       onAdd(Array.from(event.currentTarget.files ?? []));
       event.currentTarget.value = "";
     }} />
-    <button type="button" className="icon-button" aria-label="添加图片" title="添加图片" disabled={disabled}
+    <button type="button" className="icon-button" aria-label="添加图片" title="添加图片"
       onClick={() => input.current?.click()}><ImagePlus size={17} aria-hidden="true" /></button>
   </>;
 }

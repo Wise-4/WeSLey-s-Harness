@@ -6,10 +6,10 @@ import { roomActivityKinds, type MemoryContext, type MemoryScopeFilter, type Mem
   type RoomActivityUpdate, type WsEnvelope } from "@myharness/shared";
 import {
   decisionInput, deliveryHeadsInput, HttpError, memoryInput, memoryProfileSaveInput, memoryProfileTarget, memoryUndoInput, messageInput, overrideInput, revertInput, roleInput, roomInput,
-  roomUpdateInput, workspaceInput, workspaceOpenInput, workspaceSettingsInput, worktreeRemovalInput,
+  processAcknowledgementInput, roomUpdateInput, workspaceInput, workspaceOpenInput, workspaceSettingsInput, worktreeRemovalInput,
 } from "../runtime/inputs.js";
 import type { RoomRuntime } from "../runtime/room-runtime.js";
-import type { RoomEvent } from "../storage/store.js";
+import type { RoomEvent, RoomRecord } from "../storage/store.js";
 import { readMemoryProfile } from "../runtime/memory-context.js";
 import { messageBodyLimit } from "../storage/attachments.js";
 import { importKnowledgePath, knowledgeImportLimits, resyncKnowledgeDoc, saveKnowledgeNote } from "../storage/knowledge-import.js";
@@ -21,6 +21,24 @@ const bindAddress = "127.0.0.1";
 const loopbackHosts = [bindAddress, "localhost", "[::1]"];
 const maxBodySize = 1024 * 1024;
 const activityEvents = new Set<string>(roomActivityKinds);
+const expectedPauses = new Set(["Stopped by operator", "Turn stopped by operator", "Turn restored", "Daemon is shutting down"]);
+
+function activityNotice(room: RoomRecord, event?: RoomEvent): RoomActivityUpdate["notice"] {
+  switch (event?.kind) {
+    case "decision_requested": return "approval";
+    case "briefing":
+      return room.taskState.organization?.evidence && room.taskState.finalCommitSha ? "delivery" : "completed";
+    case "quota_exhausted": return "failure";
+    case "agent_message": {
+      const turn = event.payload as { sideDiscussion?: boolean; stopReason?: string } | undefined;
+      if (turn?.sideDiscussion && turn.stopReason === "end_turn") return "reply";
+      break;
+    }
+    case "paused":
+      if ((event.payload as { sideDiscussion?: boolean } | undefined)?.sideDiscussion) return "reply_failed";
+      if ((room.status === "paused" || room.status === "needs_check") && !expectedPauses.has(event.contentText ?? "")) return "failure";
+  }
+}
 
 type McpHandler = (token: string, request: IncomingMessage, response: ServerResponse) => Promise<void>;
 
@@ -410,12 +428,21 @@ async function handleApi(
     if (post && action === "dismiss-notice" && parts.length === 4) {
       return respond(response, 200, runtime.dismissNotice(id));
     }
+    if (post && action === "recheck-processes" && parts.length === 4) {
+      return respond(response, 200, runtime.recheckProcesses(id));
+    }
+    if (post && action === "acknowledge-processes" && parts.length === 4) {
+      return respond(response, 200, runtime.recheckProcesses(id, processAcknowledgementInput(await readJsonBody(request))));
+    }
     if (post && action === "decision" && parts.length === 4) {
       const { cardId, optionId } = decisionInput(await readJsonBody(request));
       return respond(response, 202, await runtime.decide(id, cardId, optionId));
     }
     if (post && action === "roles" && key && subAction === "override" && parts.length === 6) {
       return respond(response, 200, await runtime.overrideRole(id, key, overrideInput(await readJsonBody(request))));
+    }
+    if (post && action === "roles" && key && subAction === "reset-session" && parts.length === 6) {
+      return respond(response, 200, await runtime.resetRoleSession(id, key));
     }
   }
 
@@ -425,7 +452,7 @@ async function handleApi(
 export async function startHttpServer(runtime: RoomRuntime, onMcp: McpHandler, { port = 0 }: { port?: number } = {}) {
   const sockets = new WebSocketServer({ noServer: true, maxPayload: maxBodySize });
   const subscriptions = new Map<WebSocket, string>();
-  const workspaceSubscriptions = new Map<WebSocket, string>();
+  const workspaceSubscriptions = new Map<WebSocket, string | null>();
   const server = createServer((request, response) => {
     void (async () => {
       const url = validateRequest(request, listenPort);
@@ -450,7 +477,11 @@ export async function startHttpServer(runtime: RoomRuntime, onMcp: McpHandler, {
       if (url.pathname !== "/ws") throw new HttpError(404, "Route not found");
       const roomId = url.searchParams.get("roomId");
       const workspaceId = url.searchParams.get("workspaceId");
-      if (!!roomId === !!workspaceId) throw new HttpError(400, "Specify exactly one roomId or workspaceId");
+      const workspaceActivity = url.searchParams.get("workspaceActivity");
+      const allWorkspaces = workspaceActivity === "all";
+      if ((workspaceActivity !== null && !allWorkspaces) || Number(!!roomId) + Number(!!workspaceId) + Number(allWorkspaces) !== 1) {
+        throw new HttpError(400, "Specify exactly one roomId, workspaceId, or workspaceActivity=all");
+      }
       const room = roomId ? runtime.getRoom(roomId) : undefined;
       if (workspaceId && !runtime.store.getWorkspace(workspaceId)) throw new HttpError(404, "Workspace not found");
       sockets.handleUpgrade(request, socket, head, (client) => {
@@ -461,8 +492,8 @@ export async function startHttpServer(runtime: RoomRuntime, onMcp: McpHandler, {
           const { status, taskState } = runtime.roomSummary(room);
           const initial: WsEnvelope = { type: "room.state_changed", roomId: room.id, seq: 0, ts: Date.now(), payload: { status, taskState } };
           client.send(JSON.stringify(initial));
-        } else if (workspaceId) {
-          workspaceSubscriptions.set(client, workspaceId);
+        } else {
+          workspaceSubscriptions.set(client, allWorkspaces ? null : workspaceId);
           client.once("close", () => workspaceSubscriptions.delete(client));
         }
       });
@@ -493,11 +524,12 @@ export async function startHttpServer(runtime: RoomRuntime, onMcp: McpHandler, {
     if (!room) return;
     const activity: WsEnvelope<RoomActivityUpdate> = {
       ...envelope, type: "workspace.room_activity",
-      payload: { status: room.status, inboxGroup: runtime.roomSummary(room).taskState.inboxGroup, updatedAt: Math.max(room.updatedAt, event?.createdAt ?? 0), lastActivityId: event?.id },
+      payload: { workspaceId: room.workspaceId, title: room.title, status: room.status, inboxGroup: runtime.roomSummary(room).taskState.inboxGroup,
+        updatedAt: Math.max(room.updatedAt, event?.createdAt ?? 0), lastActivityId: event?.id, notice: activityNotice(room, event) },
     };
     let activityFrame: string | undefined;
     for (const [client, workspaceId] of workspaceSubscriptions) {
-      if (workspaceId === room.workspaceId && client.readyState === WebSocket.OPEN) {
+      if ((workspaceId === null || workspaceId === room.workspaceId) && client.readyState === WebSocket.OPEN) {
         client.send(activityFrame ??= JSON.stringify(activity));
       }
     }

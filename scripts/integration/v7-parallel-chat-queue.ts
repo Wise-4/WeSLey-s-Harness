@@ -224,7 +224,12 @@ async function verify() {
     const listed = (await request<Array<RoomRecord & { lastActivityId: number }>>(rooms)).find(({ id }) => id === room.id);
     assert.equal(listed?.lastActivityId, finished.events.findLast(({ kind }) => roomActivityKinds.some((event) => event === kind))?.id);
 
-    await send("Fix STOP_FIXTURE", { reviewTaskHead: finished.taskState.finalCommitSha });
+    await send("@side SIDE_CANCEL");
+    const beforeReview = await wait("direct chat blocks queued review", ({ liveTurns }) => liveTurns.some(({ text }) => text === "SIDE_TO_STOP"));
+    const blockingTurn = beforeReview.liveTurns.find(({ roleId }) => roleId === side.id)!;
+    const review = await send<{ queued: true }>("Fix STOP_FIXTURE", { reviewTaskHead: finished.taskState.finalCommitSha });
+    assert.equal(review.queued, true);
+    await request(roomPath + "/turns/" + blockingTurn.turnId + "/stop", 200, "POST", {});
     const stopping = await wait("new writer waiting", ({ liveTurns }) => liveTurns.some(({ text }) => text === "WRITER_STOP_ACTIVE"));
     await enqueue("@writer pending until later", writer.id);
     const activeWriter = stopping.liveTurns.find(({ roleId }) => roleId === writer.id)!;

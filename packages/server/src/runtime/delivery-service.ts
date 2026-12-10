@@ -8,7 +8,7 @@ import { copyProtectedWorkspaceFiles, createExperimentWorktree, createTaskWorktr
   inspectRepository, protectWorkspacePaths, removeRoomWorktrees, restore, roomTaskFileRoot, snapshot, updateCheckpointRefs, worktreeHasUnprotectedChanges } from "../git/git-guard.js";
 import { DiffSourceError, inspectDiffSource, listLocalBranches } from "../git/diff-sources.js";
 import { WorktreeProtectionError } from "../git/worktree-environment.js";
-import { cleanOwnedWorktree, deliveryPreflight, isGitAncestor, mergeDelivery, openWorkspacePath, ownedWorktrees, registeredDefaultHead,
+import { cleanOwnedWorktree, deliveryPreflight, isGitAncestor, mergeDelivery, openWorkspacePath, ownedWorktrees, registeredDefaultHead, removeRoomRefs,
   type DeliveryHeads, type OwnedWorktree } from "../git/delivery.js";
 import { processTreeIsAlive, ProcessExitUnconfirmedError } from "../process/process-supervisor.js";
 import type { RoomEvent, RoomRecord, Store, WorkspaceRecord } from "../storage/store.js";
@@ -72,7 +72,7 @@ export class DeliveryService {
 
   constructor(private readonly store: Store, private readonly dataDir: string,
     private readonly turns: Pick<TurnRunner, "retirePool" | "execute">,
-    private readonly maintenance: Set<string>, private readonly room: DeliveryContext) {}
+    private readonly maintenance: Pick<Set<string>, "add" | "has">, private readonly room: DeliveryContext) {}
 
   async taskDiff(room: RoomRecord) {
     const { worktreePath, baseCommitSha } = room.taskState;
@@ -93,8 +93,10 @@ export class DeliveryService {
   }
 
   async removeWorktrees(room: RoomRecord) {
+    const workspace = this.room.workspace(room.workspaceId);
     await this.disposeReadonlyCopy(room.id);
-    await removeRoomWorktrees(this.room.workspace(room.workspaceId).repoRoot, this.dataDir, room.id);
+    await removeRoomWorktrees(workspace.repoRoot, this.dataDir, room.id);
+    await removeRoomRefs(workspace, room.id);
   }
 
   async close(): Promise<void> {
@@ -139,7 +141,7 @@ export class DeliveryService {
       throw error;
     } finally {
       this.delivering.delete(workspace.id);
-      this.maintenance.delete(roomId);
+      this.room.releaseMaintenance(roomId);
     }
   }
 
@@ -229,7 +231,7 @@ export class DeliveryService {
       if (error instanceof GitConflictError || error instanceof ProcessExitUnconfirmedError) conflict(error.message);
       throw error;
     } finally {
-      if (maintaining) this.maintenance.delete(target!.roomId);
+      if (maintaining) this.room.releaseMaintenance(target!.roomId);
     }
   }
 
@@ -335,7 +337,7 @@ export class DeliveryService {
       if (error instanceof GitConflictError || error instanceof ProcessExitUnconfirmedError) conflict(error.message);
       throw error;
     } finally {
-      this.maintenance.delete(roomId);
+      this.room.releaseMaintenance(roomId);
     }
   }
 
@@ -385,7 +387,7 @@ export class DeliveryService {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new HttpError(404, "The checkpoint worktree is missing");
       throw error;
     } finally {
-      this.maintenance.delete(roomId);
+      this.room.releaseMaintenance(roomId);
     }
   }
 
@@ -408,7 +410,7 @@ export class DeliveryService {
 
   private async persistCheckpoint(room: RoomRecord, roleId: string, summary: string, before: GitSnapshot, after: GitSnapshot,
     mandateEpoch: number, current: () => RoomRecord): Promise<void> {
-    const refId = randomUUID();
+    const refId = room.id + "/" + randomUUID();
     const worktreePath = room.taskState.worktreePath!;
     const payload: RecordedCheckpoint = { worktreePath, taskBranch: room.taskState.taskBranch!, snapshot: after, before };
     await updateCheckpointRefs(worktreePath, refId, after);
@@ -441,7 +443,7 @@ export class DeliveryService {
       if (error instanceof GitConflictError) return conflict(error.message);
       throw error;
     } finally {
-      this.maintenance.delete(roomId);
+      this.room.releaseMaintenance(roomId);
     }
   }
 

@@ -23,6 +23,7 @@ pnpm dev
 | `MYHARNESS_ACP_POOL_MAX` | `6` | 显式设置时限制全局 ACP 活跃数；缺省随房间并发上限扩容 |
 | `MYHARNESS_ACP_POOL_IDLE_MS` | `600000` | 空闲 ACP 进程回收时长（毫秒） |
 | `MYHARNESS_ACP_QUIET_NOTICE_MS` | `180000` | ACP 静默无输出提醒阈值（毫秒） |
+| `MYHARNESS_ACP_TURN_TIMEOUT_MS` | `1800000` | 取得 ACP 槽位后，握手、会话配置与生成的总时限（毫秒） |
 | `MYHARNESS_AGY_EXECUTABLE` / `MYHARNESS_CLAUDE_EXECUTABLE` | 按平台查找 | 覆盖本机 CLI 启动入口 |
 
 ---
@@ -40,6 +41,8 @@ pnpm dev
    - **中栏**：默认极简简报流（突出你的消息、`neon` 回复、拍板卡与偏好撤销），顶栏可切 **简报 / 时间线 / 完整**；
    - **右栏**：活体工作舞台——在「Diff & 交付」点击 3 层执行树查看 Markdown 详情、验证输出、独立子任务 Diff、多源 Diff、Checkpoint 回滚与安全本地合入；「文件」支持主仓库/任务工作区切换、实时搜索、复制路径与全高预览；「记忆」内置全局 `preference.md`（由 `neon` 沉淀、可撤销）与项目 `facts.md`（SQLite FTS5 中文检索）。
 
+切换房间会恢复草稿和阅读位置。完成、异常或待拍板的后台房间可从提醒直接打开。顶栏可分别控制桌面通知和声音。忙碌时排队的消息保存在 SQLite，重启后可从原房间查看、取消和继续处理。角色会话无法加载时，可在该角色的房间设置中选择「重置」。重启后若房间提示旧 PID 仍存活，可重新核对进程。确认号码已被其他进程占用时，点「人工核对并解绑」并在弹窗确认；操作会记入房间时间线。
+
 | 快捷键 | 功能 |
 | --- | --- |
 | `Cmd+K` / `Ctrl+K` | 全局命令面板 |
@@ -56,14 +59,14 @@ pnpm dev
 packages/shared   # 跨端纯 TypeScript 类型、路由、点名与补丁解析（零 Node 依赖）
 packages/server   # 本地守护进程：ACP 进程池、三层组织状态机、Git Guard、SQLite/FTS5、内置 MCP、终端
 packages/web      # React + Vite 三栏工作台（HTTP + WebSocket）
-scripts/          # M0 底层探针（probes/）与 24 套 4 并发集成测试（integration/ + run-integration.ts）
+scripts/          # M0 底层探针（probes/）与 27 套 4 并发集成测试（integration/ + run-integration.ts）
 docs/             # 系统架构说明（ARCHITECTURE.md）与历史归档（history/）
 ```
 
 ```bash
 pnpm typecheck
 pnpm --filter @myharness/web build
-pnpm p2:accept        # 默认 4 并发运行 24 套全量回归；支持 --serial / --concurrency=N
+pnpm p2:accept        # 默认 4 并发运行 27 套全量回归；支持 --serial / --concurrency=N
 pnpm v8:accept        # 定向运行 V8 三层组织全场景闭环
 ```
 

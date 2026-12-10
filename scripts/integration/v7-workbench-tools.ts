@@ -237,6 +237,21 @@ async function verify() {
     assert.equal(stoppedCheckpoints[0]!.snapshot.worktreeTree, paused.taskState.stoppedSnapshot?.worktreeTree);
     assert.equal(await git(cancelledCwd, "show", ":sample.txt"), "cancelled staged\n");
 
+    const checkpointRefs = (id: string) => git(repo, "for-each-ref", "--format=%(refname)", "refs/myharness/checkpoints/" + id);
+    const kept = await checkpointRefs(room.id);
+    assert(kept.trim());
+    const legacyRef = "refs/myharness/checkpoints/" + randomUUID() + "/worktree";
+    await git(repo, "update-ref", legacyRef, stoppedCheckpoints[0]!.snapshot.worktreeTree);
+    const deleteCancelled = () => fetch(daemon!.url + "/api" + cancelledPath, { method: "DELETE" });
+    assert.equal((await deleteCancelled()).status, 409);
+    assert.equal((await checkpointRefs(cancelled.id)).trim().split("\n").length, 2);
+    await git(cancelledCwd, "restore", "--source=HEAD", "--staged", "--worktree", "--", "sample.txt");
+    assert.equal((await deleteCancelled()).status, 200);
+    assert.equal(await checkpointRefs(cancelled.id), "");
+    assert.equal(await checkpointRefs(room.id), kept);
+    assert.equal((await git(repo, "rev-parse", legacyRef)).trim(), stoppedCheckpoints[0]!.snapshot.worktreeTree);
+    assert.equal((await git(repo, "branch", "--list", paused.taskState.taskBranch!)).trim(), "");
+
     console.log("V7 workbench: scoped shell output and exit, 200 KiB ring, process-tree Stop, exact checkpoint/index restore after GC, cancelled-writer checkpoint, and safe batch prune passed.");
   } finally {
     socket?.close();

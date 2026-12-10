@@ -12,7 +12,7 @@ import { conflict, errorMessage, type RoomStateOperations } from "./room-state.j
 const outputLimit = 200 * 1024;
 const chunkLimit = 512;
 
-type TerminalContext = Pick<RoomStateOperations, "getRoom" | "job" | "available" | "emit"> & {
+type TerminalContext = Pick<RoomStateOperations, "getRoom" | "job" | "available" | "emit" | "releaseMaintenance"> & {
   fileRoot(roomId: string, source: RoomFileSource): Promise<string>;
 };
 
@@ -40,7 +40,7 @@ export class TerminalService {
   private readonly active = new Map<string, Activity>();
   private readonly states = new Map<string, TerminalState>();
 
-  constructor(private readonly room: TerminalContext, private readonly maintenance: Set<string>, private readonly dataDir: string) {}
+  constructor(private readonly room: TerminalContext, private readonly maintenance: Pick<Set<string>, "add" | "has">, private readonly dataDir: string) {}
 
   state(roomId: string): TerminalState | undefined {
     this.room.getRoom(roomId);
@@ -101,7 +101,7 @@ export class TerminalService {
   private release(roomId: string, activity: Activity): void {
     if (this.active.get(roomId) !== activity) return;
     this.active.delete(roomId);
-    this.maintenance.delete(roomId);
+    this.room.releaseMaintenance(roomId);
   }
 
   private async terminate(activity: Activity, supervisor: ProcessSupervisor): Promise<void> {

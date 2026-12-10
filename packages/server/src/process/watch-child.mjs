@@ -41,7 +41,10 @@ function report(result) {
     stop();
     return;
   }
-  process.send(result, () => stop());
+  process.send(result, (error) => {
+    // While connected, let the daemon verify taskkill against this live root.
+    if (error || process.platform !== "win32") stop();
+  });
 }
 
 process.on("disconnect", stop);

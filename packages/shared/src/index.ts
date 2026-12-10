@@ -115,10 +115,13 @@ export interface RoomQueueItem {
 }
 
 export interface RoomActivityUpdate {
+  workspaceId: string;
+  title: string;
   status: RoomStatus;
   inboxGroup: InboxGroup;
   updatedAt: number;
   lastActivityId?: number;
+  notice?: "approval" | "completed" | "delivery" | "failure" | "reply" | "reply_failed";
 }
 
 export interface DeliveryPreview {
@@ -390,6 +393,16 @@ export interface TaskState {
   turnSnapshot?: GitSnapshot;
   stoppedSnapshot?: GitSnapshot;
   ownedProcessIds?: number[];
+  processCheck?: {
+    status: "idle" | "paused" | "interrupted_on_restart" | "awaiting_approval" | "needs_check";
+    pauseReason?: string;
+    recoveryId?: string;
+  };
+}
+
+export interface PreviousProcessAcknowledgement {
+  recoveryId: string;
+  pids: number[];
 }
 
 export interface RoomStateChanged {
@@ -418,6 +431,8 @@ export type RoomEventKind =
   | "stopped"
   | "quota_exhausted"
   | "model_switched"
+  | "role_session_reset"
+  | "previous_processes_detached"
   | "worktree_missing"
   | "restart_detected";
 

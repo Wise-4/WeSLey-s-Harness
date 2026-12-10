@@ -12,7 +12,7 @@ type ProcessExit = { code: number | null; signal: NodeJS.Signals | null };
 type WatchReport = ({ type: "exit" } & ProcessExit) | { type: "error"; code?: string; message: string };
 type SupervisorOptions = Omit<SpawnOptionsWithoutStdio, "detached" | "shell"> & {
   watchParent?: boolean;
-  onProcessStart?: (pid: number) => void;
+  onProcessStart?: (pid: number, supervisor: ProcessSupervisor) => void;
 };
 
 export class ProcessExitUnconfirmedError extends Error {
@@ -40,6 +40,16 @@ export function processTreeIsAlive(pid: number): boolean {
   return signalProcess(isWindows ? pid : -pid, 0);
 }
 
+// A persisted PID has no ownership proof. Check the number and, on POSIX,
+// the process group: its leader can already be gone while members remain.
+export function processIdMayBeActive(pid: number): boolean {
+  try {
+    return processTreeIsAlive(pid) || (!isWindows && signalProcess(pid, 0));
+  } catch {
+    return true;
+  }
+}
+
 async function waitForExit(isRunning: () => boolean, timeout: number): Promise<boolean> {
   const deadline = performance.now() + timeout;
   while (isRunning()) {
@@ -54,6 +64,10 @@ export class ProcessSupervisor {
   readonly closed: Promise<ProcessExit>;
   // The target can finish before its watcher has cleaned up the group and closed stdio.
   readonly exited: Promise<ProcessExit>;
+  private stdioClosed = false;
+  private windowsTreeTerminated = false;
+  private windowsKill?: Promise<void>;
+  private windowsRetry?: ReturnType<typeof setTimeout>;
 
   constructor(command: string, args: string[], { watchParent, onProcessStart, windowsVerbatimArguments, ...options }: SupervisorOptions = {}) {
     if (isWindows && /\.(cmd|bat)$/i.test(command)) {
@@ -67,9 +81,13 @@ export class ProcessSupervisor {
 
     let reportedExit: ProcessExit | undefined;
     let reportedError: Error | undefined;
+    let rejectClose!: (error: unknown) => void;
     this.closed = new Promise((resolve, reject) => {
+      rejectClose = reject;
       this.child.once("error", reject);
       this.child.once("close", (code, signal) => {
+        this.stdioClosed = true;
+        clearTimeout(this.windowsRetry);
         if (reportedError) reject(reportedError);
         else resolve(reportedExit ?? { code, signal });
       });
@@ -87,6 +105,7 @@ export class ProcessSupervisor {
           reportedExit = { code: report.code, signal: report.signal };
           resolve(reportedExit);
         }
+        if (isWindows) void this.terminate().catch(rejectClose);
       });
       void this.closed.then(resolve, reject);
     }) : this.closed;
@@ -94,7 +113,7 @@ export class ProcessSupervisor {
 
     if (watched && this.child.pid !== undefined) {
       try {
-        onProcessStart?.(this.child.pid);
+        onProcessStart?.(this.child.pid, this);
         this.child.send({ type: "start", windowsVerbatimArguments }, (error) => {
           if (error && this.child.connected) this.child.disconnect();
         });
@@ -105,6 +124,35 @@ export class ProcessSupervisor {
     }
   }
 
+  hasExited(): boolean {
+    const pid = this.child.pid;
+    if (pid === undefined) return true;
+    if (!this.stdioClosed) return false;
+    return isWindows ? this.windowsTreeTerminated : !processTreeIsAlive(pid);
+  }
+
+  private async terminateWindowsTree(pid: number): Promise<void> {
+    if (this.windowsTreeTerminated) return;
+    if (this.windowsKill) return this.windowsKill;
+    // Only retry against the live child owned by this supervisor. A persisted
+    // PID or a root that already exited cannot identify the tree to taskkill.
+    if (this.child.exitCode !== null || this.child.signalCode !== null || this.stdioClosed) {
+      throw new ProcessExitUnconfirmedError(`Could not confirm process tree ${pid} exited`);
+    }
+    this.windowsKill = run("taskkill", ["/PID", String(pid), "/T", "/F"], { timeout: 5000, windowsHide: true })
+      .then(() => { this.windowsTreeTerminated = true; })
+      .catch((error: unknown) => {
+        if (!this.windowsRetry && !this.stdioClosed) {
+          this.windowsRetry = setTimeout(() => {
+            this.windowsRetry = undefined;
+            void this.terminateWindowsTree(pid).catch(() => {});
+          }, 2000).unref();
+        }
+        throw error;
+      }).finally(() => { this.windowsKill = undefined; });
+    return this.windowsKill;
+  }
+
   async terminate(knownPids: number[] = []): Promise<void> {
     const pid = this.child.pid;
     if (pid === undefined) return;
@@ -113,21 +161,19 @@ export class ProcessSupervisor {
     const isRunning = () => processTreeIsAlive(pid) || knownPids.some((childPid) => signalProcess(childPid, 0));
     try {
       if (isWindows) {
-        if (signalProcess(pid, 0)) {
-          await run("taskkill", ["/PID", String(pid), "/T", "/F"], { timeout: 5000, windowsHide: true });
-        }
+        await this.terminateWindowsTree(pid);
       } else {
         signalProcess(target, "SIGTERM");
         if (!(await waitForExit(isRunning, 250))) signalProcess(target, "SIGKILL");
       }
     } catch (error) {
-      if (!(await waitForExit(isRunning, 3000))) {
+      if ((isWindows && !this.windowsTreeTerminated) || !(await waitForExit(isRunning, 3000))) {
         throw new ProcessExitUnconfirmedError(`Could not confirm process tree ${pid} exited`, error);
       }
       return;
     }
 
-    if (!(await waitForExit(isRunning, 3000))) {
+    if ((isWindows && !this.windowsTreeTerminated) || !(await waitForExit(isRunning, 3000))) {
       throw new ProcessExitUnconfirmedError(`Could not confirm process tree ${pid} exited`);
     }
   }
@@ -141,7 +187,7 @@ export async function runCommand(
     env?: NodeJS.ProcessEnv;
     signal?: AbortSignal;
     timeoutMs?: number;
-    onProcessStart?: (pid: number) => void;
+    onProcessStart?: (pid: number, supervisor: ProcessSupervisor) => void;
   },
 ): Promise<{ code: number | null; signal: NodeJS.Signals | null; output: string; truncated: boolean; timedOut: boolean }> {
   signal?.throwIfAborted();

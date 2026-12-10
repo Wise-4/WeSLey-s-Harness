@@ -7,7 +7,7 @@ import { AcpClient, AcpProviderError, type AcpPermissionRequest } from "../acp/a
 import { AcpSessionPool, type AcpLease, type AcpPoolKey } from "../acp/acp-session-pool.js";
 import { roleLaunchArgs } from "../acp/launch-args.js";
 import type { createTaskWorktree } from "../git/git-guard.js";
-import { processTreeIsAlive, ProcessExitUnconfirmedError, runCommand } from "../process/process-supervisor.js";
+import { ProcessExitUnconfirmedError, runCommand, type ProcessSupervisor } from "../process/process-supervisor.js";
 import type { AttachmentStore } from "../storage/attachments.js";
 import type { MemoryProfiles } from "../storage/memory-profiles.js";
 import type { MemoryHit, RoomEvent, RoomRoleSessionRecord, Store } from "../storage/store.js";
@@ -90,6 +90,12 @@ export class TurnCancelledError extends Error {
   }
 }
 
+class AcpTurnTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`ACP turn exceeded its ${timeoutMs} ms deadline. Check any partial edits before continuing.`);
+  }
+}
+
 class EmptyTurnError extends Error {
   constructor(readonly turnId: string) {
     super("ACP ended the turn without a reply after a tool failure");
@@ -111,13 +117,39 @@ interface TurnContext extends RoomStateOperations {
 }
 
 export class TurnRunner {
+  private readonly timeoutMs = (() => {
+    const raw = process.env.MYHARNESS_ACP_TURN_TIMEOUT_MS;
+    const value = Number(raw ?? 30 * 60_000);
+    if (raw !== undefined && (!/^[0-9]+$/u.test(raw) || value < 1 || value > 2_147_483_647)) {
+      throw new Error("MYHARNESS_ACP_TURN_TIMEOUT_MS must be an integer between 1 and 2147483647");
+    }
+    return value;
+  })();
   private readonly pool = new AcpSessionPool((key, pid, outcome) => this.processRetired(key, pid, outcome.verifiedExited));
+  private readonly commands = new Map<number, { roomId: string; supervisor: ProcessSupervisor }>();
 
   constructor(private readonly store: Store, private readonly dataDir: string, private readonly mcp: McpBridge,
     private readonly attachments: AttachmentStore, private readonly memoryProfiles: MemoryProfiles, private readonly room: TurnContext) {}
 
   owns(roomId: string, pid: number): boolean {
-    return this.pool.owns(roomId, pid);
+    return this.commands.get(pid)?.roomId === roomId || this.pool.owns(roomId, pid);
+  }
+
+  hasUnverifiedProcess(roomId: string): boolean {
+    const acp = this.pool.hasUnverifiedProcess(roomId);
+    let command = false;
+    for (const [pid, entry] of this.commands) {
+      if (entry.roomId === roomId && !this.recheckCommand(pid)) command = true;
+    }
+    return acp || command;
+  }
+
+  private recheckCommand(pid: number): boolean {
+    const { roomId, supervisor } = this.commands.get(pid)!;
+    if (!supervisor.hasExited()) return false;
+    this.commands.delete(pid);
+    this.disownProcess(roomId, pid);
+    return true;
   }
 
   async close(): Promise<void> {
@@ -129,10 +161,10 @@ export class TurnRunner {
   }
 
   cancelAgent(agent: LiveAgent): ReturnType<AcpClient["forceKillTree"]> {
-    return agent.cancellation ??= (async () => {
-      if (agent.sessionId) await agent.client.cancel(agent.sessionId).catch(() => {});
-      return agent.lease.retire();
-    })();
+    if (agent.cancellation) return agent.cancellation;
+    // Cancellation is advisory. A blocked adapter must not delay process retirement.
+    if (agent.sessionId) void agent.client.cancel(agent.sessionId).catch(() => {});
+    return agent.cancellation = agent.lease.retire();
   }
 
   async execute(job: Job, cwd: string, command: CommandSpec) {
@@ -144,24 +176,32 @@ export class TurnRunner {
     try {
       return await runCommand(executable.command, executable.args, {
         cwd, signal, timeoutMs: command.timeoutMs ?? 120_000,
-        onProcessStart: (id) => { pid = id; this.ownProcess(job, id, true); },
+        onProcessStart: (id, supervisor) => {
+          this.ownProcess(job, id);
+          this.commands.set(id, { roomId: job.roomId, supervisor });
+          pid = id;
+        },
       });
     } catch (error) {
       if (error instanceof ProcessExitUnconfirmedError) job.unverified = true;
       throw error;
     } finally {
-      if (pid !== undefined && !processTreeIsAlive(pid)) this.ownProcess(job, pid, false);
+      if (pid !== undefined) this.recheckCommand(pid);
     }
   }
 
-  private ownProcess(job: Job, pid: number, add: boolean): void {
-    const room = add ? this.room.current(job) : this.room.getRoom(job.roomId);
-    if (room.taskState.mandateEpoch !== job.epoch) return;
+  private ownProcess(job: Job, pid: number): void {
+    const room = this.room.current(job);
     const processes = room.taskState.ownedProcessIds ?? [];
-    this.store.updateRoom({
-      ...room,
-      taskState: { ...room.taskState, ownedProcessIds: add ? [...processes, pid] : processes.filter((id) => id !== pid) },
-    });
+    this.store.updateRoom({ ...room, taskState: { ...room.taskState, ownedProcessIds: [...processes, pid] } });
+  }
+
+  private disownProcess(roomId: string, pid: number): void {
+    const room = this.store.getRoom(roomId);
+    const processes = room?.taskState.ownedProcessIds;
+    if (!room || !processes?.includes(pid)) return;
+    const remaining = processes.filter((id) => id !== pid);
+    this.store.updateRoom({ ...room, taskState: { ...room.taskState, ownedProcessIds: remaining.length ? remaining : undefined } });
   }
 
   async retirePool(match: (key: AcpPoolKey) => boolean): Promise<void> {
@@ -169,20 +209,16 @@ export class TurnRunner {
   }
 
   private processRetired({ roomId }: AcpPoolKey, pid: number | undefined, verifiedExited: boolean): void {
-    const room = this.store.getRoom(roomId);
-    if (!room) return;
     if (verifiedExited) {
-      const processes = room.taskState.ownedProcessIds;
-      if (pid !== undefined && processes?.includes(pid)) {
-        const remaining = processes.filter((id) => id !== pid);
-        this.store.updateRoom({ ...room, taskState: { ...room.taskState, ownedProcessIds: remaining.length ? remaining : undefined } });
-      }
+      if (pid !== undefined) this.disownProcess(roomId, pid);
       return;
     }
+    const room = this.store.getRoom(roomId);
+    if (!room) return;
     const job = (pid === undefined ? undefined : this.room.jobForProcess(roomId, pid)) ?? this.room.job(roomId);
     if (job) job.unverified = true;
     if (job?.side) return;
-    if (room.status !== "stopping" && room.status !== "needs_check") {
+    if (room.status !== "stopping" && !room.taskState.processCheck) {
       this.room.backgroundFailure(roomId, new ProcessExitUnconfirmedError("Could not verify ACP process tree exited"));
       if (job) {
         this.signalRevocation(job);
@@ -261,7 +297,7 @@ export class TurnRunner {
     const { model, effort, speedTier } = key;
     const lease = await this.pool.acquire(key, () => new AcpClient({ command: role.acpCommand,
       args: roleLaunchArgs(role, join(this.dataDir, "agy-isolation", role.id)), cwd,
-      onProcessStart: (id) => this.ownProcess(job, id, true),
+      onProcessStart: (id) => this.ownProcess(job, id),
     }), job.controller.signal, state.team?.maxConcurrency);
     const { client } = lease;
     const turnId = randomUUID();
@@ -272,10 +308,11 @@ export class TurnRunner {
       controller: new AbortController(), finished,
     };
     job.agents.set(turnId, active);
-    const signal = active.controller.signal;
+    const signal = AbortSignal.any([job.controller.signal, active.controller.signal]);
     const turnActive = () => !signal.aborted && this.room.active(job);
+    const interruption = () => signal.reason instanceof AcpTurnTimeoutError ? signal.reason : new TurnCancelledError();
     const currentTurn = () => {
-      if (signal.aborted) throw new TurnCancelledError();
+      if (signal.aborted) throw interruption();
       return this.room.current(job);
     };
     const deniedTools = new Map<string, DeniedTool>();
@@ -284,6 +321,16 @@ export class TurnRunner {
     let binding: ReturnType<McpBridge["bind"]> | undefined;
     let prompting = false;
     let retainProcess = false;
+    let rejectInterrupted!: (error: Error) => void;
+    const interrupted = new Promise<never>((_, reject) => { rejectInterrupted = reject; });
+    const onAbort = () => {
+      binding?.release();
+      rejectInterrupted(interruption());
+      void this.cancelAgent(active).catch(() => {});
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
+    const deadline = setTimeout(() => active.controller.abort(new AcpTurnTimeoutError(this.timeoutMs)), this.timeoutMs).unref();
     const currentToolTurn = () => {
       if (!prompting) throw new Error("The MCP turn is no longer active");
       return currentTurn();
@@ -298,8 +345,7 @@ export class TurnRunner {
       }
     };
     try {
-      currentTurn();
-      const capabilities = await lease.ready;
+      const capabilities = await Promise.race([lease.ready, interrupted]);
       currentTurn();
       const uniqueMcpName = capabilities.systemPromptStrategy === "antigravity_meta";
       let resumed = !options.instanceId && capabilities.supportsLoadSession &&
@@ -345,14 +391,14 @@ export class TurnRunner {
       const create = (sessionId?: string) => client.createOrLoadSession({
         sessionId, cwd, rolePrompt, mode, model, effort, speedTier, mcpServers: [mcpServer],
       });
-      const created = await create(resumed).catch((error: unknown) => {
+      const created = await Promise.race([create(resumed).catch((error: unknown) => {
         if (!resumed || !(error instanceof AcpProviderError)) throw error;
         currentTurn();
         if (lease.hot && error.kind === "provider_error") throw new AcpReattachError(error);
         if (error.code !== -32002 && error.code !== -32601) throw error;
         resumed = undefined;
         return create();
-      });
+      }), interrupted]);
       active.sessionId = created.sessionId;
       currentTurn();
       const cursor = resumed ? roleSession?.lastSeenEventId ?? 0 : 0;
@@ -378,9 +424,11 @@ export class TurnRunner {
         context.push("The user attached these images, but your ACP adapter cannot receive image blocks. Tell the user if the images are required.\n" +
           JSON.stringify(imageDescriptors.map(({ name }) => name)));
       }
-      const images = capabilities.supportsImages && imageDescriptors.length ? await Promise.all(imageDescriptors.map(async (image) => ({
-        mimeType: image.mimeType, data: (await this.attachments.read(room.id, image)).toString("base64"),
-      }))) : undefined;
+      const images = capabilities.supportsImages && imageDescriptors.length ? await Promise.race([
+        Promise.all(imageDescriptors.map(async (image) => ({
+          mimeType: image.mimeType, data: (await this.attachments.read(room.id, image)).toString("base64"),
+        }))), interrupted,
+      ]) : undefined;
       currentTurn();
       const mediaContext = context.length ? "<message_context>\n" + context.join("\n\n") + "\n</message_context>\n\n" : "";
       const mcpContext = uniqueMcpName ? `<active_mcp_server name="${mcpServer.name}">\n` +
@@ -400,7 +448,8 @@ export class TurnRunner {
       job.liveTurns.set(turnId, turn);
       prompting = true;
       const started = performance.now();
-      const result = await client.prompt({
+      let promptFailure: unknown;
+      const result = await Promise.race([client.prompt({
         sessionId: created.sessionId, text: prompt, images,
         onSilence: (silentMs) => {
           if (!turnActive()) return;
@@ -432,51 +481,62 @@ export class TurnRunner {
             contentText: label, payload: { turnId, kind: request.toolCall.kind } });
           return "deny";
         },
-      }).catch((error: unknown) => {
-        if (turnActive()) throw error;
-        return { stopReason: "cancelled", finalText: "" };
+      }), interrupted]).catch((error: unknown) => {
+        promptFailure = error;
       }).finally(() => {
+        clearTimeout(deadline);
         prompting = false;
       });
       const durationMs = Math.round(performance.now() - started);
       const current = this.room.getRoom(room.id);
-      const cancelled = !turnActive();
-      const stopReason = cancelled ? "cancelled" : result.stopReason;
+      const interruptedTurn = !turnActive() ? interruption() : undefined;
       const live = job.liveTurns.get(turnId)!;
-      const finalText = cancelled ? live.text : result.finalText;
+      const finalText = interruptedTurn ? live.text : result?.finalText ?? live.text;
       const { thought, tool, toolActivity, toolCount, toolCounts, blocks } = live;
       job.liveTurns.delete(turnId);
       const toolsFailed = toolStatuses.size > 0 && [...toolStatuses.values()].every((status) => status === "failed");
-      const emptyFailure: EmptyFailure | undefined = stopReason === "end_turn" && !finalText.trim() && (deniedTools.size || toolsFailed)
+      const empty = !interruptedTurn && result?.stopReason === "end_turn" && !finalText.trim() && !dispatched;
+      const emptyFailure: EmptyFailure | undefined = empty && (deniedTools.size || toolsFailed)
         ? { reason: deniedTools.size ? "tool_denied" : "tools_failed", deniedTools: [...deniedTools.values()] } : undefined;
+      const acpStopReason = result?.stopReason;
+      const stopReason = interruptedTurn instanceof AcpTurnTimeoutError ? "timeout" : interruptedTurn ? "cancelled" :
+        empty ? "empty_reply" : acpStopReason === "cancelled" ? "adapter_cancelled" : acpStopReason ?? "provider_error";
+      const complete = stopReason === "end_turn";
       const event = { kind: "agent_message" as const, actorType: "agent" as const, actorId: role.id,
         mandateEpoch: job.epoch, contentText: finalText,
         payload: { turnId, instanceId: options.instanceId, stopReason, durationMs, requestEventId: job.sourceEventId, configOptions: created.configOptions, memorySources: [...sources.values()],
+          ...(job.side && { sideDiscussion: true }),
+          ...(acpStopReason === "cancelled" && !interruptedTurn && { acpStopReason }),
           ...(emptyFailure && { emptyFailure }),
           ...(blocks?.length || tool.length ? { activity: { thought, tool, toolActivity, toolCount, toolCounts, blocks } } : {}) } };
-      if (!this.room.active(job)) {
-        this.room.append(current, event);
-        throw new Error("Turn was revoked");
-      }
-      if (!options.instanceId) this.store.putRoomRoleSession({
+      if (!options.instanceId && this.room.active(job)) this.store.putRoomRoleSession({
         ...checkpoint, lastSeenEventId: checkpointCursor || cursor || undefined,
-        ...(emptyFailure && { acpSessionId: undefined }),
-        sessionStatus: cancelled || emptyFailure ? "interrupted" : "idle", updatedAt: Date.now(),
+        ...(empty && { acpSessionId: undefined }),
+        sessionStatus: complete ? "idle" : "interrupted", updatedAt: Date.now(),
       });
-      this.room.append(current, event, options.conclusion && !emptyFailure && stopReason === "end_turn");
-      if (cancelled) throw new TurnCancelledError();
-      if (emptyFailure) {
-        active.controller.abort();
-        throw new EmptyTurnError(turnId);
+      this.room.append(current, event, options.conclusion && complete);
+      if (interruptedTurn) throw interruptedTurn;
+      if (!result) throw promptFailure;
+      if (emptyFailure) throw new EmptyTurnError(turnId);
+      if (empty) throw new Error(client.diagnostic("ACP ended the turn without a reply or an accepted organization action. Check any partial edits before continuing."));
+      if (acpStopReason !== "end_turn") {
+        const message = acpStopReason === "cancelled"
+          ? "ACP adapter cancelled the turn without an operator Stop."
+          : "Unexpected ACP stop reason " + acpStopReason + ".";
+        throw new Error(client.diagnostic(message + " Check any partial edits before continuing."));
       }
-      if (stopReason !== "end_turn") throw new Error("Unexpected ACP stop reason " + stopReason);
       retainProcess = !options.instanceId && capabilities.supportsLoadSession;
       return { text: finalText };
+    } catch (error) {
+      if (error instanceof AcpTurnTimeoutError) error.message = client.diagnostic(error.message);
+      throw error;
     } finally {
+      clearTimeout(deadline);
+      signal.removeEventListener("abort", onAbort);
       try {
         job.liveTurns.delete(turnId);
         binding?.release();
-        const exited = await lease.release(retainProcess && turnActive() && !active.unverified);
+        const exited = await (active.cancellation ?? lease.release(retainProcess && turnActive() && !active.unverified));
         if (exited && !exited.verifiedExited) {
           active.unverified = job.unverified = true;
           throw new ProcessExitUnconfirmedError("Could not verify ACP process tree exited");

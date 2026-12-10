@@ -1,13 +1,14 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Check, ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleAlert, Command, Ellipsis, FolderGit2, FolderOpen, GitBranch, GitMerge, Menu, MessageSquare, Network, PanelLeftOpen, PanelRight, Play, RefreshCw, RotateCcw, Search, Square, Terminal, X } from "lucide-react";
-import { roomActivityKinds, type DeleteResult, type DiffSourceKind, type GitSnapshot, type RoleProfile,
+import { roomActivityKinds, type DeleteResult, type DiffSourceKind, type GitSnapshot, type PreviousProcessAcknowledgement, type RoleProfile,
   type DeliveryPreview, type DeliveryResult, type RoomActivityUpdate, type RoomStatus, type StopTurnResult, type TeamConfig, type WorkspaceSettingsUpdate, type WsEnvelope } from "@myharness/shared";
 import { api, ApiError, errorText, roomPath, workspacePath, workspaceRooms } from "./api.js";
 import type { ChatDisplay, CollapseAllSignal, ComposerHandle } from "./Chat.js";
 import type { StageRequest } from "./Inspector.js";
 import type { DialogRequest } from "./Dialogs.js";
 import { readDefaultTeam, readOperatorProfile, readSidebarCollapsed, saveOperatorProfile, saveSidebarCollapsed, type OperatorProfile } from "./preferences.js";
-import { RoomNotificationButton, useRoomNotifications } from "./RoomNotifications.js";
+import { RoomNotificationButtons, RoomNotificationToast, useRoomNotifications } from "./RoomNotifications.js";
+import { forgetRoomDraft } from "./room-drafts.js";
 import { Sidebar } from "./Sidebar.js";
 import { applyTheme, readTheme, type Theme } from "./themes.js";
 import { statusLabels, type MemoryHit, type MessageDraft, type OverrideInput, type RoleInput, type RolePreset,
@@ -48,7 +49,7 @@ function readRoomActivity(): Record<string, number> {
 
 function mergeRoomActivity(room: RoomSummary, activity: RoomActivityUpdate | undefined): RoomSummary {
   if (!activity) return room;
-  return { ...room, ...(activity.updatedAt >= room.updatedAt && { status: activity.status, updatedAt: activity.updatedAt,
+  return { ...room, ...(activity.updatedAt >= room.updatedAt && { title: activity.title, status: activity.status, updatedAt: activity.updatedAt,
     taskState: { ...room.taskState, inboxGroup: activity.inboxGroup } }),
     lastActivityId: Math.max(room.lastActivityId ?? 0, activity.lastActivityId ?? 0) };
 }
@@ -105,16 +106,20 @@ function storeSelection(selection: Selection) {
   try { localStorage.setItem(selectionKey, JSON.stringify(selection)); } catch { /* URL remains usable. */ }
 }
 
-function Notices({ room, busy, onResume, onTeam, onModel, onDismiss }: {
-  room: RoomDetail; busy: boolean; onResume(): void; onTeam(): void; onModel(roleId: string): void; onDismiss(): void;
+function Notices({ room, busy, onResume, onTeam, onModel, onDismiss, onRecheck, onDetach }: {
+  room: RoomDetail; busy: boolean; onResume(): void; onTeam(): void; onModel(roleId: string): void; onDismiss(): void; onRecheck(): void;
+  onDetach(acknowledgement: PreviousProcessAcknowledgement): void;
 }) {
   const { taskState, status } = room;
-  if (taskState.organization?.decision) return null;
+  const recoveryId = taskState.processCheck?.recoveryId;
+  const pids = taskState.ownedProcessIds;
+  if (taskState.organization?.decision && !taskState.processCheck) return null;
   if (status === "paused" || status === "interrupted_on_restart" || status === "needs_check" || status === "awaiting_approval") {
     const quotaRole = status === "awaiting_approval" ? taskState.organization?.nodes.findLast(({ status }) => status === "failed")?.roleId : undefined;
     const restart = status === "interrupted_on_restart" ? room.events.findLast(({ kind }) => kind === "restart_detected")?.payload as {
       previousStatus?: RoomStatus; diff?: { files?: string[] }; testCommand?: string; testExitCode?: number;
     } | undefined : undefined;
+    const canResume = status !== "needs_check" && taskState.organization && taskState.organization.phase !== "done";
     return <section className="room-notices" aria-label="任务状态"><div className="notice notice-compact">
       <AlertTriangle size={16} aria-hidden="true" /><div className="notice-content">
         <strong>{status === "awaiting_approval" ? "任务等待处理" : statusLabels[status]}</strong>
@@ -126,9 +131,13 @@ function Notices({ room, busy, onResume, onTeam, onModel, onDismiss }: {
         </dl>}
       </div>
       {quotaRole && <button type="button" className="button secondary" onClick={() => onModel(quotaRole)}>本聊天切模</button>}
-      {status !== "needs_check" && taskState.organization && taskState.organization.phase !== "done" && !room.hasActiveJob && <button type="button" className="button secondary"
+      {canResume && !room.hasActiveJob && <button type="button" className="button secondary"
         disabled={busy} onClick={onResume}><Play size={15} />继续任务</button>}
-      {!room.hasActiveJob && <button type="button" className="icon-button notice-dismiss" aria-label="忽略提示" title="忽略提示"
+      {taskState.processCheck && <button type="button" className="button secondary"
+        disabled={busy || room.hasActiveJob} onClick={onRecheck}><RotateCcw size={14} aria-hidden="true" />重新核对进程</button>}
+      {recoveryId && pids?.length ? <button type="button" className="button secondary"
+        disabled={busy || room.hasActiveJob} onClick={() => onDetach({ recoveryId, pids })}>人工核对并解绑…</button> : null}
+      {!room.hasActiveJob && !taskState.processCheck && (!canResume || taskState.pauseReason) && <button type="button" className="icon-button notice-dismiss" aria-label="忽略提示" title="忽略提示"
         disabled={busy} onClick={onDismiss}><X size={14} aria-hidden="true" /></button>}
     </div></section>;
   }
@@ -149,11 +158,13 @@ export function App() {
   const [roles, setRoles] = useState<RoleProfile[]>([]);
   const [presets, setPresets] = useState<RolePreset[]>([]);
   const [roomLists, setRoomLists] = useState<{ workspaceId: string; rooms: RoomSummary[] }>();
+  const workspaceActivity = useRef(new Map<string, RoomActivityUpdate>());
   const [catalogReady, setCatalogReady] = useState(false);
   const [catalogError, setCatalogError] = useState("");
   const [catalogAttempt, setCatalogAttempt] = useState(0);
   const [roomsError, setRoomsError] = useState("");
   const [roomsAttempt, setRoomsAttempt] = useState(0);
+  const roomListRevision = useRef(0);
   const [readActivity, setReadActivity] = useState(readRoomActivity);
   const [dialog, setDialog] = useState<DialogRequest>();
   const [stageOverride, setInspector] = useState<boolean>();
@@ -167,8 +178,8 @@ export function App() {
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [stageRequest, setStageRequest] = useState<StageRequest>();
   const [nav, setNav] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const busyRef = useRef(false);
+  const [busyRooms, setBusyRooms] = useState<ReadonlySet<string>>(() => new Set());
+  const pendingRoomActions = useRef(new Set<string>());
   const composer = useRef<ComposerHandle>(null);
   const stoppingById = useRef(new Set<string>());
   const [stoppingTurns, setStoppingTurns] = useState<ReadonlySet<string>>(() => new Set());
@@ -182,18 +193,17 @@ export function App() {
   const selectedRoom = rooms.find(({ id }) => id === selection.roomId) ?? rooms[0];
   const source = focusedSource?.workspaceId === workspaceId && focusedSource?.roomId === selection.roomId ? focusedSource : undefined;
   const roomId = source?.roomId ?? selectedRoom?.id;
-  const notifications = useRoomNotifications(roomId);
-  const { room, connection, error: roomError, refresh, loadHistory, terminalUpdate } = useRoom(roomId, inspector, notifications.observe);
+  const { room, connection, error: roomError, refresh, forgetRoom, loadHistory, terminalUpdate } = useRoom(roomId, inspector);
+  const documentTitle = room?.title ?? selectedRoom?.title;
+  const notifications = useRoomNotifications(roomId, documentTitle ? `${documentTitle} · Strata` : "Strata", readActivity, openRoomNotice);
+  const observeRoomActivity = useEffectEvent(notifications.observe);
+  const busy = !!roomId && busyRooms.has(roomId);
   const visibleRoom = useRef(roomId);
 
-  useEffect(() => { visibleRoom.current = roomId; }, [roomId]);
+  useLayoutEffect(() => { visibleRoom.current = roomId; }, [roomId]);
   useEffect(() => {
     setCollapseAll({ collapsed: false, version: 0 });
   }, [roomId]);
-  const documentTitle = room?.title ?? selectedRoom?.title;
-  useEffect(() => {
-    document.title = documentTitle ? `${documentTitle} · Strata` : "Strata";
-  }, [documentTitle]);
   useEffect(() => {
     const query = window.matchMedia("(min-width: 1051px)");
     const update = () => setWide(query.matches);
@@ -202,8 +212,9 @@ export function App() {
     return () => query.removeEventListener("change", update);
   }, []);
 
-  const observedActivity = Math.max(room?.lastActivityId ?? 0, selectedRoom?.id === roomId ? selectedRoom?.lastActivityId ?? 0 : 0,
-    room?.events.findLast(({ kind }) => roomActivityKinds.some((item) => item === kind))?.id ?? 0);
+  const events = room?.events;
+  const latestEvent = useMemo(() => events?.findLast(({ kind }) => roomActivityKinds.some((item) => item === kind))?.id ?? 0, [events]);
+  const observedActivity = Math.max(room?.lastActivityId ?? 0, selectedRoom?.id === roomId ? selectedRoom?.lastActivityId ?? 0 : 0, latestEvent);
   useEffect(() => {
     if (!roomId || !observedActivity) return;
     const read = () => {
@@ -234,47 +245,66 @@ export function App() {
   }, [catalogAttempt]);
 
   useEffect(() => {
+    if (!catalogReady) return;
+    let retry: number | undefined;
+    let socket: WebSocket | undefined;
+    let closed = false;
+    function connectActivity() {
+      const url = new URL("/ws", window.location.href);
+      url.protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+      url.searchParams.set("workspaceActivity", "all");
+      const client = new WebSocket(url);
+      socket = client;
+      const sequences = new Map<string, number>();
+      client.onmessage = ({ data }) => {
+        if (closed || socket !== client || typeof data !== "string") return;
+        let envelope: WsEnvelope;
+        try {
+          envelope = JSON.parse(data) as WsEnvelope;
+        } catch { return; }
+        if (envelope?.type !== "workspace.room_activity") return;
+        const { roomId, seq } = envelope;
+        const payload = envelope.payload as RoomActivityUpdate;
+        if (!payload?.workspaceId || seq <= (sequences.get(roomId) ?? 0)) return;
+        sequences.set(roomId, seq);
+        const previous = workspaceActivity.current.get(roomId);
+        const next = { ...payload, lastActivityId: Math.max(previous?.lastActivityId ?? 0, payload.lastActivityId ?? 0) };
+        workspaceActivity.current.set(roomId, next);
+        observeRoomActivity(roomId, payload);
+        setRoomLists((current) => current?.workspaceId === payload.workspaceId && current.rooms.some(({ id }) => id === roomId) ? {
+          ...current, rooms: current.rooms.map((room) => room.id === roomId ? mergeRoomActivity(room, next) : room),
+        } : current);
+      };
+      client.onclose = () => {
+        if (!closed && socket === client) retry = window.setTimeout(connectActivity, 4000);
+      };
+    }
+    connectActivity();
+    return () => {
+      closed = true;
+      window.clearTimeout(retry);
+      if (socket?.readyState === WebSocket.CONNECTING) socket.onopen = () => socket?.close();
+      else socket?.close();
+    };
+  }, [catalogReady]);
+
+  useEffect(() => {
     setRoomsError("");
     if (!workspaceId) return;
     let request: AbortController | undefined;
     let timer: number | undefined;
-    let retry: number | undefined;
-    let socket: WebSocket | undefined;
-    let closed = false;
-    const activity = new Map<string, RoomActivityUpdate>();
-    function connectActivity() {
-      const url = new URL("/ws", window.location.href);
-      url.protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-      url.searchParams.set("workspaceId", workspaceId!);
-      const client = new WebSocket(url);
-      socket = client;
-      client.onmessage = ({ data }) => {
-        if (closed || socket !== client || typeof data !== "string") return;
-        try {
-          const envelope = JSON.parse(data) as WsEnvelope;
-          if (envelope.type !== "workspace.room_activity") return;
-          const { roomId, payload } = envelope;
-          const previous = activity.get(roomId);
-          const next = { ...previous, ...payload as RoomActivityUpdate };
-          activity.set(roomId, next);
-          setRoomLists((current) => current && current.workspaceId === workspaceId ? {
-            ...current, rooms: current.rooms.map((room) => room.id === roomId ? mergeRoomActivity(room, next) : room),
-          } : current);
-        } catch { /* Drop malformed activity frames. */ }
-      };
-      client.onclose = () => { if (!closed) retry = window.setTimeout(connectActivity, 4000); };
-    }
     function load() {
       if (request || document.visibilityState === "hidden") return;
       const controller = new AbortController();
+      const revision = roomListRevision.current;
       request = controller;
       void api<RoomSummary[]>(workspaceRooms(workspaceId!), { signal: controller.signal }).then((values) => {
-        if (!controller.signal.aborted) {
-          setRoomLists({ workspaceId: workspaceId!, rooms: values.map((room) => mergeRoomActivity(room, activity.get(room.id))) });
+        if (!controller.signal.aborted && roomListRevision.current === revision) {
+          setRoomLists({ workspaceId: workspaceId!, rooms: values.map((room) => mergeRoomActivity(room, workspaceActivity.current.get(room.id))) });
           setRoomsError("");
         }
       }).catch((error: unknown) => {
-        if (!controller.signal.aborted) setRoomsError(errorText(error));
+        if (!controller.signal.aborted && roomListRevision.current === revision) setRoomsError(errorText(error));
       }).finally(() => { if (request === controller) request = undefined; });
     }
     function updatePolling() {
@@ -288,13 +318,8 @@ export function App() {
       timer = window.setInterval(load, 5700);
     }
     updatePolling();
-    connectActivity();
     document.addEventListener("visibilitychange", updatePolling);
     return () => {
-      closed = true;
-      window.clearTimeout(retry);
-      if (socket?.readyState === WebSocket.CONNECTING) socket.onopen = () => socket?.close();
-      else socket?.close();
       request?.abort();
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", updatePolling);
@@ -366,7 +391,14 @@ export function App() {
     setSelection(selection);
   }
 
-  async function openMemorySource(hit: MemoryHit, callerSignal?: AbortSignal): Promise<void> {
+  function openRoomNotice({ workspaceId: targetWorkspace, roomId: targetRoom }: { workspaceId: string; roomId: string }) {
+    if (!workspaces.some(({ id }) => id === targetWorkspace)) setCatalogAttempt((value) => value + 1);
+    if (workspaceId === targetWorkspace && !rooms.some(({ id }) => id === targetRoom)) setRoomsAttempt((value) => value + 1);
+    selectRoom({ workspaceId: targetWorkspace, roomId: targetRoom });
+    setNav(false);
+  }
+
+  const openMemorySource = useCallback(async (hit: MemoryHit, callerSignal?: AbortSignal): Promise<void> => {
     const id = hit.sourceEventId;
     if (!workspaceId || id === undefined) throw new Error("这条记忆尚无可定位的原话。");
     sourceRequest.current?.abort();
@@ -392,18 +424,28 @@ export function App() {
     } finally {
       if (sourceRequest.current === controller) sourceRequest.current = undefined;
     }
-  }
+  }, [workspaceId, rooms, wide]);
 
-  function openMemoryBadge(hit: MemoryHit) {
+  const openMemoryBadge = useCallback((hit: MemoryHit) => {
     setAlert(undefined);
     void openMemorySource(hit).catch((error: unknown) => setAlert({ tone: "error", text: errorText(error) }));
+  }, [openMemorySource]);
+
+  function beginRoomAction(id: string) {
+    if (pendingRoomActions.current.has(id)) return false;
+    pendingRoomActions.current.add(id);
+    setBusyRooms(new Set(pendingRoomActions.current));
+    return true;
   }
 
-  async function roomAction(path: string, body: unknown, success?: string, method?: "DELETE") {
-    if (!roomId || busyRef.current) throw new Error("房间操作暂不可用");
-    busyRef.current = true;
-    setBusy(true);
-    setAlert(undefined);
+  function endRoomAction(id: string) {
+    pendingRoomActions.current.delete(id);
+    setBusyRooms(new Set(pendingRoomActions.current));
+  }
+
+  const roomAction = useCallback(async (path: string, body: unknown, success?: string, method?: "DELETE") => {
+    if (!roomId || !beginRoomAction(roomId)) throw new Error("房间操作暂不可用");
+    if (visibleRoom.current === roomId) setAlert(undefined);
     try {
       await api(roomPath(roomId) + path, { body, method });
       if (visibleRoom.current === roomId) {
@@ -414,16 +456,15 @@ export function App() {
       const message = path === "/revert-turn" && error instanceof ApiError && error.status === 409
         ? "回退冲突：停止后工作树或暂存区发生变更，已保留现场。"
         : errorText(error);
-      if (visibleRoom.current === roomId) {
+      if (visibleRoom.current === roomId && path !== "/messages") {
         setAlert({ tone: "error", text: message });
         if (path === "/decision" && error instanceof ApiError && error.status === 409) refresh();
       }
       throw error;
     } finally {
-      busyRef.current = false;
-      setBusy(false);
+      endRoomAction(roomId);
     }
-  }
+  }, [roomId, refresh]);
 
   async function registerWorkspace(input: { name: string; repoRoot: string }): Promise<"created" | "existing"> {
     const existing = workspaces.find(({ repoRoot }) => repoRoot === input.repoRoot);
@@ -503,9 +544,7 @@ export function App() {
   }
 
   async function resetTask(id: string) {
-    if (busyRef.current) return;
-    busyRef.current = true;
-    setBusy(true);
+    if (!beginRoomAction(id)) return;
     setAlert(undefined);
     try {
       await api(roomPath(id) + "/task/reset", { method: "POST" });
@@ -517,13 +556,17 @@ export function App() {
     } catch (error) {
       if (visibleRoom.current === id) setAlert({ tone: "error", text: errorText(error) });
     } finally {
-      busyRef.current = false;
-      setBusy(false);
+      endRoomAction(id);
     }
   }
 
   async function deleteRoom(id: string) {
     await api<DeleteResult>(roomPath(id), { method: "DELETE" });
+    roomListRevision.current++;
+    forgetRoom(id);
+    forgetRoomDraft(id);
+    notifications.clear(id);
+    workspaceActivity.current.delete(id);
     setRoomLists((current) => current && ({ ...current, rooms: current.rooms.filter((item) => item.id !== id) }));
     if (visibleRoom.current === id) selectRoom({ workspaceId });
     setRoomsAttempt((value) => value + 1);
@@ -534,7 +577,7 @@ export function App() {
     setRoles((current) => current.filter((role) => role.id !== id));
   }
 
-  async function stopTurn(turnId: string) {
+  const stopTurn = useCallback(async (turnId: string) => {
     if (!roomId || stoppingById.current.has(turnId)) return;
     stoppingById.current.add(turnId);
     setStoppingTurns(new Set(stoppingById.current));
@@ -549,10 +592,14 @@ export function App() {
       setStoppingTurns(new Set(stoppingById.current));
       if (visibleRoom.current === roomId) refresh();
     }
-  }
+  }, [roomId, refresh]);
 
   async function overrideRole(roleId: string, input: OverrideInput) {
     await roomAction("/roles/" + encodeURIComponent(roleId) + "/override", input, "已更新当前聊天的模型设置。");
+  }
+
+  async function resetRoleSession(roleId: string) {
+    await roomAction("/roles/" + encodeURIComponent(roleId) + "/reset-session", {}, "已重置当前房间的角色会话。");
   }
 
   const openRoleModel = (roleId: string) => setDialog({ kind: "override", roleId });
@@ -569,25 +616,26 @@ export function App() {
     try { localStorage.setItem(chatDisplayKey, value); } catch { /* 仅保留当前页面的选择。 */ }
   };
   const changeTheme = (value: Theme) => { applyTheme(value); setTheme(value); };
-  const openStage = (request: Omit<StageRequest, "roomId"> = {}) => {
+  const openStage = useCallback((request: Omit<StageRequest, "roomId"> = {}) => {
     if (!roomId) return;
     setNav(false);
     setInspector(true);
     setStageRequest({ roomId, ...request });
-  };
+  }, [roomId]);
+  const openTimelineStage = useCallback((nodeId?: string) => openStage({ nodeId }), [openStage]);
   const send = (draft: MessageDraft) => roomAction("/messages", draft);
   const cancelQueued = (id?: string) => {
     void roomAction(id === undefined ? "/queue" : "/queue/" + encodeURIComponent(id), undefined, undefined, "DELETE").catch(() => {});
   };
   const resume = () => { void roomAction("/resume", {}).catch(() => {}); };
   const dismissNotice = () => { void roomAction("/dismiss-notice", {}, "已忽略提示。").catch(() => {}); };
-  const retryTurn = (turnId: string) => { void roomAction(`/turns/${encodeURIComponent(turnId)}/retry`, {}).catch(() => {}); };
+  const retryTurn = useCallback((turnId: string) => { void roomAction(`/turns/${encodeURIComponent(turnId)}/retry`, {}).catch(() => {}); }, [roomAction]);
   const stop = () => { void roomAction("/stop", {}).catch(() => {}); };
   const revert = (expected: GitSnapshot) => { void roomAction("/revert-turn", { expected }, "已退回本轮修改前。").catch(() => {}); };
-  const decide = (cardId: string, optionId: string) => roomAction("/decision", { cardId, optionId });
+  const decide = useCallback((cardId: string, optionId: string) => roomAction("/decision", { cardId, optionId }), [roomAction]);
   const headerRoom = room ?? (selectedRoom?.id === roomId ? selectedRoom : undefined);
   const running = room?.hasActiveJob || headerRoom?.status === "stopping";
-  const headerStatus = headerRoom && (headerRoom.taskState.organization?.decision ? "待拍板"
+  const headerStatus = headerRoom && (headerRoom.taskState.organization?.decision && !headerRoom.taskState.processCheck ? "待拍板"
     : room?.retryableTurnIds?.length ? "等待重试" : headerRoom.taskState.inboxGroup === "merge" ? "待合入" : statusLabels[headerRoom.status]);
   const sidebarRooms = room && !rooms.some(({ id }) => id === room.id)
     ? [room, ...rooms] : rooms.map((listed) => room?.id === listed.id ? room : listed);
@@ -644,7 +692,7 @@ export function App() {
             {collapseAll.collapsed ? <ChevronsUpDown size={15} aria-hidden="true" /> : <ChevronsDownUp size={15} aria-hidden="true" />}
             <span>{collapseAll.collapsed ? "展开全部" : "收起全部"}</span>
           </button>}
-          <RoomNotificationButton controls={notifications} />
+          <RoomNotificationButtons controls={notifications} />
           {room && <HeaderMenu onTeam={openTeam} onPalette={() => setPaletteOpen(true)} />}
           {room && <button className="icon-button" type="button" aria-label={terminalOpen ? "收起终端" : "打开终端"}
             title="终端（⌘J / Ctrl+J）" aria-expanded={terminalOpen} onClick={() => setTerminalOpen((open) => !open)}>
@@ -664,8 +712,9 @@ export function App() {
             else refresh();
           }}><RefreshCw size={14} />重试</button>
         </div>}
-        {alert && <div className="mh-toast-region" aria-live="polite">
-          <div className="mh-toast" data-tone={alert.tone} role={alert.tone === "error" ? "alert" : "status"}>
+        {(alert || notifications.latest) && <div className="mh-toast-region">
+          <RoomNotificationToast controls={notifications} />
+          {alert && <div className="mh-toast" data-tone={alert.tone} role={alert.tone === "error" ? "alert" : "status"}>
             {alert.tone === "error" ? <CircleAlert size={16} aria-hidden="true" /> : <Check size={16} aria-hidden="true" />}
             <span>{alert.text}</span>
             {alert.action && <button type="button" className="button secondary" disabled={busy} onClick={() => {
@@ -674,14 +723,16 @@ export function App() {
               action?.run();
             }}>{alert.action.label}</button>}
             <button type="button" className="icon-button" aria-label="关闭提示" onClick={() => setAlert(undefined)}><X size={14} /></button>
-          </div>
+          </div>}
         </div>}
         {room ? <>
-          <Notices room={room} busy={busy} onResume={resume} onModel={openRoleModel} onTeam={openTeam} onDismiss={dismissNotice} />
+          <Notices room={room} busy={busy} onResume={resume} onModel={openRoleModel} onTeam={openTeam} onDismiss={dismissNotice}
+            onRecheck={() => { void roomAction("/recheck-processes", {}).catch(() => {}); }}
+            onDetach={(acknowledgement) => setDialog({ kind: "detachProcesses", roomId: room.id, title: room.title, acknowledgement })} />
           <Suspense fallback={<div className="workspace-empty" role="status"><p>正在加载房间消息…</p></div>}>
             <ChatTimeline key={"timeline-" + room.id} room={room} roles={roles} display={chatDisplay} operator={profile} focusedSource={source} onOpenSource={openMemoryBadge}
-              stoppingTurnIds={stoppingTurns} onStopTurn={(turnId) => { void stopTurn(turnId); }} onRetry={retryTurn} retryBusy={busy}
-              onLoadHistory={loadHistory} onDecide={decide} onOpenStage={(nodeId) => openStage({ nodeId })} collapseAllSignal={collapseAll} />
+              stoppingTurnIds={stoppingTurns} onStopTurn={stopTurn} onRetry={retryTurn} retryBusy={busy}
+              onLoadHistory={loadHistory} onDecide={room.taskState.processCheck ? undefined : decide} onOpenStage={openTimelineStage} collapseAllSignal={collapseAll} />
             <Composer ref={composer} key={"composer-" + room.id} room={room} roles={roles} sending={busy} onSend={send}
               onCancelQueued={cancelQueued} />
           </Suspense>
@@ -744,8 +795,12 @@ export function App() {
         {profileOpen && <ProfileDialog profile={profile} onClose={() => setProfileOpen(false)}
           onSave={(next) => { setProfile(saveOperatorProfile(next)); setProfileOpen(false); }} />}
         {dialog && <Dialogs dialog={dialog} roles={roles} presets={presets} workspaces={workspaces} room={room} onClose={() => setDialog(undefined)}
-            onRegisterWorkspace={registerWorkspace} onCreateRoom={createRoom} onSaveRole={saveRole} onOverrideRole={overrideRole}
+            onRegisterWorkspace={registerWorkspace} onCreateRoom={createRoom} onSaveRole={saveRole} onOverrideRole={overrideRole} onResetRoleSession={resetRoleSession}
             onRenameRoom={renameRoom} onDeleteRoom={deleteRoom} onDeleteRole={deleteRole}
+            onDetachProcesses={async (id, acknowledgement) => {
+              await api(roomPath(id) + "/acknowledge-processes", { body: acknowledgement });
+              if (visibleRoom.current === id) refresh();
+            }}
             onSaveTeam={saveTeam}
             onSaveWorkspace={saveWorkspaceSettings} onOpenDirectory={openDirectory}
             onWorktreeRemoved={() => { refresh(); setRoomsAttempt((value) => value + 1); }}

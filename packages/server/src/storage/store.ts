@@ -3,7 +3,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import type { KnowledgeDoc, KnowledgeDocIndex, MemoryContext, MemoryScopeFilter, MemorySectionResult, MemorySectionSelector,
-  MessageImage, RoleProfile, RoomEventKind, RoomRoleOverride, RoomStatus, ScopedMemoryHit, StoredEventKind, TaskState, TeamConfig, WorkspaceSettings } from "@myharness/shared";
+  MessageImage, RoleProfile, RoomEventKind, RoomQueueItem, RoomRoleOverride, RoomStatus, ScopedMemoryHit, StoredEventKind, TaskState, TeamConfig, WorkspaceSettings } from "@myharness/shared";
 import { decodeKnowledgeDoc, decodeKnowledgeIndex, decodeKnowledgeSource, decodeScopedMemory, globalMemoryWorkspace, indexResult,
   memoryOwner, memoryProfileDocPrefix, sectionResult, visibleMemory, type KnowledgeDocInput, type KnowledgeDocRow, type KnowledgeDocSource,
   type ScopedMemoryRow, type SectionIndexItem } from "./knowledge.js";
@@ -348,6 +348,47 @@ export class Store {
       this.statement("DELETE FROM events WHERE room_id = ?").run(roomId);
       this.statement("DELETE FROM rooms WHERE id = ?").run(roomId);
     });
+  }
+
+  queuedRoomIds(): string[] {
+    return this.all<{ roomId: string }>("SELECT DISTINCT room_id AS roomId FROM room_message_queue").map(({ roomId }) => roomId);
+  }
+
+  queueItems(roomId: string): RoomQueueItem[] {
+    return this.all<Omit<RoomQueueItem, "roleIds"> & { roleIdsJson: string }>(
+      `SELECT id, text, role_ids_json AS roleIdsJson, created_at AS createdAt
+       FROM room_message_queue WHERE room_id = ? ORDER BY position`, roomId)
+      .map(({ roleIdsJson, ...item }) => ({ ...item, roleIds: JSON.parse(roleIdsJson) as string[] }));
+  }
+
+  queueHead(roomId: string): Pick<RoomQueueItem, "id" | "text"> | undefined {
+    return this.get("SELECT id, text FROM room_message_queue WHERE room_id = ? ORDER BY position LIMIT 1", roomId);
+  }
+
+  hasQueuedMessage(roomId: string, id?: string): boolean {
+    return (id === undefined
+      ? this.get("SELECT 1 FROM room_message_queue WHERE room_id = ? LIMIT 1", roomId)
+      : this.get("SELECT 1 FROM room_message_queue WHERE room_id = ? AND id = ?", roomId, id)) !== undefined;
+  }
+
+  queuedInput(roomId: string, id: string): string {
+    return this.get<{ inputJson: string }>("SELECT input_json AS inputJson FROM room_message_queue WHERE room_id = ? AND id = ?", roomId, id)!.inputJson;
+  }
+
+  queueUsage(roomId: string): { size: number; imageBytes: number } {
+    return this.get("SELECT COUNT(*) AS size, COALESCE(SUM(image_bytes), 0) AS imageBytes FROM room_message_queue WHERE room_id = ?", roomId)!;
+  }
+
+  enqueueMessage(roomId: string, item: RoomQueueItem, inputJson: string, imageBytes: number): void {
+    this.statement(`INSERT INTO room_message_queue (room_id, id, text, role_ids_json, created_at, input_json, image_bytes)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`).run(roomId, item.id, item.text, JSON.stringify(item.roleIds), item.createdAt, inputJson, imageBytes);
+  }
+
+  deleteQueuedMessages(roomId: string, id?: string): boolean {
+    const result = id === undefined
+      ? this.statement("DELETE FROM room_message_queue WHERE room_id = ?").run(roomId)
+      : this.statement("DELETE FROM room_message_queue WHERE room_id = ? AND id = ?").run(roomId, id);
+    return Number(result.changes) > 0;
   }
 
   appendEvent(room: RoomRecord, event: RoomEventInput): RoomEvent {

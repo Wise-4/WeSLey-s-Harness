@@ -1,5 +1,5 @@
 import { imageMimeTypes, isRoleHandle, messageMediaLimits, normalizeRoleHandle, type CommandSpec,
-  type GitSnapshot, type ImageMimeType, type MemoryProfileTarget, type MessageImageInput, type MessageRouteInput, type RoleProfile, type RoomFileReference,
+  type GitSnapshot, type ImageMimeType, type MemoryProfileTarget, type MessageImageInput, type MessageRouteInput, type PreviousProcessAcknowledgement, type RoleProfile, type RoomFileReference,
   type RoomRenameInput, type RoomRoleOverride, type RoomUpdateInput, type SpeedTier, type WorkspaceSettingsUpdate } from "@myharness/shared";
 import { mappedPathKey, validMappedPath } from "../git/worktree-environment.js";
 
@@ -181,6 +181,13 @@ export function roomUpdateInput(value: unknown): RoomUpdateInput {
 export function decisionInput(value: unknown) {
   const data = object(value);
   return { cardId: required(data.cardId, "cardId"), optionId: required(data.optionId, "optionId") };
+}
+
+export function processAcknowledgementInput(value: unknown): PreviousProcessAcknowledgement {
+  const { recoveryId, pids } = object(value);
+  if (!Array.isArray(pids) || !pids.length || !pids.every(pid => Number.isSafeInteger(pid) && pid > 0) ||
+    new Set(pids).size !== pids.length) throw new HttpError(400, "Expected a nonempty list of distinct positive process IDs");
+  return { recoveryId: required(recoveryId, "recoveryId"), pids };
 }
 
 export function messageInput(value: unknown): MessageInput {

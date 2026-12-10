@@ -40,7 +40,6 @@ export type { AcpConfigOptionView, AcpSessionSettings } from "./options.js";
 
 const methodsSession = methods.agent.session;
 const setupTimeout = 45_000;
-const cancelTimeout = 900;
 
 export interface AcpCapabilitiesNormalized {
   supportsLoadSession: boolean;
@@ -116,12 +115,10 @@ interface Turn {
   options: AcpPromptOptions;
   activity: () => void;
   permissions: AbortController;
-  settled: Promise<void>;
   chunks: string[];
   toolCalls: Map<string, AcpPermissionRequest["toolCall"]>;
   toolCategories: Map<string, ToolCategory>;
   lastChannel?: AcpStreamEvent["channel"];
-  cancellation?: Promise<void>;
 }
 
 interface SessionState {
@@ -164,7 +161,7 @@ function providerFailure(error: unknown): AcpProviderError {
   const status = data.status ?? data.statusCode ?? record(codexError).httpStatusCode;
   const detail = typeof data.message === "string" ? data.message : message;
   if (code === RequestError.authRequired().code || code === 401 || status === 401 || data.codexErrorInfo === "unauthorized") {
-    return new AcpProviderError("auth_required", "ACP authentication required", code);
+    return new AcpProviderError("auth_required", detail, code);
   }
   if (code === 429 || status === 429 || data.errorKind === "rate_limit"
     || data.codexErrorInfo === "usageLimitExceeded" || data.codexErrorInfo === "rateLimitExceeded"
@@ -289,6 +286,10 @@ export class AcpClient implements AcpAdapter {
     return this.supervisor?.exited;
   }
 
+  hasProcessTreeExited(): boolean {
+    return this.supervisor?.hasExited() ?? true;
+  }
+
   start(): Promise<AcpCapabilitiesNormalized> {
     if (this.retired) return Promise.reject(new AcpProviderError("provider_error", "ACP process has been retired"));
     return this.startup ??= this.open();
@@ -301,7 +302,11 @@ export class AcpClient implements AcpAdapter {
     }
     try {
       const supervisor = new ProcessSupervisor(command, args, {
-        cwd, env: { ...process.env, ...env }, watchParent: true, onProcessStart,
+        cwd, env: { ...process.env, ...env }, watchParent: true,
+        onProcessStart: (pid, watched) => {
+          this.supervisor = watched;
+          onProcessStart?.(pid);
+        },
       });
       this.supervisor = supervisor;
       const { child } = supervisor;
@@ -423,7 +428,6 @@ export class AcpClient implements AcpAdapter {
     if (options.images?.length && !this.capabilities?.supportsImages) {
       throw new AcpProviderError("provider_error", "ACP provider did not advertise image prompts");
     }
-    const { promise: settled, resolve } = deferred<void>();
     const controller = new AbortController();
     const configuredSilence = Number(process.env.MYHARNESS_ACP_QUIET_NOTICE_MS ?? 180_000);
     const silenceMs = Number.isSafeInteger(configuredSilence) && configuredSilence > 0 &&
@@ -441,7 +445,7 @@ export class AcpClient implements AcpAdapter {
         onSilence(silenceMs);
       }, silenceMs).unref();
     };
-    const turn: Turn = { options, activity, permissions: controller, settled, chunks: [], toolCalls: new Map(), toolCategories: new Map() };
+    const turn: Turn = { options, activity, permissions: controller, chunks: [], toolCalls: new Map(), toolCategories: new Map() };
     state.turn = turn;
     activity();
     const prefix = state.firstTurnRole ? `<role_profile>\n${state.firstTurnRole}\n</role_profile>\n\n` : "";
@@ -458,7 +462,6 @@ export class AcpClient implements AcpAdapter {
       clearWatchdog();
       turn.permissions.abort();
       state.turn = undefined;
-      resolve();
     }
   }
 
@@ -466,12 +469,7 @@ export class AcpClient implements AcpAdapter {
     const turn = this.sessions.get(sessionId)?.turn;
     if (!turn) return;
     turn.permissions.abort();
-    turn.cancellation ??= waitWithin(
-      this.agent().notify(methodsSession.cancel, { sessionId }).then(() => turn.settled),
-      cancelTimeout,
-      "ACP prompt did not settle after session/cancel",
-    );
-    await turn.cancellation;
+    await this.agent().notify(methodsSession.cancel, { sessionId });
   }
 
   forceKillTree(): Promise<{ verifiedExited: boolean }> {
@@ -490,7 +488,7 @@ export class AcpClient implements AcpAdapter {
       if (supervisor?.child.pid !== undefined) {
         await waitWithin(supervisor.closed.catch(() => undefined), 3_000, "ACP process stdio did not close after termination");
       }
-      return { verifiedExited: true };
+      return { verifiedExited: this.hasProcessTreeExited() };
     } catch {
       return { verifiedExited: false };
     } finally {
@@ -501,15 +499,21 @@ export class AcpClient implements AcpAdapter {
 
   private async failure(error: unknown): Promise<AcpProviderError> {
     const failure = providerFailure(error);
-    if (!this.connection?.signal.aborted && this.supervisor?.child.exitCode == null) return failure;
     // The SDK can observe stdout EOF before Node drains stderr or emits close.
-    if (this.supervisor) await waitWithin(this.supervisor.closed, 100, "").catch(() => {});
+    if (this.supervisor && (this.connection?.signal.aborted || this.supervisor.child.exitCode !== null)) {
+      await waitWithin(this.supervisor.closed, 100, "").catch(() => {});
+    }
     return this.withStderr(failure);
   }
 
-  private withStderr(failure: AcpProviderError): AcpProviderError {
+  diagnostic(message: string): string {
     const detail = this.stderr.toString("utf8").replace(/\x1b\[[0-?]*[ -/]*[@-~]/gu, "").trim();
-    return detail ? new AcpProviderError(failure.kind, failure.message + "\nACP stderr:\n" + detail, failure.code) : failure;
+    return detail ? message + "\nACP stderr:\n" + detail : message;
+  }
+
+  private withStderr(failure: AcpProviderError): AcpProviderError {
+    const message = this.diagnostic(failure.message);
+    return message === failure.message ? failure : new AcpProviderError(failure.kind, message, failure.code);
   }
 
   private agent() {

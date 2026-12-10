@@ -53,6 +53,17 @@ export const schema = `
     UNIQUE (room_id, id),
     FOREIGN KEY (room_id, workspace_id) REFERENCES rooms(id, workspace_id)
   );
+  CREATE TABLE IF NOT EXISTS room_message_queue (
+    position INTEGER PRIMARY KEY,
+    room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    id TEXT NOT NULL UNIQUE,
+    text TEXT NOT NULL,
+    role_ids_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    input_json TEXT NOT NULL,
+    image_bytes INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS room_message_queue_order ON room_message_queue(room_id, position);
   CREATE TABLE IF NOT EXISTS room_role_sessions (
     room_id TEXT NOT NULL REFERENCES rooms(id),
     role_id TEXT NOT NULL REFERENCES roles(id),

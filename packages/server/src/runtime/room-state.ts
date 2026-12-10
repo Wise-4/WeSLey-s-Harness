@@ -10,6 +10,7 @@ export interface RoomStateOperations {
   active(job: Job): boolean;
   current(job: Job): RoomRecord;
   available(room: RoomRecord): void;
+  releaseMaintenance(roomId: string): void;
   change(room: RoomRecord, status: RoomStatus, patch: Partial<TaskState>, event?: RoomEventInput, persist?: () => void): RoomRecord;
   append(room: RoomRecord, input: RoomEventInput, conclusion?: boolean): RoomEvent;
   emit(roomId: string, type: WsEnvelope["type"], payload: unknown): void;

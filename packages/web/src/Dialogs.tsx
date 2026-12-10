@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { ArrowUp, ChevronRight, Folder, FolderGit2, Plus, Type, X } from "lucide-react";
-import type { DeliveryPreview, ManagedWorktree, RoleProfile, SpeedTier, TeamConfig,
+import { ArrowUp, ChevronRight, Folder, FolderGit2, Plus, RotateCcw, Type, X } from "lucide-react";
+import type { DeliveryPreview, ManagedWorktree, PreviousProcessAcknowledgement, RoleProfile, SpeedTier, TeamConfig,
   WorkspaceSettingsUpdate, WorktreePruneResult } from "@myharness/shared";
 import { api, errorText, roomPath, workspacePath } from "./api.js";
 import { avatarGlyph, avatarPresets, RoleAvatar } from "./Avatar.js";
@@ -12,6 +12,7 @@ import "./delivery.css";
 
 export type DialogRequest =
   | { kind: "workspace" | "room" }
+  | { kind: "detachProcesses"; roomId: string; title: string; acknowledgement: PreviousProcessAcknowledgement }
   | { kind: "workspaceSettings" | "worktrees"; workspace: Workspace }
   | { kind: "delivery"; room: RoomSummary }
   | { kind: "roles"; roleId?: string }
@@ -30,6 +31,7 @@ interface DialogsProps {
   onCreateRoom(title: string): Promise<void>;
   onRenameRoom(roomId: string, title: string): Promise<void>;
   onDeleteRoom(roomId: string): Promise<void>;
+  onDetachProcesses(roomId: string, acknowledgement: PreviousProcessAcknowledgement): Promise<void>;
   onSaveTeam(roomId: string, team: TeamConfig): Promise<void>;
   onSaveWorkspace(workspaceId: string, input: WorkspaceSettingsUpdate): Promise<void>;
   onOpenDirectory(workspaceId: string, worktreeId?: string): Promise<void>;
@@ -40,6 +42,7 @@ interface DialogsProps {
   onDeleteRole(roleId: string): Promise<void>;
   onRequestDeleteRole(roleId: string): void;
   onOverrideRole(roleId: string, input: OverrideInput): Promise<void>;
+  onResetRoleSession(roleId: string): Promise<void>;
 }
 
 interface FormActions {
@@ -931,9 +934,9 @@ function DeliveryForm({ roomId, actions, onConfirm }: {
   </form>;
 }
 
-function DialogView({ dialog, roles, presets, workspaces, room, onClose, onRegisterWorkspace, onCreateRoom, onRenameRoom, onDeleteRoom, onSaveTeam,
+function DialogView({ dialog, roles, presets, workspaces, room, onClose, onRegisterWorkspace, onCreateRoom, onRenameRoom, onDeleteRoom, onDetachProcesses, onSaveTeam,
   onSaveWorkspace, onOpenDirectory, onWorktreeRemoved, onManageWorktrees, onConfirmDelivery,
-  onSaveRole, onDeleteRole, onRequestDeleteRole, onOverrideRole }: DialogsProps) {
+  onSaveRole, onDeleteRole, onRequestDeleteRole, onOverrideRole, onResetRoleSession }: DialogsProps) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
 
@@ -990,6 +993,14 @@ function DialogView({ dialog, roles, presets, workspaces, room, onClose, onRegis
     <WorktreeManager workspace={dialog.workspace} actions={actions} onOpen={onOpenDirectory} onRemoved={onWorktreeRemoved} />
   </Modal>;
 
+  if (dialog.kind === "detachProcesses") return <Modal title="解除旧进程关联？" context={dialog.title} actions={actions}>
+    <form className="harness-dialog-body" onSubmit={actions.submit(() => onDetachProcesses(dialog.roomId, dialog.acknowledgement))}>
+      <p>请核对 PID <code>{dialog.acknowledgement.pids.join(", ")}</code> 的归属。解绑后这些进程会继续运行，房间将恢复原状态。</p>
+      <p className="harness-dialog-hint">如果旧任务仍在写文件，继续执行或消费排队消息可能造成并发写入。</p>
+      <Footer actions={actions} label="已核对，确认解绑" destructive />
+    </form>
+  </Modal>;
+
   if (dialog.kind === "delivery") return <Modal title="合入默认分支" context={dialog.room.title} actions={actions}>
     <DeliveryForm roomId={dialog.room.id} actions={actions} onConfirm={onConfirmDelivery} />
   </Modal>;
@@ -1009,7 +1020,7 @@ function DialogView({ dialog, roles, presets, workspaces, room, onClose, onRegis
     return (
       <Modal title="删除房间" context={dialog.room.title} actions={actions}>
         <form className="harness-dialog-body" onSubmit={actions.submit(() => onDeleteRoom(dialog.room.id))}>
-          <p className="harness-dialog-hint">此房间的消息、方案和记忆将永久删除。</p>
+          <p className="harness-dialog-hint">此房间的消息、方案、记忆和检查点将永久删除。已合入的任务分支会一并清理，未合入的提交会保留在本地分支上。</p>
           <Footer actions={actions} label="删除房间" destructive />
         </form>
       </Modal>
@@ -1044,11 +1055,17 @@ function DialogView({ dialog, roles, presets, workspaces, room, onClose, onRegis
     const role = roles.find(({ id }) => id === dialog.roleId);
     const override = room?.sessions.find(({ roleId }) => roleId === dialog.roleId)?.override;
     return (
-      <Modal title={role ? `切换 @${role.handle} 的模型` : "切换模型"} context={room ? `仅应用于当前房间 · ${room.title}` : "仅应用于当前房间"}
+      <Modal title={role ? `@${role.handle} 的会话设置` : "角色会话设置"} context={room ? `仅应用于当前房间 · ${room.title}` : "仅应用于当前房间"}
         actions={actions}>
         {role && room ? (
           <form className="harness-dialog-body" onSubmit={actions.submit((data) => onOverrideRole(role.id, settings(data)))}>
             <SettingFields values={override} options={roleOptions(room, role.id)} inherit={role} />
+            <details className="harness-command-panel">
+              <summary>重置角色会话</summary>
+              <p className="harness-dialog-hint">下次发消息时建立新会话，房间聊天记录、模型设置和任务都会保留。</p>
+              <button type="button" className="button secondary" disabled={actions.pending || room.hasActiveJob || room.status === "needs_check" || room.status === "stopping"}
+                onClick={() => actions.execute(() => onResetRoleSession(role.id))}><RotateCcw size={14} aria-hidden="true" />确认重置会话</button>
+            </details>
             <Footer actions={actions} label="保存覆盖" reset={override ? () => onOverrideRole(role.id, {}) : undefined} />
           </form>
         ) : <p className="harness-dialog-body harness-dialog-hint">当前房间或角色不可用。</p>}

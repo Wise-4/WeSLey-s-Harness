@@ -95,6 +95,10 @@ async function verify(): Promise<void> {
     };
     const cleanTask = await makeWorktree(clean);
     const dirtyTask = await makeWorktree(dirty);
+    const mergedBranch = `feat/myharness-${clean.id}-2`;
+    const similarBranch = mergedBranch + "-manual";
+    await git(repo, "branch", mergedBranch);
+    await git(repo, "branch", similarBranch);
     await writeFile(join(cleanTask.worktreePath, "source.txt"), "audited delivery\n");
     await commit(cleanTask.worktreePath, "Delivery", true);
     const delivered = await git(cleanTask.worktreePath, "rev-parse", "HEAD");
@@ -128,6 +132,8 @@ async function verify(): Promise<void> {
     assert.deepEqual(await request<MemoryHit[]>(memoryPath), []);
     await assert.rejects(readFile(join(cleanTask.worktreePath, "source.txt")), { code: "ENOENT" });
     assert.equal(await git(repo, "rev-parse", `refs/heads/${cleanTask.branch}`), delivered);
+    assert.equal(await git(repo, "branch", "--list", mergedBranch), "");
+    assert.equal(await git(repo, "rev-parse", similarBranch), await git(repo, "rev-parse", "HEAD"));
     assert.equal(await readFile(join(repo, "source.txt"), "utf8"), "main contents\n");
 
     const active = await newRoom("Live ACP room");

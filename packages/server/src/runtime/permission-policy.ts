@@ -73,6 +73,9 @@ export async function inspectToolPermission(
   managedMemoryDir?: string,
 ) {
   const name = call.name ?? "";
+  if (/^(?:exit_?plan_?mode|approve_?plan)$/iu.test(name) ||
+      /^(?:Approve Plan|Ready to code\?)$/iu.test(call.title?.trim() ?? "")) return deny;
+
   const raw = record(call.rawInput);
   const args = record(raw.arguments);
   const flat = /^mcp__(.+?)__(.+)$/u.exec(name) ?? /^mcp_(myharness-mcp(?:-[a-z0-9-]+)?|agy-fast_fast)_(.+)$/u.exec(name);

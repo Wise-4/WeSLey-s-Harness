@@ -26,11 +26,24 @@
 }
 
 .mh-timeline-content {
+  --timeline-gap: 18px;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: var(--timeline-gap);
   min-height: 100%;
   padding: 24px 24px 28px;
+}
+
+.mh-timeline-history {
+  flex: none;
+  margin-block-end: calc(-1 * var(--timeline-gap));
+}
+.mh-timeline-history:empty,
+.mh-timeline-row:empty { display: none; }
+.mh-timeline-row {
+  box-sizing: border-box;
+  min-block-size: 40px;
+  padding-block-end: var(--timeline-gap);
 }
 
 .mh-chat-empty {
@@ -616,7 +629,7 @@
 .mh-mention-option small { overflow: hidden; color: var(--muted); font-size: var(--fs-meta); white-space: nowrap; text-overflow: ellipsis; }
 
 @media (max-width: 680px) {
-  .mh-timeline-content { gap: 16px; padding: 16px 13px 20px; }
+  .mh-timeline-content { --timeline-gap: 16px; padding: 16px 13px 20px; }
   .mh-composer-wrap { padding: 0 12px 12px; }
   .mh-composer-hint { left: 9px; max-width: calc(100% - 18px); }
   .mh-latest-button { right: 12px; }
@@ -677,7 +690,7 @@
 .mh-queued-messages .icon-button { width: 24px; height: 24px; }
 
 
-.mh-timeline[data-display="briefing"] .mh-timeline-content { gap: 15px; }
+.mh-timeline[data-display="briefing"] .mh-timeline-content { --timeline-gap: 15px; }
 .mh-timeline[data-display="briefing"] .mh-evidence {
   border: 0;
   border-inline-start: 2px solid var(--line);

@@ -7,7 +7,7 @@ import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import type { DeliveryPreview, DeliveryResult, ManagedWorktree, WorkspaceSettings } from "@myharness/shared";
 import { checkProtectedCleanupIndex, currentHead, git, GitConflictError, gitProcess, registeredWorktrees, removeProtectedWorkspaceFiles,
-  roomTaskFileRoot, temporaryDirectory, withLockedIndex, worktreeHasUnprotectedChanges } from "./git-guard.js";
+  roomTaskFileRoot, temporaryDirectory, updateRefs, withLockedIndex, worktreeHasUnprotectedChanges } from "./git-guard.js";
 
 interface DeliveryRepository {
   repoRoot: string;
@@ -76,6 +76,41 @@ export async function registeredDefaultHead(workspace: DeliveryRepository): Prom
     if (code(error) === 128) return undefined;
     throw error;
   });
+}
+
+export async function removeRoomRefs(workspace: DeliveryRepository, roomId: string): Promise<void> {
+  const { repoRoot, defaultBranch } = workspace;
+  const branchPrefix = "refs/heads/feat/myharness-" + roomId + "-";
+  const checkpointPrefix = "refs/myharness/checkpoints/" + roomId + "/";
+  const defaultRef = "refs/heads/" + defaultBranch;
+  const head = await registeredDefaultHead(workspace);
+  // Report only the presence of a worktree; its path may contain newlines.
+  const format = "--format=%(refname) %(objectname) %(if)%(worktreepath)%(then)held%(end)%(symref)";
+  const [branches, checkpoints] = await Promise.all([
+    head ? git(repoRoot, ["for-each-ref", "--merged=" + head, format, branchPrefix + "*"], { isolated: true }) : "",
+    git(repoRoot, ["for-each-ref", format, checkpointPrefix], { isolated: true }),
+  ]);
+  const commands: string[] = [];
+  for (const line of branches.split("\n")) {
+    const [ref, sha, held] = line.split(" ");
+    if (ref?.startsWith(branchPrefix) && /^\d+$/u.test(ref.slice(branchPrefix.length)) && ref !== defaultRef && !held) {
+      commands.push(`delete ${ref} ${sha}`);
+    }
+  }
+  if (commands.length) commands.unshift(`verify ${defaultRef} ${head}`);
+  for (const line of checkpoints.split("\n")) {
+    const [ref, sha, symbolic] = line.split(" ");
+    if (ref?.startsWith(checkpointPrefix) && /^[\da-f-]+\/(?:index|worktree)$/u.test(ref.slice(checkpointPrefix.length)) && !symbolic) {
+      commands.push(`delete ${ref} ${sha}`);
+    }
+  }
+  if (commands.length) {
+    try {
+      await updateRefs(repoRoot, commands);
+    } catch (cause) {
+      throw new GitConflictError("Room Git refs changed or could not be removed; retry room deletion", { cause });
+    }
+  }
 }
 
 async function deliveryPlan(workspace: DeliveryRepository, task: VerifiedDelivery): Promise<DeliveryPlan> {

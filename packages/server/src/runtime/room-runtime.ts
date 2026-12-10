@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { resolveMessageRoutePreview, type DeleteResult, type DiffSourceKind, type GitSnapshot, type MessageMedia,
-  type RoleProfile, type RoomStatus, type RoomUpdateInput, type RoomFileReference, type RoomFileSource,
+  type PreviousProcessAcknowledgement, type RoleProfile, type RoomStatus, type RoomUpdateInput, type RoomFileReference, type RoomFileSource,
   type RoomQueueItem, type StopTurnResult, type TaskState, type RoomStateChanged, type WorkspaceSettingsUpdate, type WsEnvelope } from "@myharness/shared";
 import { AcpConfigurationError, AcpProviderError } from "../acp/acp-client.js";
 import { currentHead, diff, GitConflictError, inspectRepository } from "../git/git-guard.js";
 import type { DeliveryHeads } from "../git/delivery.js";
-import { processTreeIsAlive, ProcessExitUnconfirmedError } from "../process/process-supervisor.js";
+import { processIdMayBeActive, ProcessExitUnconfirmedError } from "../process/process-supervisor.js";
 import { AttachmentStore, attachmentIdPattern } from "../storage/attachments.js";
 import { MemoryProfiles } from "../storage/memory-profiles.js";
 import type { MemoryItemInput, RoomEvent, RoomEventInput, RoomRecord, Store } from "../storage/store.js";
@@ -21,17 +21,31 @@ import { TerminalService } from "./terminal-service.js";
 export { composeRolePrompt } from "./turn-runner.js";
 
 type MessageResult = RoomEvent | { queued: true; item: RoomQueueItem };
-type QueuedMessage = { item: RoomQueueItem; input: MessageInput };
+type MessageRoute = Extract<ReturnType<typeof resolveMessageRoutePreview>, { roleId: string }>;
+type QueueDrain = { rerun: boolean; roleId?: string; finished: Promise<void> };
 const maximumQueueSize = 16;
 const maximumQueuedImageBytes = 24 * 1024 * 1024;
 const interrupted = new Set<RoomStatus>(["discussing", "coding", "auditing", "stopping", "awaiting_approval"]);
+const legacyProcessNotice = /^(?:Could not verify .+ exited|Could not confirm process tree \d+ exited|An owned process is still alive)$/u;
+type ProcessCheck = NonNullable<TaskState["processCheck"]>;
+
+function hasUnfinishedTask({ organization }: TaskState): boolean {
+  return !!organization && organization.phase !== "done";
+}
+
+function processCheckReason(previousPids: number[]): string {
+  return previousPids.length
+    ? `上次运行记录的 PID ${previousPids.join(", ")} 仍存在，当前守护进程无法确认其归属。`
+    : "当前守护进程仍在核查受管进程树。进程退出后可重新核对。";
+}
+
 export class RoomRuntime {
   private readonly jobs = new Map<string, Job>();
   private readonly sideJobs = new Map<string, Set<Job>>();
-  private readonly pendingMessages = new Map<string, QueuedMessage[]>();
-  private readonly drainingQueues = new Map<string, boolean>();
+  private readonly drainingQueues = new Map<string, QueueDrain>();
   private readonly maintenance = new Set<string>();
   private readonly changingRoles = new Set<string>();
+  private readonly roomRoleChanges = new Map<string, string>();
   private readonly listeners = new Set<(event: WsEnvelope) => void>();
   private readonly sequences = new Map<string, number>();
   private readonly attachments: AttachmentStore;
@@ -40,6 +54,7 @@ export class RoomRuntime {
   readonly terminal: TerminalService;
   private readonly turns: TurnRunner;
   private readonly organization: Organization;
+  private queuesReady = false;
   private closing = false;
 
   constructor(readonly store: Store, private readonly dataDir: string, mcp: McpBridge) {
@@ -52,6 +67,7 @@ export class RoomRuntime {
       active: (job: Job) => this.active(job),
       current: (job: Job) => this.current(job),
       available: (room: RoomRecord) => this.available(room),
+      releaseMaintenance: (id: string) => this.releaseMaintenance(id),
       change: this.change.bind(this),
       append: this.append.bind(this),
       emit: this.emit.bind(this),
@@ -68,7 +84,12 @@ export class RoomRuntime {
     this.delivery = new DeliveryService(store, dataDir, this.turns, this.maintenance, {
       ...state,
       closing: () => this.closing,
-      resetState: (room, state) => this.saveState(room, "idle", state),
+      resetState: (room, state) => {
+        let cleared = false;
+        const updated = this.saveState(room, "idle", state, undefined, () => { cleared = store.deleteQueuedMessages(room.id); });
+        if (cleared) this.publishQueue(room.id);
+        return updated;
+      },
     });
     this.organization = new Organization(this.turns, this.delivery, state, (id) => this.role(id), () => store.listRoles());
     this.terminal = new TerminalService({
@@ -154,11 +175,14 @@ export class RoomRuntime {
   }
 
   private async changeRole(roleId: string, apply: () => void): Promise<void> {
-    if (this.changingRoles.has(roleId)) conflict("This role is changing its ACP configuration");
+    if (this.closing || this.changingRoles.has(roleId) || [...this.roomRoleChanges.values()].includes(roleId)) {
+      conflict("This role is changing its ACP configuration or the daemon is closing");
+    }
     if (this.roleAssigned(roleId)) conflict("Stop the role's active turns before changing its ACP configuration");
     this.changingRoles.add(roleId);
     try {
       await this.turns.retirePool((key) => key.roleId === roleId);
+      if (this.closing) conflict("The daemon is closing");
       apply();
     } finally {
       this.changingRoles.delete(roleId);
@@ -195,28 +219,27 @@ export class RoomRuntime {
 
   async deleteRoom(roomId: string): Promise<DeleteResult> {
     const room = this.getRoom(roomId);
-    if (this.roomJobs(roomId).length || this.maintenance.has(roomId) ||
-      ["coding", "auditing", "discussing", "stopping", "needs_check"].includes(room.status)) {
+    this.available(room);
+    if (this.roomJobs(roomId).length || ["coding", "auditing", "discussing"].includes(room.status)) {
       conflict("Room is active or its processes need verification");
     }
     this.maintenance.add(roomId);
     try {
       await this.turns.retirePool((key) => key.roomId === roomId);
-      if (this.getRoom(roomId).taskState.ownedProcessIds?.some(processTreeIsAlive)) conflict("Room processes still need verification");
+      if (this.getRoom(roomId).taskState.ownedProcessIds?.some(processIdMayBeActive)) conflict("Room processes still need verification");
       const releaseChildren = await this.organization.retainedChildren(roomId);
       await this.delivery.removeWorktrees(room);
       await releaseChildren();
       await this.attachments.deleteRoom(roomId);
       this.store.deleteRoom(roomId);
-      this.pendingMessages.delete(roomId);
       this.terminal.forget(roomId);
       this.sequences.delete(roomId);
       return { id: roomId, deleted: true };
     } catch (error) {
-      if (error instanceof GitConflictError) conflict(error.message);
+      if (error instanceof GitConflictError || error instanceof ProcessExitUnconfirmedError) conflict(error.message);
       throw error;
     } finally {
-      this.maintenance.delete(roomId);
+      this.releaseMaintenance(roomId);
     }
   }
 
@@ -247,7 +270,6 @@ export class RoomRuntime {
     const releaseChildren = await this.organization.retainedChildren(roomId);
     const result = await this.delivery.resetTask(roomId);
     await releaseChildren();
-    this.clearQueue(roomId);
     return result;
   }
   revertTurn(roomId: string, expected: GitSnapshot) { return this.delivery.revertTurn(roomId, expected); }
@@ -288,7 +310,7 @@ export class RoomRuntime {
       ...this.roomSummary(latest), ...page,
       sessions: this.store.listRoomRoleSessions(roomId), diff: currentDiff,
       hasActiveJob: !!jobs.length,
-      activeRoleIds: this.activeRoles(latest, jobs), queue: this.queueItems(roomId),
+      activeRoleIds: this.activeRoles(latest, jobs), queue: this.store.queueItems(roomId),
       streamSeq: this.sequences.get(roomId) ?? 0,
       retryableTurnIds: jobs.flatMap((job) => [...job.retries.keys()]),
       liveTurns: jobs.flatMap((job) => [...job.liveTurns.values()]),
@@ -345,10 +367,14 @@ export class RoomRuntime {
     return this.saveState(room, status, { ...room.taskState, ...patch }, event, persist);
   }
 
-  private saveState(room: RoomRecord, status: RoomStatus, taskState: TaskState, event?: RoomEventInput, persist?: () => void): RoomRecord {
+  private updatedRoom(room: RoomRecord, status: RoomStatus, taskState: TaskState): RoomRecord {
     taskState.inboxGroup = taskState.organization?.decision || ["paused", "interrupted_on_restart", "needs_check", "awaiting_approval"].includes(status) ? "decision"
       : status !== "idle" ? "running" : taskState.finalCommitSha && taskState.finalCommitSha !== taskState.deliveredTaskSha ? "merge" : "idle";
-    const updated = { ...room, status, taskState, updatedAt: Date.now() };
+    return { ...room, status, taskState, updatedAt: Date.now() };
+  }
+
+  private saveState(room: RoomRecord, status: RoomStatus, taskState: TaskState, event?: RoomEventInput, persist?: () => void): RoomRecord {
+    const updated = this.updatedRoom(room, status, taskState);
     const recorded = this.store.transaction(() => {
       this.store.updateRoom(updated);
       persist?.();
@@ -356,7 +382,7 @@ export class RoomRuntime {
     });
     this.publishState(updated);
     if (recorded) this.emit(room.id, "event.appended", recorded);
-    if (this.pendingMessages.has(room.id)) queueMicrotask(() => this.drainQueue(room.id));
+    this.drainQueue(room.id);
     return updated;
   }
 
@@ -364,9 +390,18 @@ export class RoomRuntime {
     if (this.closing || this.maintenance.has(room.id) || room.status === "stopping" || room.status === "needs_check") {
       conflict("Room is waiting for process or Git verification");
     }
-    if (room.taskState.ownedProcessIds?.some((pid) => !this.turns.owns(room.id, pid) && processTreeIsAlive(pid)) && !this.roomJobs(room.id).length) {
+    if (this.previousProcessIds(room).length) {
       conflict("The previous daemon's processes are still shutting down");
     }
+  }
+
+  private releaseMaintenance(roomId: string): void {
+    this.maintenance.delete(roomId);
+    this.drainQueue(roomId);
+  }
+
+  private previousProcessIds(room: RoomRecord): number[] {
+    return (room.taskState.ownedProcessIds ?? []).filter((pid) => !this.turns.owns(room.id, pid) && processIdMayBeActive(pid));
   }
 
   private roomJobs(roomId: string): Job[] {
@@ -398,76 +433,101 @@ export class RoomRuntime {
     return resolveMessageRoutePreview(input, this.store.listRoles(), room);
   }
 
-  private busy(room: RoomRecord, route: { kind: "neon" | "direct"; roleId: string }) {
+  private busy(room: RoomRecord, route: MessageRoute) {
     const jobs = this.roomJobs(room.id);
     return jobs.length > 0 && (route.kind === "neon" || this.activeRoles(room, jobs).includes(route.roleId));
   }
 
-  private queueItems(roomId: string): RoomQueueItem[] {
-    return (this.pendingMessages.get(roomId) ?? []).map(({ item }) => item);
+  private shouldQueue(room: RoomRecord, route: MessageRoute): boolean {
+    return this.busy(room, route) || (route.kind === "neon" ? this.store.hasQueuedMessage(room.id)
+      : this.drainingQueues.get(room.id)?.roleId === route.roleId);
   }
 
-  private updateQueue(roomId: string, messages: QueuedMessage[]): RoomQueueItem[] {
-    if (messages.length) this.pendingMessages.set(roomId, messages);
-    else this.pendingMessages.delete(roomId);
-    const queue = messages.map(({ item }) => item);
+  private publishQueue(roomId: string): RoomQueueItem[] {
+    const queue = this.store.queueItems(roomId);
     this.emit(roomId, "room.queue_changed", { queue });
     return queue;
   }
 
-  private clearQueue(roomId: string): void {
-    if (this.pendingMessages.has(roomId)) this.updateQueue(roomId, []);
-  }
-
   cancelQueued(roomId: string, id?: string): { queue: RoomQueueItem[] } {
     this.getRoom(roomId);
-    const entries = this.pendingMessages.get(roomId) ?? [];
-    if (id !== undefined && !entries.some(({ item }) => item.id === id)) throw new HttpError(404, "Queued message not found");
-    const queue = this.updateQueue(roomId, id === undefined ? [] : entries.filter(({ item }) => item.id !== id));
+    const deleted = this.store.deleteQueuedMessages(roomId, id);
+    if (id !== undefined && !deleted) throw new HttpError(404, "Queued message not found");
+    const queue = this.publishQueue(roomId);
     this.drainQueue(roomId);
     return { queue };
   }
 
-  private enqueue(roomId: string, input: MessageInput, roleIds: string[], previous?: RoomQueueItem): MessageResult {
-    const prior = this.pendingMessages.get(roomId) ?? [];
-    if (prior.length >= maximumQueueSize) conflict("Room message queue is full");
-    const imageBytes = [input, ...prior.map((message) => message.input)].reduce((total, message) =>
-      total + (message.attachments?.reduce((size, image) => size + image.data.length, 0) ?? 0), 0);
-    if (imageBytes > maximumQueuedImageBytes) conflict("Queued images exceed the room queue limit");
-    const item = previous ?? { id: randomUUID(), text: input.text, roleIds, createdAt: Date.now() };
-    const entry = { item, input };
-    this.updateQueue(roomId, previous ? [entry, ...prior] : [...prior, entry]);
+  private enqueue(roomId: string, input: MessageInput, roleId: string): MessageResult {
+    const usage = this.store.queueUsage(roomId);
+    if (usage.size >= maximumQueueSize) conflict("Room message queue is full");
+    const imageBytes = input.attachments?.reduce((size, image) => size + image.data.length, 0) ?? 0;
+    if (usage.imageBytes + imageBytes > maximumQueuedImageBytes) conflict("Queued images exceed the room queue limit");
+    const item = { id: randomUUID(), text: input.text, roleIds: [roleId], createdAt: Date.now() };
+    this.store.enqueueMessage(roomId, item, JSON.stringify(input), imageBytes);
+    this.publishQueue(roomId);
+    this.drainQueue(roomId);
     return { queued: true, item };
   }
 
+  startQueuedMessages(): void {
+    this.queuesReady = true;
+    for (const roomId of this.store.queuedRoomIds()) this.drainQueue(roomId);
+  }
+
+  private canDrain(room: RoomRecord): boolean {
+    return !this.closing && !this.maintenance.has(room.id) && !room.taskState.organization?.decision &&
+      ["idle", "discussing", "coding", "auditing"].includes(room.status) && !this.previousProcessIds(room).length;
+  }
+
+  private queueBlockedByTurn(room: RoomRecord, route: MessageRoute): boolean {
+    return this.busy(room, route) || route.kind === "neon" && room.status !== "idle";
+  }
+
   private drainQueue(roomId: string): void {
-    if (this.closing || !this.pendingMessages.has(roomId)) return;
-    if (this.drainingQueues.has(roomId)) {
-      this.drainingQueues.set(roomId, true);
+    if (!this.queuesReady || this.closing) return;
+    const existing = this.drainingQueues.get(roomId);
+    if (existing) {
+      existing.rerun = true;
       return;
     }
-    this.drainingQueues.set(roomId, false);
-    void (async () => {
-      for (let entry = this.pendingMessages.get(roomId)?.[0]; entry; entry = this.pendingMessages.get(roomId)?.[0]) {
+    if (!this.store.hasQueuedMessage(roomId)) return;
+    const drain: QueueDrain = { rerun: false, finished: Promise.resolve().then(async () => {
+      for (;;) {
         const room = this.store.getRoom(roomId);
-        if (!room || this.closing || this.maintenance.has(roomId) || !["idle", "discussing", "coding", "auditing"].includes(room.status)) return;
-        const route = this.preview(room, entry.input);
-        if (route.kind !== "invalid" && (this.busy(room, route) || route.kind === "neon" && room.status !== "idle")) return;
-        this.updateQueue(roomId, this.pendingMessages.get(roomId)!.slice(1));
+        if (!room || !this.canDrain(room)) return;
+        const head = this.store.queueHead(roomId);
+        if (!head) return;
+        const route = this.preview(room, head);
+        if (route.kind !== "invalid" && this.queueBlockedByTurn(room, route)) return;
+        drain.roleId = route.kind === "invalid" ? undefined : route.roleId;
+        const input = JSON.parse(this.store.queuedInput(roomId, head.id)) as MessageInput;
         try {
-          if ("queued" in await this.sendMessage(roomId, entry.input, entry.item)) return;
+          if (!await this.send(room, input, head.id) && this.store.hasQueuedMessage(roomId, head.id)) return;
         } catch (error) {
+          if (!(error instanceof HttpError)) throw error;
           const current = this.store.getRoom(roomId);
-          if (current && current.taskState.mandateEpoch === room.taskState.mandateEpoch) {
-            this.append(current, system("stopped", "Queued message could not be sent: " + errorMessage(error), { queueItemId: entry.item.id }));
+          if (!current || !this.canDrain(current) || this.messageContextChanged(room, current)) return;
+          const event = this.store.transaction(() => {
+            if (this.store.deleteQueuedMessages(roomId, head.id)) {
+              return this.store.appendEvent(current, system("stopped", "Queued message could not be sent: " + error.message, { queueItemId: head.id }));
+            }
+          });
+          if (event) {
+            this.publishQueue(roomId);
+            this.emit(roomId, "event.appended", event);
           }
+        } finally {
+          drain.roleId = undefined;
         }
       }
-    })().finally(() => {
-      const rerun = this.drainingQueues.get(roomId);
+    }).catch((error: unknown) => {
+      console.error("Could not drain room queue:", errorMessage(error));
+    }).finally(() => {
       this.drainingQueues.delete(roomId);
-      if (rerun) this.drainQueue(roomId);
-    }).catch(() => undefined);
+      if (drain.rerun) this.drainQueue(roomId);
+    }) };
+    this.drainingQueues.set(roomId, drain);
   }
 
   private active(job: Job): boolean {
@@ -500,12 +560,12 @@ export class RoomRuntime {
     }).catch((error: unknown) => {
       const current = this.getRoom(job.roomId);
       if (job.side) {
-        if (this.active(job) && !(error instanceof TurnCancelledError)) {
-          this.append(current, system("paused", "Direct conversation ended: " + errorMessage(error), { sideDiscussion: true }));
-        }
         if (error instanceof ProcessExitUnconfirmedError) {
           this.backgroundFailure(job.roomId, error);
           throw error;
+        }
+        if (this.active(job) && !(error instanceof TurnCancelledError)) {
+          this.append(current, system("paused", "Direct conversation ended: " + errorMessage(error), { sideDiscussion: true }));
         }
         return;
       }
@@ -519,6 +579,7 @@ export class RoomRuntime {
       const blocked = provider && error.kind === "quota_exhausted";
       this.change(current, unverified ? "needs_check" : blocked ? "awaiting_approval" : "paused", {
         pauseReason: errorMessage(error),
+        ...this.processFailureState(current, error),
         ...(job.protectionFailed && job.created && { ...taskLocation(job.created), setup: { status: "failed", detail: errorMessage(error) } }),
       }, system(blocked ? "quota_exhausted" : "paused", errorMessage(error),
         error instanceof AcpConfigurationError ? { configOptions: error.configOptions } : undefined));
@@ -543,17 +604,35 @@ export class RoomRuntime {
     return { mimeType: image.mimeType, bytes: await this.attachments.read(roomId, image) };
   }
 
-  async sendMessage(roomId: string, input: MessageInput, queued?: RoomQueueItem): Promise<MessageResult> {
-    const { fileReferences, attachments, reviewTaskHead } = input;
-    const opening = this.getRoom(roomId);
-    this.available(opening);
-    const route = this.preview(opening, input);
+  async sendMessage(roomId: string, input: MessageInput): Promise<MessageResult> {
+    const room = this.getRoom(roomId);
+    this.available(room);
+    return (await this.send(room, input))!;
+  }
+
+  private messageRoute(room: RoomRecord, input: MessageInput): MessageRoute {
+    const route = this.preview(room, input);
     if (route.kind === "invalid") throw new HttpError(route.status, route.message);
-    if (reviewTaskHead && (route.kind !== "neon" || opening.taskState.finalCommitSha !== reviewTaskHead)) conflict("Review comments must target the current reviewed task");
-    if (this.busy(opening, route) || route.kind === "neon" && !queued && this.pendingMessages.has(roomId)) return this.enqueue(roomId, input, [route.roleId], queued);
-    if (!fileReferences?.length && !attachments?.length && !reviewTaskHead) return this.dispatchMessage(roomId, input, {}, undefined, queued);
+    if (input.reviewTaskHead && (route.kind !== "neon" || room.taskState.finalCommitSha !== input.reviewTaskHead)) {
+      conflict("Review comments must target the current reviewed task");
+    }
+    return route;
+  }
+
+  private messageContextChanged(opening: RoomRecord, current: RoomRecord): boolean {
+    return current.taskState.mandateEpoch !== opening.taskState.mandateEpoch || current.taskState.worktreePath !== opening.taskState.worktreePath;
+  }
+
+  private async send(opening: RoomRecord, input: MessageInput, queuedId?: string): Promise<MessageResult | undefined> {
+    const roomId = opening.id;
+    const { fileReferences, attachments, reviewTaskHead } = input;
+    const route = this.messageRoute(opening, input);
+    if (queuedId === undefined && this.shouldQueue(opening, route)) return this.enqueue(roomId, input, route.roleId);
+    if (!fileReferences?.length && !attachments?.length && !reviewTaskHead) {
+      return this.dispatchMessage(opening, input, route, {}, queuedId);
+    }
     if (reviewTaskHead) {
-      const root = await this.fileRoot(roomId, "task");
+      const root = await this.fileRoot(roomId, "task").catch(roomFileError);
       if (await currentHead(root) !== reviewTaskHead) conflict("The task branch changed after review");
     }
     if (fileReferences) {
@@ -563,36 +642,51 @@ export class RoomRuntime {
     let recorded = false;
     try {
       const current = this.getRoom(roomId);
-      if (current.taskState.mandateEpoch !== opening.taskState.mandateEpoch || current.taskState.worktreePath !== opening.taskState.worktreePath) {
+      if (this.messageContextChanged(opening, current)) {
+        if (queuedId !== undefined) return;
         conflict("Room changed while preparing attachment or file references. Send the message again.");
       }
+      if (queuedId === undefined) this.available(current);
+      else if (!this.canDrain(current)) return;
+      const route = this.messageRoute(current, input);
       const media = { ...(saved.length && { attachments: saved }), ...(fileReferences?.length && { fileReferences }) };
-      return this.dispatchMessage(roomId, input, media, () => { recorded = true; }, queued);
+      return this.dispatchMessage(current, input, route, media, queuedId, () => { recorded = true; });
     } finally {
       if (!recorded) await this.attachments.discard(roomId, saved);
     }
   }
 
-  private dispatchMessage(roomId: string, input: MessageInput, media: MessageMedia, onRecord?: () => void, queued?: RoomQueueItem): MessageResult {
-    const room = this.getRoom(roomId);
-    this.available(room);
-    const route = this.preview(room, input);
-    if (route.kind === "invalid") throw new HttpError(route.status, route.message);
-    if (this.busy(room, route)) return this.enqueue(roomId, input, [route.roleId], queued);
+  private dispatchMessage(room: RoomRecord, input: MessageInput, route: MessageRoute, media: MessageMedia,
+    queuedId?: string, onRecord?: () => void): MessageResult | undefined {
+    if (queuedId !== undefined) {
+      if (this.queueBlockedByTurn(room, route)) return;
+    } else if (this.shouldQueue(room, route)) return this.enqueue(room.id, input, route.roleId);
     if (route.kind === "neon" && room.taskState.organization?.decision) conflict("Select an option on the open decision card");
     const role = this.role(route.roleId);
-    const event = this.append(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: input.text, payload: media });
+    // The queue row owns the input until the event and its resumable task state commit.
+    const accepted = this.store.transaction(() => {
+      if (queuedId !== undefined && !this.store.deleteQueuedMessages(room.id, queuedId)) return;
+      const event = this.store.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: input.text, payload: media });
+      const next = route.kind === "neon" ? this.updatedRoom(room, "discussing", {
+        ...room.taskState, mandateEpoch: room.taskState.mandateEpoch + 1,
+        organization: { request: input.text, phase: "neon", revisionCount: 0, nodes: [] }, test: input.test,
+        taskSourceEventId: event.id, pauseReason: undefined, stoppedSnapshot: undefined,
+      }) : (room.status === "idle" || !hasUnfinishedTask(room.taskState) && ["interrupted_on_restart", "paused"].includes(room.status))
+        ? this.updatedRoom(room, "discussing", { ...room.taskState, pauseReason: undefined }) : room;
+      if (next !== room) this.store.updateRoom(next);
+      return { event, next };
+    });
+    if (!accepted) return;
+    const { event, next } = accepted;
     onRecord?.();
+    if (queuedId !== undefined) this.publishQueue(room.id);
+    this.emit(room.id, "event.appended", event);
+    if (next !== room) this.publishState(next);
     if (route.kind === "direct") {
-      const state = ["idle", "interrupted_on_restart", "paused"].includes(room.status)
-        ? this.change(room, "discussing", { pauseReason: undefined }) : room;
-      this.begin(state, async (job) => {
+      this.begin(next, async (job) => {
         await this.organization.direct(job, role, input.text);
       }, [role.id], event.id, true);
     } else {
-      const next = this.change(room, "discussing", { mandateEpoch: room.taskState.mandateEpoch + 1,
-        organization: { request: input.text, phase: "neon", revisionCount: 0, nodes: [] }, test: input.test,
-        taskSourceEventId: event.id, pauseReason: undefined, stoppedSnapshot: undefined });
       this.begin(next, (job) => this.organization.run(job), [role.id], event.id);
     }
     return event;
@@ -609,10 +703,45 @@ export class RoomRuntime {
 
   dismissNotice(roomId: string): RoomRecord {
     const room = this.getRoom(roomId);
-    if (this.roomJobs(roomId).length) conflict("Stop the active task before dismissing this notice");
+    this.requireRoomIdle(room, "Stop the active task before dismissing this notice");
+    if (room.taskState.organization?.decision) conflict("Select an option on the open decision card");
+    if (room.taskState.processCheck || this.previousProcessIds(room).length) conflict("Recheck the room processes before dismissing this notice");
     if (!["interrupted_on_restart", "paused", "needs_check", "awaiting_approval"].includes(room.status)) conflict("There is no room notice to dismiss");
-    // Keep the task branch, worktree and chat history; only clear the blocking banner state.
-    return this.change(room, "idle", { pauseReason: undefined });
+    const status = !hasUnfinishedTask(room.taskState) ? "idle" : room.status === "needs_check" ? "paused" : room.status;
+    return this.change(room, status, { pauseReason: undefined });
+  }
+
+  recheckProcesses(roomId: string, acknowledgement?: PreviousProcessAcknowledgement): RoomRecord {
+    const room = this.getRoom(roomId);
+    this.requireRoomIdle(room, "Stop the active task before rechecking its processes");
+    const check = room.taskState.processCheck;
+    if (room.status !== "needs_check" || !check) conflict("There is no room process check pending");
+    const local = this.turns.hasUnverifiedProcess(roomId);
+    const current = this.getRoom(roomId);
+    const previousPids = this.previousProcessIds(current);
+    const ownedProcessIds = current.taskState.ownedProcessIds?.filter((pid) => this.turns.owns(roomId, pid) || previousPids.includes(pid));
+    if (acknowledgement) {
+      if (local || ownedProcessIds?.some(pid => this.turns.owns(roomId, pid))) conflict("当前守护进程仍托管房间进程，请等待退出后复检。");
+      const expected = new Set(acknowledgement.pids);
+      if (acknowledgement.recoveryId !== check.recoveryId || previousPids.length !== current.taskState.ownedProcessIds?.length || expected.size !== previousPids.length ||
+        !previousPids.every(pid => expected.has(pid))) conflict("待核对记录已变化，请重新核对进程。");
+      return this.change(current, check.status, {
+        ownedProcessIds: undefined, processCheck: undefined, pauseReason: check.pauseReason,
+      }, { kind: "previous_processes_detached", actorType: "human", actorId: "operator",
+        contentText: "PID " + previousPids.join(", "),
+        payload: { recoveryId: check.recoveryId, pids: previousPids, restoredStatus: check.status } });
+    }
+    const blocked = local || previousPids.length > 0;
+    return this.change(current, blocked ? "needs_check" : check.status, {
+      ownedProcessIds: ownedProcessIds?.length ? ownedProcessIds : undefined,
+      processCheck: blocked ? check : undefined,
+      pauseReason: blocked ? processCheckReason(previousPids) : check.pauseReason,
+    });
+  }
+
+  private requireRoomIdle(room: RoomRecord, busyMessage: string): void {
+    if (this.closing || this.maintenance.has(room.id) || room.status === "stopping") conflict("Room maintenance is in progress");
+    if (this.roomJobs(room.id).length) conflict(busyMessage);
   }
 
   decide(roomId: string, cardId: string, optionId: string): RoomRecord {
@@ -634,20 +763,34 @@ export class RoomRuntime {
     return next;
   }
 
-  async overrideRole(roomId: string, roleId: string, input: OverrideInput) {
+  private async maintainRoomRole<T>(roomId: string, roleId: string, operation: (role: RoleProfile) => Promise<T>): Promise<T> {
     const room = this.getRoom(roomId);
     this.available(room);
-    if (this.roomJobs(roomId).length) conflict("Pause the active turn before changing model settings");
+    this.requireRoomIdle(room, "Stop the active room turns before changing the role session");
     const role = this.role(roleId);
-    const previous = this.store.getRoomRoleSession(roomId, roleId);
-    const override = Object.values(input).some((value) => value !== undefined) ? input : undefined;
-    const before = acpConfig(role, previous?.override);
-    const after = acpConfig(role, override);
     this.maintenance.add(roomId);
+    this.roomRoleChanges.set(roomId, roleId);
     try {
+      return await operation(role);
+    } catch (error) {
+      if (error instanceof ProcessExitUnconfirmedError) conflict(error.message);
+      throw error;
+    } finally {
+      this.roomRoleChanges.delete(roomId);
+      this.releaseMaintenance(roomId);
+    }
+  }
+
+  overrideRole(roomId: string, roleId: string, input: OverrideInput) {
+    return this.maintainRoomRole(roomId, roleId, async (role) => {
+      const previous = this.store.getRoomRoleSession(roomId, roleId);
+      const override = Object.values(input).some((value) => value !== undefined) ? input : undefined;
+      const before = acpConfig(role, previous?.override);
+      const after = acpConfig(role, override);
       if (acpConfigKeys.some((key) => before[key] !== after[key])) {
         await this.turns.retirePool((key) => key.roomId === roomId && key.roleId === roleId);
       }
+      if (this.closing) conflict("The daemon is closing");
       const reset = acpConfigKeys.some((key) => before[key] !== undefined && after[key] === undefined);
       const session = { ...previous, roomId, roleId, profileVersion: previous?.profileVersion ?? role.profileVersion,
         ...(reset && { acpSessionId: undefined, lastSeenEventId: undefined }),
@@ -658,9 +801,22 @@ export class RoomRuntime {
       });
       this.emit(roomId, "event.appended", event);
       return { roomId, roleId, ...override };
-    } finally {
-      this.maintenance.delete(roomId);
-    }
+    });
+  }
+
+  resetRoleSession(roomId: string, roleId: string) {
+    return this.maintainRoomRole(roomId, roleId, async () => {
+      await this.turns.retirePool((key) => key.roomId === roomId && key.roleId === roleId);
+      if (this.closing) conflict("The daemon is closing");
+      const previous = this.store.getRoomRoleSession(roomId, roleId);
+      const event = this.store.transaction(() => {
+        if (previous) this.store.putRoomRoleSession({ ...previous, acpSessionId: undefined, cwd: undefined,
+          lastSeenEventId: undefined, sessionStatus: "idle", updatedAt: Date.now() });
+        return this.store.appendEvent(this.getRoom(roomId), system("role_session_reset", "Room role ACP session reset", { roleId }));
+      });
+      this.emit(roomId, "event.appended", event);
+      return { roomId, roleId };
+    });
   }
 
   private async drain(job: Job): Promise<void> {
@@ -677,30 +833,47 @@ export class RoomRuntime {
     const unverified = error instanceof ProcessExitUnconfirmedError || error instanceof WorkspaceProvisioningError;
     this.change(room, unverified ? "needs_check" : "paused", {
       pauseReason: errorMessage(error),
+      ...this.processFailureState(room, error),
     }, system("paused", errorMessage(error)));
   }
 
-  private revoke(room: RoomRecord, reason: string): RoomRecord {
+  private processFailureState(room: RoomRecord, error: unknown): Pick<TaskState, "processCheck"> {
+    const check = room.taskState.processCheck;
+    if (error instanceof ProcessExitUnconfirmedError) {
+      if (check) return { processCheck: check };
+      if (room.status === "needs_check") return { processCheck: { status: "needs_check", pauseReason: room.taskState.pauseReason } };
+      if (room.taskState.organization?.decision) return { processCheck: { status: "awaiting_approval" } };
+      return { processCheck: room.status === "stopping" || hasUnfinishedTask(room.taskState)
+        ? { status: "paused", pauseReason: room.taskState.pauseReason ?? errorMessage(error) } : { status: "idle" } };
+    }
+    return error instanceof WorkspaceProvisioningError && check
+      ? { processCheck: { status: "needs_check", pauseReason: errorMessage(error) } } : {};
+  }
+
+  private revoke(room: RoomRecord, reason: string, persist?: () => void): RoomRecord {
     const updated = this.change(room, "stopping", {
       mandateEpoch: room.taskState.mandateEpoch + 1, pauseReason: reason, stoppedSnapshot: undefined,
       organization: this.stoppedOrganization(room),
       ...(room.taskState.setup?.status === "running" && { setup: { status: "interrupted", detail: reason } }),
-    }, system("stopped", reason));
+    }, system("stopped", reason), persist);
     for (const job of this.roomJobs(room.id)) this.turns.signalRevocation(job);
     return updated;
   }
 
-  private async seal(roomId: string, job: Job | undefined, reason: string, target?: LiveAgent): Promise<RoomRecord> {
+  private async seal(roomId: string, job: Job | undefined, reason: string, target?: LiveAgent, status: "idle" | "paused" = "paused"): Promise<RoomRecord> {
     const writerWasActive = job && (target?.writesTask || [...job.agents.values()].some((agent) => agent.writesTask));
     const active = this.roomJobs(roomId);
     if (job && !active.includes(job)) active.push(job);
     await Promise.all(active.map((candidate) => this.drain(candidate)));
     await this.turns.retirePool((key) => key.roomId === roomId);
+    if (this.turns.hasUnverifiedProcess(roomId)) throw new ProcessExitUnconfirmedError("An owned process is still alive");
     const room = this.getRoom(roomId);
     const location = !room.taskState.worktreePath && job?.created ? taskLocation(job.created) : {};
     const state = { ...room.taskState, ...location };
     if (job?.protectionFailed) throw new WorkspaceProvisioningError();
-    if (state.ownedProcessIds?.some(processTreeIsAlive)) throw new ProcessExitUnconfirmedError("An owned process is still alive");
+    if (state.ownedProcessIds?.some(processIdMayBeActive)) {
+      throw new ProcessExitUnconfirmedError("An owned process is still alive");
+    }
     const stoppedSnapshot = await this.delivery.taskSnapshot(state.worktreePath);
     const writer = state.organization?.nodes.findLast((node) => node.worktree === state.worktreePath && node.status === "stopped");
     if (writerWasActive && job && writer && stoppedSnapshot) {
@@ -708,29 +881,36 @@ export class RoomRuntime {
         this.append(this.getRoom(roomId), system("stopped", "Could not capture the stopped writer checkpoint: " + errorMessage(error)));
       });
     }
-    const paused = this.change(room, "paused", { ...location, stoppedSnapshot, pauseReason: reason, ownedProcessIds: undefined,
+    const sealed = this.change(room, status, { ...location, stoppedSnapshot, pauseReason: status === "paused" ? reason : undefined, ownedProcessIds: undefined,
       ...(state.setup === undefined && job?.created && job.setupRequested && { setup: { status: "interrupted", detail: reason } }),
     },
-      system("paused", reason, stoppedSnapshot), () => { this.retireSessions(roomId); });
+      status === "paused" ? system("paused", reason, stoppedSnapshot) : undefined, () => { this.retireSessions(roomId); });
     if (state.worktreePath && state.baseCommitSha && stoppedSnapshot) {
       this.emit(roomId, "diff.updated", await diff(state.worktreePath, state.baseCommitSha, stoppedSnapshot));
     }
-    return paused;
+    return sealed;
   }
 
   async stop(roomId: string): Promise<RoomRecord> {
     this.getRoom(roomId);
     await this.terminal.stop(roomId);
     const room = this.getRoom(roomId);
-    if (!this.closing) this.available(room);
-    this.clearQueue(roomId);
-    const job = this.jobs.get(roomId);
-    this.revoke(room, "Stopped by operator");
+    this.available(room);
+    return this.stopRoom(room, "Stopped by operator", true);
+  }
+
+  private async stopRoom(room: RoomRecord, reason: string, operatorStop: boolean): Promise<RoomRecord> {
+    const job = this.jobs.get(room.id);
+    let cleared = false;
+    this.revoke(room, reason, operatorStop ? () => { cleared = this.store.deleteQueuedMessages(room.id); } : undefined);
+    if (cleared) this.publishQueue(room.id);
+    const org = room.taskState.organization;
+    const status = !operatorStop && (!org || org.phase === "done") ? "idle" : "paused";
     try {
-      return await this.seal(roomId, job, "Stopped by operator");
+      return await this.seal(room.id, job, reason, undefined, status);
     } catch (error) {
-      this.backgroundFailure(roomId, error);
-      return this.getRoom(roomId);
+      this.backgroundFailure(room.id, error);
+      return this.getRoom(room.id);
     }
   }
 
@@ -781,35 +961,31 @@ export class RoomRuntime {
   async recover(): Promise<void> {
     for (const room of this.store.listRooms()) {
       const state = room.taskState;
-      const alive = state.ownedProcessIds?.filter(processTreeIsAlive);
-      if (!interrupted.has(room.status) || state.organization?.decision) {
-        if (alive?.length !== state.ownedProcessIds?.length) {
-          this.store.updateRoom({ ...room, taskState: { ...state, ownedProcessIds: alive?.length ? alive : undefined } });
-        }
-        continue;
-      }
-      const summary = await this.delivery.taskDiff(room);
-      const restartPayload = {
-        previousStatus: room.status, diff: summary, testCommand: state.lastTestCommand, testExitCode: state.lastTestExitCode,
-      };
-      if (!state.organization || state.organization.phase === "done") {
-        // A plain direct conversation has no resumable organization. Record the
-        // restart for the timeline, then return the room to idle instead of
-        // locking it behind a permanent "interrupted" banner.
-        this.change(room, "idle", {
-          mandateEpoch: state.mandateEpoch + 1, pauseReason: undefined,
-          ...(state.organization && { organization: this.stoppedOrganization(room) }),
-          ownedProcessIds: alive?.length ? alive : undefined,
+      const alive = [...new Set(this.previousProcessIds(room))];
+      const priorStatus = state.processCheck?.status ?? room.status;
+      const legacyProcessFailure = room.status === "needs_check" && !state.processCheck && legacyProcessNotice.test(state.pauseReason ?? "");
+      const wasInterrupted = !state.organization?.decision && (interrupted.has(priorStatus) || legacyProcessFailure);
+      let status: ProcessCheck["status"] = "idle";
+      if (state.organization?.decision) status = "awaiting_approval";
+      else if (wasInterrupted && hasUnfinishedTask(state)) status = "interrupted_on_restart";
+      else if (!wasInterrupted && (priorStatus === "paused" || priorStatus === "interrupted_on_restart" || priorStatus === "needs_check")) status = priorStatus;
+      const pauseReason = wasInterrupted ? status === "interrupted_on_restart" ? "Daemon restarted; select Continue to resume" : undefined
+        : state.processCheck ? state.processCheck.pauseReason : state.pauseReason;
+      const event = wasInterrupted ? system("restart_detected", "Daemon restarted; no work was resumed", {
+        previousStatus: room.status, diff: await this.delivery.taskDiff(room), testCommand: state.lastTestCommand, testExitCode: state.lastTestExitCode,
+      }) : undefined;
+      if (wasInterrupted || state.processCheck || status !== room.status || alive.length) {
+        this.change(room, alive.length ? "needs_check" : status, {
+          ...(wasInterrupted && { mandateEpoch: state.mandateEpoch + 1, organization: this.stoppedOrganization(room) }),
+          ownedProcessIds: alive.length ? alive : undefined,
+          processCheck: alive.length ? { status, pauseReason, recoveryId: randomUUID() } : undefined,
+          pauseReason: alive.length ? processCheckReason(alive) : pauseReason,
           ...(state.setup?.status === "running" && { setup: { status: "interrupted", detail: "Daemon restarted during workspace setup" } }),
-        }, system("restart_detected", "Daemon restarted; no unfinished task, room returned to idle", restartPayload),
-          () => { this.retireSessions(room.id); });
-        continue;
+        }, event, () => { this.retireSessions(room.id); });
+      } else {
+        if (state.ownedProcessIds?.length) this.store.updateRoom({ ...room, taskState: { ...state, ownedProcessIds: undefined } });
+        this.retireSessions(room.id);
       }
-      this.change(room, "interrupted_on_restart", {
-        mandateEpoch: state.mandateEpoch + 1, organization: this.stoppedOrganization(room),
-        ownedProcessIds: alive?.length ? alive : undefined, pauseReason: "Daemon restarted; send Continue to resume",
-        ...(state.setup?.status === "running" && { setup: { status: "interrupted", detail: "Daemon restarted during workspace setup" } }),
-      }, system("restart_detected", "Daemon restarted; no work was resumed", restartPayload), () => { this.retireSessions(room.id); });
     }
   }
 
@@ -822,7 +998,11 @@ export class RoomRuntime {
   async close(): Promise<void> {
     this.closing = true;
     await this.terminal.close();
-    await Promise.all([...new Set([...this.jobs.keys(), ...this.sideJobs.keys()])].map((roomId) => this.stop(roomId)));
+    await Promise.all([
+      ...[...this.drainingQueues.values()].map(({ finished }) => finished),
+      ...[...new Set([...this.jobs.keys(), ...this.sideJobs.keys()])].map((roomId) =>
+        this.stopRoom(this.getRoom(roomId), "Daemon is shutting down", false)),
+    ]);
     await this.turns.close();
     await this.delivery.close();
   }

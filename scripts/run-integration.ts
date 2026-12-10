@@ -7,6 +7,7 @@ import { ProcessSupervisor } from "../packages/server/src/process/process-superv
 const tests = [
   "probes/probe-memory", "probes/probe-git-proc", "git-process", "ux-command-policy",
   "v1-storage-git", "ux-room-management", "ux-diff-parser", "ux-v3-files", "ux-v3-markdown",
+  "ux-room-notifications", "acp-turn-deadline", "v7-durable-message-queue",
   "p1-message-media", "p1-acp-pool", "p2-workspace-setup", "p2-git-delivery", "p2-diff-review",
   "p2-review-worktree", "ux-v4-prism", "v4-markdown-chunker", "v4-knowledge-memory", "v5-diff-decouple",
   "v6-auto-memory", "personal-room", "v7-parallel-chat-queue", "v7-workbench-tools", "v8-organization",

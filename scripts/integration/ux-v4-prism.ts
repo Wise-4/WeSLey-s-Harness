@@ -148,6 +148,18 @@ try {
     onOpenSource: () => {}, onStopTurn: () => {}, onRetry: () => {}, retryBusy: false, onDecide: async () => {},
   };
   const timeline = renderToStaticMarkup(createElement(ChatTimeline, timelineProps));
+  const longHistory = Array.from({ length: 10_000 }, (_, index) => ({
+    ...humanEvent, id: index + 1, seq: index + 1, contentText: "历史消息 " + (index + 1),
+  }));
+  const started = performance.now();
+  const longTimeline = renderToStaticMarkup(createElement(ChatTimeline, {
+    ...timelineProps, display: "timeline", room: { ...timelineProps.room, events: longHistory },
+  }));
+  const rendered = longTimeline.match(/mh-message--human/gu)?.length ?? 0;
+  assert(rendered > 0 && rendered <= 48, `Expected at most 48 initial history rows, rendered ${rendered}`);
+  assert(longTimeline.includes("历史消息 10000"));
+  assert(longTimeline.includes("待我拍板"));
+  console.log(`Timeline SSR: ${rendered}/${longHistory.length} rows, ${(performance.now() - started).toFixed(1)} ms`);
   assert(timeline.includes("mh-message--human") && timeline.includes("mh-message--agent"));
   assert(timeline.includes("mh-human-text") && timeline.includes("小林") && timeline.includes("Astra"));
   assert(timeline.includes("待我拍板") && timeline.includes("沿用接口") && timeline.includes("切换接口"));
