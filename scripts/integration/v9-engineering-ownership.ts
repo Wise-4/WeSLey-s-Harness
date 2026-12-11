@@ -1,0 +1,302 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Readable, Writable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { agent, methods, ndJsonStream } from "@agentclientprotocol/sdk/unstable";
+import type { RoleProfile } from "../../packages/shared/src/index.js";
+import { startDaemon } from "../../packages/server/src/index.js";
+import { Store, type RoomEvent, type RoomRecord } from "../../packages/server/src/storage/store.js";
+
+type Scenario = "diagnosis" | "poc" | "proposal" | "change" | "foreign" | "rework" | "fuse" | "stale" | "acceptance";
+interface Scene {
+  scenario: Scenario;
+  source: number;
+  foreign: number;
+  reviewer: string;
+  root: string;
+  narrationFails: boolean;
+  roomId: string;
+}
+type Room = RoomRecord & { hasActiveJob: boolean; events: RoomEvent[] };
+const run = promisify(execFile);
+
+async function fixture(handle: string, root: string) {
+  let cwd = "";
+  let mode = "readonly";
+  let sessionId = "";
+  let url = "";
+  async function rpc(method: string, params: unknown) {
+    const response = await fetch(url, {
+      method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    assert.equal(response.status, 200);
+    return await response.json() as { result?: { tools?: { name: string }[]; isError?: boolean }; error?: unknown };
+  }
+  async function call(name: string, args: unknown) {
+    const result = await rpc("tools/call", { name, arguments: args });
+    assert(!result.error && result.result && !result.result.isError, JSON.stringify(result));
+  }
+  await agent().onRequest(methods.agent.initialize, ({ params }) => ({
+    protocolVersion: params.protocolVersion, agentCapabilities: { mcpCapabilities: { http: true } },
+  })).onRequest(methods.agent.session.new, ({ params }) => {
+    cwd = params.cwd;
+    sessionId = randomUUID();
+    const server = params.mcpServers[0];
+    assert(server && "url" in server);
+    url = server.url;
+    return { sessionId, modes: { currentModeId: mode,
+      availableModes: [{ id: "readonly", name: "Read only" }, { id: "edit", name: "Edit" }] } };
+  }).onRequest(methods.agent.session.setMode, ({ params }) => {
+    mode = params.modeId;
+    return {};
+  }).onRequest(methods.agent.session.prompt, async ({ params, client }) => {
+    const scene = JSON.parse(await readFile(join(root, "scene.json"), "utf8")) as Scene;
+    const tools = (await rpc("tools/list", {})).result!.tools!.map(({ name }) => name);
+    const text = params.prompt.map(block => block.type === "text" ? block.text : "").join("\n");
+    const send = (body: string) => client.notify(methods.client.session.update, {
+      sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: body } },
+    });
+    await appendFile(join(root, "turns.jsonl"), JSON.stringify({ scenario: scene.scenario, handle, cwd, mode, sessionId, tools }) + "\n");
+
+    if (tools.includes("submit_audit")) {
+      assert.equal(handle, "reviewer");
+      assert.equal(mode, "readonly");
+      assert(text.includes("acceptanceRevision") && text.includes("fixture verification passed"));
+      assert(!tools.includes("assign_workers") && !tools.includes("accept_result"));
+      const auditFile = join(root, scene.scenario + "-audits");
+      const first = !(await readFile(auditFile, "utf8").catch(() => "")).length;
+      await appendFile(auditFile, "reviewed\n");
+      if (first && scene.scenario === "stale") {
+        const writer = await readFile(join(root, scene.scenario + "-writer"), "utf8");
+        await writeFile(join(writer, "output.txt"), "concurrent external edit\n");
+      }
+      if (first && scene.scenario === "acceptance") {
+        const store = new Store(join(root, "state", "data.sqlite"));
+        const room = store.getRoom(scene.roomId)!;
+        const org = room.taskState.organization!;
+        store.updateRoom({ ...room, taskState: { ...room.taskState, organization: { ...org, engineering: {
+          ...org.engineering!, acceptance: [...org.engineering!.acceptance, "Recheck the same tree against the latest operator acceptance"],
+          acceptanceRevision: org.engineering!.acceptanceRevision + 1,
+        } } } });
+        store.close();
+      }
+      const revise = scene.scenario === "fuse" || scene.scenario === "rework" && first;
+      await call("submit_audit", {
+        verdict: revise ? "revise" : "pass", summary: revise ? "Independent review asks for another implementation check" : "Independent reviewer observed correct output",
+        findings: revise ? ["The independent review requires a focused repair"] : [],
+        coverage: {
+          functional: { status: "passed", detail: "output.txt and the daemon's verification match the requested output" },
+          quality: { status: "passed", detail: "Only the required output file changed" },
+          performance: { status: "unverified", detail: "No comparable performance baseline was measured" },
+        },
+      });
+      await send("Independent functional audit completed");
+    } else if (tools.includes("accept_result")) {
+      assert.equal(handle, "astra");
+      assert.equal(mode, "readonly");
+      assert(text.includes("No comparable performance baseline"));
+      assert(!tools.includes("begin_engineering") && !tools.includes("assign_workers"));
+      await call("accept_result", { summary: "Accepted the verified output and recorded performance limits" });
+      await send("Engineering result accepted");
+    } else if (tools.includes("begin_engineering")) {
+      assert.equal(handle, "astra");
+      assert.equal(mode, "readonly");
+      if (scene.scenario === "proposal") {
+        await call("propose_work", { summary: "Propose a focused repair and its acceptance test", sourceEventIds: [scene.source] });
+      } else if (["change", "rework", "fuse", "stale", "acceptance"].includes(scene.scenario)) {
+        await call("begin_engineering", { acceptance: ["output.txt contains the requested value"], reviewerRoleId: scene.reviewer });
+      } else {
+        await call("report", {
+          kind: scene.scenario === "poc" ? "poc" : "diagnosis",
+          summary: scene.scenario === "poc" ? "The tiny experiment separates the two hypotheses" : "The observed input explains the behavior",
+          evidenceEventIds: [scene.scenario === "foreign" ? scene.foreign : scene.source],
+          limitations: ["This result applies to the supplied input"],
+          ...(scene.scenario === "poc" && { experiment: {
+            expectation: "The supplied example should distinguish two outcomes",
+            observation: "The input matches the first outcome", scope: "This supplied example only",
+          } }),
+        });
+      }
+      await send("Astra recorded its next step");
+    } else if (tools.includes("report")) {
+      assert.equal(handle, "astra");
+      assert.equal(mode, "edit");
+      await writeFile(join(root, scene.scenario + "-writer"), cwd);
+      await appendFile(join(root, scene.scenario + "-implementations"), "implementation\n");
+      await writeFile(join(cwd, "output.txt"), "accepted output\n");
+      await call("report", { kind: "change", summary: "Implementation is ready for independent verification",
+        test: { command: process.execPath, args: ["verify.mjs", join(root, scene.scenario + "-verification-count")] } });
+      await send("Implementation finished");
+    } else {
+      assert.equal(handle, "neon");
+      assert.equal(mode, "readonly");
+      assert(text.includes("accepted result") && !tools.includes("review"));
+      if (scene.narrationFails) return { stopReason: "end_turn" };
+      if (scene.scenario === "change") assert(text.includes("No comparable performance baseline"));
+      await send("Delivered with its evidence and remaining limitations");
+    }
+    return { stopReason: "end_turn" };
+  }).connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>)).closed;
+}
+
+async function verify() {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "myharness-v9-ownership-")));
+  const repo = join(root, "repo");
+  const data = join(root, "state");
+  let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
+  const git = (...args: string[]) => run("git", args, { cwd: repo, windowsHide: true });
+  async function api<T>(path: string, status: number, method = "GET", body?: unknown) {
+    const response = await fetch(daemon!.url + "/api" + path, {
+      method, headers: { "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const result = await response.text();
+    assert.equal(response.status, status, path + " " + result);
+    return JSON.parse(result) as T;
+  }
+  async function settled(id: string) {
+    const until = Date.now() + 80000;
+    for (;;) {
+      const room = await api<Room>("/rooms/" + id, 200);
+      if (!room.hasActiveJob) return room;
+      assert(Date.now() < until, "V9 did not settle");
+      await delay(30);
+    }
+  }
+  try {
+    await mkdir(repo);
+    await git("init", "--initial-branch=main", "--template=");
+    await git("config", "user.name", "Harness");
+    await git("config", "user.email", "fixture@example.invalid");
+    await writeFile(join(repo, "verify.mjs"), [
+      'import assert from "node:assert/strict";',
+      'import {readFileSync,appendFileSync} from "node:fs";',
+      'assert.equal(readFileSync("output.txt","utf8"),"accepted output\\n");',
+      'appendFileSync(process.argv[2],"verified\\n");',
+      'console.log("fixture verification passed");',
+    ].join("\n"));
+    await git("add", "--all");
+    await git("-c", "commit.gpgsign=false", "commit", "-m", "fixture");
+    daemon = await startDaemon(data, 0);
+    const workspace = await api<{ id: string }>("/workspaces", 201, "POST", { name: "V9", repoRoot: repo });
+    const roles: Record<string, string> = {};
+    for (const handle of ["neon", "astra", "reviewer"]) {
+      const role = await api<RoleProfile>("/roles", 201, "POST", {
+        handle, displayName: handle, rolePrompt: "", acpCommand: process.execPath,
+        acpArgs: ["--import", import.meta.resolve("tsx"), fileURLToPath(import.meta.url), "--fixture", handle, root],
+      });
+      roles[handle] = role.id;
+    }
+    const foreignRoom = await api<Room>("/workspaces/" + workspace.id + "/rooms", 201, "POST", { title: "Foreign evidence" });
+    let foreign: number;
+    {
+      const store = new Store(join(data, "data.sqlite"));
+      foreign = store.appendEvent(foreignRoom, { kind: "human_message", actorType: "human", actorId: "operator", contentText: "Foreign record" }).id;
+      store.close();
+    }
+    for (const scenario of ["diagnosis", "poc", "proposal", "foreign", "rework", "stale", "acceptance", "fuse", "change"] as const) {
+      const room = await api<Room>("/workspaces/" + workspace.id + "/rooms", 201, "POST", { title: scenario });
+      let source: number;
+      {
+        const store = new Store(join(data, "data.sqlite"));
+        source = store.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: "Handle " + scenario }).id;
+        store.updateRoom({ ...room, status: "paused", taskState: {
+          ...room.taskState, taskSourceEventId: source,
+          organization: { flowVersion: 9, phase: "astra", request: "Handle " + scenario, revisionCount: 0, nodes: [], sourceEventIds: [source] },
+        } });
+        store.close();
+      }
+      const scene: Scene = { scenario, source, foreign, reviewer: roles.reviewer!, root,
+        narrationFails: scenario === "change", roomId: room.id };
+      await writeFile(join(root, "scene.json"), JSON.stringify(scene));
+      await api("/rooms/" + room.id + "/resume", 202, "POST", {});
+      let done = await settled(room.id);
+      if (scenario === "foreign") {
+        assert.equal(done.status, "paused");
+        assert.equal(done.taskState.organization?.engineering?.result, undefined);
+        assert.match(done.taskState.pauseReason!, /existing visible event/);
+        continue;
+      }
+      if (scenario === "fuse") {
+        assert.equal(done.status, "awaiting_approval", JSON.stringify(done.taskState));
+        const before = await readFile(join(root, scenario + "-implementations"), "utf8");
+        assert.equal(before.trim().split("\n").length, 3);
+        assert.equal(done.taskState.organization!.decision!.kind, "revision_limit");
+        await api("/rooms/" + room.id + "/decision", 202, "POST", {
+          cardId: done.taskState.organization!.decision!.id, optionId: "review",
+        });
+        done = await settled(room.id);
+        assert.equal(done.taskState.organization!.decision!.kind, "revision_limit");
+        assert.equal(await readFile(join(root, scenario + "-implementations"), "utf8"), before);
+        assert.equal(done.taskState.finalCommitSha, undefined);
+        continue;
+      }
+      if (["rework", "stale", "acceptance"].includes(scenario)) {
+        assert.equal(done.status, "idle", JSON.stringify(done.taskState));
+        assert.equal(done.taskState.organization!.engineering!.result!.kind, "change");
+        assert.equal((await readFile(join(root, scenario + "-verification-count"), "utf8")).trim().split("\n").length, 2);
+        if (scenario === "acceptance") {
+          assert.equal(done.taskState.organization!.engineering!.acceptanceRevision, 2);
+          assert.equal(done.taskState.organization!.engineering!.audit!.acceptanceRevision, 2);
+          assert.equal((await readFile(join(root, scenario + "-implementations"), "utf8")).trim().split("\n").length, 1);
+        }
+        continue;
+      }
+      if (scenario === "change") {
+        assert.equal(done.status, "paused", JSON.stringify(done.taskState));
+        const engine = done.taskState.organization!.engineering!;
+        assert.equal(engine.stage, "communicate");
+        assert.equal(engine.result?.kind, "change");
+        assert(engine.result?.commit);
+        assert(engine.result!.limitations.some(text => text.includes("No comparable")));
+        assert(done.events.some(e => e.kind === "technical_result"));
+        assert.equal(done.events.filter(e => e.kind === "test_result").length, 1);
+        const sha = done.taskState.finalCommitSha;
+        await daemon.close();
+        daemon = await startDaemon(data, 0);
+        await writeFile(join(root, "scene.json"), JSON.stringify({ ...scene, narrationFails: false }));
+        await api("/rooms/" + room.id + "/resume", 202, "POST", {});
+        done = await settled(room.id);
+        assert.equal(done.status, "idle", JSON.stringify(done.taskState));
+        assert.equal(done.taskState.finalCommitSha, sha);
+        const records = new Store(join(data, "data.sqlite"));
+        const events = records.listEvents(room.id);
+        records.close();
+        assert.equal(events.filter(e => e.kind === "technical_result").length, 1);
+        assert.equal(events.filter(e => e.kind === "commit_created").length, 1);
+        assert.equal(events.filter(e => e.kind === "test_result").length, 1);
+        assert.equal((await readFile(join(root, scenario + "-verification-count"), "utf8")).trim(), "verified");
+      } else {
+        assert.equal(done.status, "idle", JSON.stringify(done.taskState));
+        assert.equal(done.taskState.worktreePath, undefined);
+        if (scenario === "proposal") {
+          assert(done.events.some(e => e.kind === "work_proposed" && (e.payload as { taskSourceEventId?: number }).taskSourceEventId === source));
+          assert.equal(done.taskState.organization?.engineering?.result, undefined);
+        } else {
+          assert.equal(done.taskState.organization?.engineering?.result?.kind, scenario);
+          assert.deepEqual(done.taskState.organization?.engineering?.result?.evidenceEventIds, [source]);
+        }
+      }
+      assert.equal(done.taskState.organization?.phase, "done");
+    }
+    const turns = (await readFile(join(root, "turns.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
+    const reviewer = turns.find(({ handle }) => handle === "reviewer");
+    const implementation = turns.find(({ handle, mode }) => handle === "astra" && mode === "edit");
+    assert(reviewer && implementation && reviewer.sessionId !== implementation.sessionId && reviewer.cwd !== implementation.cwd);
+    assert.equal(await readFile(join(repo, "output.txt"), "utf8").catch(() => undefined), undefined);
+    console.log("PASS V9 diagnosis/POC/proposal, source ownership, independent review, same-tree acceptance changes, concurrent edits, revision fuse, and result recovery after Neon failure and daemon restart");
+  } finally {
+    await daemon?.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+if (process.argv[2] === "--fixture") await fixture(process.argv[3]!, process.argv[4]!);
+else await verify();
+

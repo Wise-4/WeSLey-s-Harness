@@ -13,6 +13,7 @@ import type { DeliveryService } from "./delivery-service.js";
 import { errorMessage, system, type RoomStateOperations } from "./room-state.js";
 import type { Job, TurnOptions, TurnRunner } from "./turn-runner.js";
 import { runWorkspaceSetup } from "./workspace-setup.js";
+import type { EngineeringAudit, EngineeringResult, EngineeringState } from "../../../shared/src/engineering.js";
 
 type ActionName = OrganizationAction["type"];
 type Evidence = NonNullable<OrganizationState["evidence"]>;
@@ -103,8 +104,12 @@ export class Organization {
     finally { if (!job.unverified) await copy.release(); }
   }
 
-  async direct(job: Job, role: RoleProfile, prompt: string) {
+  async direct(job: Job, role: RoleProfile, prompt: string, consult = false) {
     await this.delivery.checkTaskWorktree(job);
+    if (consult) {
+      await this.read(job, role, prompt, { tier: "direct", instanceId: randomUUID(), conclusion: true });
+      return;
+    }
     await this.turns.runRole(job, role, this.repoRoot(job), "edit", prompt, {
       tier: "direct", conclusion: true,
     });
@@ -114,7 +119,7 @@ export class Organization {
     return this.rooms.workspace(this.rooms.current(job).workspaceId).repoRoot;
   }
 
-  private async turn(job: Job, id: string, prompt: string, actions: ActionName[], cwd?: string) {
+  private async turn(job: Job, id: string, prompt: string, actions: ActionName[], cwd?: string, mode: "edit" | "readonly" = "edit") {
     const room = this.rooms.current(job);
     const org = room.taskState.organization!;
     const node = org.nodes.find((node) => node.id === id)!;
@@ -148,6 +153,9 @@ export class Organization {
         if (selected.type === "assign_workers") for (const { reworkOf } of selected.tasks) {
           if (reworkOf) this.workerEvidenceNode(job, id, reworkOf);
         }
+        if (selected.type === "report" && this.org(job).flowVersion !== 9 && !selected.test) {
+          throw new Error("V8 engineering reports require a verification command");
+        }
         if (selected.type === "review" && selected.verdict === "approve" && this.org(job).evidence?.exitCode !== 0) throw new Error("Verification must pass before approval");
         if (selected.type === "assign_workers") await this.queueWorkers(job, id, selected.tasks, checkTurn);
         action = selected;
@@ -166,7 +174,7 @@ export class Organization {
     job.roleIds.add(role.id);
     if (cwd && node.tier !== "neon" && node.worktree !== cwd) this.setNode(job, id, { worktree: cwd });
     try {
-      const result = cwd ? await this.turns.runRole(job, role, cwd, "edit", prompt, options) : await this.read(job, role, prompt, options);
+      const result = cwd ? await this.turns.runRole(job, role, cwd, mode, prompt, options) : await this.read(job, role, prompt, options);
       if (worker && node.workerTest) {
         const before = await snapshot(cwd!);
         const resultTest = await this.turns.execute(job, cwd!, node.workerTest);
@@ -177,7 +185,8 @@ export class Organization {
         const history: VerificationHistory = { exitCode: evidence.exitCode, nodes: [{ id, roleId: role.id }] };
         const summary = JSON.stringify([node.workerTest.command, ...node.workerTest.args]) + " exit=" + evidence.exitCode + "\n" + resultTest.output.slice(-8000);
         this.rooms.change(room, room.status, {}, system("test_result", summary, {
-          ...resultTest, command: node.workerTest, tree: evidence.tree, nodeId: id, taskSourceEventId: job.sourceEventId, history,
+          ...resultTest, command: node.workerTest, tree: evidence.tree, nodeId: id, turnId: result.turnId,
+          taskSourceEventId: job.sourceEventId, history,
         }), () => this.store.recordWorkerTest(result.turnId, evidence));
       }
       return { text: result.text, action };
@@ -248,6 +257,7 @@ export class Organization {
   }
 
   async run(job: Job) {
+    if (this.org(job).flowVersion === 9) return this.runEngineering(job);
     const team = this.rooms.current(job).taskState.team!;
     if (this.org(job).phase === "neon") await this.delivery.checkTaskWorktree(job);
     const neon = this.node(job, "neon", team.neonRoleId, this.org(job).request);
@@ -306,7 +316,7 @@ export class Organization {
         if (action.type === "assign_workers") {
           await this.runWorkerBatch(job, this.org(job).workerBatch!, false);
         } else if (action.type === "report") {
-          await this.verify(job, astra, this.rooms.current(job).taskState.test ?? action.test, action.summary);
+          await this.verify(job, astra, this.rooms.current(job).taskState.test ?? action.test!, action.summary);
           this.setNode(job, astra, { status: "completed", endedAt: Date.now(), summary: action.summary, changes: this.org(job).evidence?.stat });
         } else if (action.type === "escalate_functional") {
           this.update(job, { phase: "review", evidence: undefined, feedback: "Astra requests a functional decision. Escalate this question and options to the operator: " + JSON.stringify(action) });
@@ -315,6 +325,324 @@ export class Organization {
         await this.review(job, neon);
       }
     }
+  }
+
+
+  private engineering(job: Job): EngineeringState {
+    return this.org(job).engineering!;
+  }
+
+  private setEngineering(job: Job, patch: Partial<EngineeringState>, changes: Partial<OrganizationState> = {}, status?: RoomStatus) {
+    return this.update(job, { ...changes, engineering: { ...this.engineering(job), ...patch } }, status);
+  }
+
+  private sources(job: Job, eventIds: number[]): number[] {
+    const room = this.rooms.current(job);
+    const latest = this.store.roomEventCursor(room.id);
+    const ids = [...new Set(eventIds)];
+    for (const id of ids) {
+      const event = this.store.getEvent(room.workspaceId, id);
+      if (!event || event.roomId !== room.id || id > latest || event.mandateEpoch > job.epoch) {
+        throw new Error("Result evidence must reference an existing visible event in this room");
+      }
+    }
+    return ids;
+  }
+
+  private reviewRole(job: Job, roleId: string) {
+    const team = this.rooms.current(job).taskState.team!;
+    const role = this.role(roleId);
+    if (team.subagentRoleIds.length && !team.subagentRoleIds.includes(roleId)) {
+      throw new Error("Choose an independent reviewer from the configured execution pool");
+    }
+    return role;
+  }
+
+  private async investigate(job: Job, parentId: string, tasks: Array<{ roleId: string; task: string }>) {
+    const team = this.rooms.current(job).taskState.team!;
+    const reports = await bounded(tasks, team.maxConcurrency, async ({ roleId, task }) => {
+      this.reviewRole(job, roleId);
+      const id = this.node(job, "subagent", roleId, task, parentId);
+      const { text } = await this.turn(job, id, task, []);
+      this.setNode(job, id, { status: "completed", endedAt: Date.now(), summary: text.slice(0, 4000) });
+      return { nodeId: id, roleId, summary: text.slice(0, 4000) };
+    });
+    this.update(job, { feedback: JSON.stringify(reports) });
+  }
+
+  private async runEngineering(job: Job) {
+    const team = this.rooms.current(job).taskState.team!;
+    if (!this.org(job).engineering) {
+      this.update(job, { engineering: { stage: "understand", acceptance: [], acceptanceRevision: 0 } });
+    }
+    const neon = this.node(job, "neon", team.neonRoleId, this.org(job).request);
+    for (;;) {
+      const org = this.org(job);
+      if (org.phase === "done" || org.phase === "decision") return;
+      if (org.engineering!.result) {
+        await this.communicate(job, neon);
+        return;
+      }
+      if (org.phase === "neon") {
+        const prompt = [
+          "You are Neon, the communication partner. Answer ordinary conversation directly. For substantive diagnosis, experiments, or implementation, give Astra the operator's original request and source references. Astra owns the solution and technical acceptance. You may dispatch independent investigations from the configured pool.",
+          this.roster(job), org.request, org.feedback,
+        ].filter(Boolean).join("\n\n");
+        const { action, text } = await this.turn(job, neon, prompt,
+          ["explore", "assign_astra", "propose_work", "escalate_functional"], this.repoRoot(job), "readonly");
+        if (!action) {
+          this.finish(job, text);
+          return;
+        }
+        if (action.type === "explore") await this.investigate(job, neon, action.tasks);
+        else if (action.type === "assign_astra") {
+          const sourceEventIds = this.sources(job, [
+            ...(org.sourceEventIds ?? []), ...(action.sourceEventIds ?? []),
+            ...(job.sourceEventId === undefined ? [] : [job.sourceEventId]),
+          ]);
+          this.update(job, {
+            phase: "astra", sourceEventIds, feedback: undefined,
+            assignment: { background: action.background, goal: action.goal, constraints: action.constraints, preferences: action.preferences },
+          });
+        } else if (action.type === "propose_work") this.propose(job, action);
+        else if (action.type === "escalate_functional") this.decision(job, action, "neon");
+        continue;
+      }
+
+      const astra = this.node(job, "astra", team.astraRoleId, org.assignment?.goal ?? org.request, neon);
+      if (org.phase === "review") {
+        await this.engineeringReview(job, astra);
+        continue;
+      }
+      if (org.revisionLimitReview) {
+        this.update(job, { phase: "review" });
+        continue;
+      }
+      if (org.workerBatch) {
+        await this.runWorkerBatch(job, org.workerBatch, true);
+        continue;
+      }
+      const engine = this.engineering(job);
+      const redact = this.routingRedactor(team.astraRoleId);
+      const understanding = engine.stage === "understand";
+      const instructions = understanding
+        ? "You are Astra, the engineering owner. Understand the operator's original goal and constraints, investigate causes, and propose or verify the smallest useful solution. This turn is read-only. Use report with kind diagnosis or poc for an evidence-backed result, propose_work for a proposal awaiting authorization, or begin_engineering for authorized code changes. Do not turn a discussion into implementation. You may call explore for independent research."
+        : "You are Astra, the engineering owner. Implement the authorized acceptance criteria in this task worktree or delegate independent writing tasks. Assign one owner to shared interfaces and state changes, choose reviewers independently, and report changes with a real regression command. Resolve engineering conflicts yourself; ask the operator only for material product choices.";
+      const prompt = [
+        instructions, this.astraRoster(job, redact), org.request,
+        org.assignment && JSON.stringify({ ...org.assignment, preferences: redact(org.assignment.preferences) }),
+        JSON.stringify({ acceptance: engine.acceptance, acceptanceRevision: engine.acceptanceRevision }),
+        org.feedback && redact(org.feedback),
+      ].filter(Boolean).join("\n\n");
+      const response = understanding
+        ? await this.turn(job, astra, prompt, ["explore", "begin_engineering", "report", "propose_work", "escalate_functional"])
+        : await this.edit(job, astra, prompt, ["assign_workers", "explore", "report", "escalate_functional"]);
+      const action = response.action;
+      if (!action) throw new Error("Astra must record a proposal, result, delegated task or product decision");
+      if (action.type === "explore") await this.investigate(job, astra, action.tasks);
+      else if (action.type === "begin_engineering") {
+        if (!understanding || org.revisionLimitReview) throw new Error("This round has no authorization to begin implementation");
+        this.reviewRole(job, action.reviewerRoleId);
+        this.setEngineering(job, {
+          stage: "implement", acceptance: action.acceptance, acceptanceRevision: engine.acceptanceRevision + 1,
+          reviewerRoleId: action.reviewerRoleId, audit: undefined,
+        });
+      } else if (action.type === "assign_workers") {
+        const batch = this.org(job).workerBatch;
+        if (batch) await this.runWorkerBatch(job, batch, false);
+      } else if (action.type === "propose_work") this.propose(job, action);
+      else if (action.type === "escalate_functional") this.decision(job, action, "astra");
+      else if (action.type === "report") {
+        if (understanding) this.recordInvestigation(job, action);
+        else {
+          if (action.kind && action.kind !== "change") throw new Error("An implementation worktree must be delivered as a verified change");
+          const test = this.rooms.current(job).taskState.test ?? action.test;
+          if (!test) throw new Error("Code changes require a real verification command");
+          await this.verify(job, astra, test, action.summary);
+          this.setEngineering(job, { stage: this.org(job).evidence!.exitCode === 0 ? "audit" : "implement", audit: undefined });
+        }
+      }
+    }
+  }
+
+  private propose(job: Job, action: Extract<OrganizationAction, { type: "propose_work" }>) {
+    const ids = this.sources(job, [
+      ...(this.org(job).sourceEventIds ?? []), ...(action.sourceEventIds ?? []),
+      ...(job.sourceEventId === undefined ? [] : [job.sourceEventId]),
+    ]);
+    this.update(job, { sourceEventIds: ids, phase: "done" }, "idle", undefined,
+      system("work_proposed", action.summary, { taskSourceEventId: job.sourceEventId, sourceEventIds: ids }));
+    this.finish(job, action.summary);
+  }
+
+  private recordInvestigation(job: Job, action: Extract<OrganizationAction, { type: "report" }>) {
+    if (action.kind !== "diagnosis" && action.kind !== "poc") throw new Error("A read-only report requires kind diagnosis or poc");
+    if (!action.evidenceEventIds?.length || action.limitations === undefined) {
+      throw new Error("A result requires event evidence and explicit limitations");
+    }
+    if (action.kind === "poc" && !action.experiment) throw new Error("A POC must record its expectation, observation and scope");
+    const result: EngineeringResult = {
+      kind: action.kind, summary: action.summary,
+      evidenceEventIds: this.sources(job, action.evidenceEventIds), limitations: action.limitations,
+      experiment: action.experiment, acceptedAt: Date.now(),
+    };
+    this.accepted(job, result);
+  }
+
+  private accepted(job: Job, result: EngineeringResult, state: Partial<TaskState> = {}, persist?: () => void) {
+    const room = this.rooms.current(job);
+    const org = this.org(job);
+    this.rooms.change(room, "auditing", {
+      ...state, organization: {
+        ...org, phase: "neon",
+        nodes: org.nodes.map(node => node.tier === "astra" ? {
+          ...node, status: "completed", endedAt: Date.now(), summary: result.summary,
+        } : node),
+        engineering: { ...org.engineering!, stage: "communicate", result },
+      },
+    }, system("technical_result", result.summary, { ...result, taskSourceEventId: job.sourceEventId }), persist);
+  }
+
+  private verificationEvent(job: Job, evidence: Evidence, acceptanceRevision: number) {
+    return this.store.listEvents(job.roomId, job.sourceEventId).findLast(event => {
+      if (event.kind !== "test_result") return false;
+      const recorded = event.payload as { tree?: string; taskSourceEventId?: number; acceptanceRevision?: number; command?: CommandSpec };
+      return recorded.tree === evidence.tree && recorded.taskSourceEventId === job.sourceEventId &&
+        recorded.acceptanceRevision === acceptanceRevision && JSON.stringify(recorded.command) === JSON.stringify(evidence.test);
+    });
+  }
+
+  private async engineeringReview(job: Job, astra: string) {
+    const org = this.org(job);
+    const engine = this.engineering(job);
+    const evidence = org.evidence;
+    if (!evidence) {
+      if (org.revisionLimitReview) this.revisionLimit(job, "There is no verified candidate to reconsider. Further changes need operator authorization.");
+      else this.setEngineering(job, { stage: "implement", audit: undefined }, { phase: "astra" });
+      return;
+    }
+    const room = this.rooms.current(job);
+    const cwd = room.taskState.worktreePath!;
+    const current = await snapshot(cwd);
+    if (!snapshotMatches(current, evidenceSnapshot(evidence))) {
+      if (org.revisionLimitReview) this.revisionLimit(job, "The candidate changed after verification. Authorize implementation to verify the current tree.");
+      else this.setEngineering(job, { stage: "implement", audit: undefined }, {
+        phase: "astra", evidence: undefined, feedback: "The verified tree changed. Verify the current candidate again.",
+      });
+      return;
+    }
+    const requested = room.taskState.test;
+    if (requested && JSON.stringify(requested) !== JSON.stringify(evidence.test)) {
+      await this.verify(job, astra, requested, org.feedback ?? org.request);
+      this.setEngineering(job, { stage: "audit", audit: undefined });
+      return;
+    }
+    if (evidence.exitCode !== 0) {
+      if (org.revisionLimitReview) this.revisionLimit(job, "The regression command failed. Further implementation needs operator authorization.");
+      else this.setEngineering(job, { stage: "implement", audit: undefined }, { phase: "astra" });
+      return;
+    }
+    if (!this.verificationEvent(job, evidence, engine.acceptanceRevision)) {
+      await this.verify(job, astra, evidence.test, org.feedback ?? org.request);
+      this.setEngineering(job, { stage: "audit", audit: undefined });
+      return;
+    }
+
+    if (engine.stage !== "accept" || !engine.audit) {
+      const role = this.reviewRole(job, engine.reviewerRoleId!);
+      const reviewer = this.node(job, "subagent", role.id, "Independent acceptance review", astra);
+      const patch = (await diff(cwd, room.taskState.baseCommitSha!, current)).patch;
+      const prompt = [
+        "You are an independent reviewer of the exact candidate below. Read the operator's original request and acceptance criteria before inspecting the code. Review functional behavior, unnecessary defensive code and performance. Cite concrete findings; mark missing performance comparisons unverified. A worker's own success claim is reference material. Use submit_audit to return a verdict and the evidence for each dimension. Product ambiguities may use escalate_functional.",
+        org.request, JSON.stringify({ acceptance: engine.acceptance, acceptanceRevision: engine.acceptanceRevision }),
+        JSON.stringify(evidence), patch.slice(0, 48000),
+      ].join("\n\n");
+      const { action } = await this.turn(job, reviewer, prompt, ["submit_audit", "escalate_functional"]);
+      if (action?.type === "escalate_functional") {
+        this.setEngineering(job, { stage: org.revisionLimitReview ? "audit" : "implement", audit: undefined });
+        this.decision(job, action, org.revisionLimitReview ? "review" : "astra");
+        return;
+      }
+      if (action?.type !== "submit_audit") throw new Error("The independent reviewer must submit its candidate-bound result");
+      if (action.verdict === "pass" && (action.findings.length || action.coverage.functional.status !== "passed")) {
+        throw new Error("A passing audit requires functional coverage and no unresolved findings");
+      }
+      const audit: EngineeringAudit = {
+        nodeId: reviewer, snapshot: current, acceptanceRevision: engine.acceptanceRevision,
+        verdict: action.verdict, summary: action.summary, findings: action.findings, coverage: action.coverage,
+      };
+      this.setNode(job, reviewer, { status: "completed", endedAt: Date.now(), summary: action.summary });
+      this.update(job, { engineering: { ...this.engineering(job), stage: "accept", audit } }, undefined, undefined,
+        system("work_audit", action.summary, { ...audit, taskSourceEventId: job.sourceEventId }));
+      return;
+    }
+
+    const audit = engine.audit;
+    if (audit.acceptanceRevision !== engine.acceptanceRevision || !snapshotMatches(audit.snapshot, current)) {
+      this.setEngineering(job, { stage: "audit", audit: undefined });
+      return;
+    }
+    if (audit.verdict === "revise") {
+      if (org.revisionCount >= 2 || org.revisionLimitReview) {
+        this.setEngineering(job, { stage: "audit", audit: undefined });
+        this.revisionLimit(job, "Independent review requires further changes. " + audit.summary);
+      } else {
+        this.setEngineering(job, { stage: "implement", audit: undefined }, {
+          phase: "astra", revisionCount: org.revisionCount + 1, evidence: undefined,
+          feedback: "Independent review requires changes. " + JSON.stringify(audit),
+        });
+      }
+      return;
+    }
+
+    const prompt = [
+      "You are Astra, responsible for the final engineering decision. The daemon ran the regression command and an independent session reviewed this exact candidate. Inspect their evidence and limitations. Accept using accept_result only when the original goal is met. Use escalate_functional for an unresolved product decision. This round is read-only.",
+      org.request, JSON.stringify({ acceptance: engine.acceptance, acceptanceRevision: engine.acceptanceRevision }), JSON.stringify(evidence), JSON.stringify(audit),
+    ].join("\n\n");
+    const { action } = await this.turn(job, astra, prompt, ["accept_result", "escalate_functional"]);
+    if (action?.type === "escalate_functional") {
+      this.setEngineering(job, { stage: org.revisionLimitReview ? "audit" : "implement", audit: undefined });
+      this.decision(job, action, org.revisionLimitReview ? "review" : "astra");
+      return;
+    }
+    if (action?.type !== "accept_result") throw new Error("Astra must record the engineering acceptance");
+    const actual = await snapshot(cwd);
+    if (!snapshotMatches(actual, current)) throw new GitConflictError("The candidate changed during acceptance; verify it again");
+    const dispatchEventId = org.diffReview?.eventId;
+    if (dispatchEventId !== undefined) {
+      const base = this.store.diffReviewBaseHead(job.roomId, dispatchEventId);
+      if (!base) throw new GitConflictError("找不到原交办提交，请核对批注。");
+      await this.delivery.checkRemediationHistory(room, base, evidence.head);
+    }
+    const verification = this.verificationEvent(job, evidence, engine.acceptanceRevision);
+    if (!verification) throw new Error("The accepted candidate has no matching verification event");
+    const sha = await commitAudited(cwd, current, action.summary.slice(0, 240), room.taskState.taskBranch, () => {
+      this.rooms.current(job);
+      job.publishingCommit = true;
+    });
+    const evidenceEventIds = [verification.id];
+    const limitations = Object.entries(audit.coverage).filter(([, value]) => value.status === "unverified")
+      .map(([dimension, value]) => dimension + ": " + value.detail);
+    const result: EngineeringResult = {
+      kind: "change", summary: action.summary, evidenceEventIds, limitations, acceptedAt: Date.now(),
+      snapshot: current, commit: sha,
+    };
+    this.accepted(job, result, { lastAuditedTreeSha: evidence.tree, finalCommitSha: sha },
+      dispatchEventId === undefined ? undefined : () => this.store.recordDiffRemediation(job.roomId, dispatchEventId, evidence.tree, sha));
+    this.rooms.append(this.rooms.current(job), system("commit_created", sha, {
+      summary: action.summary, tree: evidence.tree, testExitCode: evidence.exitCode, taskSourceEventId: job.sourceEventId,
+    }));
+    job.publishingCommit = false;
+  }
+
+  private async communicate(job: Job, neon: string) {
+    const result = this.engineering(job).result!;
+    const prompt = [
+      "You are Neon, communicating an accepted result. Explain its background, established cause, solution, evidence, effect and remaining uncertainty concisely. Preserve every stated limitation. The accepted technical result is already stored; no implementation, approval or verification action is needed. Answer the operator in their language.",
+      this.org(job).request, JSON.stringify(result),
+    ].join("\n\n");
+    const { text } = await this.turn(job, neon, prompt, [], this.repoRoot(job), "readonly");
+    this.finish(job, text);
   }
 
   private async edit(job: Job, id: string, prompt: string, actions: ActionName[]) {
@@ -708,7 +1036,9 @@ export class Organization {
         this.update(job, { phase: exitCode === 0 || org.revisionLimitReview ? "review" : "astra", evidence,
           feedback: exitCode === 0 ? summary : "Regression failed. Fix the cause before reporting.\n" + verification }, "auditing",
           { lastTestCommand: JSON.stringify([test.command, ...test.args]), lastTestExitCode: exitCode },
-          system("test_result", verification, { command: test, ...result, tree: evidence.tree, taskSourceEventId: job.sourceEventId, history }));
+          system("test_result", verification, { command: test, ...result, tree: evidence.tree, taskSourceEventId: job.sourceEventId, history,
+            ...(org.flowVersion === 9 && { acceptanceRevision: org.engineering!.acceptanceRevision }),
+          }));
       } catch (error) {
         await git(cwd, ["update-ref", "-d", ref, commit], { hooksPath }).catch(() => undefined);
         throw error;
@@ -796,8 +1126,9 @@ export class Organization {
   private finish(job: Job, summary: string) {
     const org = this.org(job);
     const briefing = { summary, files: org.evidence?.files ?? [], verification: org.evidence?.verification ?? "" };
-    const nodes = org.nodes.map((node) => node.tier === "neon" ? { ...node, status: "completed" as const, endedAt: Date.now(), summary } : node);
+    const nodes = org.nodes.map((node) => node.tier === "neon" || org.flowVersion === 9 && node.status === "running"
+      ? { ...node, status: "completed" as const, endedAt: Date.now(), summary } : node);
     const room = this.update(job, { phase: "done", nodes, briefing }, "idle");
-    this.rooms.append(room, system("briefing", summary, briefing));
+    this.rooms.append(room, system("briefing", summary, org.flowVersion === 9 ? { ...briefing, taskSourceEventId: job.sourceEventId } : briefing));
   }
 }

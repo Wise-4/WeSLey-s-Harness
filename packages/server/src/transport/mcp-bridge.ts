@@ -15,7 +15,13 @@ const testCommand = z.object({
   timeoutMs: z.number().int().positive().max(2_147_483_647).optional(),
 }).strict();
 const taskBatch = z.object({ tasks: z.array(z.object({ roleId: textField, task: textField }).strict()).min(1) }).strict();
-const workerAssignment = z.object({ roleId: textField, task: textField, test: testCommand.optional(), reworkOf: z.uuid().optional() }).strict();
+const workerAssignment = z.object({
+  roleId: textField, task: textField, test: testCommand.optional(), reworkOf: z.uuid().optional(),
+  planItemKey: z.string().trim().min(1).max(120).optional(),
+  writeScope: z.array(textField).max(100).optional(),
+  dependsOn: z.array(z.string().trim().min(1).max(120)).max(50).optional(),
+  rationale: textField.optional(),
+}).strict();
 export type WorkerAssignment = z.infer<typeof workerAssignment>;
 const workerExperience = z.object({
   nodeId: z.uuid(),
@@ -29,11 +35,35 @@ const actionSchemas = {
   explore: taskBatch,
   assign_workers: z.object({ tasks: z.array(workerAssignment).min(1) }).strict(),
   assign_small: z.object({ roleId: textField, task: textField, test: testCommand }).strict(),
-  assign_astra: z.object({ background: textField, goal: textField, constraints: z.array(textField), preferences: z.string().max(4096) }).strict(),
-  report: z.object({ summary: textField, test: testCommand }).strict(),
+  assign_astra: z.object({
+    background: textField, goal: textField, constraints: z.array(textField), preferences: z.string().max(4096),
+    sourceEventIds: z.array(z.number().int().positive()).max(100).optional(),
+  }).strict(),
+  begin_engineering: z.object({
+    acceptance: z.array(textField).min(1).max(30), reviewerRoleId: textField,
+  }).strict(),
+  propose_work: z.object({
+    summary: textField, sourceEventIds: z.array(z.number().int().positive()).max(100).optional(),
+  }).strict(),
+  report: z.object({
+    summary: textField, test: testCommand.optional(),
+    kind: z.enum(["diagnosis", "poc", "change"]).optional(),
+    evidenceEventIds: z.array(z.number().int().positive()).max(100).optional(),
+    limitations: z.array(textField).max(30).optional(),
+    experiment: z.object({ expectation: textField, observation: textField, scope: textField }).strict().optional(),
+  }).strict(),
   escalate_functional: z.object({ question: textField, options: z.array(z.object({ id: textField, label: textField }).strict()).min(2)
     .refine(opts => new Set(opts.map(opt => opt.id)).size === opts.length, "Use distinct option IDs") }).strict(),
   review: z.object({ verdict: z.enum(["approve", "revise_non_functional"]), summary: textField }).strict(),
+  submit_audit: z.object({
+    verdict: z.enum(["pass", "revise"]), summary: textField, findings: z.array(textField).max(50),
+    coverage: z.object({
+      functional: z.object({ status: z.enum(["passed", "not_applicable", "unverified"]), detail: textField }).strict(),
+      quality: z.object({ status: z.enum(["passed", "not_applicable", "unverified"]), detail: textField }).strict(),
+      performance: z.object({ status: z.enum(["passed", "not_applicable", "unverified"]), detail: textField }).strict(),
+    }).strict(),
+  }).strict(),
+  accept_result: z.object({ summary: textField }).strict(),
 };
 const actionDescriptions = {
   explore: "Assign parallel read-only investigations. Specify role IDs and the question each should investigate.",
@@ -41,9 +71,13 @@ const actionDescriptions = {
     "Set reworkOf to a prior worker node ID only for a follow-up to that worker's assignment.",
   assign_small: "Assign one small implementation task and its local regression command to an execution pool role.",
   assign_astra: "Delegate engineering ownership with background, goal, constraints and a summary of applicable engineering preferences.",
-  report: "Report completed engineering work to neon with its local verification command (program and argv).",
+  begin_engineering: "Begin authorized implementation in the isolated task worktree. Freeze its acceptance criteria and choose a configured independent review role.",
+  propose_work: "Record a concrete proposal and its source events for the operator to authorize later.",
+  report: "Report a result. Engineering changes require a local verification command (program and argv). A V9 read-only diagnosis or POC includes public event evidence and explicit limitations.",
   escalate_functional: "Escalate a functional decision. Give the concrete question and distinct options with stable IDs.",
   review: "Approve the reviewed tree or request non-functional revision. Give a concise evidence-based summary.",
+  submit_audit: "Submit independent review of this exact candidate and acceptance revision. Cover functionality, code restraint, and performance, marking anything unverified. A pass requires functional evidence and no open findings.",
+  accept_result: "Accept the same verified candidate after its independent audit has passed. The daemon will recheck evidence and publish once.",
 };
 export type OrganizationAction = {
   [K in keyof typeof actionSchemas]: {type: K} & z.infer<typeof actionSchemas[K]>
@@ -87,6 +121,11 @@ const memoryEntryInput = z.object({
   action: z.enum(["upsert", "remove"]),
   content: z.string().trim().min(1).max(600).optional(),
   reason: z.string().trim().min(1).max(500),
+  provenance: z.object({
+    kind: z.enum(["explicit", "observed", "inferred"]),
+    sourceEventId: z.number().int().positive(),
+    quote: z.string().min(1).max(4096).optional(),
+  }).strict().optional(),
 }).strict().refine(({ action, content }) => action !== "upsert" || content !== undefined, "Upsert requires content");
 function content(value: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(value) }] };
