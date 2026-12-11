@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { appendTurnChunk, roomActivityKinds, type AgentChunk, type DiffSourceResult, type LiveTurn, type RoomQueueItem, type RoomStateChanged, type TerminalState, type WsEnvelope } from "@myharness/shared";
+import { appendTurnChunk, isRoomActivity, type AgentChunk, type DiffSourceResult, type LiveTurn, type RoomQueueItem, type RoomStateChanged, type TerminalState, type WsEnvelope } from "@myharness/shared";
 import { api, ApiError, errorText, roomEventsPath, roomPath } from "./api.js";
 import type { GitDiff, RoomDetail, RoomEvent, RoomHistoryPage } from "./types.js";
 
@@ -49,7 +49,7 @@ export function roomUpdate(view: RoomDetail, envelope: WsEnvelope): RoomDetail {
       const agentParticipants = participation ? [{
         roleId: event.actorId, turns: (prior?.turns ?? 0) + Number(event.kind === "agent_message"), lastAt: event.createdAt,
       }, ...(view.agentParticipants ?? []).filter(({ roleId }) => roleId !== event.actorId)] : view.agentParticipants;
-      return { ...next, events: [...view.events, event], lastActivityId: roomActivityKinds.some((kind) => kind === event.kind)
+      return { ...next, events: [...view.events, event], lastActivityId: isRoomActivity(event)
         ? Math.max(view.lastActivityId ?? 0, event.id) : view.lastActivityId,
         agentParticipants, liveTurns: view.liveTurns.filter((turn) => turn.turnId !== turnId) };
     }

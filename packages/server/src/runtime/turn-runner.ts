@@ -539,7 +539,7 @@ export class TurnRunner {
         workContext.delivery.inputBytes = Buffer.byteLength(retainedContext);
         this.room.append(currentTurn(), system("context_prepared", undefined, {
           turnId, roleId: role.id, nodeId: options.nodeId, requestEventId: job.sourceEventId,
-          taskSourceEventId: state.taskSourceEventId, ...workContext.delivery,
+          taskSourceEventId: state.taskSourceEventId, ...workContext.delivery, access: mode, tier,
         }));
       }
       const checkpoint: RoomRoleSessionRecord = {

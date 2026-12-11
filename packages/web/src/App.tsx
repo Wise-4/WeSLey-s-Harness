@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Check, ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleAlert, Command, Ellipsis, FolderGit2, FolderOpen, GitBranch, GitMerge, Menu, MessageSquare, Network, PanelLeftOpen, PanelRight, Play, RefreshCw, RotateCcw, Search, Square, Terminal, X } from "lucide-react";
-import { roomActivityKinds, type DecisionInput, type DeleteResult, type DiffSourceKind, type GitSnapshot, type PreviousProcessAcknowledgement, type RoleProfile,
+import { isRoomActivity, type DecisionInput, type DeleteResult, type DiffSourceKind, type GitSnapshot, type PreviousProcessAcknowledgement, type RoleProfile,
   type DeliveryPreview, type DeliveryResult, type RoomActivityUpdate, type RoomSearchHit, type RoomStatus, type StopTurnResult, type TeamConfig, type WorkspaceSettingsUpdate, type WsEnvelope } from "@myharness/shared";
 import { api, ApiError, errorText, roomPath, workspacePath, workspaceRooms } from "./api.js";
 import type { ChatDisplay, CollapseAllSignal, ComposerHandle } from "./Chat.js";
@@ -224,7 +224,7 @@ export function App() {
   }, []);
 
   const events = room?.events;
-  const latestEvent = useMemo(() => events?.findLast(({ kind }) => roomActivityKinds.some((item) => item === kind))?.id ?? 0, [events]);
+  const latestEvent = useMemo(() => events?.findLast(isRoomActivity)?.id ?? 0, [events]);
   const observedActivity = Math.max(room?.lastActivityId ?? 0, selectedRoom?.id === roomId ? selectedRoom?.lastActivityId ?? 0 : 0, latestEvent);
   useEffect(() => {
     if (!roomId || !observedActivity) return;

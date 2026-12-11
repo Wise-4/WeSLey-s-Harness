@@ -2,7 +2,7 @@ import { createServer, STATUS_CODES, type IncomingMessage, type ServerResponse }
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
-import { roomActivityKinds, type MemoryContext, type MemoryScopeFilter, type MemorySectionSelector,
+import { isRoomActivity, type MemoryContext, type MemoryScopeFilter, type MemorySectionSelector,
   type RoomActivityUpdate, type WsEnvelope } from "@myharness/shared";
 import {
   decisionInput, deliveryHeadsInput, diffReviewCreateInput, diffReviewDeleteInput, diffReviewDispatchInput, diffReviewResolveInput, diffReviewUpdateInput,
@@ -21,7 +21,6 @@ import { readRoomDirectory, readRoomFile, roomFileError, roomFileLimits, roomFil
 const bindAddress = "127.0.0.1";
 const loopbackHosts = [bindAddress, "localhost", "[::1]"];
 const maxBodySize = 1024 * 1024;
-const activityEvents = new Set<string>(roomActivityKinds);
 const expectedPauses = new Set(["Stopped by operator", "Turn stopped by operator", "Turn restored", "Daemon is shutting down"]);
 
 function activityNotice(room: RoomRecord, event?: RoomEvent): RoomActivityUpdate["notice"] {
@@ -578,7 +577,7 @@ export async function startHttpServer(runtime: RoomRuntime, onMcp: McpHandler, {
     }
     if (!workspaceSubscriptions.size) return;
     const event = envelope.type === "event.appended" ? envelope.payload as RoomEvent : undefined;
-    if (envelope.type !== "room.state_changed" && (!event || !activityEvents.has(event.kind))) return;
+    if (envelope.type !== "room.state_changed" && (!event || !isRoomActivity(event))) return;
     const room = runtime.store.getRoom(envelope.roomId);
     if (!room) return;
     const activity: WsEnvelope<RoomActivityUpdate> = {

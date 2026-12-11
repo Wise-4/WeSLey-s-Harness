@@ -33,7 +33,8 @@ export const workerExperienceTool = "save_worker_experience";
 
 const actionSchemas = {
   explore: taskBatch,
-  assign_workers: z.object({ tasks: z.array(workerAssignment).min(1) }).strict(),
+  assign_workers: z.object({ tasks: z.array(workerAssignment).min(1).max(100) }).strict(),
+  resolve_worker: z.object({ planItemKey: textField, test: testCommand }).strict(),
   assign_small: z.object({ roleId: textField, task: textField, test: testCommand }).strict(),
   assign_astra: z.object({
     background: textField, goal: textField, constraints: z.array(textField), preferences: z.string().max(4096),
@@ -67,7 +68,8 @@ const actionSchemas = {
 };
 const actionDescriptions = {
   explore: "Assign parallel read-only investigations. Specify role IDs and the question each should investigate.",
-  assign_workers: "Dispatch isolated editing tasks. A role may be used more than once. An optional test command runs in that worker's worktree. " +
+  resolve_worker: "Confirm a manually integrated conflicting plan item. Supply a real regression command for the integrated parent candidate.",
+  assign_workers: "V9: every editing task requires a stable planItemKey, writeScope (relative paths or named ownership units), rationale and optional dependsOn keys. Dispatch isolated editing tasks. A role may be used more than once. An optional test command runs in that worker's worktree. " +
     "Set reworkOf to a prior worker node ID only for a follow-up to that worker's assignment.",
   assign_small: "Assign one small implementation task and its local regression command to an execution pool role.",
   assign_astra: "Delegate engineering ownership with background, goal, constraints and a summary of applicable engineering preferences.",

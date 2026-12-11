@@ -38,6 +38,8 @@ export interface EngineeringState {
   acceptanceRevision: number;
   reviewerRoleId?: string;
   audit?: EngineeringAudit;
+  /** Written before the Git ref transaction; recovery reconciles the room-owned ref before any model call. */
+  publishing?: { summary: string; snapshot: GitSnapshot; verificationEventId: number; auditEventId: number; acceptanceRevision: number };
   result?: EngineeringResult;
 }
 

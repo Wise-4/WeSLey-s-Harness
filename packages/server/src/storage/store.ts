@@ -432,7 +432,7 @@ export class Store {
     if (workspaceId === globalMemoryWorkspace) return [];
     type ListedRoom = RoomRow & { lastActivityId: number };
     const activity = `COALESCE((SELECT id FROM events WHERE room_id = rooms.id AND kind IN
-      (${roomActivityKinds.map(() => "?").join(",")}) ORDER BY id DESC LIMIT 1), 0) AS lastActivityId`;
+      (${roomActivityKinds.map(() => "?").join(",")}) AND coalesce(json_extract(payload_json,'$.audience'),'') <> 'progress' ORDER BY id DESC LIMIT 1), 0) AS lastActivityId`;
     const archiveClause = archive === "all" ? "" : archive === "active" ? " AND archived_at IS NULL" : " AND archived_at IS NOT NULL";
     return this.all<ListedRoom>(`SELECT ${roomColumns}, ${activity} FROM rooms WHERE workspace_id = ?${archiveClause} ORDER BY created_at, id`,
       ...roomActivityKinds, workspaceId).map(({ lastActivityId, ...room }) => ({ ...decodeRoom(room), lastActivityId }));
@@ -690,6 +690,21 @@ export class Store {
       roomId, afterId, throughEpoch).reverse().map(decodeEvent);
   }
 
+  workAuditEvent(roomId: string, source: number, nodeId: string, revision: number) {
+    return this.get<{id:number}>("SELECT id FROM events WHERE room_id=? AND kind='work_audit' AND json_extract(payload_json,'$.taskSourceEventId')=? AND json_extract(payload_json,'$.nodeId')=? AND json_extract(payload_json,'$.acceptanceRevision')=? ORDER BY id DESC LIMIT 1",roomId,source,nodeId,revision);
+  }
+
+  unconfirmedWrites(roomId: string, source: number, afterId: number) {
+    return this.all<{id:number; nodeId:string | null}>(`SELECT p.id AS id,json_extract(p.payload_json,'$.nodeId') AS nodeId
+      FROM events AS p WHERE p.room_id=? AND p.id>? AND p.kind='context_prepared'
+      AND json_extract(p.payload_json,'$.taskSourceEventId')=? AND json_extract(p.payload_json,'$.access')='edit'
+      AND json_extract(p.payload_json,'$.tier') IN ('subagent','astra') AND NOT EXISTS (
+        SELECT 1 FROM events AS reply WHERE reply.room_id=p.room_id AND reply.id>p.id AND reply.kind='agent_message'
+        AND json_extract(reply.payload_json,'$.turnId')=json_extract(p.payload_json,'$.turnId')
+        AND NOT (json_extract(reply.payload_json,'$.stopReason')='provider_error' AND
+        json_extract(reply.payload_json,'$.contextDelivery.state')='unconfirmed')) ORDER BY p.id`,roomId,afterId,source);
+  }
+
   workProposal(room: RoomRecord): RoomEvent | undefined {
     if (room.taskState.organization?.phase !== "done" || !room.taskState.taskSourceEventId) return;
     const row = this.get<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND kind = 'work_proposed'
@@ -723,7 +738,7 @@ export class Store {
     if (sourceEventIds.length) {
       collect(this.all<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND id <= ?
         AND id IN (${sourceEventIds.map(() => "?").join(",")}) AND kind IN
-        ('human_message', 'agent_message', 'briefing', 'decision_requested', 'test_result', 'commit_created', 'agent_assigned')`,
+        ('human_message', 'agent_message', 'briefing', 'decision_requested', 'test_result', 'commit_created', 'agent_assigned','work_proposed','work_audit','technical_result')`,
       roomId, throughEventId, ...sourceEventIds));
     }
     return [...selected.values()].sort((left, right) => left.id - right.id);

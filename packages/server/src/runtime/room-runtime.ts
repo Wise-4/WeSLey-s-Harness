@@ -553,11 +553,17 @@ export class RoomRuntime {
   }
 
   private persistEvent(room: RoomRecord, input: RoomEventInput, conclusion = false): RoomEvent {
-    const event = this.store.appendEvent(room, input);
+    const org = room.taskState.organization;
+    const metadata = input.payload as {sideDiscussion?:boolean} | undefined;
+    const progress = org?.flowVersion === 9 && !metadata?.sideDiscussion && (input.kind === "agent_silent" ||
+      input.kind === "agent_message" && (org.phase !== "neon" || input.actorId !== room.taskState.team?.neonRoleId));
+    const event = this.store.appendEvent(room, progress ? {...input, payload:{...metadata,audience:"progress"}} : input);
     let memory: Pick<MemoryItemInput, "sourceKind" | "title" | "rawText"> | undefined;
     const text = event.contentText?.trim();
     const scope = room.taskState.organization?.request || room.title;
-    if (event.kind === "commit_created" && text) {
+    if (event.kind === "technical_result" && text) {
+      memory = { sourceKind: "conclusion", title: "工程结果 · " + room.title, rawText: [scope,text].join("\n") };
+    } else if (event.kind === "commit_created" && text && org?.flowVersion !== 9) {
       const summary = (event.payload as { summary?: string } | undefined)?.summary;
       memory = { sourceKind: "conclusion", title: "交付 · " + room.title,
         rawText: [scope, summary, "本地提交 " + text].filter(Boolean).join("\n") };
@@ -590,6 +596,11 @@ export class RoomRuntime {
       this.store.updateRoom(updated);
       persist?.();
       const events = event ? [this.persistEvent(updated, event)] : [];
+      const result = taskState.organization?.engineering?.result;
+      if (event?.kind === "technical_result" && result?.commit) {
+        events.push(this.persistEvent(updated,system("commit_created",result.commit, { summary:result.summary, tree:result.snapshot?.worktreeTree,
+          testExitCode:0,taskSourceEventId:taskState.taskSourceEventId,audience:"progress" })));
+      }
       const previousNodes = room.taskState.organization?.nodes;
       const nodes = taskState.organization?.nodes;
       if (nodes && nodes !== previousNodes) {
@@ -958,7 +969,7 @@ export class RoomRuntime {
     if (input.mode === "supplement") {
       const org = room.taskState.organization;
       if (input.test || input.reviewTaskHead || route.kind === "direct" && ![room.taskState.team?.neonRoleId,room.taskState.team?.astraRoleId].includes(route.roleId)) throw new HttpError(400, "补充材料不能更改验收命令或执行角色");
-      if (org?.flowVersion !== 9 || org.phase === "done" || org.engineering?.result || room.taskState.mandateEpoch !== input.expectedEpoch) conflict("The work or epoch no longer accepts material");
+      if (org?.flowVersion !== 9 || org.phase === "done" || org.engineering?.result || org.engineering?.publishing || room.taskState.mandateEpoch !== input.expectedEpoch) conflict("The work or epoch no longer accepts material");
       const event = this.store.transaction(() => {
         const event = this.store.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: input.text,
           payload: { ...media, mode: "supplement", taskSourceEventId: room.taskState.taskSourceEventId, sourceEventIds: input.sourceEventIds } });
@@ -975,7 +986,7 @@ export class RoomRuntime {
     } else if (this.shouldQueue(room, route, input)) return this.enqueue(room.id, input, route.roleId);
     const planning = this.planningWithNeon(room, route, input);
     const formal = route.kind === "neon" || input.mode === "work" && !planning;
-    if (formal && hasUnfinishedTask(room.taskState) && room.taskState.organization?.flowVersion === 9) conflict("当前委托尚未结束，可点名咨询、补充材料或恢复任务。");
+    if (formal && hasUnfinishedTask(room.taskState) && (room.taskState.organization?.flowVersion === 9 || this.newFlow === 9)) conflict("当前委托尚未结束，可点名咨询、补充材料或恢复任务。");
     if (formal && room.taskState.organization?.decision) conflict("Respond on the open decision card");
     const role = this.role(route.roleId);
     // The queue row owns the input until the event and its resumable task state commit.
@@ -1017,7 +1028,7 @@ export class RoomRuntime {
   private steer(room: RoomRecord, input: MessageInput & { mode: "steer" }, route: MessageRoute, media: MessageMedia, onRecord?: () => void): RoomEvent {
     const job = this.jobs.get(room.id);
     const org = room.taskState.organization;
-    if ((route.kind !== "neon" && !(org?.flowVersion === 9 && route.roleId === room.taskState.team?.astraRoleId)) || input.reviewTaskHead || org?.engineering?.result) conflict("纠偏仅适用于未结案的当前组织任务。");
+    if ((route.kind !== "neon" && !(org?.flowVersion === 9 && route.roleId === room.taskState.team?.astraRoleId)) || input.reviewTaskHead || (org?.engineering?.publishing || org?.engineering?.result)) conflict("纠偏仅适用于未结案的当前组织任务。");
     if (input.expectedEpoch !== room.taskState.mandateEpoch || !job || !this.active(job) || job.publishingCommit ||
       !executing.has(room.status) || !org || org.phase === "done" || org.decision || room.taskState.processCheck) {
       conflict("当前回合已变更，刷新后可重新选择发送方式。");
@@ -1075,6 +1086,16 @@ export class RoomRuntime {
     const org = room.taskState.organization;
     if (this.roomJobs(roomId).length || !org || org.phase === "done" || org.decision ||
       !["paused", "interrupted_on_restart", "awaiting_approval"].includes(room.status)) conflict("No interrupted task to resume");
+    if (org.flowVersion === 9 && !org.engineering?.result && !org.engineering?.publishing && org.phase === "astra") {
+      const unknown = this.store.unconfirmedWrites(room.id,room.taskState.taskSourceEventId!,org.reconciledThroughEventId ?? 0)
+        .filter(r => !org.nodes.some(n => n.id === r.nodeId && n.commit));
+      if (unknown.length) {
+        const decision = {kind:"functional" as const,id:randomUUID(),question:"上次写入中断，未收到执行回执。请核对保留的工作树或外部动作；确认后只续做缺少的部分。记录：" + unknown.map(r => "#" + r.id).join("、"),
+          options:[{id:"reconciled",label:"已核对，按现有结果续做"}]};
+        return this.change(room,"awaiting_approval",{organization:{...org,phase:"decision",resumePhase:"astra",decision}},
+          system("decision_requested",decision.question,{...decision,taskSourceEventId:room.taskState.taskSourceEventId}));
+      }
+    }
     return this.restartOrganization(room, {});
   }
 
@@ -1131,6 +1152,13 @@ export class RoomRuntime {
     }
     const selected = card.options.find((option) => option.id === input.optionId);
     if (input.optionId !== undefined && !selected) conflict("Decision option is invalid");
+    if (card.options.length === 1 && card.options[0]!.id === "reconciled") {
+      if (selected?.id !== "reconciled") conflict("先核对未确认的写入，再授权继续。");
+      return this.restartOrganization(room, {phase:"astra",resumePhase:undefined,decision:undefined,
+        reconciledThroughEventId:this.store.roomEventCursor(room.id),feedback:"The operator reconciled the interrupted write. Inspect the retained checkout and complete only missing work."},
+        {kind:"human_message",actorType:"human",actorId:"operator",contentText:[selected.label,input.text].filter(Boolean).join("\n"),
+          payload:{...input,taskSourceEventId:room.taskState.taskSourceEventId}});
+    }
     const phase = card.kind === "revision_limit"
       ? selected?.id === "revise" ? "astra" : "review"
       : org.resumePhase ?? "astra";

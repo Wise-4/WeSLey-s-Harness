@@ -700,12 +700,12 @@ function RoomTimeline({ room, roles, display = "briefing", operator = defaultOpe
     for (const event of events) {
       const payload = event.payload as ProcessPayload | undefined;
       const focused = target?.id === event.id;
+      if (!focused && (event.payload as {audience?:string} | undefined)?.audience === "progress") continue;
       const isAgent = event.kind === "agent_message";
       const role = roleById.get(event.actorId);
       const neon = event.actorId === team?.neonRoleId || role?.handle === "neon";
       const astra = event.actorId === team?.astraRoleId || role?.handle === "astra";
-      const direct = !payload?.instanceId && (payload?.sideDiscussion || payload?.requestEventId !== undefined &&
-        directRequests.has(payload.requestEventId));
+      const direct = payload?.sideDiscussion || !payload?.instanceId && payload?.requestEventId !== undefined && directRequests.has(payload.requestEventId);
       const agentError = payload?.emptyFailure || payload?.stopReason && payload.stopReason !== "end_turn";
       const brief = isAgent && neon && !direct && !agentError ? briefs.get(event.mandateEpoch) : undefined;
       if (!focused && (event.kind === "human_message" && payload?.cardId ||

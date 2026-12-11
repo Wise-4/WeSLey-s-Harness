@@ -310,6 +310,7 @@ export type MemoryScopeFilter = MemoryScope | "all";
 export type MemoryProfileTarget = "preference" | "facts";
 
 export interface MemoryProfile {
+  evidence?: import("./memory-evidence.js").MemoryProfileEvidence[];
   target: MemoryProfileTarget;
   workspaceId?: string;
   markdown: string;
@@ -439,6 +440,7 @@ export interface ExecutionNode {
   /** Immutable producer identities actually consumed by this assignment. */
   inputs?: Array<{ planItemKey: string; nodeId: string; commit: string }>;
   completionTurnId?: string;
+  resolution?: { commit: string; tree: string; testEventId: number };
   /** Durable dispatch phase for isolated editing workers. */
   workerStage?: "queued" | "running" | "committed" | "merged" | "conflict" | "interrupted" | "failed";
   workerSetup?: WorktreeSetup;
@@ -512,6 +514,7 @@ export interface OrganizationState {
   flowVersion?: 9;
   sourceEventIds?: number[];
   materialEventIds?: number[];
+  reconciledThroughEventId?: number;
   engineering?: EngineeringState;
   nodes: ExecutionNode[];
   diffReview?: { eventId: number; opening?: GitSnapshot };
@@ -619,6 +622,10 @@ export type StoredEventKind = RoomEventKind | "plan_proposed" | "plan_adopted" |
   "handoff_queued" | "audit_verdict" | "approval_requested" | "approval_resolved";
 
 export const roomActivityKinds = ["agent_message", "briefing", "decision_requested", "commit_created", "paused", "stopped", "quota_exhausted", "agent_silent"] as const satisfies readonly RoomEventKind[];
+export function isRoomActivity(event: {kind:string;payload?:unknown}): boolean {
+  return roomActivityKinds.some(kind => kind === event.kind) && (event.payload as {audience?:string} | undefined)?.audience !== "progress";
+}
+
 
 export const roomMilestoneLabels = {
   human_message: "操作者",
@@ -787,3 +794,7 @@ export { resolveMessageRoutePreview, type MessageRouteInput, type MessageRoutePr
 
 export { parsePatch, type PatchFile, type PatchLine } from "./patch.js";
 export * from "./diff-review.js";
+
+export * from "./work-context.js";
+export * from "./worker-evidence.js";
+export * from "./memory-evidence.js";

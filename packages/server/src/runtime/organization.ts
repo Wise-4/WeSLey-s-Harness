@@ -12,6 +12,7 @@ import { HttpError } from "./inputs.js";
 import type { DeliveryService } from "./delivery-service.js";
 import { errorMessage, system, type RoomStateOperations } from "./room-state.js";
 import type { Job, TurnOptions, TurnRunner } from "./turn-runner.js";
+import { readyAssignments, registerAssignments } from "./work-plan.js";
 import { runWorkspaceSetup } from "./workspace-setup.js";
 import type { EngineeringAudit, EngineeringResult, EngineeringState } from "../../../shared/src/engineering.js";
 
@@ -218,7 +219,7 @@ export class Organization {
       } }),
     };
     job.roleIds.add(role.id);
-    if (cwd && node.tier !== "neon" && node.worktree !== cwd) this.setNode(job, id, { worktree: cwd });
+    if (cwd && mode === "edit" && node.tier !== "neon" && node.worktree !== cwd) this.setNode(job, id, { worktree: cwd });
     try {
       const result = cwd ? await this.turns.runRole(job, role, cwd, mode, prompt, options) : await this.read(job, role, prompt, options);
       if (worker && node.workerTest) {
@@ -234,8 +235,9 @@ export class Organization {
           ...resultTest, command: node.workerTest, tree: evidence.tree, nodeId: id, turnId: result.turnId,
           taskSourceEventId: job.sourceEventId, history,
         }), () => this.store.recordWorkerTest(result.turnId, evidence));
+        if (org.flowVersion === 9 && evidence.exitCode !== 0) throw new Error("Independent worker check failed; output cannot satisfy a dependency");
       }
-      return { text: result.text, action };
+      return { text: result.text, action, turnId: result.turnId };
     } catch (error) {
       if (!node.workerStage && this.rooms.active(job)) this.setNode(job, id, { status: "failed", endedAt: Date.now(), summary: errorMessage(error) });
       throw error;
@@ -425,6 +427,10 @@ export class Organization {
     for (;;) {
       const org = this.org(job);
       if (org.phase === "done" || org.phase === "decision") return;
+      if (org.engineering!.publishing) {
+        await this.publishAcceptedChange(job);
+        continue;
+      }
       if (org.engineering!.result) {
         await this.communicate(job, neon);
         return;
@@ -450,7 +456,9 @@ export class Organization {
             phase: "astra", sourceEventIds, feedback: undefined,
             assignment: { background: action.background, goal: action.goal, constraints: action.constraints, preferences: action.preferences },
           });
-        } else if (action.type === "propose_work") this.propose(job, action);
+        } else if (action.type === "resolve_worker") {
+        await this.resolveWorker(job,action.planItemKey,action.test);
+      } else if (action.type === "propose_work") this.propose(job, action);
         else if (action.type === "escalate_functional") this.decision(job, action, "neon");
         continue;
       }
@@ -462,6 +470,10 @@ export class Organization {
       }
       if (org.revisionLimitReview) {
         this.update(job, { phase: "review" });
+        continue;
+      }
+      if (!org.workerBatch && org.engineering!.stage === "implement" && readyAssignments(org.nodes).size) {
+        await this.activatePlannedBatch(job);
         continue;
       }
       if (org.workerBatch) {
@@ -481,8 +493,8 @@ export class Organization {
         org.feedback && redact(org.feedback),
       ].filter(Boolean).join("\n\n");
       const response = understanding
-        ? await this.turn(job, astra, prompt, ["explore", "begin_engineering", "report", "propose_work", "escalate_functional"])
-        : await this.edit(job, astra, prompt, ["assign_workers", "explore", "report", "escalate_functional"]);
+        ? await this.turn(job, astra, prompt, ["explore", "begin_engineering", "report", "propose_work", "escalate_functional"], this.rooms.current(job).taskState.worktreePath ?? this.repoRoot(job), "readonly")
+        : await this.edit(job, astra, prompt, ["assign_workers", "resolve_worker", "explore", "report", "escalate_functional"]);
       const action = response.action;
       if (!action) throw new Error("Astra must record a proposal, result, delegated task or product decision");
       if (action.type === "explore") await this.investigate(job, astra, action.tasks);
@@ -496,11 +508,19 @@ export class Organization {
       } else if (action.type === "assign_workers") {
         const batch = this.org(job).workerBatch;
         if (batch) await this.runWorkerBatch(job, batch, false);
+      } else if (action.type === "resolve_worker") {
+        await this.resolveWorker(job,action.planItemKey,action.test);
       } else if (action.type === "propose_work") this.propose(job, action);
       else if (action.type === "escalate_functional") this.decision(job, action, "astra");
       else if (action.type === "report") {
         if (understanding) this.recordInvestigation(job, action);
         else {
+          const pending = this.org(job).nodes.filter(n => n.planItemKey && n.workerStage !== "merged");
+          if (pending.length) {
+            this.update(job, { feedback: "Unfinished plan items must be integrated before reporting. Resolve any conflict in the parent worktree, then call resolve_worker with its planItemKey and verification. " +
+              JSON.stringify(pending.map(n => [n.planItemKey,n.workerStage,n.dependsOn])) });
+            continue;
+          }
           if (action.kind && action.kind !== "change") throw new Error("An implementation worktree must be delivered as a verified change");
           const test = this.rooms.current(job).taskState.test ?? action.test;
           if (!test) throw new Error("Code changes require a real verification command");
@@ -544,18 +564,14 @@ export class Organization {
         nodes: org.nodes.map(node => node.tier === "astra" ? {
           ...node, status: "completed", endedAt: Date.now(), summary: result.summary,
         } : node),
-        engineering: { ...org.engineering!, stage: "communicate", result },
+        engineering: { ...org.engineering!, stage: "communicate", publishing: undefined, result },
       },
     }, system("technical_result", result.summary, { ...result, taskSourceEventId: job.sourceEventId }), persist);
   }
 
   private verificationEvent(job: Job, evidence: Evidence, acceptanceRevision: number) {
-    return this.store.listEvents(job.roomId, job.sourceEventId).findLast(event => {
-      if (event.kind !== "test_result") return false;
-      const recorded = event.payload as { tree?: string; taskSourceEventId?: number; acceptanceRevision?: number; command?: CommandSpec };
-      return recorded.tree === evidence.tree && recorded.taskSourceEventId === job.sourceEventId &&
-        recorded.acceptanceRevision === acceptanceRevision && JSON.stringify(recorded.command) === JSON.stringify(evidence.test);
-    });
+    return job.sourceEventId === undefined ? undefined :
+      this.store.workVerificationEvent(job.roomId, job.sourceEventId, evidence.tree, acceptanceRevision, evidence.test);
   }
 
   private async engineeringReview(job: Job, astra: string) {
@@ -662,22 +678,42 @@ export class Organization {
     }
     const verification = this.verificationEvent(job, evidence, engine.acceptanceRevision);
     if (!verification) throw new Error("The accepted candidate has no matching verification event");
-    const sha = await commitAudited(cwd, current, action.summary.slice(0, 240), room.taskState.taskBranch, () => {
-      this.rooms.current(job);
-      job.publishingCommit = true;
-    });
-    const evidenceEventIds = [verification.id];
-    const limitations = Object.entries(audit.coverage).filter(([, value]) => value.status === "unverified")
-      .map(([dimension, value]) => dimension + ": " + value.detail);
-    const result: EngineeringResult = {
-      kind: "change", summary: action.summary, evidenceEventIds, limitations, acceptedAt: Date.now(),
-      snapshot: current, commit: sha,
-    };
-    this.accepted(job, result, { lastAuditedTreeSha: evidence.tree, finalCommitSha: sha },
-      dispatchEventId === undefined ? undefined : () => this.store.recordDiffRemediation(job.roomId, dispatchEventId, evidence.tree, sha));
-    this.rooms.append(this.rooms.current(job), system("commit_created", sha, {
-      summary: action.summary, tree: evidence.tree, testExitCode: evidence.exitCode, taskSourceEventId: job.sourceEventId,
-    }));
+    const auditEvent = this.store.workAuditEvent(job.roomId, job.sourceEventId!, audit.nodeId, engine.acceptanceRevision);
+    if (!auditEvent) throw new Error("The independent review has no matching audit event");
+    this.setEngineering(job, { publishing: { summary: action.summary, snapshot: current, verificationEventId: verification.id,
+      auditEventId: auditEvent.id, acceptanceRevision: engine.acceptanceRevision } });
+    await this.publishAcceptedChange(job);
+  }
+
+  private async publishAcceptedChange(job: Job) {
+    const org = this.org(job);
+    const engine = this.engineering(job);
+    const intent = engine.publishing!;
+    if (engine.acceptanceRevision !== intent.acceptanceRevision) throw new Error("Acceptance changed before publication");
+    const current = this.rooms.current(job);
+    const cwd = await this.parentWorktree(current);
+    const ref = "refs/myharness/deliveries/" + current.id + "/" + job.sourceEventId + "-" + intent.acceptanceRevision;
+    const found = (await git(cwd, ["rev-parse","--quiet","--verify", ref + "^{commit}"], { isolated:true }).catch((e: unknown) => {
+      if ((e as {code?:number}).code === 1) return ""; throw e;
+    })).trim();
+    let sha: string;
+    if (found) {
+      const snap = await snapshot(cwd);
+      const parent = (await git(cwd, ["rev-parse", found + "^"])).trim();
+      if (parent !== intent.snapshot.head || snap.head !== found || snap.indexTree !== intent.snapshot.worktreeTree ||
+        snap.worktreeTree !== intent.snapshot.worktreeTree) throw new GitConflictError("Published ref and worktree disagree; inspect the retained checkout before recovery");
+      sha = found;
+    } else {
+      sha = await commitAudited(cwd, intent.snapshot, intent.summary.slice(0,240), current.taskState.taskBranch, () => {
+        this.rooms.current(job); job.publishingCommit = true;
+      }, ref);
+    }
+    const limitations = Object.entries(engine.audit!.coverage).filter(([, v]) => v.status === "unverified").map(([k,v]) => k + ": " + v.detail);
+    const result: EngineeringResult = { kind: "change", summary: intent.summary,
+      evidenceEventIds: [intent.verificationEventId,intent.auditEventId], limitations, acceptedAt: Date.now(), snapshot: intent.snapshot, commit: sha };
+    const dispatched = org.diffReview?.eventId;
+    this.accepted(job, result, { lastAuditedTreeSha: intent.snapshot.worktreeTree, finalCommitSha: sha }, dispatched === undefined ? undefined :
+      () => this.store.recordDiffRemediation(job.roomId, dispatched, intent.snapshot.worktreeTree, sha));
     job.publishingCommit = false;
   }
 
@@ -727,6 +763,13 @@ export class Organization {
   }
 
   private async queueWorkers(job: Job, parentId: string, tasks: WorkerAssignment[], checkTurn: () => void) {
+    if (this.org(job).flowVersion === 9) {
+      checkTurn();
+      const org = this.org(job);
+      const added = registerAssignments(org.nodes, parentId, tasks);
+      if (added.length) this.update(job, { nodes: [...org.nodes, ...added] });
+      return;
+    }
     const cwd = await this.parentWorktree(this.rooms.current(job));
     const opening = await snapshot(cwd);
     const base = await this.treeCommit(cwd, opening.worktreeTree, [opening.head]);
@@ -748,6 +791,49 @@ export class Organization {
       throw error;
     }
     for (const { roleId } of nodes) job.roleIds.add(roleId);
+  }
+
+  /** Only the engineering loop freezes a new Git boundary. Side planners can register work while it awaits I/O. */
+  private async activatePlannedBatch(job: Job) {
+    const room = await this.delivery.ensureTaskWorktree(job);
+    const cwd = await this.parentWorktree(room);
+    const opening = await snapshot(cwd);
+    const base = await this.treeCommit(cwd, opening.worktreeTree, [opening.head]);
+    const assignments = readyAssignments(this.org(job).nodes);
+    if (!assignments.size) return;
+    const batch: WorkerBatch = { id: randomUUID(), base, opening, nodeIds: [...assignments.keys()] };
+    const ref = this.batchRef(room.id, batch.id, "base");
+    await updateRefs(cwd, [`create ${ref} ${base}`], () => this.rooms.current(job));
+    try {
+      const org = this.org(job);
+      this.update(job, { workerBatch: batch, nodes: org.nodes.map(n => assignments.has(n.id) ?
+        { ...n, inputs: assignments.get(n.id) } : n) });
+    } catch (error) {
+      if (this.rooms.getRoom(room.id).taskState.organization?.workerBatch?.id !== batch.id) {
+        await updateRefs(cwd, [`delete ${ref} ${base}`]).catch(() => undefined);
+      }
+      throw error;
+    }
+  }
+
+  private async resolveWorker(job: Job, key: string, test: CommandSpec) {
+    const n = this.org(job).nodes.find(n => n.planItemKey === key);
+    if (n?.resolution) return;
+    if (n?.workerStage !== "conflict" || !n.commit) throw new Error("Only an identified conflicting child output can be reconciled");
+    const cwd = await this.parentWorktree(this.rooms.current(job));
+    const before = await snapshot(cwd);
+    const check = await this.turns.execute(job, cwd, test);
+    if (!snapshotMatches(before, await snapshot(cwd))) throw new GitConflictError("Resolution check changed its candidate");
+    const room = this.rooms.current(job);
+    const event = this.rooms.append(room, system("test_result", check.output.slice(-8000), {
+      command: test, code: check.code, timedOut: check.timedOut, tree: before.worktreeTree,
+      taskSourceEventId: job.sourceEventId, resolvedNodeId: n.id,
+    }));
+    if (check.timedOut || check.code !== 0) throw new Error("Resolved output failed its integration check");
+    const commit = await this.treeCommit(cwd, before.worktreeTree, [before.head,n.commit]);
+    await updateRefs(cwd, [`update refs/myharness/resolutions/${room.id}/${n.id} ${commit}`], () => this.rooms.current(job));
+    this.setNode(job,n.id,{ workerStage: "merged", status: "completed", progress: "Reconciled and verified in the parent worktree.",
+      resolution: { commit, tree: before.worktreeTree, testEventId: event.id } });
   }
 
   private parentWorktree(room: RoomRecord) {
@@ -873,11 +959,12 @@ export class Organization {
       if (setupPending) await this.initializeWorker(job, batch, id, workspace, worktreePath, !!retained);
       else await checkProtectedCleanupIndex(worktreePath);
       if (setupPending) this.setNode(job, id, { progress: "Starting worker." });
+      const assignment = node.goal! + (node.planItemKey ? "\n\n" + JSON.stringify({ planItemKey:node.planItemKey, writeScope:node.writeScope, rationale:node.rationale, inputs:node.inputs }) : "");
       const prompt = exists && node.workerStage !== "queued"
-        ? "Continue this worker assignment in the retained worktree. Inspect the existing partial edits before making changes.\n\n" + node.goal!
-        : node.goal!;
-      const { text } = await this.turn(job, id, prompt, [], worktreePath);
-      this.setNode(job, id, { summary: text.slice(0, 4000), progress: "Saving child output." });
+        ? "Continue this worker assignment in the retained worktree. Inspect the existing partial edits before making changes.\n\n" + assignment
+        : assignment;
+      const { text, turnId } = await this.turn(job, id, prompt, [], worktreePath);
+      this.setNode(job, id, { summary: text.slice(0, 4000), completionTurnId: turnId, progress: "Saving child output." });
       const after = await snapshot(worktreePath);
       if (after.head !== batch.base) throw new GitConflictError("Child worktree HEAD changed outside the controller");
       const commit = await commitAudited(worktreePath, after, "myHarness subtask snapshot", branch, () => this.rooms.current(job), this.childRef(room.id, id));
@@ -937,9 +1024,12 @@ export class Organization {
       });
       return patch ? detail + "\n" + patch.patch.slice(0, 12000) : detail;
     }));
+    const receipts = org.flowVersion === 9 && job.sourceEventId !== undefined ? this.store.taskAttemptReceipts(room.id, job.sourceEventId, this.store.roomEventCursor(room.id))
+      .filter(r => nodes.some(n => n.id === r.nodeId)).map(r => ({ turnId: r.turnId, replyEventId: r.replyEventId, nodeId: r.nodeId, stopReason: r.stopReason,
+        verification: r.verification, artifact: r.artifact })) : undefined;
     const feedback = ["Worker batch " + batch.id + " (frozen base " + batch.base + "). Reuse completed outputs and inspect conflicts before assigning more work.",
       resumed && "Unfinished on resume: " + JSON.stringify(pending.map(({ id, goal, workerStage }) => ({ id, goal, stage: workerStage }))),
-      JSON.stringify(nodes.map(workerResult)), ...conflicts].filter(Boolean).join("\n\n");
+      JSON.stringify(nodes.map(workerResult)), receipts && JSON.stringify(receipts), ...conflicts].filter(Boolean).join("\n\n");
     if (target) await this.delivery.recordCheckpoint(job, room.taskState.team!.astraRoleId, "Integrated subagent changes", batch.opening, target);
     this.update(job, { workerBatch: undefined, feedback });
     for (const node of nodes) {
@@ -1038,7 +1128,7 @@ export class Organization {
     const room = this.rooms.getRoom(roomId);
     const repo = this.rooms.workspace(room.workspaceId).repoRoot;
     const refs = (await git(repo, ["for-each-ref", "--format=%(refname) %(objectname)",
-      this.childRef(roomId, ""), `refs/myharness/worker-batches/${roomId}/`])).trim();
+      this.childRef(roomId, ""), `refs/myharness/worker-batches/${roomId}/`, `refs/myharness/deliveries/${roomId}/`, `refs/myharness/resolutions/${roomId}/`])).trim();
     return async () => {
       if (refs) await temporaryDirectory(async (hooksPath) => {
         for (const line of refs.split("\n")) {
