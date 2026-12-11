@@ -2,11 +2,13 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
+import { summarizeWorkerCombinations, type AttributedWorkerFeedback, type RecordedWorkerAttempt, type WorkerExecutionSnapshot } from "../../../shared/src/worker-evidence.js";
+import type { MemoryProfileEvidence } from "../../../shared/src/memory-evidence.js";
 import { workerFeedbackSampleSize, type RoomMilestone, type AgentHistoryDetail, type AgentHistoryEntry, type AgentHistoryPage,
   type AgentParticipant, type DiffReviewNote, type TurnActivity, type KnowledgeDoc, type KnowledgeDocIndex, type MemoryContext, type MemoryScopeFilter, type MemorySectionResult, type MemorySectionSelector,
   type MessageImage, type RoleProfile, type RoomEventKind, type RoomQueueItem, type RoomRoleOverride, type RoomSearchPage, type RoomStatus,
   type ScopedMemoryHit, type StoredEventKind, type TaskState, type TeamConfig, type WorkerAttempt, type WorkerExperience,
-  type WorkerFeedback, type WorkerOutcome, type WorkerTestEvidence, type WorkspaceSettings } from "@myharness/shared";
+  type WorkerOutcome, type WorkerTestEvidence, type WorkspaceSettings } from "@myharness/shared";
 import { decodeKnowledgeDoc, decodeKnowledgeIndex, decodeKnowledgeSource, decodeScopedMemory, globalMemoryWorkspace, indexResult,
   memoryOwner, memoryProfileDocPrefix, sectionResult, visibleMemory, type KnowledgeDocInput, type KnowledgeDocRow, type KnowledgeDocSource,
   type ScopedMemoryRow, type SectionIndexItem } from "./knowledge.js";
@@ -205,6 +207,9 @@ export class Store {
         if (!this.db.prepare("PRAGMA table_info(room_role_sessions)").all().some(({ name }) => name === "routing_context")) {
           this.db.exec("ALTER TABLE room_role_sessions ADD COLUMN routing_context TEXT");
         }
+        const attemptFields = new Set(this.db.prepare("PRAGMA table_info(worker_attempts)").all().map(({ name }) => name));
+        if (!attemptFields.has("execution_json")) this.db.exec("ALTER TABLE worker_attempts ADD COLUMN execution_json TEXT");
+        if (!attemptFields.has("task_source_event_id")) this.db.exec("ALTER TABLE worker_attempts ADD COLUMN task_source_event_id INTEGER");
         const roomFields = new Set(this.db.prepare("PRAGMA table_info(rooms)").all().map(({ name }) => name));
         if (!roomFields.has("archived_at")) this.db.exec("ALTER TABLE rooms ADD COLUMN archived_at INTEGER");
         if (roomFields.has("active_plan_version")) {
@@ -329,9 +334,15 @@ export class Store {
   }
 
   startWorkerAttempt(room: RoomRecord, roleId: string, attempt: Pick<WorkerAttempt, "nodeId" | "turnId" | "startedAt" | "reworkOf">): void {
-    this.statement(`INSERT INTO worker_attempts (workspace_id, room_id, role_id, node_id, turn_id, started_at, rework_of)
-      VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (turn_id) DO NOTHING`)
-      .run(room.workspaceId, room.id, roleId, attempt.nodeId, attempt.turnId, attempt.startedAt, attempt.reworkOf ?? null);
+    this.statement(`INSERT INTO worker_attempts (workspace_id, room_id, role_id, node_id, turn_id, started_at, rework_of, task_source_event_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (turn_id) DO NOTHING`)
+      .run(room.workspaceId, room.id, roleId, attempt.nodeId, attempt.turnId, attempt.startedAt, attempt.reworkOf ?? null,
+        room.taskState.taskSourceEventId ?? null);
+  }
+
+  recordWorkerExecution(turnId: string, execution: WorkerExecutionSnapshot): void {
+    this.statement("UPDATE worker_attempts SET execution_json = ? WHERE turn_id = ? AND execution_json IS NULL AND outcome IS NULL")
+      .run(JSON.stringify(execution), turnId);
   }
 
   finishWorkerAttempt(turnId: string, outcome: WorkerOutcome, durationMs: number): void {
@@ -345,7 +356,10 @@ export class Store {
   }
 
   recordWorkerConflict(roomId: string, nodeId: string): void {
-    this.statement("UPDATE worker_attempts SET merge_conflict = 1 WHERE room_id = ? AND node_id = ?").run(roomId, nodeId);
+    this.statement(`UPDATE worker_attempts SET merge_conflict = 1 WHERE turn_id = (
+      SELECT turn_id FROM worker_attempts WHERE room_id = ? AND node_id = ? AND outcome = 'completed'
+      ORDER BY started_at DESC, rowid DESC LIMIT 1
+    )`).run(roomId, nodeId);
   }
 
   hasFinishedWorkerAttempt(roomId: string, nodeId: string): boolean {
@@ -376,24 +390,30 @@ export class Store {
     });
   }
 
-  workerFeedback(workspaceId: string, roleId: string): WorkerFeedback {
+  workerFeedback(workspaceId: string, roleId: string): AttributedWorkerFeedback {
     type Row = Pick<WorkerAttempt, "roomId" | "nodeId" | "turnId" | "startedAt"> & {
       outcome: WorkerOutcome | null; durationMs: number | null; testJson: string | null; conflict: number; reworkOf: string | null;
+      executionJson: string | null; taskSourceEventId: number | null;
     };
     const attempts = this.all<Row>(`
       WITH recent AS (
-        SELECT node_id FROM worker_attempts WHERE workspace_id = ? AND role_id = ? GROUP BY node_id
-        ORDER BY MAX(started_at) DESC, node_id LIMIT ?
+        SELECT room_id, node_id FROM worker_attempts WHERE workspace_id = ? AND role_id = ? GROUP BY room_id, node_id
+        ORDER BY MAX(started_at) DESC, room_id, node_id LIMIT ?
       )
       SELECT room_id AS roomId, node_id AS nodeId, turn_id AS turnId, started_at AS startedAt, outcome,
-        duration_ms AS durationMs, test_json AS testJson, merge_conflict AS conflict, rework_of AS reworkOf
-      FROM worker_attempts WHERE workspace_id = ? AND role_id = ? AND node_id IN (SELECT node_id FROM recent)
+        duration_ms AS durationMs, test_json AS testJson, merge_conflict AS conflict, rework_of AS reworkOf,
+        execution_json AS executionJson, task_source_event_id AS taskSourceEventId
+      FROM worker_attempts WHERE workspace_id = ? AND role_id = ? AND (room_id, node_id) IN (SELECT room_id, node_id FROM recent)
       ORDER BY started_at DESC, rowid DESC`, workspaceId, roleId, workerFeedbackSampleSize, workspaceId, roleId);
-    return { experience: this.workerExperience(workspaceId, roleId), attempts: attempts.map(({ outcome, durationMs, testJson, conflict, reworkOf, ...attempt }) => ({
+    const recorded: RecordedWorkerAttempt[] = attempts.map(({ outcome, durationMs, testJson, conflict, reworkOf, executionJson, taskSourceEventId, ...attempt }) => ({
       ...attempt, ...(outcome !== null && { outcome }), ...(durationMs !== null && { durationMs }),
       ...(testJson !== null && { test: JSON.parse(testJson) as WorkerTestEvidence }),
       conflict: !!conflict, ...(reworkOf !== null && { reworkOf }),
-    })) };
+      ...(executionJson !== null && { execution: JSON.parse(executionJson) as WorkerExecutionSnapshot }),
+      ...(taskSourceEventId !== null && { taskSourceEventId }),
+    }));
+    return { experience: this.workerExperience(workspaceId, roleId), attempts: recorded,
+      ...(recorded.length && { combinations: summarizeWorkerCombinations(recorded) }) };
   }
 
   deleteRole(roleId: string): void {
@@ -906,6 +926,28 @@ export class Store {
 
   memoryProfileRevision(docId: string): string | undefined {
     return this.get<{ revision: string }>("SELECT content_hash AS revision FROM knowledge_docs WHERE id = ?", docId)?.revision;
+  }
+
+  memoryProfileEvidence(docId: string): MemoryProfileEvidence[] {
+    const rows = this.all<Omit<MemoryProfileEvidence, "provenance"> & { provenanceJson: string }>(`
+      WITH active AS (
+        SELECT event.*, ROW_NUMBER() OVER (
+          PARTITION BY json_extract(event.payload_json, '$.entryId') ORDER BY event.id DESC
+        ) AS rank
+        FROM events AS event
+        WHERE event.kind = 'memory.updated'
+          AND substr(json_extract(event.payload_json, '$.entryId'), 1, length(?) + 1) = ? || ':'
+          AND NOT EXISTS (SELECT 1 FROM events AS undone WHERE undone.room_id = event.room_id
+            AND undone.kind = 'memory.undone' AND json_extract(undone.payload_json, '$.eventId') = event.id)
+      )
+      SELECT json_extract(payload_json, '$.key') AS key,
+        json_extract(payload_json, '$.after.section') AS section,
+        json_extract(payload_json, '$.after.content') AS content,
+        json_extract(payload_json, '$.provenance') AS provenanceJson,
+        id AS updateEventId, workspace_id AS sourceWorkspaceId, room_id AS sourceRoomId
+      FROM active WHERE rank = 1 AND json_extract(payload_json, '$.action') = 'upsert'
+        AND json_extract(payload_json, '$.provenance') IS NOT NULL`, docId, docId);
+    return rows.map(({ provenanceJson, ...row }) => ({ ...row, provenance: JSON.parse(provenanceJson) as MemoryProfileEvidence["provenance"] }));
   }
 
   putMemoryProfile(docId: string, input?: KnowledgeDocInput): void {

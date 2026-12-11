@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { MemoryEntryInput, MemoryProfile, MemoryProfileTarget, MemoryScope, MemoryUndonePayload, MemoryUpdatedPayload } from "@myharness/shared";
+import type { MemoryEntryInput, MemoryEntryProvenance, MemoryProfile, MemoryProfileTarget, MemoryScope, MemoryUndonePayload, MemoryUpdatedPayload } from "@myharness/shared";
+import type { MemoryProfileEvidence } from "../../../shared/src/memory-evidence.js";
 import { HttpError } from "../runtime/inputs.js";
 import { memoryProfileDocPrefix } from "./knowledge.js";
 import { chunkKnowledge, knowledgeSummary } from "./markdown-chunker.js";
@@ -25,7 +26,8 @@ type ProfileLocation = Pick<MemoryProfile, "target" | "workspaceId"> & {
 type DiskProfile = typeof emptyDisk;
 type Entry = { section: string; content: string };
 type ChangeSpan = { start: number; end: number; previousText: string; afterRevision: string; previouslyExisted: boolean };
-type MemoryUpdateRecord = MemoryUpdatedPayload & { before?: Entry; after?: Entry; inverse?: ChangeSpan };
+type MemoryUpdateRecord = MemoryUpdatedPayload & { before?: Entry; after?: Entry; inverse?: ChangeSpan; provenance?: MemoryEntryProvenance };
+type SourcedMemoryProfile = MemoryProfile & { evidence?: MemoryProfileEvidence[] };
 
 function changeSpan(previous: DiskProfile, markdown: string): ChangeSpan {
   const before = previous.markdown;
@@ -140,7 +142,7 @@ export class MemoryProfiles {
     return !isAbsolute(inside) && inside !== ".." && !inside.startsWith(".." + sep);
   }
 
-  read(target: MemoryProfileTarget, workspaceId?: string): MemoryProfile {
+  read(target: MemoryProfileTarget, workspaceId?: string): SourcedMemoryProfile {
     const location = this.location(target, workspaceId);
     let disk: DiskProfile;
     try {
@@ -164,7 +166,7 @@ export class MemoryProfiles {
     return this.commit(location, current, markdown, (profile) => profile);
   }
 
-  upsert(room: RoomRecord, roleId: string, input: MemoryEntryInput): { changed: boolean; event?: RoomEvent } {
+  upsert(room: RoomRecord, roleId: string, input: MemoryEntryInput & { provenance?: MemoryEntryProvenance }): { changed: boolean; event?: RoomEvent } {
     const section = input.section.trim();
     const reason = input.reason.trim();
     const { target, key, action } = input;
@@ -175,12 +177,16 @@ export class MemoryProfiles {
       throw new HttpError(400, "Provide a valid memory section, key, single-line content for an upsert, and reason");
     }
     const location = this.location(target, target === "facts" ? room.workspaceId : undefined);
+    const provenance = action === "upsert" ? this.validateProvenance(room, input) : undefined;
     const current = this.disk(location);
     const parsed = parse(current.markdown);
     if (parsed.malformed) throw new HttpError(409, "Repair malformed or duplicate keyed entries before changing this memory");
     const before = entryValue(parsed.entries.get(key));
-    const after = action === "upsert" ? { section, content: content! } : undefined;
-    if (equalEntry(before, after)) {
+    const retained = provenance?.kind === "inferred" && !content!.startsWith("[待验证推断] ") ? "[待验证推断] " + content : content;
+    const after = action === "upsert" ? { section, content: retained! } : undefined;
+    const oldEvidence = this.store.memoryProfileEvidence(location.docId).find(entry => entry.key === key &&
+      entry.content === before?.content && entry.section === before?.section)?.provenance;
+    if (equalEntry(before, after) && JSON.stringify(oldEvidence) === JSON.stringify(provenance)) {
       this.syncIndex(location, current);
       return { changed: false };
     }
@@ -191,11 +197,59 @@ export class MemoryProfiles {
     const payload: MemoryUpdateRecord = {
       target, workspaceId: location.workspaceId, key, action, section: after?.section ?? before!.section, reason,
       entryId: location.docId + ":" + key, before, after, inverse: changeSpan(current, markdown),
+      ...(provenance && { provenance }),
     };
     return this.commit(location, current, markdown, () => ({
       changed: true,
       event: this.store.appendEvent(room, { kind: "memory.updated", actorType: "agent", actorId: roleId, payload }),
     }));
+  }
+
+  private validateProvenance(room: RoomRecord, input: MemoryEntryInput & { provenance?: MemoryEntryProvenance }): MemoryEntryProvenance | undefined {
+    const provenance = input.provenance;
+    const v9 = (room.taskState.organization as { flowVersion?: number } | undefined)?.flowVersion === 9;
+    if (!provenance) {
+      if (v9) throw new HttpError(400, "Memory writes require a public source event and its evidence kind");
+      return;
+    }
+    if (!["explicit", "observed", "inferred"].includes(provenance.kind) ||
+      !Number.isSafeInteger(provenance.sourceEventId) || provenance.sourceEventId <= 0) {
+      throw new HttpError(400, "Provide a valid memory evidence kind and source event");
+    }
+    const source = this.store.getEvent(room.workspaceId, provenance.sourceEventId);
+    if (!source || source.roomId !== room.id ||
+      !["human_message", "agent_message", "test_result", "commit_created", "briefing", "technical_result"].includes(source.kind)) {
+      throw new HttpError(400, "Memory evidence must reference a public event from this room");
+    }
+    if (provenance.kind === "explicit") {
+      if (source.kind !== "human_message" || !provenance.quote?.trim() ||
+        !source.contentText?.includes(provenance.quote) || input.content?.trim() !== provenance.quote.trim()) {
+        throw new HttpError(400, "Explicit memory must retain an exact excerpt of the operator's source message");
+      }
+    }
+    if (input.target === "preference" && provenance.kind !== "explicit") {
+      throw new HttpError(400, "Global preferences require the operator's explicit statement; retain inferred routing advice as project knowledge");
+    }
+    if (provenance.kind === "observed") {
+      const payload = source.payload as { code?: number; timedOut?: boolean; testExitCode?: number } | undefined;
+      const verified = source.kind === "test_result" && payload?.code === 0 && !payload.timedOut ||
+        source.kind === "commit_created" && payload?.testExitCode === 0;
+      if (!verified) throw new HttpError(400, "Observed memory requires a successful independent verification or verified commit event");
+    }
+    return { kind: provenance.kind, sourceEventId: provenance.sourceEventId,
+      ...(provenance.quote && { quote: provenance.quote }) };
+  }
+
+  contextMarkdown(target: MemoryProfileTarget, workspaceId?: string): string {
+    const profile = this.read(target, workspaceId);
+    if (!profile.evidence?.length) return profile.markdown;
+    const parsed = parse(profile.markdown);
+    const names = { explicit: "operator excerpt", observed: "verified observation", inferred: "unverified inference" };
+    for (const entry of profile.evidence) {
+      const row = parsed.entries.get(entry.key)!;
+      parsed.lines[row.line] += ` [${names[entry.provenance.kind]}, source event ${entry.provenance.sourceEventId}]`;
+    }
+    return parsed.lines.join("\n");
   }
 
   undo(room: RoomRecord, eventId: number): RoomEvent {
@@ -275,7 +329,7 @@ export class MemoryProfiles {
     return { markdown, revision: hash(markdown), exists: true };
   }
 
-  private syncIndex(location: ProfileLocation, { markdown, revision }: DiskProfile): MemoryProfile {
+  private syncIndex(location: ProfileLocation, { markdown, revision }: DiskProfile): SourcedMemoryProfile {
     const { target, workspaceId, docId, scope, title } = location;
     const prior = this.store.memoryProfileRevision(docId);
     const haveText = !!markdown.trim();
@@ -285,7 +339,12 @@ export class MemoryProfiles {
         sections: chunkKnowledge(markdown, true).sections,
       });
     } else if (!haveText && prior) this.store.putMemoryProfile(docId);
-    return { target, workspaceId, markdown, revision, ...(haveText && { docId }) };
+    const entries = parse(markdown).entries;
+    const evidence = this.store.memoryProfileEvidence(docId).filter(entry => {
+      const current = entries.get(entry.key);
+      return current?.content === entry.content && current.section === entry.section;
+    });
+    return { target, workspaceId, markdown, revision, ...(haveText && { docId }), ...(evidence.length && { evidence }) };
   }
 
   private replace(path: string, markdown: string): void {

@@ -59,6 +59,10 @@ export const schema = `
     WHERE kind IN ('agent_message', 'agent_assigned', 'agent_artifact', 'tool_denied');
   CREATE INDEX IF NOT EXISTS agent_history_system ON events(room_id, kind, id)
     WHERE kind IN ('agent_silent', 'test_result');
+  CREATE INDEX IF NOT EXISTS memory_update_sources ON events(json_extract(payload_json, '$.entryId'), id DESC)
+    WHERE kind = 'memory.updated';
+  CREATE INDEX IF NOT EXISTS memory_undo_sources ON events(room_id, json_extract(payload_json, '$.eventId'))
+    WHERE kind = 'memory.undone';
   CREATE TABLE IF NOT EXISTS room_message_queue (
     position INTEGER PRIMARY KEY,
     room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
@@ -115,6 +119,8 @@ export const schema = `
     test_json TEXT,
     merge_conflict INTEGER NOT NULL DEFAULT 0,
     rework_of TEXT,
+    execution_json TEXT,
+    task_source_event_id INTEGER,
     FOREIGN KEY (room_id, workspace_id) REFERENCES rooms(id, workspace_id) ON DELETE CASCADE
   );
   CREATE INDEX IF NOT EXISTS worker_attempts_role ON worker_attempts(workspace_id, role_id, node_id, started_at DESC);
