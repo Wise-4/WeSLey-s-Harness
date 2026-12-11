@@ -6,7 +6,7 @@ import { isRoomActivity, type MemoryContext, type MemoryScopeFilter, type Memory
   type RoomActivityUpdate, type WsEnvelope } from "@myharness/shared";
 import {
   decisionInput, deliveryHeadsInput, diffReviewCreateInput, diffReviewDeleteInput, diffReviewDispatchInput, diffReviewResolveInput, diffReviewUpdateInput,
-  HttpError, memoryInput, memoryProfileSaveInput, memoryProfileTarget, memoryUndoInput, messageInput, overrideInput, revertInput, roleInput, roomInput,
+  HttpError, roomResumeInput, memoryInput, memoryProfileSaveInput, memoryProfileTarget, memoryUndoInput, messageInput, overrideInput, revertInput, roleInput, roomInput,
   processAcknowledgementInput, roomUpdateInput, workerExperienceInput, workspaceInput, workspaceOpenInput, workspaceSettingsInput, worktreeRemovalInput,
 } from "../runtime/inputs.js";
 import type { RoomRuntime } from "../runtime/room-runtime.js";
@@ -59,7 +59,7 @@ function validateRequest(request: IncomingMessage, port: number): URL {
   return url;
 }
 
-export function readJsonBody(request: IncomingMessage, limit = maxBodySize): Promise<unknown> {
+export function readJsonBody(request: IncomingMessage, limit = maxBodySize, allowEmpty = false): Promise<unknown> {
   const tooLarge = new HttpError(413, "JSON request body exceeds the size limit");
   if (Number(request.headers["content-length"]) > limit) {
     request.resume();
@@ -84,6 +84,7 @@ export function readJsonBody(request: IncomingMessage, limit = maxBodySize): Pro
     request.once("end", () => {
       if (size > limit) return;
       try {
+        if (!size && allowEmpty) return resolve({});
         resolve(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size))));
       } catch {
         reject(new HttpError(400, "Invalid JSON request body"));
@@ -483,7 +484,7 @@ async function handleApi(
     if (post && action === "task" && key === "reset" && parts.length === 5) {
       return respond(response, 200, await runtime.resetTask(id));
     }
-    if (post && action === "resume" && parts.length === 4) return respond(response, 202, await runtime.resume(id));
+    if (post && action === "resume" && parts.length === 4) return respond(response, 202, await runtime.resume(id, roomResumeInput(await readJsonBody(request, 4096, true))));
     if (post && action === "dismiss-notice" && parts.length === 4) {
       return respond(response, 200, runtime.dismissNotice(id));
     }

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { findDiffAnchor, formatDiffReview, parsePatch, resolveMessageRoutePreview, type DecisionInput, type DeleteResult, type DiffReviewNote, type DiffSourceKind, type GitSnapshot, type MessageMedia,
+import { findDiffAnchor, formatDiffReview, parsePatch, resolveMessageRoutePreview, type DecisionInput, type RoomConversation, type RoomResumeInput, type RoomConversationRouting, type DeleteResult, type DiffReviewNote, type DiffSourceKind, type GitSnapshot, type MessageMedia,
   type PreviousProcessAcknowledgement, type RoleProfile, type RoomStatus, type RoomUpdateInput, type RoomFileReference, type RoomFileSource,
   type RoomQueueItem, type StopTurnResult, type TaskState, type RoomStateChanged, type WorkspaceSettingsUpdate, type WsEnvelope } from "@myharness/shared";
 import { AcpConfigurationError, AcpProviderError } from "../acp/acp-client.js";
@@ -23,6 +23,7 @@ export { composeRolePrompt } from "./turn-runner.js";
 
 type MessageResult = RoomEvent | { queued: true; item: RoomQueueItem };
 type MessageRoute = Extract<ReturnType<typeof resolveMessageRoutePreview>, { roleId: string }>;
+type QueuedConversation = { selected: RoomConversation | null };
 type QueueDrain = { rerun: boolean; roleId?: string; finished: Promise<void> };
 const maximumQueueSize = 16;
 const maximumQueuedImageBytes = 24 * 1024 * 1024;
@@ -451,7 +452,7 @@ export class RoomRuntime {
           if (!this.store.dispatchDiffReviewNote(roomId, id, revision, event.id)) conflict("批注已更新，请刷新");
         }
         const next = this.updatedRoom(current, "coding", {
-          ...state, mandateEpoch: state.mandateEpoch + 1, taskSourceEventId: event.id,
+          ...state, mandateEpoch: state.mandateEpoch + 1, taskSourceEventId: event.id, conversation:null,
           pauseReason: undefined, stoppedSnapshot: undefined,
           organization: { request, phase: "astra", nodes: [], revisionCount: 0,
             ...(this.newFlow === 9 && { flowVersion: 9, sourceEventIds: [event.id], engineering: {
@@ -518,7 +519,7 @@ export class RoomRuntime {
     const jobs = this.roomJobs(roomId).filter((job) => this.active(job, latest.taskState.mandateEpoch));
     const page = this.store.roomEventPage(roomId, undefined, 60);
     return {
-      ...this.roomSummary(latest), ...page, agentParticipants: this.store.agentParticipants(roomId),
+      ...this.roomSummary(latest), ...this.conversationRouting(latest), ...page, agentParticipants: this.store.agentParticipants(roomId),
       sessions: this.store.listRoomRoleSessions(roomId), diff: currentDiff,
       hasActiveJob: !!jobs.length,
       activeRoleIds: this.activeRoles(latest, jobs), queue: this.store.queueItems(roomId),
@@ -674,19 +675,71 @@ export class RoomRuntime {
     const jobs = this.roomJobs(room.id).filter((job) => this.active(job, room.taskState.mandateEpoch));
     const hasActiveJob = !!jobs.length || ["discussing", "coding", "auditing", "stopping"].includes(room.status);
     this.emit(room.id, "room.state_changed", {
-      status: room.status, taskState: this.roomSummary(room).taskState, hasActiveJob,
+      status: room.status, taskState: this.roomSummary(room).taskState, hasActiveJob, ...this.conversationRouting(room),
       ...(archivedAt !== undefined && { archivedAt }),
       activeRoleIds: this.activeRoles(room, jobs), activeTurnIds: jobs.flatMap((job) => [...job.liveTurns.keys()]),
     } satisfies RoomStateChanged);
   }
 
+  private messageFlowVersion(room: RoomRecord): 8 | 9 {
+    return room.taskState.organization?.flowVersion ?? (hasUnfinishedTask(room.taskState) ? 8 :
+      room.taskState.conversation ? 9 : this.newFlow);
+  }
+
+  private conversation(room: RoomRecord): RoomConversation | undefined {
+    if (this.messageFlowVersion(room) !== 9) return;
+    const stored = room.taskState.conversation;
+    const focus = stored === undefined ? this.store.legacyConversation(room) : stored;
+    return focus && this.store.getRole(focus.roleId) ? focus : undefined;
+  }
+
+  private organizationRole(room: RoomRecord) {
+    const {organization: org, team} = room.taskState;
+    if (!org || !team || org.phase === "done" || org.phase === "decision") return;
+    if (org.phase === "neon") return team.neonRoleId;
+    if (org.phase === "small") return org.small?.roleId;
+    if (org.phase === "review" && org.flowVersion !== 9) return team.neonRoleId;
+    if (org.phase === "review" && org.engineering?.stage === "audit") return org.engineering.reviewerRoleId;
+    if (org.workerBatch) return;
+    return team.astraRoleId;
+  }
+
+  private conversationRouting(room: RoomRecord): RoomConversationRouting {
+    const messageFlowVersion = this.messageFlowVersion(room);
+    if (messageFlowVersion !== 9) return {messageFlowVersion};
+    const focus = this.conversation(room);
+    const base = {messageFlowVersion, conversationRoleId: focus?.roleId};
+    if (room.archivedAt != null || room.taskState.processCheck || room.status === "needs_check" || room.status === "stopping" ||
+        this.roomJobs(room.id).length) return base;
+    const suspended = hasUnfinishedTask(room.taskState) && !room.taskState.organization?.decision &&
+      ["paused","interrupted_on_restart","awaiting_approval"].includes(room.status);
+    const orgRole = suspended ? this.organizationRole(room) : undefined;
+    if (focus && this.store.conversationStopReason(room.id,focus) !== "end_turn") {
+      return {...base, organizationResumeRoleId:orgRole, resumeTarget:{kind:"conversation",roleId:focus.roleId,requestEventId:focus.requestEventId}};
+    }
+    return orgRole ? {...base,organizationResumeRoleId:orgRole,resumeTarget:{kind:"organization",roleId:orgRole}} : base;
+  }
+
   private preview(room: RoomRecord, input: MessageInput) {
-    return resolveMessageRoutePreview(input, this.store.listRoles(), room);
+    const inherit = input.mode !== "work" && input.mode !== "steer" && input.mode !== "supplement" && !input.reviewTaskHead;
+    return resolveMessageRoutePreview(input, this.store.listRoles(), room, {
+      flowVersion: this.messageFlowVersion(room), conversationRoleId: inherit ? this.conversation(room)?.roleId : undefined,
+    });
   }
 
   private consult(room: RoomRecord, route: MessageRoute, input: MessageInput) {
-    return route.kind === "direct" && input.mode !== "work" &&
-      (input.mode === "consult" || (room.taskState.organization?.flowVersion ?? (hasUnfinishedTask(room.taskState) ? 8 : this.newFlow)) === 9);
+    return route.kind === "direct" && input.mode !== "work" && (input.mode === "consult" || this.messageFlowVersion(room) === 9);
+  }
+
+  private runConversation(room: RoomRecord, focus: RoomConversation, prompt: string, previous?: RoomConversation) {
+    const role = this.role(focus.roleId);
+    const history = this.store.conversationReplies(room.id,focus);
+    const sources = [...new Set([focus.anchorEventId, ...(previous ? [previous.requestEventId] : []),
+      ...history.flatMap(reply => [reply.requestEventId,reply.id])])];
+    this.begin(room, async job => {
+      job.conversationEventIds = sources;
+      await this.organization.direct(job,role,prompt,true,true);
+    }, [role.id], focus.requestEventId,true);
   }
 
   private planningWithNeon(room: RoomRecord, route: MessageRoute, input: MessageInput) {
@@ -726,7 +779,7 @@ export class RoomRuntime {
 
   private requestDigest(input: MessageInput) {
     return createHash("sha256").update(JSON.stringify([input.text, input.mode, input.expectedEpoch, input.test,
-      input.reviewTaskHead, input.attachments, input.fileReferences, input.sourceEventIds])).digest("hex");
+      input.reviewTaskHead, input.attachments, input.fileReferences, input.sourceEventIds, ...(input.recipient ? [input.recipient] : [])])).digest("hex");
   }
 
   private replay(roomId: string, input: MessageInput): MessageResult | undefined {
@@ -751,10 +804,14 @@ export class RoomRuntime {
     if (usage.imageBytes + imageBytes > maximumQueuedImageBytes) conflict("Queued images exceed the room queue limit");
     const item = { id: randomUUID(), text: input.text, roleIds: [roleId], createdAt: Date.now() };
     const room = this.getRoom(roomId);
-    const plan = this.planningWithNeon(room, this.messageRoute(room,input), input);
-    const target = plan || input.mode === "consult" ? {taskSourceEventId:room.taskState.taskSourceEventId, plan, ...(plan && {revision:room.taskState.organization?.engineering?.acceptanceRevision})} : undefined;
+    const route = this.messageRoute(room,input);
+    const plan = this.planningWithNeon(room, route, input);
+    const target = plan || this.consult(room,route,input) ? {taskSourceEventId:room.taskState.taskSourceEventId, plan, ...(plan && {revision:room.taskState.organization?.engineering?.acceptanceRevision})} : undefined;
+    const v9 = this.messageFlowVersion(room) === 9;
+    const queuedConversation = v9 && this.consult(room,route,input) ? {selected: this.conversation(room) ?? null} : undefined;
     this.store.transaction(() => {
-      this.store.enqueueMessage(roomId, item, JSON.stringify({...input,...(target && {queuedTarget:target})}), imageBytes);
+      this.store.enqueueMessage(roomId, item, JSON.stringify({...input, ...(target && {queuedTarget:target}),
+        ...(v9 && {queuedRoute:route}), queuedConversation}), imageBytes);
       this.receipt(roomId, input, { queued: true, item });
     });
     this.publishQueue(roomId);
@@ -767,9 +824,10 @@ export class RoomRuntime {
     for (const roomId of this.store.queuedRoomIds()) this.drainQueue(roomId);
   }
 
-  private canDrain(room: RoomRecord): boolean {
-    return room.archivedAt == null && !this.closing && !this.maintenance.has(room.id) && !room.taskState.organization?.decision &&
-      ["idle", "discussing", "coding", "auditing"].includes(room.status) && !this.previousProcessIds(room).length;
+  private canDrain(room: RoomRecord, side = false): boolean {
+    if (room.archivedAt != null || this.closing || this.maintenance.has(room.id) || this.previousProcessIds(room).length) return false;
+    if (side && this.messageFlowVersion(room) === 9) return room.status !== "stopping" && room.status !== "needs_check";
+    return !room.taskState.organization?.decision && ["idle","discussing","coding","auditing"].includes(room.status);
   }
 
   private queueBlockedByTurn(room: RoomRecord, route: MessageRoute, input: MessageInput): boolean {
@@ -788,12 +846,14 @@ export class RoomRuntime {
     const drain: QueueDrain = { rerun: false, finished: Promise.resolve().then(async () => {
       for (;;) {
         const room = this.store.getRoom(roomId);
-        if (!room || !this.canDrain(room)) return;
+        if (!room) return;
         const head = this.store.queueHead(roomId);
         if (!head) return;
-        const route = this.preview(room, head);
-        const {queuedTarget,...input} = JSON.parse(this.store.queuedInput(roomId, head.id)) as MessageInput & {
-          queuedTarget?: {taskSourceEventId?:number;plan:boolean;revision?:number} };
+        const {queuedTarget,queuedRoute,queuedConversation,...input} = JSON.parse(this.store.queuedInput(roomId, head.id)) as MessageInput & {
+          queuedRoute?: MessageRoute; queuedConversation?: QueuedConversation; queuedTarget?: {taskSourceEventId?:number;plan:boolean;revision?:number} };
+        const route = queuedRoute ?? this.preview(room,input);
+        const side = route.kind === "direct" && input.mode !== "queue" && input.mode !== "work";
+        if (!this.canDrain(room,side)) return;
         const stale = queuedTarget && (room.taskState.taskSourceEventId !== queuedTarget.taskSourceEventId ||
           queuedTarget.plan && (route.kind === "invalid" || !this.planningWithNeon(room,route,input) ||
             room.taskState.organization?.engineering?.acceptanceRevision !== queuedTarget.revision));
@@ -801,11 +861,11 @@ export class RoomRuntime {
         drain.roleId = route.kind === "invalid" ? undefined : route.roleId;
         try {
           if (stale) conflict("排队期间原委托已变更，此消息未派发。");
-          if (!await this.send(room, input, head.id) && this.store.hasQueuedMessage(roomId, head.id)) return;
+          if (!await this.send(room, input, head.id, queuedRoute, queuedConversation) && this.store.hasQueuedMessage(roomId, head.id)) return;
         } catch (error) {
           if (!(error instanceof HttpError)) throw error;
           const current = this.store.getRoom(roomId);
-          if (!current || !this.canDrain(current) || this.messageContextChanged(room, current)) return;
+          if (!current || !this.canDrain(current,side) || this.messageContextChanged(room, current)) return;
           const event = this.store.transaction(() => {
             if (this.store.deleteQueuedMessages(roomId, head.id)) {
               return this.store.appendEvent(current, system("stopped", "Queued message could not be sent: " + error.message, { queueItemId: head.id }));
@@ -917,8 +977,11 @@ export class RoomRuntime {
     return (await this.send(room, input))!;
   }
 
-  private messageRoute(room: RoomRecord, input: MessageInput): MessageRoute {
-    const route = this.preview(room, input);
+  private messageRoute(room: RoomRecord, input: MessageInput, queuedRoute?: MessageRoute): MessageRoute {
+    const route = queuedRoute ?? this.preview(room, input);
+    if (queuedRoute && (!this.store.getRole(queuedRoute.roleId) || queuedRoute.kind === "neon" && queuedRoute.roleId !== room.taskState.team?.neonRoleId)) {
+      conflict("排队消息的接收角色已更改，请重新选择。");
+    }
     if (route.kind === "invalid") throw new HttpError(route.status, route.message);
     if (input.mode === "consult" && route.kind !== "direct") throw new HttpError(400, "点名要咨询的角色，例如 @astra");
     if (input.mode === "work") {
@@ -940,13 +1003,14 @@ export class RoomRuntime {
     return current.taskState.mandateEpoch !== opening.taskState.mandateEpoch || current.taskState.worktreePath !== opening.taskState.worktreePath;
   }
 
-  private async send(opening: RoomRecord, input: MessageInput, queuedId?: string): Promise<MessageResult | undefined> {
+  private async send(opening: RoomRecord, input: MessageInput, queuedId?: string, queuedRoute?: MessageRoute,
+    queuedConversation?: QueuedConversation): Promise<MessageResult | undefined> {
     const roomId = opening.id;
     const { fileReferences, attachments, reviewTaskHead } = input;
-    const route = this.messageRoute(opening, input);
+    const route = this.messageRoute(opening, input, queuedRoute);
     if (input.mode !== "steer" && input.mode !== "supplement" && queuedId === undefined && this.shouldQueue(opening, route, input)) return this.enqueue(roomId, input, route.roleId);
     if (!fileReferences?.length && !attachments?.length && !reviewTaskHead) {
-      return this.dispatchMessage(opening, input, route, {}, queuedId);
+      return this.dispatchMessage(opening, input, route, {}, queuedId, undefined, queuedConversation);
     }
     if (reviewTaskHead) {
       const root = await this.fileRoot(roomId, "task").catch(roomFileError);
@@ -969,20 +1033,20 @@ export class RoomRuntime {
         if (queuedId !== undefined) return;
         conflict("Room changed while preparing attachment or file references. Send the message again.");
       }
+      const route = this.messageRoute(current, input, queuedRoute);
       if (queuedId === undefined) {
         requireUnarchived(current);
         this.available(current);
-      } else if (!this.canDrain(current)) return;
-      const route = this.messageRoute(current, input);
+      } else if (!this.canDrain(current, route.kind === "direct" && input.mode !== "queue" && input.mode !== "work")) return;
       const media = { ...(saved.length && { attachments: saved }), ...(fileReferences?.length && { fileReferences }) };
-      return this.dispatchMessage(current, input, route, media, queuedId, () => { recorded = true; });
+      return this.dispatchMessage(current, input, route, media, queuedId, () => { recorded = true; }, queuedConversation);
     } finally {
       if (!recorded) await this.attachments.discard(roomId, saved);
     }
   }
 
   private dispatchMessage(room: RoomRecord, input: MessageInput, route: MessageRoute, media: MessageMedia,
-    queuedId?: string, onRecord?: () => void): MessageResult | undefined {
+    queuedId?: string, onRecord?: () => void, queuedConversation?: QueuedConversation): MessageResult | undefined {
     if (input.mode === "supplement") {
       const org = room.taskState.organization;
       if (input.test || input.reviewTaskHead || route.kind === "direct" && ![room.taskState.team?.neonRoleId,room.taskState.team?.astraRoleId].includes(route.roleId)) throw new HttpError(400, "补充材料不能更改验收命令或执行角色");
@@ -1007,37 +1071,47 @@ export class RoomRuntime {
     if (formal && room.taskState.organization?.decision) conflict("Respond on the open decision card");
     const role = this.role(route.roleId);
     // The queue row owns the input until the event and its resumable task state commit.
+    const v9Conversation = !formal && !planning && this.messageFlowVersion(room) === 9 && this.consult(room,route,input);
+    const selected = v9Conversation ? this.conversation(room) : undefined;
+    const before = queuedConversation ? queuedConversation.selected : selected;
+    const previous = before?.roleId === role.id ? before : undefined;
+    // A queued answer belongs to its original addressee; dequeue must not reclaim focus after a later role switch.
+    const selectRecipient = !queuedConversation || selected?.roleId === role.id || selected?.requestEventId === before?.requestEventId;
     const accepted = this.store.transaction(() => {
       if (queuedId !== undefined && !this.store.deleteQueuedMessages(room.id, queuedId)) return;
       const proposal = formal && this.newFlow === 9 && /^(?:go|开始实施|开工|执行)[。.!！]?$/iu.test(input.text.trim()) ? this.store.workProposal(room) : undefined;
       const refs = [...new Set([...(input.sourceEventIds ?? []), ...(proposal ? [room.taskState.taskSourceEventId!, ...((proposal.payload as {sourceEventIds?: number[]}).sourceEventIds ?? []), proposal.id] : [])])];
       const event = this.store.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: input.text,
-        payload: { ...media, ...(input.mode && {mode:input.mode}), ...(refs.length && {sourceEventIds:refs}), ...(!formal && {taskSourceEventId:room.taskState.taskSourceEventId}) } });
+        payload: { ...media, ...(input.mode && {mode:input.mode}), ...(v9Conversation && {recipientRoleId:role.id}), ...(refs.length && {sourceEventIds:refs}), ...(!formal && {taskSourceEventId:room.taskState.taskSourceEventId}) } });
+      const focus = v9Conversation ? {roleId:role.id,requestEventId:event.id,anchorEventId:previous?.anchorEventId ?? event.id} : undefined;
+      const showDiscussion = room.status === "idle" || !hasUnfinishedTask(room.taskState) && ["interrupted_on_restart","paused"].includes(room.status);
       const next = formal ? this.updatedRoom(room, "discussing", {
         ...room.taskState, mandateEpoch: room.taskState.mandateEpoch + 1,
-        organization: { request: proposal ? [input.text, proposal.contentText].join("\n\n") : input.text,
+        conversation: null, organization: { request: proposal ? [input.text, proposal.contentText].join("\n\n") : input.text,
           phase: this.newFlow === 9 && (proposal || input.mode === "work") ? "astra" : "neon", revisionCount: 0, nodes: [],
           ...(this.newFlow === 9 && { flowVersion: 9, sourceEventIds: [...refs,event.id], engineering: { stage: "understand", acceptance: [], acceptanceRevision: 0 } }) }, test: input.test,
         taskSourceEventId: event.id, pauseReason: undefined, stoppedSnapshot: undefined,
-      }) : (room.status === "idle" || !hasUnfinishedTask(room.taskState) && ["interrupted_on_restart", "paused"].includes(room.status))
-        ? this.updatedRoom(room, "discussing", { ...room.taskState, pauseReason: undefined }) : room;
+      }) : showDiscussion || focus ? this.updatedRoom(room, showDiscussion ? "discussing" : room.status, {
+        ...room.taskState, ...(showDiscussion && {pauseReason:undefined}), ...(focus && selectRecipient && {conversation:focus}) }) : room;
       if (next !== room) this.store.updateRoom(next);
       this.receipt(room.id,input,event);
-      return { event, next };
+      return { event, next, focus };
     });
     if (!accepted) return;
-    const { event, next } = accepted;
+    const { event, next, focus } = accepted;
     onRecord?.();
     if (queuedId !== undefined) this.publishQueue(room.id);
     this.emit(room.id, "event.appended", event);
     if (next !== room) this.publishState(next);
-    if (!formal) {
+    if (focus) {
+      this.runConversation(next,focus,input.text,previous);
+    } else if (!formal) {
       this.begin(next, async (job) => {
         if (planning) await this.organization.planWithNeon(job, input.text);
         else await this.organization.direct(job, role, input.text, this.consult(room, route, input));
       }, [role.id], event.id, true);
     } else {
-      this.begin(next, (job) => this.organization.run(job), [role.id], event.id);
+      this.begin(next, (job) => this.organization.run(job), [this.organizationRole(next) ?? role.id], event.id);
     }
     return event;
   }
@@ -1097,9 +1171,22 @@ export class RoomRuntime {
     return event;
   }
 
-  resume(roomId: string): RoomRecord {
+  resume(roomId: string, input?: RoomResumeInput): RoomRecord {
     const room = this.getRoom(roomId);
+    requireUnarchived(room);
     this.available(room);
+    const target = this.conversationRouting(room).resumeTarget;
+    if (input?.target === "conversation" && (target?.kind !== "conversation" || input.requestEventId !== target.requestEventId)) {
+      conflict("这条对话已经继续或接收人已改变，请刷新。");
+    }
+    if (target?.kind === "conversation" && input?.target !== "organization") {
+      const focus = this.conversation(room)!;
+      const original = this.store.getEvent(room.workspaceId,focus.requestEventId);
+      if (original?.roomId !== room.id || original.kind !== "human_message") conflict("找不到这条对话的原始请求。");
+      // This resumes only the addressed read-only discussion; its interrupted organization remains untouched.
+      this.runConversation(room,focus,"Continue the interrupted read-only discussion. Use the original request and prior public findings; report any unavailable evidence.\n\n" + (original.contentText ?? ""));
+      return room;
+    }
     const org = room.taskState.organization;
     if (this.roomJobs(roomId).length || !org || org.phase === "done" || org.decision ||
       !["paused", "interrupted_on_restart", "awaiting_approval"].includes(room.status)) conflict("No interrupted task to resume");
@@ -1113,7 +1200,7 @@ export class RoomRuntime {
           system("decision_requested",decision.question,{...decision,taskSourceEventId:room.taskState.taskSourceEventId}));
       }
     }
-    return this.restartOrganization(room, {});
+    return this.restartOrganization(room, {}, undefined, true);
   }
 
   dismissNotice(roomId: string): RoomRecord {
@@ -1191,10 +1278,11 @@ export class RoomRuntime {
         contentText: [selected?.label, input.text].filter(Boolean).join("\n"), payload: org.flowVersion === 9 ? {...input, taskSourceEventId:room.taskState.taskSourceEventId} : input });
   }
 
-  private restartOrganization(room: RoomRecord, patch: Partial<NonNullable<TaskState["organization"]>>, event?: RoomEventInput) {
+  private restartOrganization(room: RoomRecord, patch: Partial<NonNullable<TaskState["organization"]>>, event?: RoomEventInput, selectTeam = false) {
     const next = this.change(room, "discussing", { mandateEpoch: room.taskState.mandateEpoch + 1, pauseReason: undefined,
-      organization: { ...room.taskState.organization!, ...patch } }, event);
-    this.begin(next, (job) => this.organization.run(job), [next.taskState.team!.neonRoleId], next.taskState.taskSourceEventId);
+      ...(selectTeam && {conversation:null}), organization: { ...room.taskState.organization!, ...patch } }, event);
+    const owner = this.organizationRole(next);
+    this.begin(next, (job) => this.organization.run(job), owner ? [owner] : [], next.taskState.taskSourceEventId);
     return next;
   }
 

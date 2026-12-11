@@ -2,6 +2,7 @@ import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { toolCategory } from "@myharness/shared";
 import type { AcpPermissionRequest } from "../acp/acp-client.js";
+import { git } from "../git/git-guard.js";
 import { builtInMcpTools } from "../transport/mcp-bridge.js";
 
 type ToolCall = AcpPermissionRequest["toolCall"];
@@ -19,15 +20,19 @@ function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
-function commandOf(input: Record<string, unknown>): string {
+type Command = string | string[];
+
+function commandOf(input: Record<string, unknown>): Command | undefined {
   const { command, cmd, argv, args, CommandLine } = input;
   if (typeof cmd === "string") return cmd;
-  if (Array.isArray(argv)) return argv.join(" ");
-  if (Array.isArray(command)) return command.join(" ");
-  if (typeof command === "string") return Array.isArray(args) ? [command, ...args].join(" ") : command;
+  if (Array.isArray(argv) && argv.every(part => typeof part === "string")) return argv;
+  if (Array.isArray(command) && command.every(part => typeof part === "string")) return command;
+  if (typeof command === "string") return Array.isArray(args) && args.every(part => typeof part === "string") ? [command, ...args] : command;
   if (typeof CommandLine === "string") return CommandLine;
-  return command && typeof command === "object" ? commandOf(record(command)) : "";
+  return command && typeof command === "object" ? commandOf(record(command)) : undefined;
 }
+
+const commandText = (cmd: Command) => typeof cmd === "string" ? cmd : cmd.join(" ");
 
 function commandParts(command: string): string[] {
   return (command.match(/"[^"]*"|'[^']*'|[^\s]+/gu) ?? []).map((arg) => arg.replace(/^(['"])(.*)\1$/u, "$2"));
@@ -54,6 +59,52 @@ function readCommand(command: string): boolean {
     !/--(?:ext-diff|textconv|output|exec)\b/u.test(command);
   if (program === "rg") return !/--(?:pre|hostname-bin)\b/u.test(command);
   return /^(?:ls|pwd|cat|head|tail|wc)$/u.test(program ?? "");
+}
+
+// Only these executable identities gain the narrow remote-ref permission; a basename match is insufficient.
+const gitIdentity = (path: string) => process.platform === "win32" ? path.replaceAll("/", "\\").toLowerCase() : path;
+const systemGit = new Set((process.platform === "win32"
+  ? ["git", "git.exe", ...[process.env.ProgramFiles, process.env["ProgramFiles(x86)"]].flatMap(dir =>
+    dir ? [join(dir, "Git", "cmd", "git.exe"), join(dir, "Git", "bin", "git.exe")] : [])]
+  : ["git", join(sep, "usr", "bin", "git"), join(sep, "bin", "git"),
+    ...(process.platform === "darwin" ? [join(sep, "Library", "Developer", "CommandLineTools", "usr", "bin", "git"),
+      join(sep, "Applications", "Xcode.app", "Contents", "Developer", "usr", "bin", "git")] : [])]
+).map(gitIdentity));
+
+async function remoteRefRead(command: Command, cwd: string, raw: Record<string, unknown>, args: Record<string, unknown>) {
+  const words = typeof command === "string" ? commandParts(command) : command;
+  const [program = "", action, remote = "", ref = ""] = words;
+  if (words.length !== 4 || !systemGit.has(gitIdentity(program)) || action !== "ls-remote" ||
+    !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u.test(remote) || !/^refs\/(?:heads|tags)\/[\p{L}\p{N}._+/-]+$/u.test(ref) ||
+    ref.includes("..") || ref.endsWith(".") || ref.split("/").some(part => !part || part.startsWith(".") || part.endsWith(".lock"))) return false;
+  // Do not let shell syntax or an environment/launcher override change what this grant executes.
+  if ((typeof command === "string" && /[;&|<>\r\n`$]/u.test(command)) ||
+    [raw, args].some(input => input.env != null || input.environment != null || input.shell != null ||
+      input.command && typeof input.command === "object" && !Array.isArray(input.command) ||
+      Object.entries(record(input.additionalPermissions)).some(([key, value]) => key !== "network" && value != null))) return false;
+  const requested = raw.cwd ?? args.cwd ?? cwd;
+  if (typeof requested !== "string") return false;
+  const directory = resolve(cwd, requested);
+  try {
+    if (directory !== cwd) {
+      const commonDir = (root: string) => git(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"], { isolated: true });
+      const [ours, theirs] = await Promise.all([commonDir(cwd), commonDir(directory)]);
+      if (ours !== theirs) return false;
+    }
+    // get-url checks the configured name and expands insteadOf without contacting the remote.
+    const url = (await git(directory, ["remote", "get-url", remote])).trim();
+    const ssh = !isAbsolute(url) && (/^ssh:\/\//iu.test(url) || /^(?:[\w.-]+@)?[\w.-]+:(?!:|\/\/)./u.test(url));
+    if (!isAbsolute(url) && !ssh && !/^(?:https?|git|file):\/\//iu.test(url)) return false;
+    if (ssh && (process.env.GIT_SSH_COMMAND || process.env.GIT_SSH)) return false;
+    const transportKeys = "^(" + (ssh ? "core\\.sshcommand|" : "") + "remote\\." + remote.replaceAll(".", "\\.") + "\\.(vcs|uploadpack))$";
+    const overrides = await git(directory, ["config", "--name-only", "--get-regexp", transportKeys]).catch((error: unknown) => {
+      if ((error as { code?: number }).code === 1) return "";
+      throw error;
+    });
+    return !overrides.trim();
+  } catch {
+    return false;
+  }
 }
 
 async function canonicalTarget(path: string): Promise<string> {
@@ -88,7 +139,7 @@ export async function inspectToolPermission(
 
   const category = toolCategory({ ...call, name: tool });
   const mutation = category === "edit" || destructive.test(tool) || !!call.fileChanges?.length;
-  const commands = [commandOf(raw), commandOf(args)].filter(Boolean);
+  const commands = [commandOf(raw), commandOf(args)].filter((command): command is Command => !!command);
   if (!commands.length && category === "command" && typeof call.rawInput === "string") commands.push(call.rawInput);
   const patch = typeof call.rawInput === "string" ? call.rawInput : raw.patch ?? raw.input ?? args.patch;
 
@@ -98,7 +149,7 @@ export async function inspectToolPermission(
     ...call.fileChanges?.map(({ path }) => path) ?? [],
     ...[raw, args].flatMap((input) => pathFields.flatMap((field) => input[field] ?? [])),
   ].filter((path): path is string => typeof path === "string");
-  if (commands.some(command => prohibitedCommand(command, managedMemoryDir)) ||
+  if (commands.some(command => prohibitedCommand(commandText(command), managedMemoryDir)) ||
       mutation && paths.some((path) => metadata.test(path) || metadata.test(resolve(cwd, path)))) return deny;
 
   if (mutation) {
@@ -113,7 +164,10 @@ export async function inspectToolPermission(
     }
   }
   if (mode === "readonly") {
-    if (mutation || commands.some(command => !readCommand(command))) return deny;
+    if (mutation) return deny;
+    for (const command of commands) {
+      if (!readCommand(commandText(command)) && !await remoteRefRead(command, cwd, raw, args)) return deny;
+    }
     if (!commands.length && category !== "read" && !(server === "agy-fast_fast" && ["batch_search", "quick_outline", "read_slices"].includes(tool))) return deny;
   }
   return allow;

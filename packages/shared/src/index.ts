@@ -1,3 +1,4 @@
+import type { RoomConversationRouting } from "./message-route.js";
 import type { EngineeringState } from "./engineering.js";
 export type { EngineeringAudit, EngineeringCoverage, EngineeringCoverageItem, EngineeringResult, EngineeringState } from "./engineering.js";
 
@@ -546,7 +547,16 @@ export interface DeleteResult {
   deleted: true;
 }
 
+/** The operator's last addressed read-only conversation, separate from the organization owner. */
+export interface RoomConversation {
+  roleId: string;
+  requestEventId: number;
+  anchorEventId: number;
+}
+
 export interface TaskState {
+  /** Absent on older rooms; null means the operator returned to the team. */
+  conversation?: RoomConversation | null;
   roomId: string;
   mandateEpoch: number;
   team?: TeamConfig;
@@ -580,7 +590,7 @@ export interface PreviousProcessAcknowledgement {
   pids: number[];
 }
 
-export interface RoomStateChanged {
+export interface RoomStateChanged extends RoomConversationRouting {
   status: RoomStatus;
   taskState: TaskState;
   archivedAt?: number | null;
@@ -792,7 +802,7 @@ export interface WsEnvelope<T = unknown> {
 
 export { findRoleMentions, maskRoleMentionCode, isRoleHandle, normalizeRoleHandle, roleHandlePattern, type RoleMention } from "./mentions.js";
 
-export { resolveMessageRoutePreview, type MessageRouteInput, type MessageRoutePreview } from "./message-route.js";
+export { resolveMessageRoutePreview, type MessageRouteInput, type MessageRoutePreview, type RoomConversationRouting, type RoomResumeInput } from "./message-route.js";
 
 export { parsePatch, type PatchFile, type PatchLine } from "./patch.js";
 export * from "./diff-review.js";

@@ -59,6 +59,9 @@ node --import tsx scripts/integration/ux-chat-timeline-browser.ts "<Chrome 或 C
 
 | 名称 | 核对的用户路径 |
 | --- | --- |
+| v9-addressed-resume | 还原旧房间 Neon 主任务暂停、Astra 直聊中断的顺序，验证换端恢复、普通跟问、带文件的排队投递和明确选择主任务。 |
+| v9-conversation-browser | 收件人预览、前台焦点切换、两个恢复按钮的 HTTP 内容，以及已回答时仅聚焦输入框。 |
+| v9-tool-continuation | 真实 ACP 失败/拒绝后的有限补答、部分输出、Stop、鉴权、断连、已派工或写入不重放。 |
 | v9-operator-messages | 普通消息→提案→go，重复提交、即时只读咨询、补材和开关回退后的旧回执。 |
 | v9-work-context / v9-cutoff-replay | 有界召回、过期和未来证据、旧尝试未知、冷启动与 Mine 截止点对照。 |
 | v9-engineering-ownership | 三类结案、独立审查、修订撤销、相同树复验、Neon 冷恢复只补简报。 |

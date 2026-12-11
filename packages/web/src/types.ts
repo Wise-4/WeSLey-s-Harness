@@ -1,5 +1,5 @@
 import type { AcpConfigOptionView, AgentParticipant, DiffReviewVersion, MessageDelivery, MessageImageInput,
-  RoleProfile, RoomQueueItem, StoredEventKind, RoomFileReference, RoomRoleOverride, RoomStatus, TaskState, WorkspaceSettings } from "@myharness/shared";
+  RoleProfile, RoomConversationRouting, RoomQueueItem, StoredEventKind, RoomFileReference, RoomRoleOverride, RoomStatus, TaskState, WorkspaceSettings } from "@myharness/shared";
 import type { LiveTurn } from "@myharness/shared";
 
 export type { LiveTurn };
@@ -86,7 +86,7 @@ export interface RoomHistoryPage {
   hasMoreEvents: boolean;
 }
 
-export interface RoomDetail extends RoomSummary {
+export interface RoomDetail extends RoomSummary, RoomConversationRouting {
   events: RoomEvent[];
   sessions: RoleSession[];
   diff?: GitDiff | { error: string };
@@ -101,6 +101,7 @@ export interface RoomDetail extends RoomSummary {
 }
 
 export type MessageDraft = MessageDelivery & {
+  recipient?: "team";
   text: string;
   reviewTaskHead?: string;
   attachments?: MessageImageInput[];

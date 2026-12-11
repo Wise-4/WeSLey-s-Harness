@@ -105,10 +105,10 @@ export class Organization {
     finally { if (!job.unverified) await copy.release(); }
   }
 
-  async direct(job: Job, role: RoleProfile, prompt: string, consult = false) {
+  async direct(job: Job, role: RoleProfile, prompt: string, consult = false, v9 = false) {
     await this.delivery.checkTaskWorktree(job);
     if (consult) {
-      await this.read(job, role, prompt, { tier: "direct", instanceId: randomUUID(), conclusion: true });
+      await this.read(job, role, prompt, { tier: "direct", instanceId: randomUUID(), conclusion: true, recoverReadOnlyTools: v9 });
       return;
     }
     await this.turns.runRole(job, role, this.repoRoot(job), "edit", prompt, {

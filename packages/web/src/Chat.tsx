@@ -269,14 +269,15 @@ function MentionText({ text, roles }: { text: string; roles: ReadonlyMap<string,
 }
 
 const stopLabels: Record<string, string> = {
-  cancelled: "回复已中断", max_tokens: "达到输出上限", max_turn_requests: "达到请求上限", refusal: "角色拒绝回复",
+  adapter_cancelled: "适配器已中断回复", cancelled: "回复已中断", max_tokens: "达到输出上限", max_turn_requests: "达到请求上限", refusal: "角色拒绝回复",
 };
 
 type RetryTurn = (turnId: string) => void;
 
-function FailedReply({ failure, turnId, onRetry, busy }: { failure: EmptyFailure; turnId?: string; onRetry?: RetryTurn; busy?: boolean }) {
+function FailedReply({ failure, turnId, onRetry, busy, recovered }: { failure: EmptyFailure; turnId?: string; onRetry?: RetryTurn; busy?: boolean; recovered?: boolean }) {
   return <div className="mh-failed-reply">
     <strong><CircleAlert size={14} aria-hidden="true" />{failure.reason === "tool_denied" ? "工具被拒绝，角色未给出回复" : "工具运行失败，角色未给出回复"}</strong>
+    {recovered && <p>已请角色用现有资料补答，仍未收到完整回复。</p>}
     {failure.deniedTools.length > 0 && <ul>
       {failure.deniedTools.map(({ label }, index) => <li key={`${label}:${index}`}>
         <code>{label}</code>
@@ -305,7 +306,7 @@ function ChatMessage({ event, role, rolesByHandle, display, operator, focused, o
   const human = event.kind === "human_message";
   const [collapsed, setCollapsed] = useMessageFold(folds, event.id, human ? undefined : collapseAllSignal);
   const payload = event.payload as (MessageMedia & {
-    configOptions?: ConfigOption[]; stopReason?: string; activity?: TurnActivity; emptyFailure?: EmptyFailure; turnId?: string; durationMs?: number;
+    configOptions?: ConfigOption[]; stopReason?: string; activity?: TurnActivity; emptyFailure?: EmptyFailure; turnId?: string; durationMs?: number; toolRecovery?: unknown;
   }) | undefined;
   const body = event.contentText;
   const sources = memorySources(event);
@@ -332,7 +333,7 @@ function ChatMessage({ event, role, rolesByHandle, display, operator, focused, o
         {human ? (body && <div className="mh-human-text"><MentionText text={body} roles={rolesByHandle} /></div>)
           : <AgentBody text={body} activity={payload?.activity} display={display} roles={rolesByHandle} durationMs={payload?.durationMs} />}
         {hasMedia && <StoredMessageMedia roomId={event.roomId} attachments={payload?.attachments ?? []} references={payload?.fileReferences ?? []} />}
-        {payload?.emptyFailure && <FailedReply failure={payload.emptyFailure} turnId={turnId} busy={retryBusy}
+        {payload?.emptyFailure && <FailedReply failure={payload.emptyFailure} turnId={turnId} busy={retryBusy} recovered={!!payload.toolRecovery}
           onRetry={turnId && retryableTurnIds?.includes(turnId) ? onRetry : undefined} />}
         <MemorySourceBadges hits={sources} onOpen={onOpenSource} />
         {!human && !payload?.emptyFailure && incomplete && <div className="mh-message-actions">
@@ -557,7 +558,7 @@ const TimelineEvent = memo(function TimelineEvent({ event, roles, rolesByHandle,
     case "paused":
     case "quota_exhausted":
       return <EvidenceCard event={event} focused={focused} Icon={CircleAlert}
-        title={event.kind === "paused" ? "任务已暂停" : event.kind === "stopped" ? "执行已中断" : "模型额度受限"} tone="warn">
+        title={event.kind === "paused" ? (event.payload as { sideDiscussion?: boolean } | undefined)?.sideDiscussion ? "这次直聊已中断" : "任务已暂停" : event.kind === "stopped" ? "执行已中断" : "模型额度受限"} tone="warn">
         {event.contentText && <p>{event.contentText}</p>}
       </EvidenceCard>;
     default:
@@ -925,7 +926,7 @@ export function Composer(props: ComposerProps) {
 
 function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: ComposerProps) {
   const [draftStore] = useState(() => roomDraft(room.id));
-  const { content: { text, reviewTaskHead }, images, references, phase, error } =
+  const { content: { text, reviewTaskHead, recipient: draftRecipient }, images, references, phase, error } =
     useSyncExternalStore(draftStore.subscribe, draftStore.read, draftStore.read);
   const [caret, setCaret] = useState<number | undefined>(0);
   const [index, setIndex] = useState(0);
@@ -950,7 +951,14 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
   const expanded = !!currentMention;
   const activeOptionId = expanded && optionCount ? `${listId}-${highlight}` : undefined;
   const hasContent = !!text.trim() || images.length > 0;
-  const route = hasContent && !composing ? resolveMessageRoutePreview({ text }, roles, room) : undefined;
+  const flowVersion = room.messageFlowVersion ?? room.taskState.organization?.flowVersion ?? 8;
+  const routeOptions = { flowVersion, conversationRoleId: room.conversationRoleId };
+  const teamDraft = flowVersion === 9 && (!!reviewTaskHead || draftRecipient === "team");
+  const route = (!composing && hasContent) || flowVersion === 9
+    ? resolveMessageRoutePreview({ text: composing ? "" : text, recipient: teamDraft ? "team" : undefined }, roles, room, routeOptions) : undefined;
+  const partner = flowVersion === 9 && room.conversationRoleId ? roles.find(role => role.id === room.conversationRoleId) : undefined;
+  const canSwitchRecipient = partner && !reviewTaskHead &&
+    (!text.includes("@") || resolveMessageRoutePreview({ text, recipient: "team" }, roles, room, routeOptions).kind === "neon");
   const staleReview = !!reviewTaskHead && reviewTaskHead !== room.taskState.finalCommitSha;
   const directReview = !!reviewTaskHead && route?.kind === "direct";
   const invalidRoute = staleReview || directReview || route?.kind === "invalid";
@@ -960,9 +968,10 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
     !org.nodes.some(node => node.workerSetup?.status === "running") && room.taskState.setup?.status !== "running" && ["discussing", "coding", "auditing"].includes(room.status);
   const sendDisabled = sending || !!phase || composing || !hasContent || invalidRoute || room.status === "stopping";
   const recipient = route && route.kind !== "invalid" ? roles.find(({ id }) => id === route.roleId) : undefined;
-  const routeLabel = route?.kind === "direct" && recipient ? `直聊 @${recipient.handle}` : "neon";
+  const routeLabel = route?.kind === "direct" && recipient ? `直聊 @${recipient.handle}`
+    : flowVersion === 9 ? (route?.kind === "neon" && recipient ? `团队 · @${recipient.handle}` : "未选择接收方") : "neon";
   const hint = staleReview ? "批注所基于的提交已变更，请核对后重新选择。"
-    : directReview ? "任务批注由主脑接收。移除开头的点名，或取消沿用原提交。"
+    : directReview ? "任务批注由团队接收。请移除收件人点名，或取消沿用原提交。"
     : route?.kind === "invalid" ? route.message : "";
   const lastHumanText = useMemo(() =>
     room.events.findLast((event) => event.kind === "human_message" && !(event.payload as DecisionInput | undefined)?.cardId && !!event.contentText?.trim())?.contentText ?? "", [room.events]);
@@ -988,7 +997,7 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
     const { content } = draftStore.read();
     if (!value.trim()) taskHead = undefined;
     if (value !== content.text || taskHead !== content.reviewTaskHead) {
-      draftStore.update({ content: { text: value, reviewTaskHead: taskHead }, error: undefined });
+      draftStore.update({ content: { ...content, text: value, reviewTaskHead: taskHead }, error: undefined });
     }
   }
 
@@ -1031,7 +1040,7 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
     const { content } = draftStore.read();
     const next = content.text.startsWith(value) ? content.text : content.text.trim() ? `${value}\n\n---\n\n${content.text}` : value;
     if (next !== content.text || taskHead !== content.reviewTaskHead) {
-      draftStore.update({ content: { text: next, reviewTaskHead: taskHead }, error: undefined });
+      draftStore.update({ content: { ...content, text: next, reviewTaskHead: taskHead }, error: undefined });
     }
     requestAnimationFrame(() => {
       const view = editor.current;
@@ -1044,7 +1053,7 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
   useImperativeHandle(ref, () => ({ insertReviewDraft, focus: () => editor.current?.focus() }));
 
   function cancelReviewBase() {
-    draftStore.update({ content: { text } });
+    draftStore.update({ content: { text, recipient: draftRecipient } });
   }
 
   async function submit(steer = false) {
@@ -1052,6 +1061,7 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
     if (sendDisabled || editor.current?.compositionStarted || submitted.phase || (steer && !canSteer)) return;
     const draft: MessageDraft = {
       ...submitted.content,
+      ...(teamDraft && { recipient: "team" }),
       ...(steer ? { mode: "steer", expectedEpoch: room.taskState.mandateEpoch } : queueSend ? { mode: "queue" } : {}),
       ...(submitted.references.length > 0 && { fileReferences: submitted.references }),
     };
@@ -1202,6 +1212,11 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
         <span className="mh-composer-route" role="status" aria-label="消息接收方" title={routeLabel}>
           {route?.kind !== "direct" && <ArrowRight size={13} aria-hidden="true" />}{routeLabel}
         </span>
+        {canSwitchRecipient && <button type="button" className="button secondary" disabled={sending || !!phase}
+          title={teamDraft ? "下一条消息沿用上次直聊" : "下一条消息交给团队"} onClick={() => {
+            draftStore.update({ content: { ...draftStore.read().content, recipient: teamDraft ? undefined : "team" } });
+            editor.current?.focus();
+          }}>{teamDraft ? `切回 @${partner.handle}` : "切回团队"}</button>}
         {canSteer && <button type="button" className="button secondary mh-steer" disabled={sendDisabled} onClick={() => { void submit(true); }}>
           立即纠偏
         </button>}

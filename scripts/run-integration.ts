@@ -14,6 +14,7 @@ const tests = [
   "wave2-agent-history", "wave2-navigator", "wave2-worker-recovery", "wave2-worker-feedback", "wave2-composer-browser",
   "wave3-steering", "wave3-decision", "wave3-diff-review", "wave3-worker-setup", "wave3-room-search", "wave3-primary-sessions",
   "v9-operator-messages", "v9-work-context", "v9-engineering-ownership", "v9-publication-recovery", "v9-work-plan", "v9-conflict-recovery", "v9-memory-feedback", "v9-cutoff-replay",
+  "v9-addressed-resume", "v9-conversation-browser", "v9-tool-continuation",
 ];
 const root = fileURLToPath(new URL("../", import.meta.url));
 const tsx = import.meta.resolve("tsx");

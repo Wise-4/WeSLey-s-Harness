@@ -57,6 +57,10 @@ export const schema = `
   );
   CREATE INDEX IF NOT EXISTS work_plan_history ON events(room_id,json_extract(payload_json,'$.taskSourceEventId'),id)
     WHERE kind IN ('agent_assigned','work_inputs_bound') AND json_extract(payload_json,'$.planItemKey') IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS direct_context_request ON events(room_id,json_extract(payload_json,'$.requestEventId'),id)
+    WHERE kind='context_prepared' AND json_extract(payload_json,'$.tier')='direct' AND json_extract(payload_json,'$.access')='readonly';
+  CREATE INDEX IF NOT EXISTS direct_replies ON events(room_id,actor_id,json_extract(payload_json,'$.requestEventId'),id)
+    WHERE kind='agent_message' AND json_extract(payload_json,'$.sideDiscussion')=1;
   CREATE INDEX IF NOT EXISTS agent_history_by_role ON events(room_id, actor_id, id)
     WHERE kind IN ('agent_message', 'agent_assigned', 'agent_artifact', 'tool_denied');
   CREATE INDEX IF NOT EXISTS agent_history_system ON events(room_id, kind, id)

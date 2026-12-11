@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Check, ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleAlert, Command, Ellipsis, FolderGit2, FolderOpen, GitBranch, GitMerge, Menu, MessageSquare, Network, PanelLeftOpen, PanelRight, Play, RefreshCw, RotateCcw, Search, Square, Terminal, X } from "lucide-react";
 import { isRoomActivity, type DecisionInput, type DeleteResult, type DiffSourceKind, type GitSnapshot, type PreviousProcessAcknowledgement, type RoleProfile,
-  type DeliveryPreview, type DeliveryResult, type RoomActivityUpdate, type RoomSearchHit, type RoomStatus, type StopTurnResult, type TeamConfig, type WorkspaceSettingsUpdate, type WsEnvelope } from "@myharness/shared";
+  type DeliveryPreview, type DeliveryResult, type RoomActivityUpdate, type RoomResumeInput, type RoomSearchHit, type RoomStatus, type StopTurnResult, type TeamConfig, type WorkspaceSettingsUpdate, type WsEnvelope } from "@myharness/shared";
 import { api, ApiError, errorText, roomPath, workspacePath, workspaceRooms } from "./api.js";
 import type { ChatDisplay, CollapseAllSignal, ComposerHandle } from "./Chat.js";
 import type { StageRequest } from "./Inspector.js";
@@ -109,24 +109,40 @@ function storeSelection(selection: Selection) {
   try { localStorage.setItem(selectionKey, JSON.stringify(selection)); } catch { /* URL remains usable. */ }
 }
 
-function Notices({ room, busy, onResume, onTeam, onModel, onDismiss, onRecheck, onDetach }: {
-  room: RoomDetail; busy: boolean; onResume(): void; onTeam(): void; onModel(roleId: string): void; onDismiss(): void; onRecheck(): void;
+function Notices({ room, roles, busy, onResume, onAsk, onTeam, onModel, onDismiss, onRecheck, onDetach }: {
+  room: RoomDetail; roles: RoleProfile[]; busy: boolean; onResume(input?: RoomResumeInput): void; onAsk(): void; onTeam(): void; onModel(roleId: string): void; onDismiss(): void; onRecheck(): void;
   onDetach(acknowledgement: PreviousProcessAcknowledgement): void;
 }) {
   const { taskState, status } = room;
   const recoveryId = taskState.processCheck?.recoveryId;
   const pids = taskState.ownedProcessIds;
-  if (taskState.organization?.decision && !taskState.processCheck) return null;
-  if (status === "paused" || status === "interrupted_on_restart" || status === "needs_check" || status === "awaiting_approval") {
+  const taskPaused = status === "paused" || status === "interrupted_on_restart" || status === "awaiting_approval";
+  const resumeTarget = room.resumeTarget;
+  const direct = resumeTarget?.kind === "conversation" && !room.hasActiveJob && !taskState.processCheck && status !== "stopping" && !room.archivedAt
+    ? resumeTarget : undefined;
+  if (taskState.organization?.decision && !taskState.processCheck && !direct) return null;
+  if (taskPaused || status === "needs_check" || direct) {
     const quotaRole = status === "awaiting_approval" ? taskState.organization?.nodes.findLast(({ status }) => status === "failed")?.roleId : undefined;
     const restart = status === "interrupted_on_restart" ? room.events.findLast(({ kind }) => kind === "restart_detected")?.payload as {
       previousStatus?: RoomStatus; diff?: { files?: string[] }; testCommand?: string; testExitCode?: number;
     } | undefined : undefined;
-    const canResume = status !== "needs_check" && taskState.organization && taskState.organization.phase !== "done";
+    const canResume = taskPaused && !room.archivedAt && !taskState.processCheck && !taskState.organization?.decision &&
+      taskState.organization && taskState.organization.phase !== "done";
+    const directHandle = direct && roles.find(role => role.id === direct.roleId)?.handle;
+    const owner = room.organizationResumeRoleId ?? (resumeTarget?.kind === "organization" ? resumeTarget.roleId : undefined);
+    const ownerHandle = owner && roles.find(role => role.id === owner)?.handle;
+    const partner = canResume && !direct && !room.hasActiveJob && room.conversationRoleId
+      ? roles.find(role => role.id === room.conversationRoleId)?.handle : undefined;
+    const taskTitle = status === "awaiting_approval" ? "任务等待处理" : statusLabels[status];
+    const separateTitle = status === "awaiting_approval" ? "主任务等待处理" : "主任务已暂停";
+    const mainLabel = room.messageFlowVersion === 9 ? (ownerHandle ? `恢复 @${ownerHandle} 的主任务` : "恢复主任务") : "继续任务";
+    const reason = taskState.pauseReason === "Stopped by operator" ? "你已停止任务。"
+      : taskState.pauseReason === "Turn stopped by operator" ? "你已停止上一回合。" : taskState.pauseReason;
     return <section className="room-notices" aria-label="任务状态"><div className="notice notice-compact">
       <AlertTriangle size={16} aria-hidden="true" /><div className="notice-content">
-        <strong>{status === "awaiting_approval" ? "任务等待处理" : statusLabels[status]}</strong>
-        {taskState.pauseReason && <p>{taskState.pauseReason}</p>}
+        <strong>{direct ? "上次直聊未完成" : partner && ownerHandle ? `@${ownerHandle} 的${separateTitle}` : taskTitle}</strong>
+        {partner && <p>当前与 @{partner} 对话，直接输入即可。</p>}
+        {(taskPaused || taskState.processCheck) && reason && <p>{direct ? "主任务：" : ""}{reason}</p>}
         {restart && <dl className="restart-summary">
           {restart.previousStatus && <div><dt>中断前阶段</dt><dd>{statusLabels[restart.previousStatus]}</dd></div>}
           {restart.diff?.files && <div><dt>已改文件</dt><dd>{restart.diff.files.length}</dd></div>}
@@ -134,13 +150,18 @@ function Notices({ room, busy, onResume, onTeam, onModel, onDismiss, onRecheck, 
         </dl>}
       </div>
       {quotaRole && <button type="button" className="button secondary" onClick={() => onModel(quotaRole)}>本聊天切模</button>}
+      {partner && <button type="button" className="button secondary" disabled={busy} onClick={onAsk}>接着问 @{partner}</button>}
+      {direct && <button type="button" className="button secondary" disabled={busy}
+        onClick={() => onResume({ target: "conversation", requestEventId: direct.requestEventId })}><Play size={15} />
+        {directHandle ? `继续与 @${directHandle} 对话` : "继续上次直聊"}</button>}
       {canResume && !room.hasActiveJob && <button type="button" className="button secondary"
-        disabled={busy} onClick={onResume}><Play size={15} />继续任务</button>}
+        disabled={busy} onClick={() => onResume(room.messageFlowVersion === 9 ? { target: "organization" } : undefined)}>
+        <Play size={15} />{mainLabel}</button>}
       {taskState.processCheck && <button type="button" className="button secondary"
         disabled={busy || room.hasActiveJob} onClick={onRecheck}><RotateCcw size={14} aria-hidden="true" />重新核对进程</button>}
       {recoveryId && pids?.length ? <button type="button" className="button secondary"
         disabled={busy || room.hasActiveJob} onClick={() => onDetach({ recoveryId, pids })}>人工核对并解绑…</button> : null}
-      {!room.hasActiveJob && !taskState.processCheck && (!canResume || taskState.pauseReason) && <button type="button" className="icon-button notice-dismiss" aria-label="忽略提示" title="忽略提示"
+      {!direct && !room.hasActiveJob && !taskState.processCheck && (!canResume || taskState.pauseReason) && <button type="button" className="icon-button notice-dismiss" aria-label="忽略提示" title="忽略提示"
         disabled={busy} onClick={onDismiss}><X size={14} aria-hidden="true" /></button>}
     </div></section>;
   }
@@ -488,7 +509,7 @@ export function App() {
         : errorText(error);
       if (visibleRoom.current === roomId && path !== "/messages") {
         setAlert({ tone: "error", text: message });
-        if (path === "/decision" && error instanceof ApiError && error.status === 409) refresh();
+        if ((path === "/decision" || path === "/resume") && error instanceof ApiError && error.status === 409) refresh();
       }
       throw error;
     } finally {
@@ -678,7 +699,7 @@ export function App() {
   const cancelQueued = (id?: string) => {
     void roomAction(id === undefined ? "/queue" : "/queue/" + encodeURIComponent(id), undefined, undefined, "DELETE").catch(() => {});
   };
-  const resume = () => { void roomAction("/resume", {}).catch(() => {}); };
+  const resume = (input?: RoomResumeInput) => { void roomAction("/resume", input ?? {}).catch(() => {}); };
   const dismissNotice = () => { void roomAction("/dismiss-notice", {}, "已忽略提示。").catch(() => {}); };
   const retryTurn = useCallback((turnId: string) => { void roomAction(`/turns/${encodeURIComponent(turnId)}/retry`, {}).catch(() => {}); }, [roomAction]);
   const stop = () => { void roomAction("/stop", {}).catch(() => {}); };
@@ -782,7 +803,7 @@ export function App() {
           </div>}
         </div>}
         {room ? <>
-          <Notices room={room} busy={busy} onResume={resume} onModel={openRoleModel} onTeam={openTeam} onDismiss={dismissNotice}
+          <Notices room={room} roles={roles} busy={busy} onResume={resume} onAsk={() => composer.current?.focus()} onModel={openRoleModel} onTeam={openTeam} onDismiss={dismissNotice}
             onRecheck={() => { void roomAction("/recheck-processes", {}).catch(() => {}); }}
             onDetach={(acknowledgement) => setDialog({ kind: "detachProcesses", roomId: room.id, title: room.title, acknowledgement })} />
           <Suspense fallback={<div className="workspace-empty" role="status"><p>正在加载房间消息…</p></div>}>

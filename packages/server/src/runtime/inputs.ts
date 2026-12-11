@@ -273,7 +273,7 @@ export function processAcknowledgementInput(value: unknown): PreviousProcessAckn
 
 export function messageInput(value: unknown): MessageInput {
   const data = object(value);
-  if (Object.keys(data).some((key) => !["text", "attachments", "fileReferences", "test", "reviewTaskHead", "mode", "expectedEpoch", "requestId", "sourceEventIds"].includes(key))) {
+  if (Object.keys(data).some((key) => !["text", "attachments", "fileReferences", "test", "reviewTaskHead", "mode", "expectedEpoch", "requestId", "sourceEventIds", "recipient"].includes(key))) {
     throw new HttpError(400, "Unsupported message field");
   }
   const attachments = mediaInputs(data.attachments, messageMediaLimits.images, "attachments", (item): MessageImageInput => {
@@ -295,7 +295,8 @@ export function messageInput(value: unknown): MessageInput {
   if (data.requestId !== undefined && (typeof data.requestId !== "string" || !/^[a-zA-Z0-9_.:-]{1,120}$/u.test(data.requestId))) throw new HttpError(400, "Invalid requestId");
   const refs = data.sourceEventIds;
   if (refs !== undefined && (!Array.isArray(refs) || refs.length > 32 || refs.some(n => !Number.isSafeInteger(n) || n <= 0))) throw new HttpError(400, "Invalid sourceEventIds");
-  const input = { text, attachments, fileReferences, reviewTaskHead, test: command(data.test), requestId: data.requestId as string | undefined,
+  if (data.recipient !== undefined && data.recipient !== "team") throw new HttpError(400, "Invalid recipient");
+  const input = { text, attachments, fileReferences, reviewTaskHead, recipient: data.recipient as "team" | undefined, test: command(data.test), requestId: data.requestId as string | undefined,
     sourceEventIds: refs === undefined ? undefined : [...new Set(refs as number[])] };
   if (data.mode === "steer") return { ...input, mode: "steer", expectedEpoch: number(data.expectedEpoch, "expectedEpoch") };
   if (data.mode === "supplement") return { ...input, mode: "supplement", expectedEpoch: number(data.expectedEpoch, "expectedEpoch") };
@@ -303,6 +304,16 @@ export function messageInput(value: unknown): MessageInput {
     throw new HttpError(400, "Invalid message mode or unexpected epoch");
   }
   return { ...input, mode: data.mode };
+}
+
+export function roomResumeInput(value: unknown): import("@myharness/shared").RoomResumeInput | undefined {
+  const data = object(value);
+  if (!Object.keys(data).length) return;
+  if (data.target === "organization" && Object.keys(data).length === 1) return {target:"organization"};
+  if (data.target === "conversation" && Object.keys(data).length === 2 && Number.isSafeInteger(data.requestEventId) && Number(data.requestEventId) > 0) {
+    return {target:"conversation",requestEventId:Number(data.requestEventId)};
+  }
+  throw new HttpError(400, "Invalid resume target");
 }
 
 function mediaInputs<T>(value: unknown, limit: number, field: string, read: (item: Record<string, unknown>) => T): T[] | undefined {

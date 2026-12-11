@@ -690,6 +690,43 @@ export class Store {
       roomId, afterId, throughEpoch).reverse().map(decodeEvent);
   }
 
+  /** Pre-focus V9 rooms: only an observed read-only direct ACP turn is proof of the addressee. */
+  legacyConversation(room: RoomRecord): TaskState["conversation"] {
+    const rows = this.all<{ id: number; roleId: string | null }>(`SELECT h.id, CASE WHEN json_extract(h.payload_json,'$.mode')='work' THEN NULL ELSE (
+      SELECT json_extract(p.payload_json,'$.roleId') FROM events p
+      WHERE p.room_id=h.room_id AND p.kind='context_prepared' AND json_extract(p.payload_json,'$.requestEventId')=h.id
+        AND json_extract(p.payload_json,'$.tier')='direct' AND json_extract(p.payload_json,'$.access')='readonly'
+      ORDER BY p.id DESC LIMIT 1) END AS roleId FROM events h
+      WHERE h.room_id=? AND h.id>? AND h.kind='human_message' AND json_extract(h.payload_json,'$.cardId') IS NULL
+      AND coalesce(json_extract(h.payload_json,'$.mode'),'') NOT IN ('steer','supplement')
+      ORDER BY h.id DESC LIMIT 16`,
+      room.id,room.taskState.taskSourceEventId ?? 0);
+    const latest = rows[0];
+    if (!latest?.roleId) return null;
+    let anchorEventId = latest.id;
+    for (const row of rows) {
+      if (row.roleId !== latest.roleId) break;
+      anchorEventId = row.id;
+    }
+    return {roleId: latest.roleId, requestEventId: latest.id, anchorEventId};
+  }
+
+  conversationStopReason(roomId: string, focus: NonNullable<TaskState["conversation"]>) {
+    return this.get<{stopReason:string}>(`SELECT json_extract(payload_json,'$.stopReason') AS stopReason FROM events
+      WHERE room_id=? AND actor_id=? AND kind='agent_message' AND json_extract(payload_json,'$.sideDiscussion')=1
+      AND json_extract(payload_json,'$.requestEventId')=? ORDER BY id DESC LIMIT 1`,
+      roomId,focus.roleId,focus.requestEventId)?.stopReason;
+  }
+
+  conversationReplies(roomId: string, focus: NonNullable<TaskState["conversation"]>) {
+    return this.all<{id:number; requestEventId:number; stopReason:string}>(`SELECT id,
+      json_extract(payload_json,'$.requestEventId') AS requestEventId, json_extract(payload_json,'$.stopReason') AS stopReason
+      FROM events WHERE room_id=? AND actor_id=? AND kind='agent_message'
+        AND json_extract(payload_json,'$.sideDiscussion')=1
+        AND json_extract(payload_json,'$.requestEventId') BETWEEN ? AND ? ORDER BY id DESC LIMIT 3`,
+      roomId,focus.roleId,focus.anchorEventId,focus.requestEventId);
+  }
+
   workAuditEvent(roomId: string, source: number, nodeId: string, revision: number) {
     return this.get<{id:number}>("SELECT id FROM events WHERE room_id=? AND kind='work_audit' AND json_extract(payload_json,'$.taskSourceEventId')=? AND json_extract(payload_json,'$.nodeId')=? AND json_extract(payload_json,'$.acceptanceRevision')=? ORDER BY id DESC LIMIT 1",roomId,source,nodeId,revision);
   }

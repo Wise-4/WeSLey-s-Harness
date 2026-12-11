@@ -12,7 +12,7 @@
 
 ID 对应已注册角色，neon 与 astra 两个主脑须为不同角色。`subagentRoleIds: []` 表示向 neon 的小任务和 astra 的工程派单开放全部已注册角色。非空数组限定池内角色，允许包含主脑，ID 不重复。Neon 的花名册提供每个角色的 `id, handle, displayName, model, effort, rolePrompt` 和派单资格，未配置的模型或 effort 为 `null`。astra 可亲自实现，也可多次实例化同一角色。并发上限须为正安全整数，省略为 10。显式设置的进程级 `MYHARNESS_ACP_POOL_MAX` 仍约束所有房间。新房间按现有 neon、astra 句柄初始化开放执行池。未配团队时仍支持单角色直聊。
 
-`POST /rooms/:id/messages` 接受 `{text, attachments?, fileReferences?, test?, reviewTaskHead?, mode?, expectedEpoch?}`，返回 202 和已记录的事件或排队项。开头的单个 `@handle` 进入直聊，正文提及、自然语言指令和模型回复均不触发隐式转派。其余请求交给 neon。neon 主对话和直聊以注册仓库为工作目录，可执行本地编辑与命令。Diff 批注通过 `reviewTaskHead` 核对原审阅提交。用户提供的 `test` 优先于角色提出的回归命令，命令形状为 `{command,args,timeoutMs?}`。
+`POST /rooms/:id/messages` 接受 `{text, attachments?, fileReferences?, test?, reviewTaskHead?, mode?, expectedEpoch?}`，返回 202 和已记录的事件或排队项。V8 只将开头的单个 `@handle` 送入直聊，正文提及、自然语言指令和模型回复均不触发转派。其余 V8 请求交给 neon；V9 见下文。neon 主对话和直聊以注册仓库为工作目录，可执行本地编辑与命令。Diff 批注通过 `reviewTaskHead` 核对原审阅提交。用户提供的 `test` 优先于角色提出的回归命令，命令形状为 `{command,args,timeoutMs?}`。
 
 运行中显式传 `mode: "queue"` 将消息排在当前工作之后，按 FIFO 消费。普通组织消息传 `mode: "steer"` 时同时提交当前 `expectedEpoch`。服务端在同一事务保存操作者事件、媒体引用、验证命令与新的授权纪元，再撤销旧回合、核验进程退出并续跑。续跑从 `organization.steeringEventIds` 按顺序恢复纠偏内容，保留原任务来源、子任务产出、旁聊和队列。工作树初始化、待拍板、受管进程待核查、正在发布提交或纪元过期时，纠偏返回 409。
 
@@ -143,9 +143,9 @@ astra 的功能性问题先回到 neon。neon 可签发 `functional` 待决策�
 
 | 请求 | 生效条件与回执 |
 | --- | --- |
-| 普通文字；当前提案后单独说 `go` | 默认 Neon 接待。已结束波次有与其原始委托匹配的 `work_proposed` 时，短授权引用原件、提案和本条消息，进入 Astra。闲聊不会自动复活旧委托。 |
+| 普通文字；当前团队提案后单独说 `go` | 没选直聊角色时默认 Neon 接待。已结束波次有与其原始委托匹配的 `work_proposed` 时，短授权引用原件、提案和本条消息，进入 Astra。闲聊不会自动复活旧委托。 |
 | `{"text":"@astra …","mode":"work"}` | 开启正式委托。当前已授权的实现中，显式 `@neon` 配合 `mode:work` 可旁路登记同一个计划的任务；不能执行批次或改变验收。 |
-| `@astra …` 或 `mode:consult` + 点名 | V9 旁聊使用独立只读实例；主会话、工作树和纪元不变。指定 `queue` 仍走原有 FIFO。 |
+| 直聊及后续消息 | V9 接受开头点名、独占一行的角色名，或第一行背景末尾的独立点名加换行正文。代码、引用、邮箱与一般叙述不构成收件人；歧义返回 400。后续文字继承当前直聊角色；`recipient:"team"` 显式返回团队。受话人沿用不提升只读权限。已入队的消息固定投递目标，晚出队不会抢回用户后来选的角色。 |
 | `mode:supplement` / `mode:steer` + `expectedEpoch` | 补材料只追加原件，后续回合可取，不撤销当前回合；强纠偏撤销旧执行，保留工作现场，旧验收失效。纪元不符返回 409。 |
 | `requestId` / `sourceEventIds`（可选） | 稳定请求键最长 120；同房间同键同参数返回既有事件或排队回执，同键改参 409。入队、接受与回执原子落库；已撤销的队列项不自动重放。显式来源上限 32 条，必须属于同房间。 |
 
@@ -156,3 +156,9 @@ astra 的功能性问题先回到 neon。neon 可签发 `functional` 待决策�
 **证据。** `context_prepared` 先记 cutoff、来源事件、尝试 ID 和提供的上下文字节。`inputBytes` 统计历史材料，`promptTextBytes` 统计整段发往 ACP 的文本（不含二进制图片和供应端封装）。`agent_message.payload.contextDelivery.state` 区分已送达与未确认；实际展开的原件另记 `expandedEventIds`，送达不代表模型理解。回执按 room、taskSourceEventId、nodeId、turnId 与测试/产出事件关联；旧记录无法唯一匹配时为 unknown。独立测试版本绑定具体树和验收修订。工程提交前先登记 publishing 意图，Git 原子写入任务分支与 `refs/myharness/deliveries/<room>/<source>-<revision>`；恢复时对账后只补结果。`work_proposed, work_audit, technical_result` 皆为公开事件。V9 过程消息附 `audience:progress`，保留角色历史/全量时间线及当前状态，不推高工作区未读或默认简报流。已结案后历史事件不能派工。
 
 **记忆和统计。** Markdown 保持偏好/项目事实的真源，SQLite 保存来源、可撤销更新和可搜索副本。V9 用户偏好必须能回到用户明确原话；观察和推断带标签。执行开始后记录适配器实际配置及新建/续接状态；未知保持空值。按工作区、角色、宿主、模型、努力、角色配置版本和任务类别分组，节点、尝试、独立测试、超时、冲突分列。可选离线分析见 [worker-feedback.py](scripts/analysis/worker-feedback.py)，无在线 DuckDB 写入或新 daemon 依赖。
+
+**直聊焦点与恢复（V9）。** `GET /rooms/:id` 和 `room.state_changed` 给出 `messageFlowVersion,conversationRoleId?,resumeTarget?,organizationResumeRoleId?`。房间状态中的 `conversation` 保留角色、当前提问与最初原件；旧房间按同房间已记录的只读直聊 ACP 投递与答复推断，不改写历史。焦点由用户收件选择决定，不因后台回合回复而切换。
+
+`POST /rooms/:id/resume` 的空体或 `{}` 优先续接当前中断的只读直聊，否则恢复挂起的主任务。`{target:"conversation",requestEventId}` 仅续接该活跃选择的原请求，过期返回 409，不新增人工消息、不推进主任务纪元。`{target:"organization"}` 明确恢复原编排阶段；实际下一个执行者由阶段决定。已答完的焦点可继续输入，聚焦输入框不会重做已完成的动作。进程核对、归档和功能拍板仍遵守原约束。
+
+**只读工具失败（V9）。** 原读操作明确失败或遭拒，适配器空回或在工具失败后取消时，系统在确认没有进行中的工具和已尝试的副作用后，最多在同一原角色 ACP 会话追加一次文字补答；不重发原始委托或图片，不重跑宿主命令。证据或报告不足仍记录为未完成。事件可带 `agent_message.payload.toolRecovery:{reason,firstStopReason}`。V8 旧手动重试保持兼容。配置过的远端可以用可信 Git 执行完整的 `git ls-remote <remote> refs/heads/<branch>` 或标签查询；不因这项放行而允许任意 URL、传输程序、SSH 环境覆盖或仓库写入。

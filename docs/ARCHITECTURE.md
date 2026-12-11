@@ -69,3 +69,5 @@ RoomRuntime 在接收原话的 SQLite 事务里创建带版本的委托并绑定
 [work-plan.ts](../packages/server/src/runtime/work-plan.ts) 只做计划校验与就绪选择。两位主脑使用同一入口登记任务；Git 快照由唯一主回合冻结，worker 在隔离目录执行，合入时记录每个使用者具体消费的提交。[work-context.ts](../packages/server/src/runtime/work-context.ts) 以事件截止点查询原话和逐次回执，供 TurnRunner 构造不同用途的输入。提供过材料、模型自报、daemon 测试、独立审查和 Astra 接受分别保存。
 
 `room_requests` 保存房间内的请求摘要和结果，执行样本沿用 `worker_attempts` 并增补源事件与实际配置。运行时仅用 Node 内置 SQLite；DuckDB 仅用于离线全量重建工作区已结束波次，可删除重建。恢复使用已有的 PID 归属、工作树保护和 Git 引用核验，不靠 ACP 进程仍在运行来推定提交成功。
+
+V9 的对话接收人和工程阶段分开保存。浏览器与 RoomRuntime 共用点名规则；已接受的直聊保存角色、请求和原始锚点，排队时固定接收人。恢复只读对话时重新交付受权原件及该角色的公开部分答复，不接管或重放写者。历史 V9 房间使用 SQLite 事件中的真实只读投递恢复焦点；若没有证据，不猜上次接收人。TurnRunner 仅在一次已知只读工具失败后尝试同会话文字补答，复用同一时限、Stop 和权限边界。

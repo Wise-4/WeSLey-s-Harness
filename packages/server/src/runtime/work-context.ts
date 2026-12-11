@@ -5,6 +5,7 @@ const maxContextBytes = 24 * 1024;
 const maxSourceBytes = 2 * 1024;
 
 interface ContextSelection {
+  sourceEventIds?: number[];
   throughEventId: number;
   requestEventId?: number;
   nodeId?: string;
@@ -94,7 +95,7 @@ export function prepareWorkContext(store: Store, room: RoomRecord, selection: Co
   const organization = room.taskState.organization;
   const taskSourceEventId = room.taskState.taskSourceEventId;
   const sourceEventIds = [...new Set([
-    ...(organization?.steeringEventIds ?? []).slice().reverse(), requestEventId,
+    ...(organization?.steeringEventIds ?? []).slice().reverse(), requestEventId, ...(selection.sourceEventIds ?? []),
     ...(organization?.materialEventIds ?? []).slice().reverse(), taskSourceEventId,
     ...(organization?.sourceEventIds ?? []).slice().reverse(),
   ].filter((id): id is number => id !== undefined))];
