@@ -85,9 +85,11 @@ export type OrganizationAction = {
   [K in keyof typeof actionSchemas]: {type: K} & z.infer<typeof actionSchemas[K]>
 }[keyof typeof actionSchemas];
 
+export type DispatchReceipt = void | { items: Array<{ planItemKey:string; nodeId:string }> };
+
 export interface TurnTools {
   actions: readonly OrganizationAction["type"][];
-  dispatch(action: OrganizationAction): void | Promise<void>;
+  dispatch(action: OrganizationAction): DispatchReceipt | Promise<DispatchReceipt>;
   source(eventId: number): unknown;
   listKnowledge(scope: MemoryScopeFilter, limit: number): KnowledgeDocIndex[];
   searchMemory(query: string, scope: MemoryScopeFilter, limit: number): ScopedMemoryHit[];
@@ -172,8 +174,8 @@ export class McpBridge {
         inputSchema: actionSchemas[type],
       }, async (input: Record<string, unknown>) => {
         // Each registered tool has already validated its own discriminated payload above.
-        await tools.dispatch({ type, ...input } as OrganizationAction);
-        return content({ queued: true });
+        const receipt = await tools.dispatch({ type, ...input } as OrganizationAction);
+        return content({ queued: true, ...receipt });
       });
     }
     const saveExperience = tools.saveWorkerExperience;

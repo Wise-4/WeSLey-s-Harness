@@ -154,7 +154,7 @@ export class Organization {
           this.reviewRole(job, task.roleId);
           if (task.reworkOf) this.workerEvidenceNode(job, astra.id, task.reworkOf);
         }
-        await this.queueWorkers(job, astra.id, action.tasks, () => {
+        return this.queueWorkers(job, astra.id, action.tasks, () => {
           checkTurn();
           requirePlan();
         });
@@ -172,7 +172,7 @@ export class Organization {
     const node = org.nodes.find((node) => node.id === id)!;
     const role = this.role(node.roleId);
     const team = room.taskState.team!;
-    const worker = cwd && node.tier === "subagent" && org.phase === "astra" ? { nodeId: id, reworkOf: node.reworkOf } : undefined;
+    const worker = node.tier === "subagent" && (org.flowVersion === 9 || cwd && org.phase === "astra") ? { nodeId: id, reworkOf: node.reworkOf } : undefined;
     const corrections = org.steeringEventIds?.map((eventId) => this.store.getEvent(room.workspaceId, eventId)!.contentText);
     if (corrections?.length) {
       prompt += "\n\nOperator corrections, in order. Follow later instructions where they conflict. " +
@@ -204,8 +204,9 @@ export class Organization {
           throw new Error("V8 engineering reports require a verification command");
         }
         if (selected.type === "review" && selected.verdict === "approve" && this.org(job).evidence?.exitCode !== 0) throw new Error("Verification must pass before approval");
-        if (selected.type === "assign_workers") await this.queueWorkers(job, id, selected.tasks, checkTurn);
+        const receipt = selected.type === "assign_workers" ? await this.queueWorkers(job,id,selected.tasks,checkTurn) : undefined;
         action = selected;
+        return receipt;
       },
       ...(node.workerStage === "running" && { onToolActivity: ({ title, kind, status }) => {
         const now = performance.now();
@@ -778,8 +779,10 @@ export class Organization {
       checkTurn();
       const org = this.org(job);
       const added = registerAssignments(org.nodes, parentId, tasks);
-      if (added.length) this.update(job, { nodes: [...org.nodes, ...added] });
-      return;
+      const nodes = added.length ? [...org.nodes,...added] : org.nodes;
+      if (added.length) this.update(job, {nodes});
+      const ids = new Map(nodes.filter(n => n.planItemKey).map(n => [n.planItemKey!,n.id]));
+      return {items:tasks.map(t => ({planItemKey:t.planItemKey!,nodeId:ids.get(t.planItemKey!)!}))};
     }
     const cwd = await this.parentWorktree(this.rooms.current(job));
     const opening = await snapshot(cwd);
@@ -1265,9 +1268,10 @@ export class Organization {
 
   private decision(job: Job, card: { question: string; options: { id: string; label: string }[] }, resumePhase: OrganizationState["resumePhase"], kind: "functional" | "revision_limit" = "functional") {
     const decision = { id: randomUUID(), kind, question: card.question, options: card.options };
-    const nodes = this.org(job).nodes.map((node) => node.status === "running" ? { ...node, status: "waiting" as const } : node);
+    const org = this.org(job);
+    const nodes = org.nodes.map((node) => node.status === "running" ? { ...node, status: "waiting" as const } : node);
     this.update(job, { phase: "decision", decision, resumePhase, nodes }, "awaiting_approval",
-      undefined, system("decision_requested", decision.question, decision));
+      undefined, system("decision_requested", decision.question, org.flowVersion === 9 ? { ...decision,taskSourceEventId:job.sourceEventId } : decision));
   }
 
   private finish(job: Job, summary: string) {
@@ -1275,7 +1279,11 @@ export class Organization {
     const briefing = { summary, files: org.evidence?.files ?? [], verification: org.evidence?.verification ?? "" };
     const nodes = org.nodes.map((node) => node.tier === "neon" || org.flowVersion === 9 && node.status === "running"
       ? { ...node, status: "completed" as const, endedAt: Date.now(), summary } : node);
-    const room = this.update(job, { phase: "done", nodes, briefing }, "idle");
-    this.rooms.append(room, system("briefing", summary, org.flowVersion === 9 ? { ...briefing, taskSourceEventId: job.sourceEventId } : briefing));
+    if (org.flowVersion === 9) {
+      this.update(job,{phase:"done",nodes,briefing},"idle",undefined,system("briefing",summary,{...briefing,taskSourceEventId:job.sourceEventId}));
+    } else {
+      const room = this.update(job, {phase:"done",nodes,briefing},"idle");
+      this.rooms.append(room,system("briefing",summary,briefing));
+    }
   }
 }

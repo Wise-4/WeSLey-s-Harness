@@ -701,8 +701,7 @@ export class Store {
       AND json_extract(p.payload_json,'$.tier') IN ('subagent','astra') AND NOT EXISTS (
         SELECT 1 FROM events AS reply WHERE reply.room_id=p.room_id AND reply.id>p.id AND reply.kind='agent_message'
         AND json_extract(reply.payload_json,'$.turnId')=json_extract(p.payload_json,'$.turnId')
-        AND NOT (json_extract(reply.payload_json,'$.stopReason')='provider_error' AND
-        json_extract(reply.payload_json,'$.contextDelivery.state')='unconfirmed')) ORDER BY p.id`,roomId,afterId,source);
+        AND json_extract(reply.payload_json,'$.stopReason') <> 'provider_error') ORDER BY p.id`,roomId,afterId,source);
   }
 
   workProposal(room: RoomRecord): RoomEvent | undefined {

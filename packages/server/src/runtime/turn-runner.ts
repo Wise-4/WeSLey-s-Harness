@@ -12,7 +12,7 @@ import { ProcessExitUnconfirmedError, runCommand, type ProcessSupervisor } from 
 import type { AttachmentStore } from "../storage/attachments.js";
 import type { MemoryProfiles } from "../storage/memory-profiles.js";
 import type { MemoryHit, RoomEvent, RoomRoleSessionRecord, Store } from "../storage/store.js";
-import { workerExperienceTool, type McpBridge, type OrganizationAction, type WorkerExperienceInput } from "../transport/mcp-bridge.js";
+import { workerExperienceTool, type McpBridge, type DispatchReceipt, type OrganizationAction, type WorkerExperienceInput } from "../transport/mcp-bridge.js";
 import { workspaceSetupCommand } from "./workspace-setup.js";
 import { HttpError, type OverrideInput } from "./inputs.js";
 import { inspectToolPermission, prohibitedCommand } from "./permission-policy.js";
@@ -61,7 +61,7 @@ export interface TurnOptions {
   nodeId?: string;
   instanceId?: string;
   actions?: OrganizationAction["type"][];
-  onAction?: (action: OrganizationAction, checkTurn: () => void) => void | Promise<void>;
+  onAction?: (action: OrganizationAction, checkTurn: () => void) => DispatchReceipt | Promise<DispatchReceipt>;
   onToolActivity?: (activity: AgentToolActivity) => void;
   conclusion?: boolean;
   worker?: { nodeId: string; reworkOf?: string };
@@ -372,7 +372,7 @@ export class TurnRunner {
     const toolStatuses = new Map<string, AgentToolActivity["status"]>();
     const sources = new Map<number, MemoryHit>();
     let binding: ReturnType<McpBridge["bind"]> | undefined;
-    let dispatchPending: Promise<void> | undefined;
+    let dispatchPending: Promise<DispatchReceipt> | undefined;
     let prompting = false;
     let retainProcess = false;
     let rejectInterrupted!: (error: Error) => void;
@@ -415,10 +415,15 @@ export class TurnRunner {
           currentToolTurn();
           if (dispatched || dispatchPending) throw new Error("This turn has already dispatched an action");
           if (!options.onAction) throw new Error("No orchestration action is available");
+          if (contextThroughEventId !== undefined) {
+            const ids = action.type === "report" ? action.evidenceEventIds : action.type === "propose_work" || action.type === "assign_astra" ? action.sourceEventIds : undefined;
+            if (ids?.some(id => id > contextThroughEventId! || this.store.getEvent(room.workspaceId,id)?.roomId !== room.id)) throw new Error("Result evidence must reference an existing visible event in this room");
+          }
           dispatchPending = Promise.resolve(options.onAction(action, currentToolTurn));
           try {
-            await dispatchPending;
+            const receipt = await dispatchPending;
             dispatched = true;
+            return receipt;
           } finally {
             dispatchPending = undefined;
           }
