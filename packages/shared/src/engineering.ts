@@ -1,4 +1,4 @@
-import type { GitSnapshot } from "./index.js";
+import type { GitSnapshot, CommandSpec } from "./index.js";
 
 export interface EngineeringCoverageItem {
   status: "passed" | "not_applicable" | "unverified";
@@ -33,10 +33,11 @@ export interface EngineeringResult {
 }
 
 export interface EngineeringState {
-  stage: "understand" | "implement" | "audit" | "accept" | "communicate";
+  stage: "understand" | "implement" | "verify" | "audit" | "accept" | "communicate";
   acceptance: string[];
   acceptanceRevision: number;
   reviewerRoleId?: string;
+  verificationIntent?: {test: CommandSpec; summary: string};
   audit?: EngineeringAudit;
   /** Written before the Git ref transaction; recovery reconciles the room-owned ref before any model call. */
   publishing?: { summary: string; snapshot: GitSnapshot; verificationEventId: number; auditEventId: number; acceptanceRevision: number };

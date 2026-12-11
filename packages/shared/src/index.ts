@@ -60,6 +60,7 @@ export interface WorkerExperience {
 }
 
 export interface WorkerFeedback {
+  combinations?: import("./worker-evidence.js").WorkerCombinationSummary[];
   experience: WorkerExperience;
   attempts: WorkerAttempt[];
 }

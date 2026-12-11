@@ -2,7 +2,6 @@ import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { MemoryEntryInput, MemoryEntryProvenance, MemoryProfile, MemoryProfileTarget, MemoryScope, MemoryUndonePayload, MemoryUpdatedPayload } from "@myharness/shared";
-import type { MemoryProfileEvidence } from "../../../shared/src/memory-evidence.js";
 import { HttpError } from "../runtime/inputs.js";
 import { memoryProfileDocPrefix } from "./knowledge.js";
 import { chunkKnowledge, knowledgeSummary } from "./markdown-chunker.js";
@@ -27,7 +26,6 @@ type DiskProfile = typeof emptyDisk;
 type Entry = { section: string; content: string };
 type ChangeSpan = { start: number; end: number; previousText: string; afterRevision: string; previouslyExisted: boolean };
 type MemoryUpdateRecord = MemoryUpdatedPayload & { before?: Entry; after?: Entry; inverse?: ChangeSpan; provenance?: MemoryEntryProvenance };
-type SourcedMemoryProfile = MemoryProfile & { evidence?: MemoryProfileEvidence[] };
 
 function changeSpan(previous: DiskProfile, markdown: string): ChangeSpan {
   const before = previous.markdown;
@@ -142,7 +140,7 @@ export class MemoryProfiles {
     return !isAbsolute(inside) && inside !== ".." && !inside.startsWith(".." + sep);
   }
 
-  read(target: MemoryProfileTarget, workspaceId?: string): SourcedMemoryProfile {
+  read(target: MemoryProfileTarget, workspaceId?: string): MemoryProfile {
     const location = this.location(target, workspaceId);
     let disk: DiskProfile;
     try {
@@ -329,7 +327,7 @@ export class MemoryProfiles {
     return { markdown, revision: hash(markdown), exists: true };
   }
 
-  private syncIndex(location: ProfileLocation, { markdown, revision }: DiskProfile): SourcedMemoryProfile {
+  private syncIndex(location: ProfileLocation, { markdown, revision }: DiskProfile): MemoryProfile {
     const { target, workspaceId, docId, scope, title } = location;
     const prior = this.store.memoryProfileRevision(docId);
     const haveText = !!markdown.trim();

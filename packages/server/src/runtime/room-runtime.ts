@@ -698,7 +698,7 @@ export class RoomRuntime {
     if (input.mode === "queue") {
       return room.status !== "idle" || this.roomJobs(room.id).length > 0 || this.store.hasQueuedMessage(room.id);
     }
-    return this.busy(room, route, input) || (route.kind === "neon" ? this.store.hasQueuedMessage(room.id)
+    return this.busy(room, route, input) || (route.kind === "neon" || (input.mode === "work" && !this.planningWithNeon(room,route,input)) ? this.store.hasQueuedMessage(room.id)
       : this.drainingQueues.get(room.id)?.roleId === route.roleId);
   }
 
@@ -743,8 +743,11 @@ export class RoomRuntime {
     const imageBytes = input.attachments?.reduce((size, image) => size + image.data.length, 0) ?? 0;
     if (usage.imageBytes + imageBytes > maximumQueuedImageBytes) conflict("Queued images exceed the room queue limit");
     const item = { id: randomUUID(), text: input.text, roleIds: [roleId], createdAt: Date.now() };
+    const room = this.getRoom(roomId);
+    const plan = this.planningWithNeon(room, this.messageRoute(room,input), input);
+    const target = plan || input.mode === "consult" ? {taskSourceEventId:room.taskState.taskSourceEventId, plan, ...(plan && {revision:room.taskState.organization?.engineering?.acceptanceRevision})} : undefined;
     this.store.transaction(() => {
-      this.store.enqueueMessage(roomId, item, JSON.stringify(input), imageBytes);
+      this.store.enqueueMessage(roomId, item, JSON.stringify({...input,...(target && {queuedTarget:target})}), imageBytes);
       this.receipt(roomId, input, { queued: true, item });
     });
     this.publishQueue(roomId);
@@ -782,10 +785,15 @@ export class RoomRuntime {
         const head = this.store.queueHead(roomId);
         if (!head) return;
         const route = this.preview(room, head);
-        const input = JSON.parse(this.store.queuedInput(roomId, head.id)) as MessageInput;
-        if (route.kind !== "invalid" && this.queueBlockedByTurn(room, route, input)) return;
+        const {queuedTarget,...input} = JSON.parse(this.store.queuedInput(roomId, head.id)) as MessageInput & {
+          queuedTarget?: {taskSourceEventId?:number;plan:boolean;revision?:number} };
+        const stale = queuedTarget && (room.taskState.taskSourceEventId !== queuedTarget.taskSourceEventId ||
+          queuedTarget.plan && (route.kind === "invalid" || !this.planningWithNeon(room,route,input) ||
+            room.taskState.organization?.engineering?.acceptanceRevision !== queuedTarget.revision));
+        if (!stale && route.kind !== "invalid" && this.queueBlockedByTurn(room, route, input)) return;
         drain.roleId = route.kind === "invalid" ? undefined : route.roleId;
         try {
+          if (stale) conflict("排队期间原委托已变更，此消息未派发。");
           if (!await this.send(room, input, head.id) && this.store.hasQueuedMessage(roomId, head.id)) return;
         } catch (error) {
           if (!(error instanceof HttpError)) throw error;
@@ -908,6 +916,8 @@ export class RoomRuntime {
     if (input.mode === "consult" && route.kind !== "direct") throw new HttpError(400, "点名要咨询的角色，例如 @astra");
     if (input.mode === "work") {
       if (this.newFlow !== 9 && !this.planningWithNeon(room, route, input)) conflict("New V9 work is disabled");
+      if (route.kind === "direct" && route.roleId === room.taskState.team?.neonRoleId && room.taskState.organization?.flowVersion === 9 &&
+        hasUnfinishedTask(room.taskState) && !this.planningWithNeon(room,route,input)) conflict("当前委托不在可登记子任务的实现阶段。");
       if (!room.taskState.team || (route.kind === "direct" && ![room.taskState.team.astraRoleId, room.taskState.team.neonRoleId].includes(route.roleId))) {
         throw new HttpError(400, "工程委托只能交给房间的 Astra 或 Neon");
       }
@@ -1052,7 +1062,7 @@ export class RoomRuntime {
         }),
         organization: { ...revoked, phase, evidence: reconsidering ? org.evidence : undefined,
           ...(org.engineering && { engineering: { ...org.engineering, acceptanceRevision: org.engineering.acceptanceRevision + 1,
-            acceptance: [...org.engineering.acceptance, input.text], audit: undefined, stage: reconsidering ? "audit" : org.engineering.stage === "understand" ? "understand" : "implement" } }),
+            acceptance: [...org.engineering.acceptance, input.text], verificationIntent:undefined, audit: undefined, stage: reconsidering ? "audit" : org.engineering.stage === "understand" ? "understand" : "implement" } }),
           steeringEventIds: [...(org.steeringEventIds ?? []), event.id] },
         ...(input.test && { test: input.test }),
       });

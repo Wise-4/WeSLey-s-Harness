@@ -9,6 +9,7 @@
   "scripts": {
     "typecheck": "tsc -p scripts && tsc -p scripts/probes && tsc -p scripts/integration && pnpm -r typecheck",
     "dev": "tsx scripts/dev.ts",
+    "dev:v9": "tsx scripts/dev.ts --v9",
     "dev:server": "tsx packages/server/src/index.ts",
     "p2:accept": "pnpm --filter @myharness/web build && node --import tsx scripts/run-integration.ts",
     "v4:memory:accept": "node --import tsx scripts/integration/v4-markdown-chunker.ts && node --import tsx scripts/integration/v4-knowledge-memory.ts",

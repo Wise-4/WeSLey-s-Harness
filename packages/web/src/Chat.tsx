@@ -33,7 +33,7 @@ import "./chat.css";
 
 const timeFormat = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
 const visibleEvents = new Set<RoomEvent["kind"]>([
-  "human_message", "agent_message", "test_result", "commit_created", "decision_requested", "briefing",
+  "human_message", "agent_message", "test_result", "commit_created", "technical_result", "decision_requested", "briefing",
   "restart_detected", "previous_processes_detached", "quota_exhausted", "paused", "stopped",
   "tool_denied", "attachment_notice", "worktree_missing", "memory.updated", "agent_silent",
 ]);
@@ -516,6 +516,14 @@ const TimelineEvent = memo(function TimelineEvent({ event, roles, rolesByHandle,
         {event.contentText && <code className="mh-commit-sha">{event.contentText}</code>}
       </EvidenceCard>;
     }
+    case "technical_result": {
+      const result = event.payload as import("@myharness/shared").EngineeringResult;
+      return <EvidenceCard event={event} focused={focused} Icon={ListChecks} title="Astra 的工程结论" tone="good">
+        <p>{result.summary}</p>
+        {result.limitations.map((item,i) => <p key={i}>未覆盖：{item}</p>)}
+        {result.evidenceEventIds.map(id => <button key={id} onClick={() => onOpenSource({id,roomId:event.roomId,sourceEventId:id,title:"工程证据 #"+id,snippet:"",createdAt:event.createdAt})}>证据 #{id}</button>)}
+      </EvidenceCard>;
+    }
     case "decision_requested":
       return <DecisionNotice card={event.payload as DecisionCard} event={event} focused={focused} {...decision!} />;
     case "briefing":
@@ -689,9 +697,12 @@ function RoomTimeline({ room, roles, display = "briefing", operator = defaultOpe
     const result: TimelineEntry[] = [];
     const directRequests = new Set(events.filter((event) => event.kind === "human_message" &&
       findRoleMentions(event.contentText?.trimStart() ?? "")[0]?.start === 0).map(({ id }) => id));
+    const narrated = new Set<number>();
     const briefs = new Map<number, Set<string>>();
     for (const event of events) {
       if (event.kind !== "briefing") continue;
+      const source = (event.payload as {taskSourceEventId?:number})?.taskSourceEventId;
+      if (source !== undefined) narrated.add(source);
       const texts = briefs.get(event.mandateEpoch) ?? new Set<string>();
       texts.add((event.payload as OrganizationState["briefing"])?.summary.trim() ?? "");
       briefs.set(event.mandateEpoch, texts);
@@ -701,6 +712,7 @@ function RoomTimeline({ room, roles, display = "briefing", operator = defaultOpe
       const payload = event.payload as ProcessPayload | undefined;
       const focused = target?.id === event.id;
       if (!focused && (event.payload as {audience?:string} | undefined)?.audience === "progress") continue;
+      if (!focused && event.kind === "technical_result" && narrated.has((event.payload as {taskSourceEventId:number}).taskSourceEventId)) continue;
       const isAgent = event.kind === "agent_message";
       const role = roleById.get(event.actorId);
       const neon = event.actorId === team?.neonRoleId || role?.handle === "neon";

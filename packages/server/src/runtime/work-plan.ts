@@ -38,7 +38,10 @@ export function registerAssignments(prior: ExecutionNode[], parentId: string, ta
     const n = keyed.get(key);
     if (!n) throw new Error("Unknown plan dependency: " + key);
     visiting.add(key);
-    for (const dep of n.dependsOn!) visit(dep);
+    for (const dep of n.dependsOn!) {
+      visit(dep);
+      if (!keyed.get(dep)!.workerTest) throw new Error("A dependency producer needs an independent test: " + dep);
+    }
     visiting.delete(key); done.add(key);
   }
   for (const n of added) visit(n.planItemKey!);

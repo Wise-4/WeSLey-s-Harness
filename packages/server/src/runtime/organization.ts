@@ -139,7 +139,7 @@ export class Organization {
     const original = room.taskState.organization!;
     const text = [
       "You are Neon assisting the current authorized engineering plan. You may declare concrete worker assignments that meet this plan's acceptance criteria. Preserve an existing planItemKey when retrying the same assignment. Astra remains responsible for engineering decisions and integration. This is a read-only planning conversation; only the main engineering job executes queued workers.",
-      this.roster(job), original.request,
+      this.astraRoster(job,this.routingRedactor(team.astraRoleId)), original.request,
       JSON.stringify({ taskSourceEventId: sourceEventId, acceptance: original.engineering!.acceptance,
         acceptanceRevision, nodes: original.nodes.filter(node => node.planItemKey) }),
       prompt,
@@ -233,7 +233,7 @@ export class Organization {
         const summary = JSON.stringify([node.workerTest.command, ...node.workerTest.args]) + " exit=" + evidence.exitCode + "\n" + resultTest.output.slice(-8000);
         this.rooms.change(room, room.status, {}, system("test_result", summary, {
           ...resultTest, command: node.workerTest, tree: evidence.tree, nodeId: id, turnId: result.turnId,
-          taskSourceEventId: job.sourceEventId, history,
+          taskSourceEventId: job.sourceEventId, history, ...(org.flowVersion === 9 && {audience:"progress"}),
         }), () => this.store.recordWorkerTest(result.turnId, evidence));
         if (org.flowVersion === 9 && evidence.exitCode !== 0) throw new Error("Independent worker check failed; output cannot satisfy a dependency");
       }
@@ -281,8 +281,12 @@ export class Organization {
         const card = { id, handle, model: effectiveModel ?? null, eligibleForAssignment,
           routing: routing && { ...routing, capabilityLabel: routing.capabilityLabel && redact(routing.capabilityLabel) } };
         if (!eligibleForAssignment) return card;
-        const { attempts, experience } = this.store.workerFeedback(room.workspaceId, id);
+        const { attempts, experience, combinations } = this.store.workerFeedback(room.workspaceId, id);
         return { ...card, performance: summarizeWorkerAttempts(attempts),
+          ...(room.taskState.organization?.flowVersion === 9 && { combinations: (combinations ?? []).slice(0,8).map(({execution,nodes,turns,timeoutTurns,tests,conflicts}) => ({
+            host:execution?.host ?? null, model:execution?.model ?? null, effort:execution?.effort ?? null, kind:execution?.taskKind ?? null,
+            profileVersion:execution?.profileVersion ?? null,nodes,turns,timeoutTurns,tests,conflicts,
+          })) }),
           experience: { ...experience, note: redact(experience.note) } };
       }) });
   }
@@ -464,6 +468,14 @@ export class Organization {
       }
 
       const astra = this.node(job, "astra", team.astraRoleId, org.assignment?.goal ?? org.request, neon);
+      if (org.engineering!.stage === "verify") {
+        const intent = org.engineering!.verificationIntent!;
+        if (org.phase !== "review" || !org.evidence || !this.verificationEvent(job,org.evidence,org.engineering!.acceptanceRevision)) {
+          await this.verify(job,astra,intent.test,intent.summary);
+        }
+        this.setEngineering(job, { stage: this.org(job).evidence!.exitCode === 0 ? "audit" : "implement", verificationIntent:undefined, audit:undefined });
+        continue;
+      }
       if (org.phase === "review") {
         await this.engineeringReview(job, astra);
         continue;
@@ -487,7 +499,7 @@ export class Organization {
         ? "You are Astra, the engineering owner. Understand the operator's original goal and constraints, investigate causes, and propose or verify the smallest useful solution. This turn is read-only. Use report with kind diagnosis or poc for an evidence-backed result, propose_work for a proposal awaiting authorization, or begin_engineering for authorized code changes. Do not turn a discussion into implementation. You may call explore for independent research."
         : "You are Astra, the engineering owner. Implement the authorized acceptance criteria in this task worktree or delegate independent writing tasks. Assign one owner to shared interfaces and state changes, choose reviewers independently, and report changes with a real regression command. Resolve engineering conflicts yourself; ask the operator only for material product choices.";
       const prompt = [
-        instructions, this.astraRoster(job, redact), org.request,
+        instructions, "Use observed comparable host/model/effort and independent tests to choose workers. Zero samples means unknown. Include rationale, dependencies, write ownership and regression checks for each producer.", this.astraRoster(job, redact), org.request,
         org.assignment && JSON.stringify({ ...org.assignment, preferences: redact(org.assignment.preferences) }),
         JSON.stringify({ acceptance: engine.acceptance, acceptanceRevision: engine.acceptanceRevision }),
         org.feedback && redact(org.feedback),
@@ -524,8 +536,7 @@ export class Organization {
           if (action.kind && action.kind !== "change") throw new Error("An implementation worktree must be delivered as a verified change");
           const test = this.rooms.current(job).taskState.test ?? action.test;
           if (!test) throw new Error("Code changes require a real verification command");
-          await this.verify(job, astra, test, action.summary);
-          this.setEngineering(job, { stage: this.org(job).evidence!.exitCode === 0 ? "audit" : "implement", audit: undefined });
+          this.setEngineering(job, { stage:"verify", verificationIntent:{test,summary:action.summary}, audit:undefined });
         }
       }
     }
@@ -1173,7 +1184,7 @@ export class Organization {
           feedback: exitCode === 0 ? summary : "Regression failed. Fix the cause before reporting.\n" + verification }, "auditing",
           { lastTestCommand: JSON.stringify([test.command, ...test.args]), lastTestExitCode: exitCode },
           system("test_result", verification, { command: test, ...result, tree: evidence.tree, taskSourceEventId: job.sourceEventId, history,
-            ...(org.flowVersion === 9 && { acceptanceRevision: org.engineering!.acceptanceRevision }),
+            ...(org.flowVersion === 9 && { acceptanceRevision: org.engineering!.acceptanceRevision, audience:"progress" }),
           }));
       } catch (error) {
         await git(cwd, ["update-ref", "-d", ref, commit], { hooksPath }).catch(() => undefined);
