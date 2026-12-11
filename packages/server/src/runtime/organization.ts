@@ -3,7 +3,7 @@ import { lstat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { summarizeWorkerAttempts, workerFeedbackSampleSize, type CommandSpec, type ExecutionNode, type GitSnapshot,
   type OrganizationState, type RoleProfile, type RoomStatus, type TaskState, type WorkerBatch } from "@myharness/shared";
-import { checkProtectedCleanupIndex, commitAudited, compareDiff, copyProtectedWorkspaceFiles, createTaskWorktree, currentHead, diff, git, GitConflictError, protectedWorkspacePaths, protectWorkspacePaths, removeProtectedWorkspaceFiles, restore, roomTaskFileRoot, snapshot, temporaryDirectory, updateRefs, worktreeHasUnprotectedChanges } from "../git/git-guard.js";
+import { checkProtectedCleanupIndex, commitAudited, compareDiff, copyProtectedWorkspaceFiles, createExperimentWorktree, createTaskWorktree, currentHead, diff, git, GitConflictError, protectedWorkspacePaths, protectWorkspacePaths, removeProtectedWorkspaceFiles, restore, roomTaskFileRoot, snapshot, temporaryDirectory, updateRefs, worktreeHasUnprotectedChanges } from "../git/git-guard.js";
 import { WorktreeProtectionError } from "../git/worktree-environment.js";
 import { ProcessExitUnconfirmedError } from "../process/process-supervisor.js";
 import type { OrganizationAction, WorkerAssignment, WorkerExperienceInput } from "../transport/mcp-bridge.js";
@@ -28,6 +28,13 @@ const snapshotMatches = (a: GitSnapshot, b: GitSnapshot) =>
   a.head === b.head && a.indexTree === b.indexTree && a.worktreeTree === b.worktreeTree;
 const evidenceSnapshot = (evidence: Evidence): GitSnapshot =>
   ({ head: evidence.head, indexTree: evidence.indexTree, worktreeTree: evidence.tree });
+async function checkReviewCopy(path: string, candidate: GitSnapshot) {
+  const actual = await snapshot(path);
+  if (!snapshotMatches(actual, { head: candidate.head, indexTree: candidate.worktreeTree, worktreeTree: candidate.worktreeTree })) {
+    throw new GitConflictError("The review checkout differs from the verified candidate. Restore local changes and verify the candidate before reporting.");
+  }
+}
+
 const workerPending = ({ workerStage }: ExecutionNode) =>
   workerStage === "queued" || workerStage === "running" || workerStage === "interrupted" || workerStage === "failed";
 const workerResult = ({ id, roleId, goal, workerStage, commit, worktree, progress, summary, changes }: ExecutionNode) =>
@@ -98,17 +105,53 @@ export class Organization {
     this.update(job, { nodes: this.org(job).nodes.map((node) => node.id === id ? { ...node, ...patch } : node) });
   }
 
-  private async read(job: Job, role: RoleProfile, prompt: string, options: TurnOptions) {
-    const scene = await this.delivery.scene(this.rooms.current(job));
-    const copy = await this.delivery.acquireReadonlyCopy(job.roomId, scene);
+  private async readSnapshot(job: Job, role: RoleProfile, prompt: string, options: TurnOptions) {
+    const copy = await this.delivery.acquireReadonlyCopy(job.roomId, await this.delivery.scene(this.rooms.current(job)));
     try { return await this.turns.runRole(job, role, copy.path, "readonly", prompt, options); }
     finally { if (!job.unverified) await copy.release(); }
   }
 
-  async direct(job: Job, role: RoleProfile, prompt: string, consult = false, v9 = false) {
+  private async inspect(job: Job, role: RoleProfile, prompt: string, options: TurnOptions, candidate?: GitSnapshot) {
+    const room = this.rooms.current(job);
+    if (room.taskState.organization?.flowVersion !== 9) return this.readSnapshot(job, role, prompt, options);
+
+    const scene = candidate
+      ? { repoRoot: this.repoRoot(job), head: candidate.head, tree: candidate.worktreeTree }
+      : await this.delivery.scene(room);
+    const copy = await createExperimentWorktree(scene.repoRoot, scene.head, scene.tree);
+    try {
+      const inspection: TurnOptions = { ...options, checkout: "private" };
+      let checkedVerdict = false;
+      const onAction = options.onAction;
+      if (candidate && onAction) {
+        inspection.onAction = async (action, checkTurn) => {
+          const verdict = action.type === "submit_audit" || action.type === "accept_result";
+          if (verdict) await checkReviewCopy(copy.path, candidate);
+          checkTurn();
+          const receipt = await onAction(action, checkTurn);
+          checkedVerdict = verdict;
+          return receipt;
+        };
+      }
+      const result = await this.turns.runRole(job, role, copy.path, "edit", prompt, inspection);
+      if (checkedVerdict && candidate) await checkReviewCopy(copy.path, candidate);
+      return result;
+    } finally {
+      if (!job.unverified) await copy.cleanup();
+    }
+  }
+
+  async direct(job: Job, role: RoleProfile, prompt: string,
+    { access = "edit", flowVersion }: { access?: "edit" | "readonly"; flowVersion?: 9 } = {}) {
+    if (flowVersion === 9) {
+      await this.turns.runRole(job, role, this.repoRoot(job), access, prompt, {
+        tier: "direct", instanceId: randomUUID(), conclusion: true, personalDialogue: true,
+      });
+      return;
+    }
     await this.delivery.checkTaskWorktree(job);
-    if (consult) {
-      await this.read(job, role, prompt, { tier: "direct", instanceId: randomUUID(), conclusion: true, recoverReadOnlyTools: v9 });
+    if (access === "readonly") {
+      await this.readSnapshot(job, role, prompt, { tier: "direct", instanceId: randomUUID(), conclusion: true });
       return;
     }
     await this.turns.runRole(job, role, this.repoRoot(job), "edit", prompt, {
@@ -138,13 +181,13 @@ export class Organization {
     const role = this.role(team.neonRoleId);
     const original = room.taskState.organization!;
     const text = [
-      "You are Neon assisting the current authorized engineering plan. You may declare concrete worker assignments that meet this plan's acceptance criteria. Preserve an existing planItemKey when retrying the same assignment. Astra remains responsible for engineering decisions and integration. This is a read-only planning conversation; only the main engineering job executes queued workers.",
+      "You are Neon assisting the current authorized engineering plan. You may declare concrete worker assignments that meet this plan's acceptance criteria. Preserve an existing planItemKey when retrying the same assignment. Astra remains responsible for engineering decisions and integration. Use your private checkout for planning checks. The main engineering job executes queued workers.",
       this.astraRoster(job,this.routingRedactor(team.astraRoleId)), original.request,
       JSON.stringify({ taskSourceEventId: sourceEventId, acceptance: original.engineering!.acceptance,
         acceptanceRevision, nodes: original.nodes.filter(node => node.planItemKey) }),
       prompt,
     ].join("\n\n");
-    await this.read(job, role, text, {
+    await this.inspect(job, role, text, {
       tier: "direct", instanceId: randomUUID(), actions: ["assign_workers"],
       onAction: async (action, checkTurn) => {
         const current = requirePlan();
@@ -166,13 +209,16 @@ export class Organization {
     return this.rooms.workspace(this.rooms.current(job).workspaceId).repoRoot;
   }
 
-  private async turn(job: Job, id: string, prompt: string, actions: ActionName[], cwd?: string, mode: "edit" | "readonly" = "edit") {
+  private async turn(job: Job, id: string, prompt: string, actions: ActionName[], cwd?: string,
+    { mode = "edit", dialogue = false, candidate }: { mode?: "edit" | "readonly"; dialogue?: boolean; candidate?: GitSnapshot } = {}) {
     const room = this.rooms.current(job);
     const org = room.taskState.organization!;
     const node = org.nodes.find((node) => node.id === id)!;
     const role = this.role(node.roleId);
     const team = room.taskState.team!;
-    const worker = node.tier === "subagent" && (org.flowVersion === 9 || cwd && org.phase === "astra") ? { nodeId: id, reworkOf: node.reworkOf } : undefined;
+    const taskKind = cwd ? "implementation" : actions.includes("submit_audit") ? "review" : "investigation";
+    const worker: TurnOptions["worker"] = node.tier === "subagent" && (org.flowVersion === 9 || cwd && org.phase === "astra")
+      ? { nodeId: id, reworkOf: node.reworkOf, taskKind } : undefined;
     const corrections = org.steeringEventIds?.map((eventId) => this.store.getEvent(room.workspaceId, eventId)!.contentText);
     if (corrections?.length) {
       prompt += "\n\nOperator corrections, in order. Follow later instructions where they conflict. " +
@@ -186,6 +232,8 @@ export class Organization {
     let lastProgressAt = -Infinity;
     let lastProgress: string | undefined;
     const options: TurnOptions = {
+      personalDialogue: dialogue,
+      checkout: cwd && !dialogue && mode === "edit" && node.tier !== "neon" ? "task" : undefined,
       tier: node.tier, nodeId: node.id, instanceId: node.tier === "subagent" || !cwd ? node.id : undefined, actions, worker, astraRouting,
       onAction: async (selected, checkTurn) => {
         this.rooms.current(job);
@@ -220,9 +268,9 @@ export class Organization {
       } }),
     };
     job.roleIds.add(role.id);
-    if (cwd && mode === "edit" && node.tier !== "neon" && node.worktree !== cwd) this.setNode(job, id, { worktree: cwd });
+    if (cwd && options.checkout === "task" && node.worktree !== cwd) this.setNode(job, id, { worktree: cwd });
     try {
-      const result = cwd ? await this.turns.runRole(job, role, cwd, mode, prompt, options) : await this.read(job, role, prompt, options);
+      const result = cwd ? await this.turns.runRole(job, role, cwd, mode, prompt, options) : await this.inspect(job, role, prompt, options, candidate);
       if (worker && node.workerTest) {
         const before = await snapshot(cwd!);
         const resultTest = await this.turns.execute(job, cwd!, node.workerTest);
@@ -446,11 +494,11 @@ export class Organization {
       }
       if (org.phase === "neon") {
         const prompt = [
-          "You are Neon, the communication partner. Answer ordinary conversation directly. For substantive diagnosis, experiments, or implementation, give Astra the operator's original request and source references. Astra owns the solution and technical acceptance. You may dispatch independent investigations from the configured pool.",
+          "You are Neon, the communication partner. Answer ordinary conversation directly. For substantive diagnosis, experiments, or implementation, give Astra the operator's original request and source references. Astra owns the solution and technical acceptance. You may use project tools for the requested task and dispatch independent investigations from the configured pool. Honor requests to analyze or propose before editing.",
           this.roster(job), org.request, org.feedback,
         ].filter(Boolean).join("\n\n");
         const { action, text } = await this.turn(job, neon, prompt,
-          ["explore", "assign_astra", "propose_work", "escalate_functional"], this.repoRoot(job), "readonly");
+          ["explore", "assign_astra", "propose_work", "escalate_functional"], this.repoRoot(job), { dialogue: true });
         if (!action) {
           this.finish(job, text);
           return;
@@ -501,7 +549,7 @@ export class Organization {
       const redact = this.routingRedactor(team.astraRoleId);
       const understanding = engine.stage === "understand";
       const instructions = understanding
-        ? "You are Astra, the engineering owner. Understand the operator's original goal and constraints, investigate causes, and propose or verify the smallest useful solution. This turn is read-only. Use report with kind diagnosis or poc for an evidence-backed result, propose_work for a proposal awaiting authorization, or begin_engineering for authorized code changes. Do not turn a discussion into implementation. You may call explore for independent research."
+        ? "You are Astra, the engineering owner. Understand the operator's original goal and constraints, investigate causes, and propose or verify the smallest useful solution. Use the project tools within the operator's stated scope. A discussion or request for a plan is authorization to investigate. Use report with kind diagnosis or poc for an evidence-backed result, propose_work for a proposal awaiting authorization, or begin_engineering for authorized code changes. Do not turn a discussion into implementation. You may call explore for independent research."
         : "You are Astra, the engineering owner. Implement the authorized acceptance criteria in this task worktree or delegate independent writing tasks. Assign one owner to shared interfaces and state changes, choose reviewers independently, and report changes with a real regression command. Resolve engineering conflicts yourself; ask the operator only for material product choices.";
       const prompt = [
         instructions, "Use observed comparable host/model/effort and independent tests to choose workers. Zero samples means unknown. Include rationale, dependencies, write ownership and regression checks for each producer.", this.astraRoster(job, redact), org.request,
@@ -509,8 +557,12 @@ export class Organization {
         JSON.stringify({ acceptance: engine.acceptance, acceptanceRevision: engine.acceptanceRevision }),
         org.feedback && redact(org.feedback),
       ].filter(Boolean).join("\n\n");
+      const reviewed = org.diffReview?.opening;
+      // A formal follow-up can still target an unmerged task. Let it inspect that scene without editing the retained candidate.
+      const inspectTask = understanding && (reviewed !== undefined || !!this.rooms.current(job).taskState.worktreePath);
       const response = understanding
-        ? await this.turn(job, astra, prompt, ["explore", "begin_engineering", "report", "propose_work", "escalate_functional"], this.rooms.current(job).taskState.worktreePath ?? this.repoRoot(job), "readonly")
+        ? await this.turn(job, astra, prompt, ["explore", "begin_engineering", "report", "propose_work", "escalate_functional"],
+          inspectTask ? undefined : this.repoRoot(job), inspectTask ? { candidate: reviewed } : { dialogue: true })
         : await this.edit(job, astra, prompt, ["assign_workers", "resolve_worker", "explore", "report", "escalate_functional"]);
       const action = response.action;
       if (!action) throw new Error("Astra must record a proposal, result, delegated task or product decision");
@@ -562,7 +614,7 @@ export class Organization {
   }
 
   private recordInvestigation(job: Job, action: Extract<OrganizationAction, { type: "report" }>) {
-    if (action.kind !== "diagnosis" && action.kind !== "poc") throw new Error("A read-only report requires kind diagnosis or poc");
+    if (action.kind !== "diagnosis" && action.kind !== "poc") throw new Error("An investigation report requires kind diagnosis or poc");
     if (!action.evidenceEventIds?.length || action.limitations === undefined) {
       throw new Error("A result requires event evidence and explicit limitations");
     }
@@ -635,11 +687,11 @@ export class Organization {
       const reviewer = this.node(job, "subagent", role.id, "Independent acceptance review", astra);
       const patch = (await diff(cwd, room.taskState.baseCommitSha!, current)).patch;
       const prompt = [
-        "You are an independent reviewer of the exact candidate below. Read the operator's original request and acceptance criteria before inspecting the code. Review functional behavior, unnecessary defensive code and performance. Cite concrete findings; mark missing performance comparisons unverified. A worker's own success claim is reference material. Use submit_audit to return a verdict and the evidence for each dimension. Product ambiguities may use escalate_functional.",
+        "You are an independent reviewer with a private checkout of the exact candidate below. You may run checks here. Keep temporary test artifacts outside the candidate tree or clean them up before submitting your verdict. Read the operator's original request and acceptance criteria before inspecting the code. Review functional behavior, unnecessary defensive code and performance. Cite concrete findings; mark missing performance comparisons unverified. A worker's own success claim is reference material. Use submit_audit to return a verdict and the evidence for each dimension. Product ambiguities may use escalate_functional.",
         org.request, JSON.stringify({ acceptance: engine.acceptance, acceptanceRevision: engine.acceptanceRevision }),
         JSON.stringify(evidence), patch.slice(0, 48000),
       ].join("\n\n");
-      const { action, throughEventId } = await this.turn(job, reviewer, prompt, ["submit_audit", "escalate_functional"]);
+      const { action, throughEventId } = await this.turn(job, reviewer, prompt, ["submit_audit", "escalate_functional"], undefined, { candidate: current });
       if (action?.type === "escalate_functional") {
         this.setEngineering(job, { stage: org.revisionLimitReview ? "audit" : "implement", audit: undefined });
         this.decision(job, action, org.revisionLimitReview ? "review" : "astra");
@@ -682,10 +734,10 @@ export class Organization {
     }
 
     const prompt = [
-      "You are Astra, responsible for the final engineering decision. The daemon ran the regression command and an independent session reviewed this exact candidate. Inspect their evidence and limitations. Accept using accept_result only when the original goal is met. Use escalate_functional for an unresolved product decision. This round is read-only.",
+      "You are Astra, responsible for the final engineering decision. The daemon ran the regression command and an independent session reviewed this exact candidate. Inspect their evidence and limitations. Accept using accept_result only when the original goal is met. Use escalate_functional for an unresolved product decision. Run any additional checks in your private checkout and leave the candidate tree intact for acceptance.",
       org.request, JSON.stringify({ acceptance: engine.acceptance, acceptanceRevision: engine.acceptanceRevision }), JSON.stringify(evidence), JSON.stringify(audit),
     ].join("\n\n");
-    const { action, throughEventId } = await this.turn(job, astra, prompt, ["accept_result", "escalate_functional"]);
+    const { action, throughEventId } = await this.turn(job, astra, prompt, ["accept_result", "escalate_functional"], undefined, { candidate: current });
     if (action?.type === "escalate_functional") {
       this.setEngineering(job, { stage: org.revisionLimitReview ? "audit" : "implement", audit: undefined });
       this.decision(job, action, org.revisionLimitReview ? "review" : "astra");
@@ -751,7 +803,7 @@ export class Organization {
       "You are Neon, communicating an accepted result. Explain its background, established cause, solution, evidence, effect and remaining uncertainty concisely. Preserve every stated limitation. The accepted technical result is already stored; no implementation, approval or verification action is needed. Answer the operator in their language.",
       this.org(job).request, JSON.stringify(result),
     ].join("\n\n");
-    const { text } = await this.turn(job, neon, prompt, [], this.repoRoot(job), "readonly");
+    const { text } = await this.turn(job, neon, prompt, [], this.repoRoot(job), { mode: "readonly" });
     this.finish(job, text);
   }
 

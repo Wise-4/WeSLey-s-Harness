@@ -11,7 +11,7 @@ export type RoomResumeInput = { target: "conversation"; requestEventId: number }
 export interface RoomConversationRouting {
   messageFlowVersion?: 8 | 9;
   conversationRoleId?: string;
-  resumeTarget?: { kind: "conversation"; roleId: string; requestEventId: number } | { kind: "organization"; roleId: string };
+  resumeTarget?: { kind: "conversation"; roleId: string; requestEventId: number; reconcile?: true } | { kind: "organization"; roleId: string };
   organizationResumeRoleId?: string;
 }
 

@@ -1,5 +1,5 @@
 import type { AcpConfigOptionView, AgentParticipant, DiffReviewVersion, MessageDelivery, MessageImageInput,
-  RoleProfile, RoomConversationRouting, RoomQueueItem, StoredEventKind, RoomFileReference, RoomRoleOverride, RoomStatus, TaskState, WorkspaceSettings } from "@myharness/shared";
+  RoleProfile, RoomConversationRouting, RoomDisplayState, RoomQueueItem, StoredEventKind, RoomFileReference, RoomRoleOverride, RoomStatus, TaskState, WorkspaceSettings } from "@myharness/shared";
 import type { LiveTurn } from "@myharness/shared";
 
 export type { LiveTurn };
@@ -37,6 +37,7 @@ export interface RoomSummary {
   workspaceId: string;
   title: string;
   status: RoomStatus;
+  displayState?: RoomDisplayState;
   taskState: TaskState;
   createdAt: number;
   updatedAt: number;
@@ -126,3 +127,14 @@ export const statusLabels: Record<RoomStatus, string> = {
   stopping: "停止中",
   needs_check: "待核对",
 };
+
+export function dialogueStatusLabel(state: RoomDisplayState, roles: readonly Pick<RoleProfile, "id" | "handle">[]): string {
+  const handle = roles.find(role => role.id === state.conversationRoleId)?.handle;
+  const name = handle ? "@" + handle : "角色";
+  switch (state.status) {
+    case "discussing": return name + " 正在回复";
+    case "idle": return "可继续与 " + name + " 对话";
+    case "paused": return "与 " + name + " 的对话已中断";
+    default: return statusLabels[state.status];
+  }
+}

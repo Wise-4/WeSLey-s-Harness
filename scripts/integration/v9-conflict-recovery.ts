@@ -96,7 +96,7 @@ async function fixture(handle: string, root: string) {
             test: { command: process.execPath, args: ["check.mjs", "consumer", "c"] } });
         }
       } else if (tools.includes("submit_audit")) {
-        assert.equal(mode, "readonly");
+        assert.equal(mode, "edit");
         await call("submit_audit", { verdict: "pass", summary: "Independent review verified the complete combined output", findings: [],
           coverage: {
             functional: { status: "passed", detail: "Every producer and C retain the expected value" },

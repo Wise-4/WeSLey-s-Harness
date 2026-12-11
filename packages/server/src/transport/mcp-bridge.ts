@@ -67,7 +67,7 @@ const actionSchemas = {
   accept_result: z.object({ summary: textField }).strict(),
 };
 const actionDescriptions = {
-  explore: "Assign parallel read-only investigations. Specify role IDs and the question each should investigate.",
+  explore: "Assign parallel investigations. Specify role IDs and the question each should investigate.",
   resolve_worker: "Confirm a manually integrated conflicting plan item. Supply a real regression command for the integrated parent candidate.",
   assign_workers: "V9: every editing task requires a stable planItemKey, writeScope (relative paths or named ownership units), rationale and optional dependsOn keys. Dispatch isolated editing tasks. A role may be used more than once. An optional test command runs in that worker's worktree. " +
     "Set reworkOf to a prior worker node ID only for a follow-up to that worker's assignment.",
@@ -75,7 +75,7 @@ const actionDescriptions = {
   assign_astra: "Delegate engineering ownership with background, goal, constraints and a summary of applicable engineering preferences.",
   begin_engineering: "Begin authorized implementation in the isolated task worktree. Freeze its acceptance criteria and choose a configured independent review role.",
   propose_work: "Record a concrete proposal and its source events for the operator to authorize later.",
-  report: "Report a result. Engineering changes require a local verification command (program and argv). A V9 read-only diagnosis or POC includes public event evidence and explicit limitations.",
+  report: "Report a result. Engineering changes require a local verification command (program and argv). A V9 diagnosis or POC includes public event evidence and explicit limitations.",
   escalate_functional: "Escalate a functional decision. Give the concrete question and distinct options with stable IDs.",
   review: "Approve the reviewed tree or request non-functional revision. Give a concise evidence-based summary.",
   submit_audit: "Submit independent review of this exact candidate and acceptance revision. Cover functionality, code restraint, and performance, marking anything unverified. A pass requires functional evidence and no open findings.",

@@ -13,7 +13,7 @@ import type { RoleProfile } from "../../packages/shared/src/index.js";
 import { startDaemon } from "../../packages/server/src/index.js";
 import { Store, type RoomEvent, type RoomRecord } from "../../packages/server/src/storage/store.js";
 
-type Scenario = "diagnosis" | "poc" | "proposal" | "change" | "foreign" | "rework" | "fuse" | "stale" | "acceptance";
+type Scenario = "diagnosis" | "poc" | "proposal" | "change" | "foreign" | "rework" | "fuse" | "stale" | "acceptance" | "diff-reception";
 interface Scene {
   scenario: Scenario;
   source: number;
@@ -65,9 +65,26 @@ async function fixture(handle: string, root: string) {
     });
     await appendFile(join(root, "turns.jsonl"), JSON.stringify({ scenario: scene.scenario, handle, cwd, mode, sessionId, tools }) + "\n");
 
-    if (tools.includes("submit_audit")) {
+    if (scene.scenario === "poc" && handle === "reviewer") {
+      const side = text.endsWith("experiment-left") ? "left" : "right";
+      assert(text.endsWith("experiment-" + side));
+      assert.equal(mode, "edit");
+      await writeFile(join(cwd,"probe-marker"),side);
+      await writeFile(join(root,"ready-" + side),cwd);
+      const other = side === "left" ? "right" : "left";
+      const deadline = Date.now() + 15000;
+      let otherDirectory = "";
+      while (!otherDirectory) {
+        otherDirectory = await readFile(join(root,"ready-" + other),"utf8").catch(() => "");
+        assert(Date.now() < deadline, "Both investigators must run concurrently");
+        if (!otherDirectory) await delay(20);
+      }
+      assert.notEqual(cwd,otherDirectory);
+      assert.equal(await readFile(join(cwd,"probe-marker"),"utf8"),side);
+      await send("INDEPENDENT_EVIDENCE_" + side);
+    } else if (tools.includes("submit_audit")) {
       assert.equal(handle, "reviewer");
-      assert.equal(mode, "readonly");
+      assert.equal(mode, "edit");
       assert(text.includes("acceptanceRevision") && text.includes("fixture verification passed"));
       assert(!tools.includes("assign_workers") && !tools.includes("accept_result"));
       const auditFile = join(root, scene.scenario + "-audits");
@@ -88,7 +105,7 @@ async function fixture(handle: string, root: string) {
         store.close();
       }
       const revise = scene.scenario === "fuse" || scene.scenario === "rework" && first;
-      await call("submit_audit", {
+      const report = {
         verdict: revise ? "revise" : "pass", summary: revise ? "Independent review asks for another implementation check" : "Independent reviewer observed correct output",
         findings: revise ? ["The independent review requires a focused repair"] : [],
         coverage: {
@@ -96,19 +113,40 @@ async function fixture(handle: string, root: string) {
           quality: { status: "passed", detail: "Only the required output file changed" },
           performance: { status: "unverified", detail: "No comparable performance baseline was measured" },
         },
-      });
+      };
+      if (scene.scenario === "change") {
+        const candidate = join(cwd,"output.txt");
+        const original = await readFile(candidate,"utf8");
+        const parent = await readFile(join(root, "change-writer"),"utf8");
+        assert.notEqual(cwd,parent);
+        await writeFile(candidate,"reviewer-only experiment\n");
+        assert.equal(await readFile(join(parent,"output.txt"),"utf8"),original);
+        const altered = await rpc("tools/call",{name:"submit_audit",arguments:report});
+        assert(altered.result?.isError && altered.result.content?.some(e=>e.text?.includes("differs from the verified candidate")));
+        await writeFile(candidate,original);
+      }
+      await call("submit_audit", report);
+      if (first && scene.scenario === "change") await writeFile(join(cwd,"after-verdict"),"post-report scratch change");
       await send("Independent functional audit completed");
     } else if (tools.includes("accept_result")) {
       assert.equal(handle, "astra");
-      assert.equal(mode, "readonly");
+      assert.equal(mode, "edit");
       assert(text.includes("No comparable performance baseline"));
       assert(!tools.includes("begin_engineering") && !tools.includes("assign_workers"));
       await call("accept_result", { summary: "Accepted the verified output and recorded performance limits" });
       await send("Engineering result accepted");
     } else if (tools.includes("begin_engineering")) {
       assert.equal(handle, "astra");
-      assert.equal(mode, "readonly");
-      if (scene.scenario === "proposal") {
+      assert.equal(mode, "edit");
+      if (scene.scenario === "diff-reception") {
+        assert.equal(await readFile(join(cwd,"output.txt"),"utf8"),"accepted output\n");
+        const writer = await readFile(join(root,"change-writer"),"utf8");
+        assert.notEqual(cwd,writer);
+        await writeFile(join(cwd,"output.txt"),"trial only\n");
+        await call("propose_work",{summary:"Rechecked the exact selected diff",sourceEventIds:[scene.source]});
+      } else if (scene.scenario === "poc" && !text.includes("INDEPENDENT_EVIDENCE_right")) {
+        await call("explore", {tasks:["experiment-left","experiment-right"].map(task => ({roleId:scene.reviewer,task}))});
+      } else if (scene.scenario === "proposal") {
         await call("propose_work", { summary: "Propose a focused repair and its acceptance test", sourceEventIds: [scene.source] });
       } else if (["change", "rework", "fuse", "stale", "acceptance"].includes(scene.scenario)) {
         await call("begin_engineering", { acceptance: ["output.txt contains the requested value"], reviewerRoleId: scene.reviewer });
@@ -155,6 +193,7 @@ async function verify() {
   const root = await realpath(await mkdtemp(join(tmpdir(), "myharness-v9-ownership-")));
   const repo = join(root, "repo");
   const data = join(root, "state");
+  const previousFlow = process.env.MYHARNESS_FLOW_VERSION;
   let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
   const git = (...args: string[]) => run("git", args, { cwd: repo, windowsHide: true });
   async function api<T>(path: string, status: number, method = "GET", body?: unknown) {
@@ -175,6 +214,7 @@ async function verify() {
     }
   }
   try {
+    process.env.MYHARNESS_FLOW_VERSION = "9";
     await mkdir(repo);
     await git("init", "--initial-branch=main", "--template=");
     await git("config", "user.name", "Harness");
@@ -257,6 +297,12 @@ async function verify() {
       }
       if (scenario === "change") {
         assert.equal(done.status, "paused", JSON.stringify(done.taskState));
+        assert.match(done.taskState.pauseReason!, /review checkout differs/);
+        assert.equal(done.taskState.organization?.engineering?.result,undefined);
+        assert.equal(done.taskState.finalCommitSha,undefined);
+        await api("/rooms/" + room.id + "/resume",202,"POST",{});
+        done = await settled(room.id);
+        assert.equal(done.status,"paused",JSON.stringify(done.taskState));
         const engine = done.taskState.organization!.engineering!;
         assert.equal(engine.stage, "communicate");
         assert.equal(engine.result?.kind, "change");
@@ -279,6 +325,24 @@ async function verify() {
         assert.equal(events.filter(e => e.kind === "commit_created").length, 1);
         assert.equal(events.filter(e => e.kind === "test_result").length, 1);
         assert.equal((await readFile(join(root, scenario + "-verification-count"), "utf8")).trim(), "verified");
+
+        const path = "/rooms/" + room.id;
+        const { review } = await api<{review:{id:string}}>(path + "/diffs?source=task",200);
+        const note = await api<{id:string;revision:number}>(path + "/diff-review",201,"POST",{
+          version:review.id, anchor:{path:"output.txt",side:"after",line:1}, body:"Recheck this candidate before editing",
+        });
+        await writeFile(join(root,"scene.json"),JSON.stringify({...scene,scenario:"diff-reception"}));
+        await api(path + "/diff-review/dispatch",202,"POST",{version:review.id,notes:[{id:note.id,revision:note.revision}]});
+        const checked = await settled(room.id);
+        assert.equal(checked.status,"idle",checked.taskState.pauseReason);
+        assert(checked.events.some(e => e.kind === "work_proposed" && e.contentText === "Rechecked the exact selected diff"));
+        // A subsequent ordinary wave still sees the unmerged result, even without a new Diff dispatch.
+        await api(path + "/messages",202,"POST",{text:"go"});
+        const follow = await settled(room.id);
+        assert.equal(follow.status,"idle",follow.taskState.pauseReason);
+        assert(follow.events.some(e => e.kind === "work_proposed" && e.contentText === "Rechecked the exact selected diff" &&
+          (e.payload as {taskSourceEventId?:number}).taskSourceEventId === follow.taskState.taskSourceEventId));
+        assert.equal(await readFile(join(done.taskState.worktreePath!,"output.txt"),"utf8"),"accepted output\n");
       } else {
         assert.equal(done.status, "idle", JSON.stringify(done.taskState));
         assert.equal(done.taskState.worktreePath, undefined);
@@ -293,13 +357,30 @@ async function verify() {
       assert.equal(done.taskState.organization?.phase, "done");
     }
     const turns = (await readFile(join(root, "turns.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
-    const reviewer = turns.find(({ handle }) => handle === "reviewer");
-    const implementation = turns.find(({ handle, mode }) => handle === "astra" && mode === "edit");
+    const reviewer = turns.find(({ tools }) => tools.includes("submit_audit"));
+    const implementation = turns.find(({ handle, tools }) => handle === "astra" && tools.includes("assign_workers"));
     assert(reviewer && implementation && reviewer.sessionId !== implementation.sessionId && reviewer.cwd !== implementation.cwd);
     assert.equal(await readFile(join(repo, "output.txt"), "utf8").catch(() => undefined), undefined);
+    const comparison = new Store(join(data,"data.sqlite"));
+    try {
+      const groups = comparison.workerFeedback(workspace.id,roles.reviewer!).combinations ?? [];
+      assert(groups.some(group => group.execution?.taskKind === "investigation" && group.nodes === 2));
+      assert(groups.some(group => group.execution?.taskKind === "review" && group.nodes > 0));
+      assert(!groups.some(group => group.execution?.taskKind === "implementation"));
+    } finally { comparison.close(); }
+    await assert.rejects(readFile(join(repo,"probe-marker")), {code:"ENOENT"});
+    const change = turns.filter(t => t.scenario === "change");
+    const auditTurn = change.find(t => t.tools.includes("submit_audit"));
+    const acceptanceTurn = change.find(t => t.tools.includes("accept_result"));
+    assert(auditTurn && acceptanceTurn && auditTurn.cwd !== acceptanceTurn.cwd);
+    await Promise.all([auditTurn,acceptanceTurn].map(async t => {
+      assert.equal(t.mode,"edit");
+      await assert.rejects(readFile(join(t.cwd,"output.txt")), {code:"ENOENT"});
+    }));
     console.log("PASS V9 diagnosis/POC/proposal, source ownership, independent review, same-tree acceptance changes, concurrent edits, revision fuse, and result recovery after Neon failure and daemon restart");
   } finally {
     await daemon?.close();
+    if (previousFlow === undefined) delete process.env.MYHARNESS_FLOW_VERSION; else process.env.MYHARNESS_FLOW_VERSION = previousFlow;
     await rm(root, { recursive: true, force: true });
   }
 }

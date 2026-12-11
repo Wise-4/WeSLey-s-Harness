@@ -4,16 +4,17 @@ import {
 } from "lucide-react";
 import { useCallback, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
-import type { InboxGroup, RoomSearchHit } from "@myharness/shared";
+import type { InboxGroup, RoleProfile, RoomSearchHit } from "@myharness/shared";
 import { RoleAvatar } from "./Avatar.js";
 import { RoomSearch } from "./RoomSearch.js";
 import { type OperatorProfile } from "./preferences.js";
 import { themes, type Theme } from "./themes.js";
-import { statusLabels, type RoomSummary, type Workspace } from "./types.js";
+import { dialogueStatusLabel, statusLabels, type RoomSummary, type Workspace } from "./types.js";
 import "./navigation.css";
 
 interface SidebarProps {
   workspaces: Workspace[];
+  roles: RoleProfile[];
   rooms: RoomSummary[];
   readActivity?: Readonly<Record<string, number>>;
   theme: Theme;
@@ -140,7 +141,7 @@ function StrataMark() {
 }
 
 export function Sidebar({
-  workspaces, rooms, readActivity, theme, profile, workspaceId, roomId, archivesOpen,
+  workspaces, roles, rooms, readActivity, theme, profile, workspaceId, roomId, archivesOpen,
   onWorkspaceChange, onRoomChange, onAddWorkspace, onWorkspaceSettings, onAddRoom, onManageRoles, onRenameRoom, onDeleteRoom,
   onArchiveRoom, onToggleArchives, onSearchResult, onConfigureTeam, onOpenProfile, onThemeChange, onCollapseSidebar,
 }: SidebarProps) {
@@ -152,7 +153,7 @@ export function Sidebar({
   const menuRoom = menu?.kind === "room" ? rooms.find(({ id }) => id === menu.roomId) : undefined;
   const themeName = themes.find(({ id }) => id === theme)?.label;
   const grouped: Record<InboxGroup | "archived", RoomSummary[]> = { decision: [], running: [], merge: [], idle: [], archived: [] };
-  for (const item of rooms) grouped[item.archivedAt != null ? "archived" : item.taskState.inboxGroup ?? "idle"].push(item);
+  for (const item of rooms) grouped[item.archivedAt != null ? "archived" : item.displayState?.inboxGroup ?? item.taskState.inboxGroup ?? "idle"].push(item);
 
   function toggle(next: OpenMenu) {
     setMenu((current) => current?.anchor === next.anchor ? undefined : next);
@@ -227,7 +228,8 @@ export function Sidebar({
                 {entries.map((item) => {
                   const selected = item.id === roomId;
                   const unread = !selected && readActivity !== undefined && (item.lastActivityId ?? 0) > (readActivity[item.id] ?? 0);
-                  const status = id === "running" && item.status !== "idle" ? statusLabels[item.status] : label;
+                  const status = id !== "archived" && item.displayState ? dialogueStatusLabel(item.displayState, roles)
+                    : id === "running" && item.status !== "idle" ? statusLabels[item.status] : label;
                   return <li key={item.id} className="harness-room-row" data-selected={selected || undefined}>
                     <button className="harness-room-link" type="button" aria-current={selected ? "page" : undefined}
                       aria-label={`${item.title}，${status}${unread ? "，有未读消息" : ""}`} title={`${item.title} · ${status}`}

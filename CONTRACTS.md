@@ -145,11 +145,11 @@ astra 的功能性问题先回到 neon。neon 可签发 `functional` 待决策�
 | --- | --- |
 | 普通文字；当前团队提案后单独说 `go` | 没选直聊角色时默认 Neon 接待。已结束波次有与其原始委托匹配的 `work_proposed` 时，短授权引用原件、提案和本条消息，进入 Astra。闲聊不会自动复活旧委托。 |
 | `{"text":"@astra …","mode":"work"}` | 开启正式委托。当前已授权的实现中，显式 `@neon` 配合 `mode:work` 可旁路登记同一个计划的任务；不能执行批次或改变验收。 |
-| 直聊及后续消息 | V9 接受开头点名、独占一行的角色名，或第一行背景末尾的独立点名加换行正文。代码、引用、邮箱与一般叙述不构成收件人；歧义返回 400。后续文字继承当前直聊角色；`recipient:"team"` 显式返回团队。受话人沿用不提升只读权限。已入队的消息固定投递目标，晚出队不会抢回用户后来选的角色。 |
+| 直聊及后续消息 | V9 接受开头点名、独占一行的角色名，或第一行背景末尾的独立点名加换行正文。代码、引用、邮箱与一般叙述不构成收件人；歧义返回 400。后续文字继承当前直聊角色；`recipient:"team"` 显式返回团队。新 V9 直聊（含 `mode:consult`）在注册项目目录以 ACP `edit` 运行；`consult` 表示不接管正式工程任务。用户指定的工作范围仍然有效。已入队的消息固定投递目标，晚出队不会抢回用户后来选的角色。 |
 | `mode:supplement` / `mode:steer` + `expectedEpoch` | 补材料只追加原件，后续回合可取，不撤销当前回合；强纠偏撤销旧执行，保留工作现场，旧验收失效。纪元不符返回 409。 |
 | `requestId` / `sourceEventIds`（可选） | 稳定请求键最长 120；同房间同键同参数返回既有事件或排队回执，同键改参 409。入队、接受与回执原子落库；已撤销的队列项不自动重放。显式来源上限 32 条，必须属于同房间。 |
 
-**工程授权。** Astra 在 understand 阶段只读，可以 `explore`、记录提案或提供 `report(kind=diagnosis|poc)`。须指出证据原件和范围；POC 要有预期、观察、适用范围。`begin_engineering` 冻结验收问题和审核角色。写者以 `report(kind=change,test)` 结束实现，daemon 实测后由独立只读实例 `submit_audit`，覆盖功能、工程质量及性能。Astra 在相同 Git HEAD、索引树、工作树和验收版本下 `accept_result`；`technical_result` 与接受状态先入库，Neon 只补说明。读写阶段有明确的功能拍板与返工上限。
+**工程授权。** 普通 Neon 接待与 Astra 的 understand 阶段可使用项目工具；Astra 可以 `explore`、记录提案或提供 `report(kind=diagnosis|poc)`。须指出证据原件和范围；POC 要有预期、观察、适用范围。`begin_engineering` 冻结验收问题和审核角色。写者以 `report(kind=change,test)` 结束实现，daemon 实测后由独立实例在专属临时工作树 `submit_audit`，覆盖功能、工程质量及性能。调查员可以写自己的探针；提交审查或接受结论时及回合结束时，私有受审目录的 HEAD、索引和内容必须与冻结候选相符。Astra 在相同 Git HEAD、索引树、工作树和验收版本下 `accept_result`；`technical_result` 与接受状态先入库，Neon 只补说明。读写阶段有明确的功能拍板与返工上限。
 
 **计划和恢复。** `assign_workers.tasks[]` 在 V9 必须给 `planItemKey, writeScope, rationale`，可给 `dependsOn,test,reworkOf`；任务键在本委托内跨角色唯一，同参数重放返回原来的 `items:[{planItemKey,nodeId}]`，不同参数拒绝。有消费者的上游要有独立测试；未知依赖和环不允许。路径归属按相对路径组件、NFC、大小写归一判断；单个 `*` 代表整个目录树。归属用于排程，不是文件系统写入白名单。父批次只有一个激活者，冻结基线后并行执行互不覆盖的就绪任务。依赖只认合入父树的提交；C 的 `inputs` 记录上游键、节点和实际提交。同一事务追加 `work_inputs_bound` 保存派单理由、写入范围和冻结基线；下一波覆盖房间当前状态后，旧委托仍可按事件追问。冲突原件保留，Astra 在父树处置并通过 `resolve_worker` 的独立检查后才释放依赖。可按授权继续恢复已知失败；写请求丢失回执而无可核对产出时保留现场，不自动重新发送。
 
@@ -157,8 +157,10 @@ astra 的功能性问题先回到 neon。neon 可签发 `functional` 待决策�
 
 **记忆和统计。** Markdown 保持偏好/项目事实的真源，SQLite 保存来源、可撤销更新和可搜索副本。V9 用户偏好必须能回到用户明确原话；观察和推断带标签。执行开始后记录适配器实际配置及新建/续接状态；未知保持空值。按工作区、角色、宿主、模型、努力、角色配置版本和任务类别分组，节点、尝试、独立测试、超时、冲突分列。可选离线分析见 [worker-feedback.py](scripts/analysis/worker-feedback.py)，无在线 DuckDB 写入或新 daemon 依赖。
 
-**直聊焦点与恢复（V9）。** `GET /rooms/:id` 和 `room.state_changed` 给出 `messageFlowVersion,conversationRoleId?,resumeTarget?,organizationResumeRoleId?`。房间状态中的 `conversation` 保留角色、当前提问与最初原件；旧房间按同房间已记录的只读直聊 ACP 投递与答复推断，不改写历史。焦点由用户收件选择决定，不因后台回合回复而切换。
+**房间显示。** 持久的 `status/taskState.inboxGroup` 仍用于组织调度、恢复、归档和合入。V9 有前台直聊时，房间列表、详情、房间 WS（含首帧）与工作区 WS 统一提供 `displayState:{status,inboxGroup,conversationRoleId}`。所选请求正在运行时显示 `discussing`，确有完成回执时为 `idle`，未完成且无活跃回合时为 `paused`。旧主任务的暂停不会让前台显示暂停。真实决策仍归待拍板；全局停止、进程复检和归档优先，不覆盖为前台直聊。客户端接到没有投影的新状态时清除旧显示。
 
-`POST /rooms/:id/resume` 的空体或 `{}` 优先续接当前中断的只读直聊，否则恢复挂起的主任务。`{target:"conversation",requestEventId}` 仅续接该活跃选择的原请求，过期返回 409，不新增人工消息、不推进主任务纪元。`{target:"organization"}` 明确恢复原编排阶段；实际下一个执行者由阶段决定。已答完的焦点可继续输入，聚焦输入框不会重做已完成的动作。进程核对、归档和功能拍板仍遵守原约束。
+**直聊焦点与恢复（V9）。** `GET /rooms/:id` 和 `room.state_changed` 给出 `messageFlowVersion,conversationRoleId?,resumeTarget?,organizationResumeRoleId?`。房间状态中的 `conversation` 保留角色、当前提问与最初原件；旧房间按同房间已记录的只读直聊 ACP 投递与答复推断，不改写历史。入队时冻结直聊权限；升级前已经排队的直聊仍按原只读权限投递。焦点由用户收件选择决定，不因后台回合回复而切换。
 
-**只读工具失败（V9）。** 原读操作明确失败或遭拒，适配器空回或在工具失败后取消时，系统在确认没有进行中的工具和已尝试的副作用后，最多在同一原角色 ACP 会话追加一次文字补答；不重发原始委托或图片，不重跑宿主命令。证据或报告不足仍记录为未完成。事件可带 `agent_message.payload.toolRecovery:{reason,firstStopReason}`。V8 旧手动重试保持兼容。配置过的远端可以用可信 Git 执行完整的 `git ls-remote <remote> refs/heads/<branch>` 或标签查询；不因这项放行而允许任意 URL、传输程序、SSH 环境覆盖或仓库写入。
+`POST /rooms/:id/resume` 的空体或 `{}` 优先处理当前中断的直聊，否则恢复挂起的主任务。原只读回合不会因升级被当作新写入授权。新的 `context_prepared` 记录实际 `access` 和 `checkout:project|task|private`；直聊回执的 `mayHaveWritten` 可为真、假或未知。若任一次写权限投递后缺回执或可能产生副作用，`resumeTarget.reconcile=true`，显式恢复仅在原项目核对当前现场；只有实际可确认没有副作用才允许沿原编辑权限继续。新发消息不受这一恢复限制。`{target:"conversation",requestEventId}` 仅续接该活跃选择的原请求，过期返回 409，不新增人工消息、不推进主任务纪元。`{target:"organization"}` 明确恢复原编排阶段；实际下一个执行者由阶段决定。已答完的焦点可继续输入，聚焦输入框不会重做已完成的动作。进程核对、归档和功能拍板仍遵守原约束。
+
+**工具失败（V9）。** 直聊或接待的读操作明确失败或遭拒，适配器空回或在工具失败后取消时，系统在确认没有进行中的工具和已尝试的副作用后，最多在同一原角色 ACP 会话追加一次文字补答（可写会话先收回宿主写权限）；不重发原始委托或图片，不重跑宿主命令。证据或报告不足仍记录为未完成。事件可带 `agent_message.payload.toolRecovery:{reason,firstStopReason}`。V8 旧手动重试保持兼容。配置过的远端可以用可信 Git 执行完整的 `git ls-remote <remote> refs/heads/<branch>` 或标签查询；该只读命令规则用于受限核对或 V8，不是正常 V9 直聊的白名单。

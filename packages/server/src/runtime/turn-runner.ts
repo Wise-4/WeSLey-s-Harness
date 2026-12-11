@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { appendTurnChunk, type AgentChunk, type AgentToolActivity, type CommandSpec, type DecisionInput, type DeniedTool,
+import { appendTurnChunk, toolCategory, type AgentChunk, type AgentToolActivity, type CommandSpec, type DecisionInput, type DeniedTool,
   type EmptyFailure, type LiveTurn, type MessageMedia, type RoleProfile, type StopTurnResult,
   type WorkerExperience, type WorkerOutcome } from "@myharness/shared";
 import { AcpClient, AcpProviderError, type AcpPermissionRequest, type AcpPromptOptions } from "../acp/acp-client.js";
@@ -66,8 +66,9 @@ export interface TurnOptions {
   onAction?: (action: OrganizationAction, checkTurn: () => void) => DispatchReceipt | Promise<DispatchReceipt>;
   onToolActivity?: (activity: AgentToolActivity) => void;
   conclusion?: boolean;
-  recoverReadOnlyTools?: boolean;
-  worker?: { nodeId: string; reworkOf?: string };
+  personalDialogue?: boolean;
+  checkout?: "task" | "private";
+  worker?: { nodeId: string; reworkOf?: string; taskKind: "implementation" | "investigation" | "review" };
   astraRouting?: {
     redact(text: string): string;
     saveExperience(input: WorkerExperienceInput): WorkerExperience;
@@ -317,7 +318,7 @@ export class TurnRunner {
   ): Promise<TurnResult> {
     const room = this.room.current(job);
     const state = room.taskState;
-    const v9 = usesWorkContext(room) || options.recoverReadOnlyTools === true;
+    const v9 = usesWorkContext(room) || options.personalDialogue === true;
     const roleSession = this.store.getRoomRoleSession(room.id, role.id);
     const tier = options.tier ?? "direct";
     // Astra's direct chat runs in the main checkout, separate from its routing conversation in the task tree.
@@ -338,7 +339,7 @@ export class TurnRunner {
     let finish!: () => void;
     const finished = new Promise<void>((resolve) => { finish = resolve; });
     const active: LiveAgent = {
-      client, lease, writesTask: mode === "edit" && (options.tier === "astra" || options.tier === "subagent"),
+      client, lease, writesTask: options.checkout === "task",
       controller: new AbortController(), finished,
     };
     job.agents.set(turnId, active);
@@ -381,6 +382,9 @@ export class TurnRunner {
     };
     const deniedTools = new Map<string, DeniedTool>();
     const toolStatuses = new Map<string, AgentToolActivity["status"]>();
+    const deniedCallIds = new Set<string>();
+    const settledTools = () => toolStatuses.size > 0 &&
+      [...toolStatuses.values()].every(status => status === "failed" || status === "completed");
     const sources = new Map<number, MemoryHit>();
     let binding: ReturnType<McpBridge["bind"]> | undefined;
     let dispatchPending: Promise<DispatchReceipt> | undefined;
@@ -479,6 +483,7 @@ export class TurnRunner {
           const current = currentToolTurn();
           const preferenceReception = usesWorkContext(current) && entry.target === "preference" &&
             options.tier === "neon" && !options.instanceId && current.taskState.team?.neonRoleId === role.id;
+          if (options.checkout === "private") throw new Error("An inspection checkout cannot publish project memory");
           if (mode === "readonly" && !preferenceReception) throw new Error("Read-only turns cannot change memory");
           if (entry.target === "preference" && (options.tier !== "neon" || current.taskState.team?.neonRoleId !== role.id)) {
             throw new Error("Only the neon turn may update global preferences");
@@ -515,8 +520,7 @@ export class TurnRunner {
       currentTurn();
       if (options.worker) {
         const execution = await workerExecutionSnapshot(role, created.configOptions, {
-          sessionMode: resumed ? "load" : "new", taskKind: mode === "edit" ? "implementation"
-            : (options.actions as readonly string[] | undefined)?.includes("submit_audit") ? "review" : "investigation",
+          sessionMode: resumed ? "load" : "new", taskKind: options.worker.taskKind,
         });
         currentTurn();
         this.store.recordWorkerExecution(turnId, execution);
@@ -526,7 +530,7 @@ export class TurnRunner {
       const workContext = v9
         ? prepareWorkContext(this.store, this.room.getRoom(room.id), {
           throughEventId: checkpointCursor, requestEventId: job.sourceEventId, sourceEventIds: job.conversationEventIds,
-          nodeId: mode === "edit" ? options.worker?.nodeId : undefined,
+          nodeId: options.worker?.taskKind === "implementation" ? options.worker.nodeId : undefined,
         }) : undefined;
       if (workContext) contextThroughEventId = checkpointCursor;
       const delta = workContext ? [] : this.store.promptEvents(room.id, cursor, job.epoch);
@@ -580,16 +584,19 @@ export class TurnRunner {
         "</active_mcp_server>\n\n" : "";
       const memory = memoryProfileContext(this.memoryProfiles, room.workspaceId, options.tier === "neon");
       const retainedContext = workContext ? (redact ? redact(workContext.prompt) : workContext.prompt) : "";
+      const dialogueAccess = options.personalDialogue && mode === "edit"
+        ? "This conversation has edit access to the registered project. Use its files and tools for the local changes or investigation requested by the operator. If the operator requests analysis or a plan, explain your findings and wait for authorization before changing project files.\n\n"
+        : "";
       const prompt = "<pinned_task_state>\n" + taskHeader + "\n</pinned_task_state>\n<room_delta>\n" +
         history + "\n</room_delta>\n\n" + mcpContext +
-        retainedContext + (redact ? redact(memory) : memory) + mediaContext + text;
+        retainedContext + (redact ? redact(memory) : memory) + mediaContext + dialogueAccess + text;
       if (workContext) {
         workContext.delivery.inputBytes = Buffer.byteLength(retainedContext);
         workContext.delivery.promptTextBytes = Buffer.byteLength(prompt);
         workContext.delivery.acceptanceRevision = state.organization?.engineering?.acceptanceRevision;
         this.room.append(currentTurn(), system("context_prepared", undefined, {
           turnId, roleId: role.id, nodeId: options.nodeId, requestEventId: job.sourceEventId, mandateEpoch: job.epoch,
-          taskSourceEventId: state.taskSourceEventId, ...workContext.delivery, access: mode, tier,
+          taskSourceEventId: state.taskSourceEventId, ...workContext.delivery, access: mode, checkout: options.checkout ?? "project", tier,
         }));
       }
       const checkpoint: RoomRoleSessionRecord = {
@@ -626,7 +633,12 @@ export class TurnRunner {
           if (toolUpdate && (toolUpdate.status || !toolStatuses.has(toolUpdate.id))) {
             toolStatuses.set(toolUpdate.id, toolUpdate.status);
             lastToolFailed = toolUpdate.status === "failed";
-            if (toolUpdate.category === "edit" && toolUpdate.status === "completed") effectStarted = true;
+            // A host may run its tools without asking the ACP client for permission.
+            if (mode === "edit" && toolUpdate.category !== "read" && toolUpdate.status &&
+              toolUpdate.status !== "pending" && (toolUpdate.status === "completed" || !deniedCallIds.has(toolUpdate.id))) {
+              effectStarted = true;
+            }
+            if (mode === "readonly" && toolUpdate.category === "edit" && toolUpdate.status === "completed") effectStarted = true;
           }
           if (toolUpdate) options.onToolActivity?.(toolUpdate);
           const live = job.liveTurns.get(turnId)!;
@@ -649,7 +661,11 @@ export class TurnRunner {
           const call = request.toolCall;
           const roomTool = call.mcp?.server === mcpServer.name || call.name?.startsWith("mcp__" + mcpServer.name + "__") ||
             call.name?.startsWith("mcp_" + mcpServer.name + "_");
-          if (checked.decision === "allow" && (!recovery || roomTool)) return "allow";
+          if (checked.decision === "allow" && (!recovery || roomTool)) {
+            if (mode === "edit" && !roomTool && toolCategory(call) !== "read") effectStarted = true;
+            return "allow";
+          }
+          deniedCallIds.add(call.toolCallId);
           lastToolFailed = true;
           toolStatuses.set(call.toolCallId, "failed");
           const label = permissionLabel(request);
@@ -667,10 +683,14 @@ export class TurnRunner {
         const statuses = [...toolStatuses.values()];
         const emptyAfterTool = result.stopReason === "end_turn" && !result.finalText.trim() &&
           (deniedTools.size > 0 || statuses.includes("failed"));
-        const settledTools = statuses.every(status => status === "failed" || status === "completed");
-        if (v9 && mode === "readonly" && !effectStarted && settledTools &&
+        if (v9 && (mode === "readonly" || options.personalDialogue) && !effectStarted && settledTools() &&
           (emptyAfterTool || (result.stopReason === "cancelled" && lastToolFailed))) {
           currentTurn();
+          if (mode === "edit") {
+            // A second, text-only prompt must also constrain hosts that execute commands without a permission request.
+            await Promise.race([client.configure(created.sessionId, { mode: "readonly" }), interrupted]);
+            currentTurn();
+          }
           recovery = { reason: deniedTools.size ? "tool_denied" : "tools_failed", firstStopReason: result.stopReason };
           if (workContext) workContext.delivery.promptTextBytes = Buffer.byteLength(prompt) + Buffer.byteLength(readOnlyContinuation);
           partial = result.finalText.trimEnd();
@@ -703,6 +723,15 @@ export class TurnRunner {
         empty ? "empty_reply" : acpStopReason === "cancelled" ? "adapter_cancelled" : acpStopReason ?? "provider_error";
       const complete = stopReason === "end_turn";
       if (empty) workerOutcome = "empty_reply";
+      let mayHaveWritten: boolean | undefined;
+      if (v9 && mode === "edit" && options.tier === "direct" && options.personalDialogue) {
+        if (effectStarted) mayHaveWritten = true;
+        else if (!interruptedTurn && !promptFailure && result) {
+          const answeredWithoutTools = complete && result.finalText.trim() && toolStatuses.size === 0;
+          const onlySettledReadsOrDenials = (result.stopReason === "end_turn" || result.stopReason === "cancelled") && settledTools();
+          if (answeredWithoutTools || onlySettledReadsOrDenials) mayHaveWritten = false;
+        }
+      }
       const event = { kind: "agent_message" as const, actorType: "agent" as const, actorId: role.id,
         mandateEpoch: job.epoch, contentText: finalText,
         payload: { turnId, nodeId: options.nodeId, instanceId: options.instanceId, stopReason, durationMs,
@@ -711,6 +740,7 @@ export class TurnRunner {
             expandedEventIds: [...expandedEventIds],
             state: result || promptObserved ? "provided" : "unconfirmed" } }),
           ...(job.side && { sideDiscussion: true }),
+          ...(mayHaveWritten !== undefined && { mayHaveWritten }),
           ...(interruptedTurn instanceof AcpTurnTimeoutError && { timeoutKind: interruptedTurn.kind }),
           ...(acpStopReason === "cancelled" && !interruptedTurn && { acpStopReason }),
           ...(emptyFailure && { emptyFailure }),
@@ -725,7 +755,7 @@ export class TurnRunner {
       if (interruptedTurn) throw interruptedTurn;
       if (!result) throw promptFailure;
       if (recovery && (empty || acpStopReason === "cancelled")) {
-        throw new Error(`@${role.handle} 的只读工具未能完成，已在原会话尝试基于现有证据继续，仍未取得完整答复。`);
+        throw new Error(`@${role.handle} 的工具未能完成，已在原会话尝试基于现有证据继续，仍未取得完整答复。`);
       }
       if (emptyFailure) {
         if (v9) throw new Error(`@${role.handle} 的工具未能完成且没有答复。已保留现场，没有重新执行原操作。`);

@@ -11,7 +11,7 @@ import { RoomNotificationButtons, RoomNotificationToast, useRoomNotifications } 
 import { forgetRoomDraft } from "./room-drafts.js";
 import { Sidebar } from "./Sidebar.js";
 import { applyTheme, readTheme, type Theme } from "./themes.js";
-import { statusLabels, type MemoryHit, type MessageDraft, type OverrideInput, type RoleInput, type RolePreset,
+import { dialogueStatusLabel, statusLabels, type MemoryHit, type MessageDraft, type OverrideInput, type RoleInput, type RolePreset,
   type RoomDetail, type RoomEvent, type RoomSummary, type Workspace } from "./types.js";
 import { useRoom } from "./use-room.js";
 
@@ -47,9 +47,14 @@ function readRoomActivity(): Record<string, number> {
   catch { return {}; }
 }
 
-function mergeRoomActivity(room: RoomSummary, activity: RoomActivityUpdate | undefined): RoomSummary {
+type ObservedActivity = RoomActivityUpdate & { received: number };
+
+function mergeRoomActivity(room: RoomSummary, activity: ObservedActivity | undefined, after = 0): RoomSummary {
   if (!activity) return room;
-  return { ...room, ...(activity.updatedAt >= room.updatedAt && { title: activity.title, status: activity.status, updatedAt: activity.updatedAt,
+  // Finishing a direct turn can change the foreground without touching the stored room timestamp.
+  const fresh = activity.received > after;
+  return { ...room, ...(fresh && { displayState: activity.displayState }),
+    ...(fresh && activity.updatedAt >= room.updatedAt && { title: activity.title, status: activity.status, updatedAt: activity.updatedAt,
     ...(activity.archivedAt !== undefined && { archivedAt: activity.archivedAt }),
     taskState: { ...room.taskState, inboxGroup: activity.inboxGroup } }),
     lastActivityId: Math.max(room.lastActivityId ?? 0, activity.lastActivityId ?? 0) };
@@ -138,25 +143,36 @@ function Notices({ room, roles, busy, onResume, onAsk, onTeam, onModel, onDismis
     const mainLabel = room.messageFlowVersion === 9 ? (ownerHandle ? `恢复 @${ownerHandle} 的主任务` : "恢复主任务") : "继续任务";
     const reason = taskState.pauseReason === "Stopped by operator" ? "你已停止任务。"
       : taskState.pauseReason === "Turn stopped by operator" ? "你已停止上一回合。" : taskState.pauseReason;
+    const restartDetails = restart && <dl className="restart-summary">
+      {restart.previousStatus && <div><dt>中断前阶段</dt><dd>{statusLabels[restart.previousStatus]}</dd></div>}
+      {restart.diff?.files && <div><dt>已改文件</dt><dd>{restart.diff.files.length}</dd></div>}
+      {restart.testCommand && <div><dt>测试</dt><dd>{restart.testExitCode === undefined ? "暂无结果" : `退出 ${restart.testExitCode}`}</dd></div>}
+    </dl>;
+    const continueDialogue = direct && <button type="button" className="button secondary" disabled={busy}
+      onClick={() => onResume({ target: "conversation", requestEventId: direct.requestEventId })}><Play size={15} />
+      {direct.reconcile ? `核对 ${directHandle ? "@" + directHandle + " 的" : ""}中断现场` : directHandle ? `继续与 @${directHandle} 对话` : "继续上次直聊"}</button>;
+    const resumeMain = canResume && !room.hasActiveJob && <button type="button" className="button secondary" disabled={busy}
+      onClick={() => onResume(room.messageFlowVersion === 9 ? { target: "organization" } : undefined)}><Play size={15} />{mainLabel}</button>;
+    const askAgain = partner && <button type="button" className="button secondary" disabled={busy} onClick={onAsk}>接着问 @{partner}</button>;
+    const switchModel = quotaRole && <button type="button" className="button secondary" onClick={() => onModel(quotaRole)}>本聊天切模</button>;
+    if (room.displayState) {
+      if (!continueDialogue && !canResume) return null;
+      return <section className="room-task-context" aria-label="对话与主任务">
+        {continueDialogue}{askAgain}
+        {canResume && <details>
+          <summary>后台主任务{ownerHandle && ` · @${ownerHandle}`}</summary>
+          <div><span>{separateTitle}{reason && `：${reason}`}</span>{restartDetails}{switchModel}{resumeMain}</div>
+        </details>}
+      </section>;
+    }
     return <section className="room-notices" aria-label="任务状态"><div className="notice notice-compact">
       <AlertTriangle size={16} aria-hidden="true" /><div className="notice-content">
         <strong>{direct ? "上次直聊未完成" : partner && ownerHandle ? `@${ownerHandle} 的${separateTitle}` : taskTitle}</strong>
         {partner && <p>当前与 @{partner} 对话，直接输入即可。</p>}
         {(taskPaused || taskState.processCheck) && reason && <p>{direct ? "主任务：" : ""}{reason}</p>}
-        {restart && <dl className="restart-summary">
-          {restart.previousStatus && <div><dt>中断前阶段</dt><dd>{statusLabels[restart.previousStatus]}</dd></div>}
-          {restart.diff?.files && <div><dt>已改文件</dt><dd>{restart.diff.files.length}</dd></div>}
-          {restart.testCommand && <div><dt>测试</dt><dd>{restart.testExitCode === undefined ? "暂无结果" : `退出 ${restart.testExitCode}`}</dd></div>}
-        </dl>}
+        {restartDetails}
       </div>
-      {quotaRole && <button type="button" className="button secondary" onClick={() => onModel(quotaRole)}>本聊天切模</button>}
-      {partner && <button type="button" className="button secondary" disabled={busy} onClick={onAsk}>接着问 @{partner}</button>}
-      {direct && <button type="button" className="button secondary" disabled={busy}
-        onClick={() => onResume({ target: "conversation", requestEventId: direct.requestEventId })}><Play size={15} />
-        {directHandle ? `继续与 @${directHandle} 对话` : "继续上次直聊"}</button>}
-      {canResume && !room.hasActiveJob && <button type="button" className="button secondary"
-        disabled={busy} onClick={() => onResume(room.messageFlowVersion === 9 ? { target: "organization" } : undefined)}>
-        <Play size={15} />{mainLabel}</button>}
+      {switchModel}{askAgain}{continueDialogue}{resumeMain}
       {taskState.processCheck && <button type="button" className="button secondary"
         disabled={busy || room.hasActiveJob} onClick={onRecheck}><RotateCcw size={14} aria-hidden="true" />重新核对进程</button>}
       {recoveryId && pids?.length ? <button type="button" className="button secondary"
@@ -183,7 +199,8 @@ export function App() {
   const [roles, setRoles] = useState<RoleProfile[]>([]);
   const [presets, setPresets] = useState<RolePreset[]>([]);
   const [roomLists, setRoomLists] = useState<{ workspaceId: string; includesArchive: boolean; rooms: RoomSummary[] }>();
-  const workspaceActivity = useRef(new Map<string, RoomActivityUpdate>());
+  const workspaceActivity = useRef(new Map<string, ObservedActivity>());
+  const receivedActivity = useRef(0);
   const [catalogReady, setCatalogReady] = useState(false);
   const [catalogError, setCatalogError] = useState("");
   const [catalogAttempt, setCatalogAttempt] = useState(0);
@@ -300,7 +317,7 @@ export function App() {
         if (!payload?.workspaceId || seq <= (sequences.get(roomId) ?? 0)) return;
         sequences.set(roomId, seq);
         const previous = workspaceActivity.current.get(roomId);
-        const next = { ...payload, lastActivityId: Math.max(previous?.lastActivityId ?? 0, payload.lastActivityId ?? 0) };
+        const next = { ...payload, received: ++receivedActivity.current, lastActivityId: Math.max(previous?.lastActivityId ?? 0, payload.lastActivityId ?? 0) };
         workspaceActivity.current.set(roomId, next);
         observeRoomActivity(roomId, payload);
         setRoomLists((current) => current?.workspaceId === payload.workspaceId && current.rooms.some(({ id }) => id === roomId) ? {
@@ -329,12 +346,13 @@ export function App() {
       if (request || document.visibilityState === "hidden") return;
       const controller = new AbortController();
       const revision = roomListRevision.current;
+      const activityAtStart = receivedActivity.current;
       request = controller;
       const path = workspaceRooms(workspaceId!) + (archivesOpen ? "?archive=all" : "");
       void api<RoomSummary[]>(path, { signal: controller.signal }).then((values) => {
         if (!controller.signal.aborted && roomListRevision.current === revision) {
           setRoomLists({ workspaceId: workspaceId!, includesArchive: archivesOpen,
-            rooms: values.map((room) => mergeRoomActivity(room, workspaceActivity.current.get(room.id))) });
+            rooms: values.map((room) => mergeRoomActivity(room, workspaceActivity.current.get(room.id), activityAtStart)) });
           setRoomsError("");
         }
       }).catch((error: unknown) => {
@@ -707,10 +725,11 @@ export function App() {
   const decide = useCallback((input: DecisionInput) => roomAction("/decision", input), [roomAction]);
   const headerRoom = room ?? (selectedRoom?.id === roomId ? selectedRoom : undefined);
   const running = room?.hasActiveJob || headerRoom?.status === "stopping";
-  const headerStatus = headerRoom && (headerRoom.taskState.organization?.decision && !headerRoom.taskState.processCheck ? "待拍板"
+  const headerStatus = headerRoom && (headerRoom.displayState ? dialogueStatusLabel(headerRoom.displayState, roles)
+    : headerRoom.taskState.organization?.decision && !headerRoom.taskState.processCheck ? "待拍板"
     : room?.retryableTurnIds?.length ? "等待重试" : headerRoom.taskState.inboxGroup === "merge" ? "待合入" : statusLabels[headerRoom.status]);
   const sidebarRooms = room && !rooms.some(({ id }) => id === room.id)
-    ? [room, ...rooms] : rooms.map((listed) => room?.id === listed.id && room.updatedAt > listed.updatedAt ? room : listed);
+    ? [room, ...rooms] : rooms.map((listed) => room?.id === listed.id && room.updatedAt >= listed.updatedAt ? room : listed);
   const activeSidebarRooms = sidebarRooms.filter(({ archivedAt }) => archivedAt == null);
   const loadError = catalogError || roomsError || roomError;
   const connecting = roomId ? connection : catalogReady ? "online" : "connecting";
@@ -718,7 +737,7 @@ export function App() {
 
   return (
     <div className={"workspace-shell" + (sidebarCollapsed ? " sidebar-collapsed" : "") + (inspector && room ? " inspector-open" : "") + (nav ? " nav-open" : "")}>
-      <Sidebar workspaces={workspaces} rooms={sidebarRooms} workspaceId={workspaceId} roomId={roomId} archivesOpen={archivesOpen}
+      <Sidebar workspaces={workspaces} roles={roles} rooms={sidebarRooms} workspaceId={workspaceId} roomId={roomId} archivesOpen={archivesOpen}
         readActivity={readActivity} theme={theme} profile={profile} onThemeChange={changeTheme}
         onWorkspaceChange={(id) => { if (id !== workspaceId) selectRoom({ workspaceId: id }); }}
         onRoomChange={(id) => { selectRoom({ workspaceId, roomId: id }); setNav(false); }}
@@ -752,7 +771,7 @@ export function App() {
         </div>
         <div className="header-controls">
           <span className="connection" data-connected={connecting === "online"} role="status"><i />{connectionText}</span>
-          {headerRoom && <span className="status-badge" data-status={room?.retryableTurnIds?.length ? "paused" : headerRoom.status}>
+          {headerRoom && <span className="status-badge" role="status" aria-label="房间状态" data-status={headerRoom.displayState?.status ?? (room?.retryableTurnIds?.length ? "paused" : headerRoom.status)}>
             <i className="status-dot" />{headerStatus}</span>}
           {workspace && <button className="icon-button mh-memory-toggle" type="button" onClick={() => setMemoryOpen(true)}
             aria-label="搜索项目记忆" title="搜索项目记忆 (⌘K 可打开命令面板)"><Search size={17} aria-hidden="true" /></button>}

@@ -5,7 +5,7 @@ import {
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { DiffSourceKind, RoleProfile } from "@myharness/shared";
 import type { Theme } from "./themes.js";
-import { statusLabels, type RoomSummary, type Workspace } from "./types.js";
+import { dialogueStatusLabel, statusLabels, type RoomSummary, type Workspace } from "./types.js";
 import "./command-palette.css";
 
 interface Command {
@@ -83,7 +83,7 @@ export default function CommandPalette({
       ] : []),
     ];
     const roomCommands: Command[] = rooms.map((room) => ({
-      id: "room:" + room.id, group: "房间", label: room.title, hint: statusLabels[room.status],
+      id: "room:" + room.id, group: "房间", label: room.title, hint: room.displayState ? dialogueStatusLabel(room.displayState, roles) : statusLabels[room.status],
       keywords: "room 会话 " + room.title, Icon: MessageSquare, run: () => onRoomChange(room.id),
     }));
     const workspaceCommands: Command[] = workspaces.map((workspace) => ({

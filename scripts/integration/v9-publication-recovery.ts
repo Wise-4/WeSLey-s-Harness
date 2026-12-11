@@ -47,7 +47,7 @@ async function fixture(handle: string, root: string) {
       if (tools.includes("begin_engineering")) {
         await call("begin_engineering", { acceptance: ["output.txt contains verified data"], reviewerRoleId: scene.reviewer });
       } else if (tools.includes("submit_audit")) {
-        assert.equal(mode, "readonly");
+        assert.equal(mode, "edit");
         if (scene.scenario === "supplement" && await lineCount(marker + "-audits")) {
           assert(prompt.includes("LATE_MATERIAL"), "The repeated audit did not receive the new source");
           await appendFile(marker + "-material-audit", "read\n");

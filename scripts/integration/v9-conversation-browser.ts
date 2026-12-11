@@ -38,8 +38,10 @@ assert.deepEqual(resolveMessageRoutePreview({ text: "@astra 原路由" }, roles,
 const room: RoomDetail = {
   id: roomId, workspaceId, title: "实际问题复现", status: "paused", taskState, createdAt: 1, updatedAt: 1, archivedAt: null,
   events: [], sessions: [], liveTurns: [], streamSeq: 1, messageFlowVersion: 9, conversationRoleId: "engineer",
+  displayState: {status:"paused",inboxGroup:"decision",conversationRoleId:"engineer"},
   resumeTarget: { kind: "conversation", roleId: "engineer", requestEventId: 18 }, organizationResumeRoleId: "interpreter",
 };
+const other = {...room, id: "another-room", title: "另一个房间", displayState: undefined};
 const webRequire = createRequire(new URL("../../packages/web/package.json", import.meta.url));
 const { preview: serve } = await import(webRequire.resolve("vite"));
 const server = await serve({ root: fileURLToPath(new URL("../../packages/web", import.meta.url)), configFile: false,
@@ -53,14 +55,25 @@ try {
     const errors: string[] = [];
     page.on("pageerror", e => errors.push(e.message));
     const requests: Array<{ path: string; body: unknown }> = [];
-    let socket: WebSocketRoute | undefined;
-    await page.routeWebSocket("**/ws?*", ws => { if (new URL(ws.url()).searchParams.get("roomId") === roomId) socket = ws; });
+    let socket: WebSocketRoute | undefined, workspaceSocket: WebSocketRoute | undefined;
+    let nextList: {entered: () => void; release: Promise<void>} | undefined;
+    await page.routeWebSocket("**/ws?*", ws => {
+      const params = new URL(ws.url()).searchParams;
+      if (params.get("roomId") === roomId) socket = ws;
+      if (params.get("workspaceActivity") === "all") workspaceSocket = ws;
+    });
     await page.route("**/api/**", async route => {
       const request = route.request();
       const { pathname } = new URL(request.url());
       let json: unknown = [], status = 200;
       if (pathname === "/api/workspaces") json = [{id: workspaceId, name: "Fixture", defaultBranch: "main", repoRoot: server.config.root, createdAt: 1}];
-      else if (pathname === `/api/workspaces/${workspaceId}/rooms`) json = [room];
+      else if (pathname === `/api/workspaces/${workspaceId}/rooms`) {
+        json = [room,other];
+        if (nextList) {
+          json = [room,other,{...other,id:"list-marker",title:"列表已刷新"}];
+          const hold = nextList; nextList = undefined; hold.entered(); await hold.release;
+        }
+      }
       else if (pathname === "/api/roles") json = roles.map(r => ({...r, displayName: r.handle, defaultAccess: "discuss"}));
       else if (pathname === `/api/rooms/${roomId}`) json = room;
       else if (pathname.endsWith("/milestones")) json = { milestones: [], throughId: 0 };
@@ -81,9 +94,16 @@ try {
       await click(); assert.equal((await response).status(),202);
       assert.deepEqual(requests.at(-1), {path:`/api/rooms/${roomId}`+suffix,body});
     }
+    const badge = page.getByRole("status",{name:"房间状态"});
+    const backgroundTask = page.locator(".room-task-context details");
+    const row = (group: string, text: string) => page.locator(`.harness-inbox-group[data-group="${group}"]`).getByRole("button",{name:text,exact:true});
     await editor.waitFor();
+    await badge.filter({hasText:"与 @astra 的对话已中断"}).waitFor();
+    await row("decision","实际问题复现，与 @astra 的对话已中断").waitFor();
     assert.equal((await address.innerText()).trim(),"直聊 @astra","Empty composer must name the persisted partner");
-    await action("/resume",()=>page.getByRole("button",{name:"继续与 @astra 对话"}).click(),{target:"conversation",requestEventId:18});
+    await action("/resume",()=>page.getByRole("button",{name:"继续与 @astra 对话",exact:true}).click(),{target:"conversation",requestEventId:18});
+    assert(!(await page.getByRole("button",{name:"恢复 @neon 的主任务"}).isVisible()));
+    await backgroundTask.locator("summary").click();
     await action("/resume",()=>page.getByRole("button",{name:"恢复 @neon 的主任务"}).click(),{target:"organization"});
     await editor.fill("沿用原对话，不重新点名");
     assert.equal((await address.innerText()).trim(),"直聊 @astra");
@@ -100,13 +120,15 @@ try {
     assert(socket,"the real room socket should be subscribed");
     // The daemon cleared its conversation cursor. The old recipient and button must disappear
     // even when the current conversation is not present on the loaded history page.
-    Object.assign(room,{conversationRoleId:undefined,resumeTarget:undefined,organizationResumeRoleId:undefined,status:"idle",streamSeq:2});
+    Object.assign(room,{displayState:undefined,conversationRoleId:undefined,resumeTarget:undefined,organizationResumeRoleId:undefined,status:"idle",streamSeq:2});
     room.taskState = {...taskState,organization:undefined,pauseReason:undefined,inboxGroup:"idle"};
     socket.send(JSON.stringify({roomId,seq:2,type:"room.state_changed",ts:2,payload:{
       status:room.status,taskState:room.taskState,hasActiveJob:false,messageFlowVersion:9,
     }}));
     await address.filter({hasText:"团队 · @neon"}).waitFor();
-    assert.equal(await page.getByRole("button",{name:"继续与 @astra 对话"}).count(),0);
+    assert.equal(await page.getByRole("button",{name:"继续与 @astra 对话",exact:true}).count(),0);
+    assert.equal((await badge.innerText()).trim(),"空闲");
+    await row("idle","实际问题复现，空闲").waitFor();
     // Clipboard-like multiline input with the address at the end of the context line.
     await editor.fill(background);
     assert.equal((await address.innerText()).trim(),"直聊 @astra");
@@ -116,30 +138,90 @@ try {
     await page.getByText("直聊一次只能点名一个角色",{exact:true}).waitFor();
     assert(await send.isDisabled());
     await editor.fill("");
-    Object.assign(room,{streamSeq:3, conversationRoleId:"engineer", resumeTarget:{kind:"conversation",roleId:"engineer",requestEventId:24}});
+    Object.assign(room,{streamSeq:3, conversationRoleId:"engineer", resumeTarget:{kind:"conversation",roleId:"engineer",requestEventId:24,reconcile:true},
+      displayState:{status:"paused",inboxGroup:"decision",conversationRoleId:"engineer"}});
     socket.send(JSON.stringify({roomId,seq:3,type:"room.state_changed",ts:3,payload:{status:"idle",taskState:room.taskState,
-      messageFlowVersion:9,conversationRoleId:"engineer",resumeTarget:room.resumeTarget}}));
-    await action("/resume",()=>page.getByRole("button",{name:"继续与 @astra 对话"}).click(),{target:"conversation",requestEventId:24});
+      messageFlowVersion:9,conversationRoleId:"engineer",resumeTarget:room.resumeTarget,displayState:room.displayState}}));
+    await action("/resume",()=>page.getByRole("button",{name:"核对 @astra 的中断现场"}).click(),{target:"conversation",requestEventId:24});
     assert.equal(await page.getByRole("button",{name:"恢复主任务"}).count(),0);
-    Object.assign(room,{streamSeq:4,conversationRoleId:undefined,resumeTarget:undefined});
+    Object.assign(room,{streamSeq:4,displayState:undefined,conversationRoleId:undefined,resumeTarget:undefined});
     socket.send(JSON.stringify({roomId,seq:4,type:"room.state_changed",ts:4,payload:{status:"idle",taskState:room.taskState,
       messageFlowVersion:9,conversationRoleId:null,resumeTarget:null}}));
     await address.filter({hasText:"团队 · @neon"}).waitFor();
-    assert.equal(await page.getByRole("button",{name:"继续与 @astra 对话"}).count(),0);
-    // A successful @astra exchange leaves an independent, stopped Neon task. Asking again only focuses input.
-    Object.assign(room,{streamSeq:5,status:"paused",taskState,conversationRoleId:"engineer",
-      resumeTarget:{kind:"organization",roleId:"interpreter"},organizationResumeRoleId:"interpreter"});
-    socket.send(JSON.stringify({roomId,seq:5,type:"room.state_changed",ts:5,payload:{status:room.status,taskState,
-      messageFlowVersion:9,conversationRoleId:room.conversationRoleId,resumeTarget:room.resumeTarget,organizationResumeRoleId:room.organizationResumeRoleId}}));
-    await page.getByText("@neon 的主任务已暂停",{exact:true}).waitFor();
-    await page.getByText("当前与 @astra 对话，直接输入即可。",{exact:true}).waitFor();
+    assert.equal(await page.getByRole("button",{name:"继续与 @astra 对话",exact:true}).count(),0);
+    // The durable Neon task stays paused in every frame; all primary surfaces follow Astra.
+    assert(workspaceSocket);
+    function frame(seq:number, displayState:RoomDetail["displayState"], patch:Partial<RoomDetail>={}) {
+      Object.assign(room,{...patch,displayState,streamSeq:seq});
+      socket!.send(JSON.stringify({roomId,seq,type:"room.state_changed",ts:seq,payload:{
+        status:room.status, taskState:room.taskState, displayState, hasActiveJob:room.hasActiveJob,
+        messageFlowVersion:9,conversationRoleId:room.conversationRoleId,resumeTarget:room.resumeTarget,organizationResumeRoleId:room.organizationResumeRoleId,
+      }}));
+    }
+    function otherFrame(seq:number, displayState?:RoomDetail["displayState"], updatedAt = seq) {
+      workspaceSocket!.send(JSON.stringify({roomId:other.id,seq,type:"workspace.room_activity",ts:seq,payload:{
+        workspaceId,title:other.title,status:"paused",inboxGroup:"decision",displayState,updatedAt,
+      }}));
+    }
+    const active = {status:"discussing",inboxGroup:"running",conversationRoleId:"engineer"} as const;
+    const ready = {status:"idle",inboxGroup:"idle",conversationRoleId:"engineer"} as const;
+    frame(5,active,{status:"paused",taskState,conversationRoleId:"engineer",hasActiveJob:true,resumeTarget:undefined,organizationResumeRoleId:undefined});
+    await badge.filter({hasText:"@astra 正在回复"}).waitFor();
+    await row("running","实际问题复现，@astra 正在回复").waitFor();
+    assert.equal(await badge.getAttribute("data-status"),"discussing");
+    assert.equal(await page.locator(".room-notices .notice").count(),0);
+    assert(!(await backgroundTask.evaluate(e=>(e as HTMLDetailsElement).open)));
+
+    otherFrame(1,active,100); // reply event watermark is newer than the durable room row
+    await row("running","另一个房间，@astra 正在回复").waitFor();
+    otherFrame(2,ready,1); // the side job settled without changing the paused task
+    await row("idle","另一个房间，可继续与 @astra 对话").waitFor();
+    otherFrame(3,undefined,1);
+    await row("decision","另一个房间，待我拍板").waitFor();
+
+    // A new listing wins over a stale cached socket event. A frame arriving during the GET wins over that GET.
+    const listArrives = () => page.waitForResponse(response=>response.url().endsWith("/workspaces/"+workspaceId+"/rooms"));
+    const refreshList = () => page.evaluate(()=>document.dispatchEvent(new Event("visibilitychange")));
+    otherFrame(4,active,100);
+    await row("running","另一个房间，@astra 正在回复").waitFor();
+    await Promise.all([listArrives(),refreshList()]);
+    await row("decision","另一个房间，待我拍板").waitFor();
+    let onEnter!: () => void, onRelease!: () => void;
+    const entered = new Promise<void>(resolve=>{onEnter=resolve;});
+    const release = new Promise<void>(resolve=>{onRelease=resolve;});
+    nextList = {entered:onEnter,release};
+    const delayed = listArrives();
+    await refreshList();
+    await entered;
+    otherFrame(5,ready,1);
+    await row("idle","另一个房间，可继续与 @astra 对话").waitFor();
+    onRelease();
+    await delayed;
+    await row("decision","列表已刷新，待我拍板").waitFor();
+    await row("idle","另一个房间，可继续与 @astra 对话").waitFor();
+
+    frame(6,ready,{hasActiveJob:false,resumeTarget:{kind:"organization",roleId:"interpreter"},organizationResumeRoleId:"interpreter"});
+    await badge.filter({hasText:"可继续与 @astra 对话"}).waitFor();
+    await row("idle","实际问题复现，可继续与 @astra 对话").waitFor();
     const count = requests.length;
     await page.getByRole("button",{name:"接着问 @astra"}).click();
     assert(await editor.evaluate(e=>e===document.activeElement || e.contains(document.activeElement)));
     assert.equal(requests.length,count);
-    assert.equal(await page.getByRole("button",{name:"继续与 @astra 对话"}).count(),0);
+    assert.equal(await page.getByRole("button",{name:"继续与 @astra 对话",exact:true}).count(),0);
+    await backgroundTask.locator("summary").click();
     assert(await page.getByRole("button",{name:"恢复 @neon 的主任务"}).isVisible());
+    assert((await backgroundTask.innerText()).includes("主任务已暂停"));
+
+    const decision = {kind:"functional" as const,id:"plan",question:"选择验收范围",options:[{id:"current",label:"当前版本"}]};
+    frame(7,{...ready,inboxGroup:"decision"},{status:"awaiting_approval",taskState:{...taskState,organization:{...taskState.organization!,phase:"decision",decision}}});
+    await row("decision","实际问题复现，可继续与 @astra 对话").waitFor();
+    assert(await badge.filter({hasText:"可继续与 @astra 对话"}).isVisible());
+    await page.getByText(decision.question,{exact:true}).waitFor();
+    frame(8,undefined,{status:"needs_check",taskState:{...taskState,processCheck:{status:"paused"}},resumeTarget:undefined,organizationResumeRoleId:undefined});
+    await badge.filter({hasText:"待核对"}).waitFor();
+    await page.getByRole("button",{name:"重新核对进程"}).waitFor();
+    assert.equal(await page.locator(".room-task-context").count(),0);
     assert.deepEqual(errors,[]);
-    console.log("PASS V9 addressed headers, literal references, persistent composer recipient, separate bound conversation/organization resume, team return and WS cursor clearing");
+    console.log("PASS V9 addressed routing, bound resume/reconciliation and foreground status across room/workspace sockets, real decisions and process checks");
   } finally { await browser.close(); }
 } finally { await server.close(); }

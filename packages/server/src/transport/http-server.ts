@@ -3,7 +3,7 @@ import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
 import { isRoomActivity, type MemoryContext, type MemoryScopeFilter, type MemorySectionSelector,
-  type RoomActivityUpdate, type WsEnvelope } from "@myharness/shared";
+  type RoomActivityUpdate, type RoomStateChanged, type WsEnvelope } from "@myharness/shared";
 import {
   decisionInput, deliveryHeadsInput, diffReviewCreateInput, diffReviewDeleteInput, diffReviewDispatchInput, diffReviewResolveInput, diffReviewUpdateInput,
   HttpError, roomResumeInput, memoryInput, memoryProfileSaveInput, memoryProfileTarget, memoryUndoInput, messageInput, overrideInput, revertInput, roleInput, roomInput,
@@ -548,8 +548,9 @@ export async function startHttpServer(runtime: RoomRuntime, onMcp: McpHandler, {
         if (room) {
           subscriptions.set(client, room.id);
           client.once("close", () => subscriptions.delete(client));
-          const { status, taskState, archivedAt } = runtime.roomSummary(room);
-          const initial: WsEnvelope = { type: "room.state_changed", roomId: room.id, seq: 0, ts: Date.now(), payload: { status, taskState, archivedAt } };
+          const current = runtime.getRoom(room.id);
+          const initial: WsEnvelope = { type: "room.state_changed", roomId: room.id, seq: 0, ts: Date.now(),
+            payload: { ...runtime.roomState(current), archivedAt: current.archivedAt } };
           client.send(JSON.stringify(initial));
         } else {
           workspaceSubscriptions.set(client, allWorkspaces ? null : workspaceId);
@@ -581,9 +582,10 @@ export async function startHttpServer(runtime: RoomRuntime, onMcp: McpHandler, {
     if (envelope.type !== "room.state_changed" && (!event || !isRoomActivity(event))) return;
     const room = runtime.store.getRoom(envelope.roomId);
     if (!room) return;
+    const summary = envelope.type === "room.state_changed" ? envelope.payload as RoomStateChanged : runtime.roomSummary(room);
     const activity: WsEnvelope<RoomActivityUpdate> = {
       ...envelope, type: "workspace.room_activity",
-      payload: { workspaceId: room.workspaceId, title: room.title, status: room.status, inboxGroup: runtime.roomSummary(room).taskState.inboxGroup,
+      payload: { workspaceId: room.workspaceId, title: room.title, status: room.status, inboxGroup: summary.taskState.inboxGroup, displayState: summary.displayState,
         archivedAt: room.archivedAt ?? null, updatedAt: Math.max(room.updatedAt, event?.createdAt ?? 0),
         lastActivityId: event?.id, notice: activityNotice(room, event) },
     };

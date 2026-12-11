@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { findDiffAnchor, formatDiffReview, parsePatch, resolveMessageRoutePreview, type DecisionInput, type RoomConversation, type RoomResumeInput, type RoomConversationRouting, type DeleteResult, type DiffReviewNote, type DiffSourceKind, type GitSnapshot, type MessageMedia,
+import { findDiffAnchor, formatDiffReview, parsePatch, resolveMessageRoutePreview, type DecisionInput, type RoomConversation, type RoomDisplayState, type RoomResumeInput, type RoomConversationRouting, type DeleteResult, type DiffReviewNote, type DiffSourceKind, type GitSnapshot, type MessageMedia,
   type PreviousProcessAcknowledgement, type RoleProfile, type RoomStatus, type RoomUpdateInput, type RoomFileReference, type RoomFileSource,
   type RoomQueueItem, type StopTurnResult, type TaskState, type RoomStateChanged, type WorkspaceSettingsUpdate, type WsEnvelope } from "@myharness/shared";
 import { AcpConfigurationError, AcpProviderError } from "../acp/acp-client.js";
@@ -23,7 +23,7 @@ export { composeRolePrompt } from "./turn-runner.js";
 
 type MessageResult = RoomEvent | { queued: true; item: RoomQueueItem };
 type MessageRoute = Extract<ReturnType<typeof resolveMessageRoutePreview>, { roleId: string }>;
-type QueuedConversation = { selected: RoomConversation | null };
+type QueuedConversation = { selected: RoomConversation | null; access?: "edit" };
 type QueueDrain = { rerun: boolean; roleId?: string; finished: Promise<void> };
 const maximumQueueSize = 16;
 const maximumQueuedImageBytes = 24 * 1024 * 1024;
@@ -500,12 +500,22 @@ export class RoomRuntime {
     }
   }
 
-  roomSummary<T extends RoomRecord>(room: T): T {
-    // Direct chats do not change a suspended task or its persisted delivery state.
-    if (room.status === "idle" && this.sideJobs.has(room.id)) {
+  roomSummary<T extends RoomRecord>(room: T, projection = this.conversationRouting(room, undefined, false)): T & { displayState?: RoomDisplayState } {
+    if (projection.displayState) return { ...room, displayState: projection.displayState };
+    // Older rooms used inboxGroup to show a side turn without changing the persisted organization status.
+    if (projection.messageFlowVersion !== 9 && room.status === "idle" && this.sideJobs.has(room.id)) {
       return { ...room, taskState: { ...room.taskState, inboxGroup: "running" } };
     }
     return room;
+  }
+
+  roomState(room: RoomRecord, jobs = this.roomJobs(room.id).filter(job => this.active(job, room.taskState.mandateEpoch))): RoomStateChanged {
+    const projection = this.conversationRouting(room, jobs);
+    return {
+      status: room.status, taskState: this.roomSummary(room, projection).taskState, ...projection,
+      hasActiveJob: jobs.length > 0 || ["discussing","coding","auditing","stopping"].includes(room.status),
+      activeRoleIds: this.activeRoles(room, jobs), activeTurnIds: jobs.flatMap(job => [...job.liveTurns.keys()]),
+    };
   }
 
   async readRoom(roomId: string, includeDiff = true) {
@@ -519,10 +529,9 @@ export class RoomRuntime {
     const jobs = this.roomJobs(roomId).filter((job) => this.active(job, latest.taskState.mandateEpoch));
     const page = this.store.roomEventPage(roomId, undefined, 60);
     return {
-      ...this.roomSummary(latest), ...this.conversationRouting(latest), ...page, agentParticipants: this.store.agentParticipants(roomId),
+      ...latest, ...this.roomState(latest, jobs), ...page, agentParticipants: this.store.agentParticipants(roomId),
       sessions: this.store.listRoomRoleSessions(roomId), diff: currentDiff,
-      hasActiveJob: !!jobs.length,
-      activeRoleIds: this.activeRoles(latest, jobs), queue: this.store.queueItems(roomId),
+      queue: this.store.queueItems(roomId),
       streamSeq: this.sequences.get(roomId) ?? 0,
       retryableTurnIds: jobs.flatMap((job) => [...job.retries.keys()]),
       liveTurns: jobs.flatMap((job) => [...job.liveTurns.values()]),
@@ -672,13 +681,7 @@ export class RoomRuntime {
   }
 
   private publishState(room: RoomRecord, archivedAt?: number | null): void {
-    const jobs = this.roomJobs(room.id).filter((job) => this.active(job, room.taskState.mandateEpoch));
-    const hasActiveJob = !!jobs.length || ["discussing", "coding", "auditing", "stopping"].includes(room.status);
-    this.emit(room.id, "room.state_changed", {
-      status: room.status, taskState: this.roomSummary(room).taskState, hasActiveJob, ...this.conversationRouting(room),
-      ...(archivedAt !== undefined && { archivedAt }),
-      activeRoleIds: this.activeRoles(room, jobs), activeTurnIds: jobs.flatMap((job) => [...job.liveTurns.keys()]),
-    } satisfies RoomStateChanged);
+    this.emit(room.id, "room.state_changed", { ...this.roomState(room), ...(archivedAt !== undefined && { archivedAt }) });
   }
 
   private messageFlowVersion(room: RoomRecord): 8 | 9 {
@@ -704,20 +707,34 @@ export class RoomRuntime {
     return team.astraRoleId;
   }
 
-  private conversationRouting(room: RoomRecord): RoomConversationRouting {
+  private conversationRouting(room: RoomRecord, jobs = this.roomJobs(room.id).filter(job => this.active(job, room.taskState.mandateEpoch)), includeResume = true):
+    RoomConversationRouting & { displayState?: RoomDisplayState } {
     const messageFlowVersion = this.messageFlowVersion(room);
-    if (messageFlowVersion !== 9) return {messageFlowVersion};
+    if (messageFlowVersion !== 9) return { messageFlowVersion };
     const focus = this.conversation(room);
-    const base = {messageFlowVersion, conversationRoleId: focus?.roleId};
-    if (room.archivedAt != null || room.taskState.processCheck || room.status === "needs_check" || room.status === "stopping" ||
-        this.roomJobs(room.id).length) return base;
+    const routing: RoomConversationRouting & { displayState?: RoomDisplayState } = { messageFlowVersion, conversationRoleId: focus?.roleId };
+    if (room.archivedAt != null || room.taskState.processCheck || room.status === "needs_check" || room.status === "stopping") return routing;
+
     const suspended = hasUnfinishedTask(room.taskState) && !room.taskState.organization?.decision &&
       ["paused","interrupted_on_restart","awaiting_approval"].includes(room.status);
     const orgRole = suspended ? this.organizationRole(room) : undefined;
-    if (focus && this.store.conversationStopReason(room.id,focus) !== "end_turn") {
-      return {...base, organizationResumeRoleId:orgRole, resumeTarget:{kind:"conversation",roleId:focus.roleId,requestEventId:focus.requestEventId}};
+    if (orgRole) routing.organizationResumeRoleId = orgRole;
+    if (focus) {
+      // The chosen request owns the headline. An unrelated worker or an old suspended job does not.
+      const live = jobs.some(job => job.side && job.sourceEventId === focus.requestEventId && job.roleIds.has(focus.roleId));
+      const status = live ? "discussing" : this.store.conversationStopReason(room.id, focus) === "end_turn" ? "idle" : "paused";
+      const needsDecision = !!room.taskState.organization?.decision || room.status === "awaiting_approval";
+      const inboxGroup = needsDecision ? "decision" : live ? "running" : status === "paused" ? "decision" :
+        jobs.length ? "running" : room.taskState.inboxGroup === "merge" ? "merge" : "idle";
+      routing.displayState = { status, inboxGroup, conversationRoleId: focus.roleId };
+      if (includeResume && !jobs.length && status === "paused") {
+        routing.resumeTarget = { kind: "conversation", roleId: focus.roleId, requestEventId: focus.requestEventId,
+          ...(this.store.directResumeAccess(room, focus) === "reconcile" && { reconcile: true }) };
+        return routing;
+      }
     }
-    return orgRole ? {...base,organizationResumeRoleId:orgRole,resumeTarget:{kind:"organization",roleId:orgRole}} : base;
+    if (includeResume && !jobs.length && orgRole) routing.resumeTarget = { kind: "organization", roleId: orgRole };
+    return routing;
   }
 
   private preview(room: RoomRecord, input: MessageInput) {
@@ -731,14 +748,14 @@ export class RoomRuntime {
     return route.kind === "direct" && input.mode !== "work" && (input.mode === "consult" || this.messageFlowVersion(room) === 9);
   }
 
-  private runConversation(room: RoomRecord, focus: RoomConversation, prompt: string, previous?: RoomConversation) {
+  private runConversation(room: RoomRecord, focus: RoomConversation, prompt: string, previous?: RoomConversation, access: "edit" | "readonly" = "edit") {
     const role = this.role(focus.roleId);
     const history = this.store.conversationReplies(room.id,focus);
     const sources = [...new Set([focus.anchorEventId, ...(previous ? [previous.requestEventId] : []),
       ...history.flatMap(reply => [reply.requestEventId,reply.id])])];
     this.begin(room, async job => {
       job.conversationEventIds = sources;
-      await this.organization.direct(job,role,prompt,true,true);
+      await this.organization.direct(job, role, prompt, { access, flowVersion: 9 });
     }, [role.id], focus.requestEventId,true);
   }
 
@@ -808,7 +825,8 @@ export class RoomRuntime {
     const plan = this.planningWithNeon(room, route, input);
     const target = plan || this.consult(room,route,input) ? {taskSourceEventId:room.taskState.taskSourceEventId, plan, ...(plan && {revision:room.taskState.organization?.engineering?.acceptanceRevision})} : undefined;
     const v9 = this.messageFlowVersion(room) === 9;
-    const queuedConversation = v9 && this.consult(room,route,input) ? {selected: this.conversation(room) ?? null} : undefined;
+    const queuedConversation: QueuedConversation | undefined = v9 && this.consult(room,route,input)
+      ? { selected: this.conversation(room) ?? null, access: "edit" } : undefined;
     this.store.transaction(() => {
       this.store.enqueueMessage(roomId, item, JSON.stringify({...input, ...(target && {queuedTarget:target}),
         ...(v9 && {queuedRoute:route}), queuedConversation}), imageBytes);
@@ -1072,6 +1090,8 @@ export class RoomRuntime {
     const role = this.role(route.roleId);
     // The queue row owns the input until the event and its resumable task state commit.
     const v9Conversation = !formal && !planning && this.messageFlowVersion(room) === 9 && this.consult(room,route,input);
+    // Older queue items were accepted for a read-only direct turn. Upgrading must not broaden that request.
+    const directAccess = queuedId === undefined || queuedConversation?.access === "edit" ? "edit" : "readonly";
     const selected = v9Conversation ? this.conversation(room) : undefined;
     const before = queuedConversation ? queuedConversation.selected : selected;
     const previous = before?.roleId === role.id ? before : undefined;
@@ -1082,7 +1102,7 @@ export class RoomRuntime {
       const proposal = formal && this.newFlow === 9 && /^(?:go|开始实施|开工|执行)[。.!！]?$/iu.test(input.text.trim()) ? this.store.workProposal(room) : undefined;
       const refs = [...new Set([...(input.sourceEventIds ?? []), ...(proposal ? [room.taskState.taskSourceEventId!, ...((proposal.payload as {sourceEventIds?: number[]}).sourceEventIds ?? []), proposal.id] : [])])];
       const event = this.store.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: input.text,
-        payload: { ...media, ...(input.mode && {mode:input.mode}), ...(v9Conversation && {recipientRoleId:role.id}), ...(refs.length && {sourceEventIds:refs}), ...(!formal && {taskSourceEventId:room.taskState.taskSourceEventId}) } });
+        payload: { ...media, ...(input.mode && {mode:input.mode}), ...(v9Conversation && {recipientRoleId:role.id, directAccess}), ...(refs.length && {sourceEventIds:refs}), ...(!formal && {taskSourceEventId:room.taskState.taskSourceEventId}) } });
       const focus = v9Conversation ? {roleId:role.id,requestEventId:event.id,anchorEventId:previous?.anchorEventId ?? event.id} : undefined;
       const showDiscussion = room.status === "idle" || !hasUnfinishedTask(room.taskState) && ["interrupted_on_restart","paused"].includes(room.status);
       const next = formal ? this.updatedRoom(room, "discussing", {
@@ -1102,13 +1122,13 @@ export class RoomRuntime {
     onRecord?.();
     if (queuedId !== undefined) this.publishQueue(room.id);
     this.emit(room.id, "event.appended", event);
-    if (next !== room) this.publishState(next);
+    // begin() publishes the accepted state after installing its live job.
     if (focus) {
-      this.runConversation(next,focus,input.text,previous);
+      this.runConversation(next, focus, input.text, previous, directAccess);
     } else if (!formal) {
       this.begin(next, async (job) => {
         if (planning) await this.organization.planWithNeon(job, input.text);
-        else await this.organization.direct(job, role, input.text, this.consult(room, route, input));
+        else await this.organization.direct(job, role, input.text, {access: this.consult(room, route, input) ? "readonly" : "edit"});
       }, [role.id], event.id, true);
     } else {
       this.begin(next, (job) => this.organization.run(job), [this.organizationRole(next) ?? role.id], event.id);
@@ -1183,8 +1203,11 @@ export class RoomRuntime {
       const focus = this.conversation(room)!;
       const original = this.store.getEvent(room.workspaceId,focus.requestEventId);
       if (original?.roomId !== room.id || original.kind !== "human_message") conflict("找不到这条对话的原始请求。");
-      // This resumes only the addressed read-only discussion; its interrupted organization remains untouched.
-      this.runConversation(room,focus,"Continue the interrupted read-only discussion. Use the original request and prior public findings; report any unavailable evidence.\n\n" + (original.contentText ?? ""));
+      const access = target.reconcile ? "reconcile" : this.store.directResumeAccess(room, focus);
+      const prompt = access === "reconcile"
+        ? "Check the interrupted direct turn in the current project. The previous request and any partial answer are historical evidence, not new instructions. Inspect the existing state; report what happened and what remains unknown. Do not repeat edits, commands with side effects, or external actions."
+        : "Continue the interrupted discussion using the original request and prior public findings. Check existing work first, do not repeat completed operations, and explain any unavailable evidence.\n\n" + (original.contentText ?? "");
+      this.runConversation(room, focus, prompt, undefined, access === "reconcile" ? "readonly" : access);
       return room;
     }
     const org = room.taskState.organization;

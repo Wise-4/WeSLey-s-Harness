@@ -15,11 +15,14 @@ import type { RoomRuntime } from "../../packages/server/src/runtime/room-runtime
 type View = Awaited<ReturnType<RoomRuntime["readRoom"]>>;
 const fixtureFlag = "--continuation-fixture";
 const answer = "本地证据 A 已核对；远端情况未核实。";
-const request = (scenario: string) => "Verify evidence A. CASE:" + scenario;
+const editing = ["neonWrite","directWrite","unpromptedCommand","partialCommand"];
+const request = (scenario: string) => (editing.includes(scenario)
+  ? "Write the requested local marker once in this project." : "Verify evidence A.") + " CASE:" + scenario;
 const run = promisify(execFile);
 
 async function peer(root: string, handle: string) {
   const sessionId = randomUUID();
+  let mode = "readonly";
   let url = "", cwd = "", scenario = "", release: (() => void) | undefined;
   async function call(name: string, input: object) {
     const r = await fetch(url, {method:"POST",headers:{"content-type":"application/json",accept:"application/json, text/event-stream"},
@@ -30,8 +33,8 @@ async function peer(root: string, handle: string) {
   await agent().onRequest(methods.agent.initialize, ({params}) => ({protocolVersion:params.protocolVersion,agentCapabilities:{mcpCapabilities:{http:true}}}))
     .onRequest(methods.agent.session.new, ({params}) => {
       const mcp = params.mcpServers[0]; assert(mcp && "url" in mcp); url=mcp.url; cwd=params.cwd;
-      return {sessionId,modes:{currentModeId:"readonly",availableModes:[{id:"readonly",name:"Read only"},{id:"edit",name:"Edit"}]}};
-    }).onRequest(methods.agent.session.setMode, () => ({}))
+      return {sessionId,modes:{currentModeId:mode,availableModes:[{id:"readonly",name:"Read only"},{id:"edit",name:"Edit"}]}};
+    }).onRequest(methods.agent.session.setMode, ({params}) => { mode = params.modeId; return {}; })
     .onNotification(methods.agent.session.cancel, () => release?.())
     .onRequest(methods.agent.session.prompt, async ({params,client}) => {
       const text=params.prompt.map(b=>b.type==="text"?b.text:"").join("");
@@ -48,6 +51,7 @@ async function peer(root: string, handle: string) {
         assert.deepEqual(response.outcome,{outcome:"selected",optionId:"no"});
       };
       if (following) {
+        assert.equal(mode,"readonly", "Host permission must also constrain the automatic extra prompt");
         assert(!text.includes(request(scenario)), "Replayed the original prompt");
         assert(text.includes("State what remains unverified"));
         await mark("continue");
@@ -62,6 +66,25 @@ async function peer(root: string, handle: string) {
         await emit(answer);return {stopReason:"end_turn"};
       }
       await mark("original");
+      assert.equal(mode, "edit", "A user-facing request should have ordinary workspace access");
+      if (editing.includes(scenario)) {
+        const path = join(cwd,scenario + ".txt");
+        if (scenario === "directWrite" || scenario === "neonWrite") {
+          const grant = await client.request(methods.client.session.requestPermission,{sessionId,
+            toolCall:{toolCallId:"local-write",kind:"edit",title:"Write requested local marker",locations:[{path}],rawInput:{path}},
+            options:[{optionId:"yes",name:"Allow once",kind:"allow_once"},{optionId:"no",name:"Reject once",kind:"reject_once"}]});
+          assert.deepEqual(grant.outcome,{outcome:"selected",optionId:"yes"});
+        }
+        await appendFile(path,"one local effect\n");
+        await client.notify(methods.client.session.update,{sessionId,update:{sessionUpdate:"tool_call",toolCallId:"local-write",
+          kind:scenario==="directWrite"?"edit":"execute",title:"Generate marker",status:scenario==="partialCommand"?"failed":"completed"}});
+        if (scenario === "neonWrite") {
+          await emit("已写入请求的标记。");
+          return {stopReason:"end_turn"};
+        }
+        await deny();
+        return {stopReason:"cancelled"};
+      }
       if (scenario==="anchor") {await emit("已读原材料。");return {stopReason:"end_turn"};}
       if (scenario==="cancel") {
         assert(text.includes("REFERENCE_FROM_ORIGINAL"), "Fresh direct session lost the original human source");
@@ -84,6 +107,7 @@ async function peer(root: string, handle: string) {
         assert(!(await call("assign_astra",{background:"checked",goal:"diagnose",constraints:[],preferences:""})).isError);
       }
       if (scenario==="unrelated") {await emit("already started");return {stopReason:"cancelled"};}
+      if (scenario==="emptyNoTools") return {stopReason:"end_turn"};
       if (scenario==="readFailed") {
         await assert.rejects(readFile(join(cwd,"absent-file")), {code:"ENOENT"});
         await client.notify(methods.client.session.update,{sessionId,update:{sessionUpdate:"tool_call",toolCallId:"missing",kind:"read",title:"Read missing file",status:"failed"}});
@@ -139,10 +163,10 @@ async function verify() {
         acpArgs:["--import",import.meta.resolve("tsx"),fileURLToPath(import.meta.url),fixtureFlag,root,h]})).id;
     }
     await writeFile(join(root,"reviewer"),ids.reviewer!);
-    for(const scenario of ["deny","cancel","readFailed","double","normal","unrelated","oldDenial","pending","auth","disconnect","dispatch","memory","write","stop","stopDuringFallback"]) {
+    for(const scenario of ["deny","cancel","readFailed","double","normal","unrelated","emptyNoTools","oldDenial","pending","auth","disconnect","dispatch","memory","write","neonWrite","directWrite","unpromptedCommand","partialCommand","stop","stopDuringFallback"]) {
       const room=await api<View>("/workspaces/"+workspace.id+"/rooms",{title:scenario});
       const path="/rooms/"+room.id;
-      const consult=scenario==="cancel"||scenario==="unrelated";
+      const consult=["cancel","unrelated","emptyNoTools","directWrite","unpromptedCommand","partialCommand"].includes(scenario);
       const warmup=scenario==="cancel" ? await api<{id:number}>(path+"/messages",{text:"@astra REFERENCE_FROM_ORIGINAL CASE:anchor",mode:"consult",
         fileReferences:[{source:"repo",path:"proof.txt"}]}) : undefined;
       if (warmup) await until(async()=>!(await api<View>(path)).hasActiveJob?true:undefined,"Original consultation did not finish");
@@ -156,8 +180,17 @@ async function verify() {
       assert.deepEqual(settled.retryableTurnIds,[],scenario);
       const events=settled.events.filter(e=>e.kind==="agent_message");
       const response=events.at(-1);assert(response,scenario);
-      const p=response.payload as {stopReason:string;toolRecovery?:{reason:string;firstStopReason:string}};
+      const p=response.payload as {stopReason:string;mayHaveWritten?:boolean;toolRecovery?:{reason:string;firstStopReason:string}};
+      if (editing.includes(scenario)) {
+        assert.equal(response.actorId,scenario === "neonWrite" ? ids.neon : ids.astra);
+        if (scenario !== "neonWrite") assert.equal(p.mayHaveWritten,true,scenario);
+        assert.equal(await readFile(join(repo,scenario + ".txt"), "utf8"),"one local effect\n");
+        assert.equal(settled.taskState.worktreePath,undefined);
+      }
+      if (scenario === "unrelated" || scenario === "emptyNoTools") assert.equal(p.mayHaveWritten,undefined,scenario);
       if (warmup) {
+        const first = events.find(e => (e.payload as {requestEventId:number}).requestEventId === warmup.id)!;
+        assert.equal((first.payload as {mayHaveWritten?:boolean}).mayHaveWritten,false,"A completed text reply has no write receipt");
         assert.equal(settled.taskState.organization,undefined);
         const delivery=(response.payload as {contextDelivery:{eventIds:number[]}}).contextDelivery;
         assert(delivery.eventIds.includes(warmup.id), "No reference to the original direct conversation anchor");
@@ -172,18 +205,19 @@ async function verify() {
         assert.equal(p.toolRecovery?.firstStopReason,scenario==="cancel"?"cancelled":"end_turn");
       }else {assert.equal(recovered.length,0,scenario);assert.equal(p.toolRecovery,undefined,scenario);}
       if(["deny","cancel","normal","readFailed"].includes(scenario)) {assert.equal(response.contentText,scenario==="cancel"?"已核对本地材料。\n\n"+answer:answer);assert.equal(p.stopReason,"end_turn");}
+      else if (scenario === "neonWrite") assert.equal(p.stopReason,"end_turn");
       else assert.notEqual(p.stopReason,"end_turn",scenario);
       if(scenario==="double") assert.match(settled.taskState.pauseReason!,/仍未取得完整答复/);
       if(scenario==="dispatch") assert.equal(settled.taskState.organization?.phase,"neon");
       if(scenario==="memory") assert.equal(settled.events.filter(e=>e.kind==="memory.updated").length,1);
       if(scenario==="write"){
-        assert.equal(prompts.filter(e=>e.step==="original").length,2); // read-only begin, then exactly one write
+        assert.equal(prompts.filter(e=>e.step==="original").length,2); // Authorized begin, then exactly one implementation write
         assert.equal(await readFile(join(await readFile(join(root,"writer"),"utf8"),"output"),"utf8"),"one effect\n");
       }
       if(scenario.startsWith("stop")) assert.equal(p.stopReason,"cancelled");
       assert(!settled.events.some(e=>e.kind==="technical_result"),scenario);
     }
-    console.log("PASS same-session read-only tool continuation, bounded partial/empty/cancel outcomes, Stop, provider failures and no replay of dispatch, memory or edits");
+    console.log("PASS writable user conversations, persisted direct writes, bounded text-only recovery, Stop, and no replay after dispatch, memory or host-side writes");
   } finally {
     try {await daemon?.close();} finally {
       if(oldFlow===undefined) delete process.env.MYHARNESS_FLOW_VERSION; else process.env.MYHARNESS_FLOW_VERSION=oldFlow;

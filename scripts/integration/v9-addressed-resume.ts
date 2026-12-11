@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -12,35 +13,77 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { agent, methods, ndJsonStream } from "@agentclientprotocol/sdk/unstable";
 import { startDaemon } from "../../packages/server/src/index.js";
-import type { RoomEvent, RoomRecord } from "../../packages/server/src/storage/store.js";
-import type { RoomConversationRouting } from "../../packages/shared/src/index.js";
+import { Store, type RoomEvent, type RoomRecord, type RoomRoleSessionRecord } from "../../packages/server/src/storage/store.js";
+import type { RoomConversationRouting, RoomDisplayState } from "../../packages/shared/src/index.js";
 
 type Step = { name: string; outcome: "ok" | "cancel" | "hold" };
-type Attempt = Step & { handle: string; mode: string; prompt: string };
-type Room = RoomRecord & RoomConversationRouting & { hasActiveJob: boolean; events: RoomEvent[] };
+type Attempt = Step & { handle: string; mode: string; prompt: string; cwd: string; sessionId: string };
+type Room = RoomRecord & RoomConversationRouting & { hasActiveJob: boolean; events: RoomEvent[]; sessions: RoomRoleSessionRecord[]; displayState?: RoomDisplayState };
+type Frame = { type: string; roomId: string; payload: {status?: string; displayState?: RoomDisplayState} };
+const markerFile = "dialogue-note.txt";
 const anchor = "CHECKPOINT-91：核对上轮审计和已经验证的依据";
 const partial = "PARTIAL-27：本地候选已核对，远端状态尚未核实";
 const foreground = "FRONTIER-38：继续核对时发现的第二条线索";
 
 async function peer(handle: string, control: string) {
   const modes = { currentModeId: "readonly", availableModes: [{ id: "readonly", name: "Read only" }, { id: "edit", name: "Edit" }] };
-  let mode = "readonly";
+  let mode = "readonly", cwd = "", url = "";
+  async function call(name: string, args: object) {
+    const response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
+    const reply = await response.json() as { result?: {isError?:boolean}; error?: unknown };
+    assert(response.ok && !reply.error && reply.result && !reply.result.isError, JSON.stringify(reply));
+  }
+  function openSession(directory: string, servers: ReadonlyArray<{ name: string }>) {
+    cwd = directory;
+    const mcp = servers[0];
+    assert(mcp && "url" in mcp && typeof mcp.url === "string");
+    url = mcp.url;
+  }
   await agent().onRequest(methods.agent.initialize, ({ params }) => ({
     protocolVersion: params.protocolVersion, agentCapabilities: { mcpCapabilities: { http: true }, loadSession: true },
-  })).onRequest(methods.agent.session.new, () => ({ sessionId: randomUUID(), modes }))
-    .onRequest(methods.agent.session.load, () => ({ modes }))
+  })).onRequest(methods.agent.session.new, ({params}) => {openSession(params.cwd, params.mcpServers); return { sessionId: randomUUID(), modes };})
+    .onRequest(methods.agent.session.load, ({params}) => {openSession(params.cwd, params.mcpServers); return { modes };})
     .onRequest(methods.agent.session.setMode, ({ params }) => { mode = params.modeId; return {}; })
     .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
       const step: Step = JSON.parse(await readFile(join(control, "step"), "utf8"));
       const prompt = params.prompt.map(b => b.type === "text" ? b.text : "").join("\n");
-      await appendFile(join(control, "attempts"), JSON.stringify({ ...step, handle, mode, prompt } satisfies Attempt) + "\n");
+      await appendFile(join(control, "attempts"), JSON.stringify({ ...step, handle, mode, prompt, cwd, sessionId:params.sessionId } satisfies Attempt) + "\n");
+      let body: string | undefined;
+      if (step.name === "prime-main" && handle === "astra") {
+        const source = Number(/"requestEventId":(\d+)/u.exec(prompt)?.[1]);
+        assert(source); await call("report", {kind:"diagnosis",summary:"Registered workspace is ready.",evidenceEventIds:[source],limitations:[]});
+      } else if (step.name === "functional-decision" && handle === "neon") {
+        await call("escalate_functional",{question:"Which source should drive this report?",
+          options:[{id:"first",label:"First sample"},{id:"second",label:"Second sample"}]});
+      } else if (step.name === "write-held" || step.name === "lost-write" || step.name === "reconcile-write") {
+        const path = join(cwd, markerFile);
+        const approved = await client.request(methods.client.session.requestPermission,{sessionId:params.sessionId,
+          toolCall:{toolCallId:"edit-marker",kind:"edit",title:"Edit the requested local marker",rawInput:{path}},
+          options:[{kind:"allow_once",optionId:"yes",name:"Allow once"},{kind:"reject_once",optionId:"no",name:"Reject once"}]});
+        const reconciliation = step.name === "reconcile-write";
+        assert.equal(mode,reconciliation ? "readonly" : "edit");
+        assert.deepEqual(approved.outcome,{outcome:"selected",optionId:reconciliation ? "no" : "yes"});
+        if (reconciliation) body = (await readFile(path,"utf8")).trim();
+        else if (step.name === "write-held") await writeFile(path,randomUUID()+"\n");
+        else { await appendFile(path,"confirmed-on-disk\n"); process.exit(0); }
+      } else if (step.name === "read-marker") {
+        assert.equal(mode,"edit"); body = (await readFile(join(cwd, markerFile),"utf8")).trim();
+      }
+      if (step.name === "anchor" || step.name === "plain") {
+        // A settled read has a receipt; cancellation without any evidence must not imply "no writes".
+        await readFile(join(cwd,"checks.md"),"utf8");
+        await client.notify(methods.client.session.update,{sessionId:params.sessionId,update:{
+          sessionUpdate:"tool_call",toolCallId:"observed-read",kind:"read",title:"Read checks.md",status:"completed",
+        }});
+      }
       if (step.outcome === "hold") {
         const until = Date.now() + 15000;
-        while (!await readFile(join(control, "release"), "utf8").catch(() => "")) {
+        while (!await readFile(join(control, step.name === "write-held" ? "release-write" : "release"), "utf8").catch(() => "")) {
           assert(Date.now() < until, "Hold fixture timed out"); await delay(25);
         }
       }
-      const text = step.name === "anchor" ? partial : step.name === "short" ? foreground : step.name + " reply";
+      const text = body ?? (step.name === "anchor" ? partial : step.name === "short" ? foreground : step.name + " reply");
       await client.notify(methods.client.session.update, { sessionId: params.sessionId,
         update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } });
       return { stopReason: step.outcome === "cancel" ? "cancelled" : "end_turn" };
@@ -54,6 +97,14 @@ async function until<T>(read: () => Promise<T>, done: (v: T) => boolean, label: 
     if (done(value)) return value;
     assert(Date.now() < deadline, label); await delay(25);
   }
+}
+
+async function subscribe(base: string, query: Record<string,string>) {
+  const url = new URL("/ws",base); url.protocol = "ws:"; url.search = new URLSearchParams(query).toString();
+  const socket = new WebSocket(url), frames: Frame[] = [];
+  socket.addEventListener("message",({data}) => frames.push(JSON.parse(String(data)) as Frame));
+  await once(socket,"open",{signal:AbortSignal.timeout(5000)});
+  return {socket,frames};
 }
 
 async function verify() {
@@ -80,6 +131,7 @@ async function verify() {
     assert.deepEqual(found.map(a => a.handle), [handle], name + " should reach exactly one recipient");
     return found[0]!;
   };
+  const opened: WebSocket[] = [];
   const env = process.env.MYHARNESS_FLOW_VERSION;
   try {
     process.env.MYHARNESS_FLOW_VERSION = "9";
@@ -104,7 +156,49 @@ async function verify() {
     const headerDone = await settle(header.id);
     assert.equal(headerDone.taskState.organization, undefined);
     assert.equal(headerDone.conversationRoleId, ids.astra);
-    assert.equal((await roleAttempt("header", "astra")).mode, "readonly");
+    assert.equal((await roleAttempt("header", "astra")).mode, "edit");
+
+    // One actual primary session and a separate operator-directed writer in the same room.
+    const personal = await createRoom("Personal workspace actions");
+    await step("prime-main","ok"); await send(personal.id, "@astra 根据本地材料说明现状", {mode:"work"});
+    const diagnosed = await settle(personal.id);
+    assert.equal(diagnosed.taskState.organization?.engineering?.result?.kind,"diagnosis");
+    const primary = diagnosed.sessions.find(s => s.roleId === ids.astra)?.acpSessionId; assert(primary);
+    await step("background-neon","cancel");
+    const background = await send(personal.id,"由团队处理这项报表需求");
+    const prior = await settle(personal.id);
+    assert.equal((await roleAttempt("background-neon","neon")).mode,"edit");
+    assert.equal(prior.status,"paused"); assert.equal(prior.taskState.organization?.phase,"neon");
+    const rawTask = [prior.taskState.mandateEpoch,background.id,prior.taskState.worktreePath];
+    const sub = async (query: Record<string,string>) => {const value = await subscribe(daemon!.url,query); opened.push(value.socket); return value;};
+    const roomFeed = await sub({roomId:personal.id}), workspaceFeed = await sub({workspaceId:ws.id});
+    const projectRoom = async () => (await api<Room[]>("/workspaces/"+ws.id+"/rooms")).find(r=>r.id===personal.id)!;
+    const display = (status:RoomDisplayState["status"],inboxGroup:RoomDisplayState["inboxGroup"]):RoomDisplayState => ({status,inboxGroup,conversationRoleId:ids.astra!});
+    const check = async (target: RoomDisplayState, feeds: Array<{frames:Frame[]}>) => {
+      const [detail, listed] = await Promise.all([read(personal.id),projectRoom()]);
+      for (const view of [detail,listed]) {
+        assert.equal(view.status,"paused"); assert.deepEqual(view.displayState,target);
+        assert.deepEqual(view.taskState.organization,prior.taskState.organization);
+        assert.deepEqual([view.taskState.mandateEpoch,view.taskState.taskSourceEventId,view.taskState.worktreePath],rawTask);
+      }
+      for (const feed of feeds) {
+        const frame = await until(async () => feed.frames.findLast(f => f.roomId === personal.id &&
+          (f.type === "room.state_changed" || f.type === "workspace.room_activity")),f => f?.payload.displayState?.status === target.status,
+          "No matching WS projection: "+JSON.stringify(target));
+        assert.equal(frame!.payload.status,"paused"); assert.deepEqual(frame!.payload.displayState,target);
+      }
+    };
+    await step("write-held","hold"); await send(personal.id,"@astra 请在当前项目写入 "+markerFile);
+    const marker = await until(() => readFile(join(repo,markerFile),"utf8").catch(()=>""),Boolean,"No write in the registered checkout");
+    const writer = await roleAttempt("write-held","astra");
+    assert.equal(writer.mode,"edit"); assert.equal(await realpath(writer.cwd),repo); assert.notEqual(writer.sessionId,primary);
+    await check(display("discussing","running"),[roomFeed,workspaceFeed]);
+    const fresh = await sub({roomId:personal.id});
+    await until(async()=>fresh.frames,f=>f.length>0,"No initial room WS packet");
+    assert.deepEqual(fresh.frames[0]!.payload.displayState,display("discussing","running"));
+    await writeFile(join(root,"release-write"),"done"); await settle(personal.id);
+    await check(display("idle","idle"),[roomFeed,workspaceFeed]);
+    assert.equal((await read(personal.id)).sessions.find(s=>s.roleId===ids.astra)?.acpSessionId,primary);
 
     const room = await createRoom("Paused organization and interrupted consultation");
     await step("main", "cancel");
@@ -129,18 +223,46 @@ async function verify() {
     assert.equal(before.taskState.conversation?.requestEventId, short.id);
     const humanIds = before.events.filter(e => e.kind === "human_message").map(e => e.id);
 
-    // Preserve the real ACP evidence; remove only the fields pre-fix V9 rooms never had.
+    // Reproduce the older readonly-direct storage contract for this room only. The other room retains its real edit receipt.
+    for (const socket of opened.splice(0)) socket.close();
     const priorPort = Number(new URL(daemon.url).port);
     await daemon.close(); daemon = undefined;
     const db = new DatabaseSync(join(data, "data.sqlite"));
     try {
+      db.prepare("UPDATE events SET payload_json=json_set(payload_json,'$.access','readonly') WHERE room_id=? AND kind='context_prepared' AND json_extract(payload_json,'$.tier')='direct'").run(room.id);
+      db.prepare("UPDATE events SET payload_json=json_remove(payload_json,'$.mayHaveWritten') WHERE room_id=? AND kind='agent_message'").run(room.id);
       db.prepare("UPDATE rooms SET task_state_json=json_remove(task_state_json,'$.conversation') WHERE id=?").run(room.id);
-      db.prepare("UPDATE events SET payload_json=json_remove(payload_json,'$.recipientRoleId') WHERE room_id=? AND kind='human_message'").run(room.id);
+      db.prepare("UPDATE events SET payload_json=json_remove(payload_json,'$.recipientRoleId','$.directAccess') WHERE room_id=? AND kind='human_message'").run(room.id);
     } finally { db.close(); }
     const fence = createServer();
     await new Promise<void>((resolve,reject) => fence.once("error", reject).listen(priorPort, "127.0.0.1", resolve));
     try { daemon = await startDaemon(data, 0); } finally { await new Promise<void>(resolve => fence.close(() => resolve())); }
     assert.notEqual(Number(new URL(daemon.url).port), priorPort);
+    const cold = await sub({roomId:personal.id}), coldWorkspace = await sub({workspaceId:ws.id});
+    await check(display("idle","idle"),[cold]);
+    await step("read-marker","ok"); await send(personal.id,"读回上轮留在项目里的文件，原样回复。");
+    let reopened = await settle(personal.id);
+    assert.equal(reopened.events.findLast(e=>e.kind==="agent_message")?.contentText,marker.trim());
+    await check(display("idle","idle"),[cold,coldWorkspace]);
+    assert.equal(reopened.sessions.find(s=>s.roleId===ids.astra)?.acpSessionId,primary);
+    await step("lost-write","ok"); const lost = await send(personal.id,"给文件追加一行；这是本轮的新操作。");
+    reopened = await settle(personal.id);
+    assert.deepEqual(reopened.resumeTarget,{kind:"conversation",roleId:ids.astra,requestEventId:lost.id,reconcile:true});
+    const onceOnly = marker+"confirmed-on-disk\n";
+    assert.equal(await readFile(join(repo,markerFile),"utf8"),onceOnly);
+    assert.equal((await attempts()).filter(a=>a.name==="lost-write").length,1);
+    await check(display("paused","decision"),[cold,coldWorkspace]);
+    const originalHuman = reopened.events.filter(e=>e.kind==="human_message").map(e=>e.id);
+    await step("reconcile-write","ok");
+    await resume(personal.id,{target:"conversation",requestEventId:lost.id});
+    reopened = await settle(personal.id);
+    const inspected = await roleAttempt("reconcile-write","astra"); assert.equal(inspected.mode,"readonly");
+    assert.equal(await realpath(inspected.cwd),repo);
+    assert.equal(reopened.events.findLast(e=>e.kind==="agent_message")?.contentText,onceOnly.trim());
+    assert.deepEqual(reopened.events.filter(e=>e.kind==="human_message").map(e=>e.id),originalHuman);
+    assert.equal(await readFile(join(repo,markerFile),"utf8"),onceOnly);
+    assert.equal(reopened.sessions.find(s=>s.roleId===ids.astra)?.acpSessionId,primary);
+
     const oldRoom = await read(room.id);
     const expected = { kind:"conversation", roleId:ids.astra, requestEventId:short.id };
     assert.deepEqual(oldRoom.resumeTarget, expected);
@@ -205,14 +327,58 @@ async function verify() {
     await step("dequeued", "ok");
     await writeFile(join(root, "release"), "continue");
     await until(() => read(busy.id), r => !r.hasActiveJob && r.events.some(e => e.contentText === "dequeued reply"), "Queued turn did not finish");
-    const delivered = (await roleAttempt("dequeued","astra")).prompt;
+    const deliveredTurn = await roleAttempt("dequeued","astra");
+    assert.equal(deliveredTurn.mode,"edit");
+    const delivered = deliveredTurn.prompt;
     assert(delivered.includes("排队时收件人是 Astra") && delivered.includes("checks.md"));
     assert.equal((await read(busy.id)).conversationRoleId, ids.neon);
-    // Read snapshots may stay pooled until daemon shutdown; no formal branch may be created by these resumes.
+    const choice = await createRoom("Real product decision remains reachable");
+    await step("functional-decision","ok"); await send(choice.id,"请我决定报告数据源");
+    const decision = (await settle(choice.id)).taskState.organization?.decision; assert(decision);
+    await step("decision-side","ok"); await send(choice.id,"@astra 继续讨论背景");
+    const pending = await settle(choice.id);
+    assert.equal(pending.status,"awaiting_approval");
+    assert.equal(pending.taskState.organization?.decision?.id,decision.id);
+    assert.equal(pending.displayState?.inboxGroup,"decision","An actual pending decision must stay in its inbox");
+    // This isolated persisted state reproduces the process-verification gate without leaving an orphan OS process.
+    const local = new Store(join(data,"data.sqlite"));
+    try {
+      const stored = local.getRoom(choice.id)!;
+      local.updateRoom({...stored,status:"needs_check",taskState:{...stored.taskState,
+        processCheck:{status:"awaiting_approval",recoveryId:randomUUID(),pauseReason:"Fixture: pending process verification"}}});
+    } finally {local.close();}
+    const gated = await read(choice.id); assert.equal(gated.status,"needs_check"); assert.equal(gated.displayState,undefined);
+    assert.equal(gated.taskState.organization?.decision?.id,decision.id);
+    const gatedList = await api<Room[]>("/workspaces/"+ws.id+"/rooms");
+    assert.equal(gatedList.find(r=>r.id===choice.id)?.displayState,undefined);
+    const gatedFeed = await sub({roomId:choice.id});
+    const gates = await until(async()=>gatedFeed.frames,f=>f.length>0,"No process-check WS snapshot");
+    assert.equal(gates[0]!.payload.status,"needs_check"); assert.equal(gates[0]!.payload.displayState,undefined);
+    const oldQueueRoom = await createRoom("A pre-upgrade queued consultation");
+    // The only change in the real checkout is the explicitly requested untracked file.
+    for (const socket of opened.splice(0)) socket.close();
     await daemon.close(); daemon = undefined;
-    assert.deepEqual(await checkout(), initialCheckout);
-    console.log("PASS V9 header address, sticky and queued recipient, legacy cold continuation with exact evidence, explicit task owner and formal Astra resume");
+    assert.deepEqual(await checkout(), [initialCheckout[0],initialCheckout[1],"?? "+markerFile]);
+    const saved = new Store(join(data,"data.sqlite"));
+    try {
+      const text = "@astra Inspect the original evidence";
+      saved.enqueueMessage(oldQueueRoom.id, {id:randomUUID(),text,roleIds:[ids.astra!],createdAt:Date.now()},
+        JSON.stringify({text,queuedRoute:{kind:"direct",roleId:ids.astra},queuedConversation:{selected:null}}), 0);
+    } finally { saved.close(); }
+    await step("legacy-queued","ok");
+    daemon = await startDaemon(data,0);
+    await until(()=>read(oldQueueRoom.id),r=>!r.hasActiveJob&&r.events.some(e=>e.contentText==="legacy-queued reply"),"Legacy queued question did not settle");
+    assert.equal((await roleAttempt("legacy-queued","astra")).mode,"readonly");
+    await daemon.close(); daemon = undefined;
+    process.env.MYHARNESS_FLOW_VERSION = "8";
+    daemon = await startDaemon(data,0);
+    const oldFlow = await createRoom("V8 unchanged"); await step("v8","ok"); await send(oldFlow.id,"@astra 你好");
+    const unchanged = await settle(oldFlow.id);
+    assert.equal(unchanged.messageFlowVersion,8); assert.equal(unchanged.displayState,undefined);
+    assert.equal(unchanged.conversationRoleId,undefined); await roleAttempt("v8","astra");
+    console.log("PASS V9 editable direct ACP, interrupted writer reconciliation, GET/list/WS foreground status, durable legacy resume, queued recipient and actual primary session isolation");
   } finally {
+    for (const socket of opened) socket.close();
     await daemon?.close(); await rm(root,{recursive:true,force:true});
     if (env === undefined) delete process.env.MYHARNESS_FLOW_VERSION; else process.env.MYHARNESS_FLOW_VERSION = env;
   }

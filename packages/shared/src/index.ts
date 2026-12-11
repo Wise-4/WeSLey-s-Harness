@@ -188,11 +188,19 @@ export interface RoomQueueItem {
   createdAt: number;
 }
 
+/** Status of the selected dialogue; the organization's persisted status remains separate. */
+export interface RoomDisplayState {
+  status: RoomStatus;
+  inboxGroup: InboxGroup;
+  conversationRoleId: string;
+}
+
 export interface RoomActivityUpdate {
   workspaceId: string;
   title: string;
   status: RoomStatus;
   inboxGroup: InboxGroup;
+  displayState?: RoomDisplayState;
   updatedAt: number;
   archivedAt?: number | null;
   lastActivityId?: number;
@@ -593,6 +601,7 @@ export interface PreviousProcessAcknowledgement {
 export interface RoomStateChanged extends RoomConversationRouting {
   status: RoomStatus;
   taskState: TaskState;
+  displayState?: RoomDisplayState;
   archivedAt?: number | null;
   hasActiveJob?: boolean;
   activeRoleIds?: string[];

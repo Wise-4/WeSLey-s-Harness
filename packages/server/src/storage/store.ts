@@ -718,6 +718,23 @@ export class Store {
       roomId,focus.roleId,focus.requestEventId)?.stopReason;
   }
 
+  /** A resume click is not permission to repeat an uncertain write. Keep even a previous unresolved attempt in scope. */
+  directResumeAccess(room: RoomRecord, focus: NonNullable<TaskState["conversation"]>): "readonly" | "edit" | "reconcile" {
+    const edit = this.get<{ uncertain: number }>(`SELECT max(NOT EXISTS (
+      SELECT 1 FROM events r WHERE r.room_id=p.room_id AND r.actor_id=? AND r.kind='agent_message'
+        AND json_extract(r.payload_json,'$.sideDiscussion')=1 AND json_extract(r.payload_json,'$.requestEventId')=?
+        AND json_extract(r.payload_json,'$.turnId')=json_extract(p.payload_json,'$.turnId')
+        AND json_extract(r.payload_json,'$.mayHaveWritten')=0
+    )) AS uncertain FROM events p WHERE p.room_id=? AND p.kind='context_prepared'
+        AND json_extract(p.payload_json,'$.tier')='direct' AND json_extract(p.payload_json,'$.roleId')=?
+        AND json_extract(p.payload_json,'$.requestEventId')=? AND json_extract(p.payload_json,'$.access')='edit'
+      GROUP BY p.room_id`, focus.roleId, focus.requestEventId, room.id, focus.roleId, focus.requestEventId);
+    if (edit) return edit.uncertain ? "reconcile" : "edit";
+    const original = this.get<{ access: string | null }>("SELECT json_extract(payload_json,'$.directAccess') AS access FROM events WHERE room_id=? AND id=? AND kind='human_message'", room.id, focus.requestEventId);
+    // The daemon writes context_prepared before submitting an edit prompt. Older direct requests were read-only.
+    return original?.access === "edit" ? "edit" : "readonly";
+  }
+
   conversationReplies(roomId: string, focus: NonNullable<TaskState["conversation"]>) {
     return this.all<{id:number; requestEventId:number; stopReason:string}>(`SELECT id,
       json_extract(payload_json,'$.requestEventId') AS requestEventId, json_extract(payload_json,'$.stopReason') AS stopReason

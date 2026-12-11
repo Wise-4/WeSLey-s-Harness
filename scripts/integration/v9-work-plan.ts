@@ -70,7 +70,7 @@ async function fixture(handle: string, root: string) {
       const prompt = params.prompt.map(block => block.type === "text" ? block.text : "").join("\n");
       let answer = "Completed " + handle;
       if (handle === "neon" && tools.includes("assign_workers")) {
-        assert.equal(mode, "readonly");
+        assert.equal(mode, "edit");
         assert(!tools.includes("accept_result") && !tools.includes("begin_engineering"));
         const original = assignment(scene.worker, "b");
         const changed = prompt.trimEnd().endsWith("RESUBMIT_CHANGED");
@@ -79,7 +79,7 @@ async function fixture(handle: string, root: string) {
         answer = changed ? "Changed arguments were rejected" : "The existing work item was reused";
       } else if (tools.includes("begin_engineering")) {
         assert.equal(handle, "astra");
-        assert.equal(mode, "readonly");
+        assert.equal(mode, "edit");
         await call("begin_engineering", { acceptance: ["a and b are independently verified; c consumes both exactly once"], reviewerRoleId: scene.reviewer });
       } else if (tools.includes("assign_workers")) {
         assert.equal(handle, "astra");
@@ -96,7 +96,7 @@ async function fixture(handle: string, root: string) {
         }
       } else if (tools.includes("submit_audit")) {
         assert.equal(handle, "reviewer");
-        assert.equal(mode, "readonly");
+        assert.equal(mode, "edit");
         await call("submit_audit", {
           verdict: "pass", summary: "Independent review confirmed the dependency outputs", findings: [],
           coverage: {

@@ -222,6 +222,6 @@ try {
   console.log("COMPARISON", JSON.stringify({
     prompt: question, cli, requested: { model: role.model, effort: role.effort, speed: role.speedTier ?? null },
     order: ["native", "direct", "harness"], results: results.map(r => ({ ...r, assessment: grade(r.text) })), failures,
-    scope: "One supplied-context sample per entry. Fresh isolated configurations and sessions. Native uses Codex exec, ACP uses app-server, and V9 adds its role prompt and MCP/context wrapper. Tool availability and system prompts differ; inspect actual tool counts. Timings include each cold model process but exclude temporary fixture and daemon bootstrap. No native UI or general model capability ranking.",
+    scope: "One supplied-context sample per entry. Fresh isolated configurations and sessions. Native uses Codex exec, ACP uses app-server, and V9 adds its role prompt and MCP/context wrapper. The native and direct ACP controls request read-only, while current V9 consult is workspace-write. Tool availability and system prompts differ; inspect the actual mode and tool counts. Timings include each cold model process but exclude temporary fixture and daemon bootstrap. No native UI or general model capability ranking.",
   }));
 } finally { await rm(root, { recursive: true, force: true }); }
