@@ -46,6 +46,7 @@ export function publicWorkSource(event: RoomEvent): RoomEvent {
     "command", "code", "exitCode", "timedOut", "head", "tree", "indexTree", "commit", "refId",
     "cardId", "optionId", "text", "id", "kind", "question", "options", "summary", "files", "verification",
     "fileReferences", "attachments", "diffReview", "mode", "acceptanceRevision",
+    "sourceEventIds", "evidenceEventIds", "snapshot", "limitations", "verdict", "coverage", "acceptedAt", "experiment", "findings",
   ];
   const safe = Object.fromEntries(Object.entries(payload).filter(([key]) => allowed.includes(key)));
   return { ...original, payload: safe };
@@ -53,18 +54,22 @@ export function publicWorkSource(event: RoomEvent): RoomEvent {
 
 function source(event: RoomEvent): WorkContextSource {
   const payload = event.payload as WorkContextSource["references"] | undefined;
-  const references = event.kind === "human_message" && payload ? {
+  const references = (event.kind === "human_message" || event.kind === "work_proposed") && payload ? {
     ...(payload.fileReferences?.length && { fileReferences: payload.fileReferences }),
     ...(payload.attachments?.length && { attachments: payload.attachments.map(({ id, name, mimeType }) => ({ id, name, mimeType })) }),
     ...(payload.diffReview && { diffReview: payload.diffReview }),
+    ...(payload.sourceEventIds?.length && { sourceEventIds: payload.sourceEventIds }),
   } : undefined;
   const verification = event.payload as WorkContextSource["evidence"] & { code?: number };
-  const evidence = ["test_result", "commit_created", "agent_artifact"].includes(event.kind) && verification ? {
+  const evidence = ["test_result", "commit_created", "agent_artifact", "work_audit", "technical_result"].includes(event.kind) && verification ? {
     turnId: verification.turnId, nodeId: verification.nodeId, taskSourceEventId: verification.taskSourceEventId,
     head: verification.head, tree: verification.tree, indexTree: verification.indexTree,
     command: verification.command, acceptanceRevision: verification.acceptanceRevision,
+    snapshot: verification.snapshot, evidenceEventIds: verification.evidenceEventIds,
+    limitations: verification.limitations, verdict: verification.verdict, coverage: verification.coverage,
+    kind: verification.kind, experiment: verification.experiment, findings: verification.findings,
     ...(event.kind === "test_result" && { exitCode: verification.exitCode ??
-      (verification.timedOut ? -1 : verification.code ?? -1), timedOut: !!verification.timedOut }),
+      (verification.timedOut ? -1 : verification.code), timedOut: !!verification.timedOut }),
     ...(event.kind === "commit_created" ? { commit: event.contentText } : { commit: verification.commit }),
   } : undefined;
   return { eventId: event.id, kind: event.kind, actorId: event.actorId, actorType: event.actorType,
@@ -94,7 +99,7 @@ export function prepareWorkContext(store: Store, room: RoomRecord, selection: Co
     ...pinned.slice(0, 4).map(publicText),
     organization?.request, organization?.assignment?.goal,
     organization?.assignment?.background, organization?.assignment?.constraints.join(" "),
-    ...history.filter(event => event.kind === "agent_message" || event.kind === "briefing").slice(-2).map(publicText),
+    ...history.filter(event => event.kind === "agent_message" || event.kind === "briefing" || event.kind === "work_proposed").slice(-2).map(publicText),
   ].filter(Boolean).join(" ");
   const recalled = store.recallContext(room.id, throughEventId, query);
   const selected = new Map<number, WorkContextSource>();

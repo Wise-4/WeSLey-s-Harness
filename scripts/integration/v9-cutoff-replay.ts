@@ -43,7 +43,7 @@ async function verify() {
     const publicReply = (text: string, payload: unknown, actorId = astra.id) => store.appendEvent(room, {
       kind: "agent_message", actorType: "agent", actorId, contentText: text, payload,
     });
-    const system = (kind: "test_result" | "decision_requested" | "agent_artifact" | "commit_created", text: string, payload: unknown) =>
+    const system = (kind: "test_result" | "decision_requested" | "agent_artifact" | "commit_created" | "work_audit" | "technical_result" | "work_proposed", text: string, payload: unknown) =>
       store.appendEvent(room, { kind, contentText: text, payload, actorType: "system", actorId: "daemon" });
     const stable = human("双工作树开发；稳定版本应继续可用。");
     const history = human("每位代理的历史必须可查，原文应能精确定位。");
@@ -132,6 +132,24 @@ async function verify() {
     assert(atDelivery.prompt.includes("post-decision-tree"));
     assert.equal(store.workVerificationEvent(room.id, go.id, "post-decision-tree", 1, command), undefined);
     assert.equal(store.workVerificationEvent(room.id, go.id, "post-decision-tree", 2, command)?.id, secondRegression.id);
+    const coverage = {
+      functional: { status: "passed", detail: "Verified against the supplied task" },
+      quality: { status: "passed", detail: "Scoped change" },
+      performance: { status: "unverified", detail: "No same-load measurement" },
+    };
+    const snapshot = { head: "delivered-commit", worktreeTree: "post-decision-tree", indexTree: "post-decision-tree" };
+    const audit = system("work_audit", "Independent audit", {
+      taskSourceEventId: go.id, snapshot, acceptanceRevision: 2, verdict: "pass", coverage, findings: ["Performance remains unmeasured"],
+    });
+    const technical = system("technical_result", "Technical result", {
+      taskSourceEventId: go.id, kind: "change", snapshot, evidenceEventIds: [audit.id, secondRegression.id],
+      limitations: ["No measured long-task speedup"], acceptedAt: 1,
+    });
+    const formal = readPacket(prepareWorkContext(store, room, { throughEventId: technical.id, requestEventId: go.id }).prompt);
+    assert.equal(formal.sources.find(item => item.eventId === audit.id)?.evidence?.coverage?.performance.status, "unverified");
+    assert.deepEqual(formal.sources.find(item => item.eventId === audit.id)?.evidence?.findings, ["Performance remains unmeasured"]);
+    assert.deepEqual(formal.sources.find(item => item.eventId === technical.id)?.evidence?.limitations, ["No measured long-task speedup"]);
+    assert.equal(formal.sources.find(item => item.eventId === technical.id)?.evidence?.snapshot?.worktreeTree, "post-decision-tree");
     const oldInputs = Array.from({ length: 28 }, (_, index) =>
       human("Old explicit reference " + index + "\n" + "既有的详细背景".repeat(650)).id);
     const followup = human("@astra 核对刚补充的要求");

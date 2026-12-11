@@ -1,4 +1,5 @@
-import type { CommandSpec, StoredEventKind } from "./index.js";
+import type { CommandSpec, GitSnapshot, StoredEventKind } from "./index.js";
+import type { EngineeringCoverage } from "./engineering.js";
 
 /** Only public event fields are included; raw payloads and model thought blocks stay out. */
 export interface WorkContextSource {
@@ -12,6 +13,7 @@ export interface WorkContextSource {
     fileReferences?: Array<{ source: "repo" | "task"; path: string }>;
     attachments?: Array<{ id: string; name: string; mimeType: string }>;
     diffReview?: { noteIds: string[]; version: string; head: string };
+    sourceEventIds?: number[];
   };
   evidence?: {
     turnId?: string;
@@ -25,6 +27,14 @@ export interface WorkContextSource {
     timedOut?: boolean;
     acceptanceRevision?: number;
     commit?: string;
+    snapshot?: GitSnapshot;
+    evidenceEventIds?: number[];
+    limitations?: string[];
+    verdict?: string;
+    coverage?: EngineeringCoverage;
+    kind?: "diagnosis" | "poc" | "change";
+    experiment?: { expectation: string; observation: string; scope: string };
+    findings?: string[];
   };
 }
 

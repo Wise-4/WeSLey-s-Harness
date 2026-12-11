@@ -729,7 +729,7 @@ export class Store {
     collect(this.all<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND id <= ?
       AND kind = 'human_message' AND content_text <> '' ORDER BY id DESC LIMIT 16`, roomId, throughEventId));
     collect(this.all<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND id <= ?
-      AND (kind IN ('decision_requested', 'briefing', 'test_result', 'commit_created') OR
+      AND (kind IN ('decision_requested', 'briefing', 'test_result', 'commit_created', 'work_proposed', 'work_audit', 'technical_result') OR
         (kind = 'agent_message' AND actor_id IN (
           SELECT json_extract(task_state_json, '$.team.neonRoleId') FROM rooms WHERE id = ?
           UNION SELECT json_extract(task_state_json, '$.team.astraRoleId') FROM rooms WHERE id = ?
@@ -811,6 +811,7 @@ export class Store {
           turnId?: string; tree?: string; command?: WorkerTestEvidence["command"]; code?: number;
           exitCode?: number; timedOut?: boolean;
         };
+        if (!payload.tree || !payload.command || (!payload.timedOut && payload.exitCode === undefined && payload.code === undefined)) return false;
         return payload.turnId === row.turnId || savedTest && payload.tree === savedTest.tree &&
           JSON.stringify(payload.command) === JSON.stringify(savedTest.command) &&
           (payload.exitCode ?? (payload.timedOut ? -1 : payload.code ?? -1)) === savedTest.exitCode;
