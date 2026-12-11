@@ -1,0 +1,43 @@
+import type { GitSnapshot } from "./index.js";
+
+export interface EngineeringCoverageItem {
+  status: "passed" | "not_applicable" | "unverified";
+  detail: string;
+}
+
+export interface EngineeringCoverage {
+  functional: EngineeringCoverageItem;
+  quality: EngineeringCoverageItem;
+  performance: EngineeringCoverageItem;
+}
+
+export interface EngineeringAudit {
+  nodeId: string;
+  snapshot: GitSnapshot;
+  acceptanceRevision: number;
+  verdict: "pass" | "revise";
+  summary: string;
+  findings: string[];
+  coverage: EngineeringCoverage;
+}
+
+export interface EngineeringResult {
+  kind: "diagnosis" | "poc" | "change";
+  summary: string;
+  evidenceEventIds: number[];
+  limitations: string[];
+  experiment?: { expectation: string; observation: string; scope: string };
+  acceptedAt: number;
+  snapshot?: GitSnapshot;
+  commit?: string;
+}
+
+export interface EngineeringState {
+  stage: "understand" | "implement" | "audit" | "accept" | "communicate";
+  acceptance: string[];
+  acceptanceRevision: number;
+  reviewerRoleId?: string;
+  audit?: EngineeringAudit;
+  result?: EngineeringResult;
+}
+
