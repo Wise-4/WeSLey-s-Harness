@@ -14,7 +14,7 @@ import type { RoleProfile } from "../../packages/shared/src/index.js";
 import { startDaemon } from "../../packages/server/src/index.js";
 import type { RoomEvent, RoomRecord } from "../../packages/server/src/storage/store.js";
 
-type Scenario = "publication" | "publication-dirty" | "unknown";
+type Scenario = "publication" | "publication-dirty" | "unknown" | "supplement";
 interface Scene { scenario: Scenario; reviewer: string; count: string }
 type Room = RoomRecord & { hasActiveJob: boolean; events: RoomEvent[] };
 const run = promisify(execFile);
@@ -39,14 +39,19 @@ async function fixture(handle: string, root: string) {
     const mcp = params.mcpServers[0]; assert(mcp && "url" in mcp); url = mcp.url;
     return { sessionId, modes: { currentModeId: mode, availableModes: [{ id: "readonly", name: "Read" }, { id: "edit", name: "Edit" }] } };
   }).onRequest(methods.agent.session.setMode, ({ params }) => { mode = params.modeId; return {}; })
-    .onRequest(methods.agent.session.prompt, async ({ client }) => {
+    .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
       const scene = JSON.parse(await readFile(join(root, "scene.json"), "utf8")) as Scene;
+      const prompt = params.prompt.map(block => block.type === "text" ? block.text : "").join("\n");
       const tools = (await rpc("tools/list", {})).result!.tools!.map(tool => tool.name);
       const marker = join(root, scene.scenario);
       if (tools.includes("begin_engineering")) {
         await call("begin_engineering", { acceptance: ["output.txt contains verified data"], reviewerRoleId: scene.reviewer });
       } else if (tools.includes("submit_audit")) {
         assert.equal(mode, "readonly");
+        if (scene.scenario === "supplement" && await lineCount(marker + "-audits")) {
+          assert(prompt.includes("LATE_MATERIAL"), "The repeated audit did not receive the new source");
+          await appendFile(marker + "-material-audit", "read\n");
+        }
         await appendFile(marker + "-audits", "audit\n");
         await call("submit_audit", {
           verdict: "pass", summary: "The immutable candidate meets the acceptance", findings: [],
@@ -57,6 +62,20 @@ async function fixture(handle: string, root: string) {
           },
         });
       } else if (tools.includes("accept_result")) {
+        if (scene.scenario === "supplement") {
+          if (await lineCount(marker + "-accepts") === 0) {
+            assert(!prompt.includes("LATE_MATERIAL"));
+            await writeFile(marker + "-ready", "waiting for material");
+            const until = Date.now() + 30000;
+            while (!(await readFile(marker + "-release", "utf8").catch(() => ""))) {
+              assert(Date.now() < until, "Late material was not released");
+              await delay(20);
+            }
+          } else {
+            assert(prompt.includes("LATE_MATERIAL"), "The fresh acceptance must receive the material");
+            await appendFile(marker + "-material-accept", "read\n");
+          }
+        }
         await appendFile(marker + "-accepts", "accept\n");
         await call("accept_result", { summary: "Accepted once" });
       } else if (tools.includes("report")) {
@@ -129,16 +148,42 @@ async function verify() {
       });
       roles[handle] = role.id;
     }
-    for (const scenario of ["publication", "publication-dirty", "unknown"] as const) {
+    for (const scenario of ["publication", "publication-dirty", "unknown", "supplement"] as const) {
       const room = await api<Room>("/workspaces/" + ws.id + "/rooms", 201, "POST", { title: scenario });
       const path = "/rooms/" + room.id, marker = join(root, scenario), count = marker + "-checks";
       await writeFile(join(root, "scene.json"), JSON.stringify({ scenario, reviewer: roles.reviewer!, count } satisfies Scene));
-      if (scenario !== "unknown") {
+      if (scenario === "publication" || scenario === "publication-dirty") {
         assert.match(room.id, /^[a-f0-9-]+$/);
         dbAction(db => db.exec("CREATE TRIGGER crash_result BEFORE INSERT ON events WHEN NEW.room_id='" + room.id +
           "' AND NEW.kind='technical_result' BEGIN SELECT RAISE(ABORT,'simulated result persistence interruption'); END;"));
       }
       await api(path + "/messages", 202, "POST", { text: "@astra Run the controlled recovery scenario", mode: "work" });
+      if (scenario === "supplement") {
+        const until = Date.now() + 70000;
+        while (!(await readFile(marker + "-ready", "utf8").catch(() => ""))) {
+          assert(Date.now() < until, "Astra did not reach the held acceptance");
+          await delay(25);
+        }
+        const accepting = await api<Room>(path, 200);
+        await api(path + "/messages", 202, "POST", {
+          text: "LATE_MATERIAL: the result applies to the recorded local input only; consider this evidence before delivery.",
+          mode: "supplement", expectedEpoch: accepting.taskState.mandateEpoch,
+        });
+        await writeFile(marker + "-release", "continue");
+        const done = await settle(room.id);
+        assert.equal(done.taskState.organization!.phase, "done", JSON.stringify(done.taskState));
+        assert.equal(await lineCount(marker + "-material-audit"), 1);
+        assert.equal(await lineCount(marker + "-material-accept"), 1);
+        assert.equal(await lineCount(marker + "-audits"), 2);
+        assert.equal(await lineCount(marker + "-accepts"), 2);
+        assert.equal(await lineCount(marker + "-implementations"), 1);
+        assert.equal(await lineCount(count), 1);
+        const audits = dbAction(db => db.prepare("SELECT id FROM events WHERE room_id=? AND kind='work_audit' ORDER BY id").all(room.id));
+        assert.equal(audits.length, 2);
+        assert(done.taskState.organization!.engineering!.result!.evidenceEventIds.includes(Number(audits[1]!.id)));
+        assert(!done.taskState.organization!.engineering!.result!.evidenceEventIds.includes(Number(audits[0]!.id)));
+        continue;
+      }
       let current = await settle(room.id);
       assert.equal(current.status, "paused", JSON.stringify(current.taskState));
       const task = current.taskState;
@@ -191,7 +236,7 @@ async function verify() {
         assert.equal(await lineCount(marker + "-implementations"), 2);
       }
     }
-    console.log("PASS V9 atomic Git publication with missing SQLite result, dirty recovery refusal, and unconfirmed ACP write requiring reconciliation before reissue");
+    console.log("PASS V9 publication/SQLite gap, dirty recovery refusal, unknown ACP write reconciliation, and late material invalidating acceptance without rerunning implementation");
   } finally {
     await daemon?.close();
     if (previous === undefined) delete process.env.MYHARNESS_FLOW_VERSION; else process.env.MYHARNESS_FLOW_VERSION = previous;
