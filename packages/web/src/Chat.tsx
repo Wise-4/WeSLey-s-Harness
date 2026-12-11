@@ -963,6 +963,12 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
   const directReview = !!reviewTaskHead && route?.kind === "direct";
   const invalidRoute = staleReview || directReview || route?.kind === "invalid";
   const org = room.taskState.organization;
+  const astraRole = flowVersion === 9 ? roles.find(({ id }) => id === room.taskState.team?.astraRoleId) : undefined;
+  const workRoute = astraRole && !reviewTaskHead
+    ? resolveMessageRoutePreview({ text }, roles, room, { flowVersion }) : undefined;
+  const workTarget = workRoute?.kind === "neon" || (workRoute?.kind === "direct" && workRoute.roleId === astraRole?.id);
+  const canStartWork = !!workTarget && (!org || org.phase === "done") &&
+    !room.taskState.processCheck && !room.hasActiveJob && room.status === "idle";
   const queueSend = room.hasActiveJob && route?.kind === "neon" && !org?.decision;
   const canSteer = queueSend && org && org.phase !== "done" && !reviewTaskHead &&
     !org.nodes.some(node => node.workerSetup?.status === "running") && room.taskState.setup?.status !== "running" && ["discussing", "coding", "auditing"].includes(room.status);
@@ -1056,13 +1062,15 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
     draftStore.update({ content: { text, recipient: draftRecipient } });
   }
 
-  async function submit(steer = false) {
+  async function submit(mode?: "steer" | "work") {
     const submitted = draftStore.read();
-    if (sendDisabled || editor.current?.compositionStarted || submitted.phase || (steer && !canSteer)) return;
+    if (sendDisabled || editor.current?.compositionStarted || submitted.phase ||
+        (mode === "steer" && !canSteer) || (mode === "work" && !canStartWork)) return;
     const draft: MessageDraft = {
       ...submitted.content,
       ...(teamDraft && { recipient: "team" }),
-      ...(steer ? { mode: "steer", expectedEpoch: room.taskState.mandateEpoch } : queueSend ? { mode: "queue" } : {}),
+      ...(mode === "steer" ? { mode, expectedEpoch: room.taskState.mandateEpoch } : mode === "work" ? { mode }
+        : queueSend ? { mode: "queue" } : {}),
       ...(submitted.references.length > 0 && { fileReferences: submitted.references }),
     };
     if (!draftStore.update({ phase: submitted.images.length ? "encoding" : "sending", error: undefined })) return;
@@ -1217,8 +1225,13 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
             draftStore.update({ content: { ...draftStore.read().content, recipient: teamDraft ? undefined : "team" } });
             editor.current?.focus();
           }}>{teamDraft ? `切回 @${partner.handle}` : "切回团队"}</button>}
-        {canSteer && <button type="button" className="button secondary mh-steer" disabled={sendDisabled} onClick={() => { void submit(true); }}>
+        {canSteer && <button type="button" className="button secondary mh-steer" disabled={sendDisabled} onClick={() => { void submit("steer"); }}>
           立即纠偏
+        </button>}
+        {workTarget && (!org || org.phase === "done") && <button type="button" className="button secondary mh-steer"
+          title="从当前工作区发起工程委托，Astra 可派发子任务并组织验收"
+          disabled={sendDisabled || !canStartWork} onClick={() => { void submit("work"); }}>
+          交给 Astra 执行
         </button>}
         <button type="submit" className="button primary mh-send" disabled={sendDisabled}
           aria-keyshortcuts="Control+Enter Meta+Enter" title="⌘ / Ctrl + Enter 发送">

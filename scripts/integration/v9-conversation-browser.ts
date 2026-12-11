@@ -221,6 +221,17 @@ try {
     await badge.filter({hasText:"待核对"}).waitFor();
     await page.getByRole("button",{name:"重新核对进程"}).waitFor();
     assert.equal(await page.locator(".room-task-context").count(),0);
+    assert.equal(await page.getByRole("button",{name:"交给 Astra 执行",exact:true}).count(),0);
+    frame(9,{...ready,conversationRoleId:"interpreter"},{status:"idle",conversationRoleId:"interpreter",
+      taskState:{...taskState,organization:undefined,inboxGroup:"idle"}});
+    const execute = page.getByRole("button",{name:"交给 Astra 执行",exact:true});
+    await execute.waitFor();
+    await editor.fill("@neon 帮我解释一下");
+    await execute.waitFor({state:"hidden"});
+    await editor.fill("按刚才分工实做");
+    await address.filter({hasText:"直聊 @neon"}).waitFor();
+    await action("/messages",()=>execute.click(),{text:"按刚才分工实做",mode:"work"});
+    await editor.locator(".cm-placeholder").waitFor();
     assert.deepEqual(errors,[]);
     console.log("PASS V9 addressed routing, bound resume/reconciliation and foreground status across room/workspace sockets, real decisions and process checks");
   } finally { await browser.close(); }

@@ -46,6 +46,7 @@ const cancelGraceMs = 300;
 
 export interface AcpCapabilitiesNormalized {
   supportsLoadSession: boolean;
+  closeBeforeLoad?: boolean;
   systemPromptStrategy: "standard_session" | "antigravity_meta" | "first_turn_block";
   supportsModes: boolean;
   supportedConfigKeys: string[];
@@ -259,6 +260,8 @@ function capabilitiesFrom(response: InitializeResponse): AcpCapabilitiesNormaliz
     : antigravity?.systemPrompt?.append === true ? "antigravity_meta" : "first_turn_block";
   return {
     supportsLoadSession: caps?.loadSession === true,
+    ...((response.agentInfo?.name === "@agentclientprotocol/codex-acp" || response.agentInfo?.name === "@zed-industries/codex-acp") &&
+      caps?.sessionCapabilities?.close != null && { closeBeforeLoad: true }),
     systemPromptStrategy,
     supportsModes: false,
     supportedConfigKeys: [],
@@ -387,6 +390,12 @@ export class AcpClient implements AcpAdapter {
     try {
       if (sessionId !== undefined) {
         if (!capabilities.supportsLoadSession) throw new Error("ACP provider does not support session/load");
+        // A live Codex thread keeps its original MCP connections when resumed.
+        // Close its subscription before loading the durable ID with this turn's servers.
+        if (capabilities.closeBeforeLoad && this.sessions.has(sessionId)) {
+          await agent.request(methodsSession.close, { sessionId }, this.setupRequestOptions());
+          this.sessions.delete(sessionId);
+        }
         response = await agent.request<LoadSessionResponse, LoadSessionRequest>(methodsSession.load, { ...payload, sessionId }, this.setupRequestOptions());
       } else {
         const created = await agent.request<NewSessionResponse, NewSessionRequest>(methodsSession.new, payload, this.setupRequestOptions());

@@ -150,7 +150,7 @@ async function verify() {
   const previousFlow = process.env.MYHARNESS_FLOW_VERSION;
   process.env.MYHARNESS_FLOW_VERSION = "9";
   const root = await realpath(await mkdtemp(join(tmpdir(), "myharness-v9-work-plan-")));
-  const repo = join(root, "repo"), data = join(root, "state");
+  const repo = join(root, "repo"), target = join(root, "feature-checkout"), data = join(root, "state");
   let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
   const git = (...args: string[]) => run("git", args, { cwd: repo, windowsHide: true });
   async function api<T>(path: string, status: number, method = "GET", body?: unknown) {
@@ -166,15 +166,23 @@ async function verify() {
   try {
     await mkdir(repo); await git("init", "--initial-branch=main", "--template=");
     await git("config", "user.name", "Harness"); await git("config", "user.email", "fixture@example.invalid");
-    await writeFile(join(repo, "check.mjs"), [
+    await writeFile(join(repo, "main.txt"), "original");
+    await git("add", "--all"); await git("-c", "commit.gpgsign=false", "commit", "-m", "base");
+    const mainHead = (await git("rev-parse", "HEAD")).stdout.trim();
+    await git("worktree", "add", "-b", "feat/existing", target);
+    const targetGit = (...args: string[]) => run("git", args, { cwd: target, windowsHide: true });
+    await writeFile(join(target, "check.mjs"), [
       'import assert from "node:assert/strict"; import {readFileSync} from "node:fs";',
       'const keys=process.argv[2]==="all"?["a","b","c"]:[process.argv[2]];',
       'for(const key of keys)assert.equal(readFileSync(key+".txt","utf8"),key==="c"?"ab":key);',
       'console.log("dependency check passed");',
     ].join("\n"));
-    await git("add", "--all"); await git("-c", "commit.gpgsign=false", "commit", "-m", "fixture");
+    await targetGit("add", "--all"); await targetGit("-c", "commit.gpgsign=false", "commit", "-m", "fixture");
+    const targetHead = (await targetGit("rev-parse", "HEAD")).stdout.trim();
+    await writeFile(join(repo, "main.txt"), "local edit to preserve");
     daemon = await startDaemon(data, 0);
-    const ws = await api<{ id: string }>("/workspaces", 201, "POST", { name: "V9 plans", repoRoot: repo });
+    const ws = await api<{ id: string; defaultBranch: string }>("/workspaces", 201, "POST", { name: "V9 plans", repoRoot: target });
+    assert.equal(ws.defaultBranch, "feat/existing");
     const roles: Record<string, string> = {};
     for (const handle of ["neon", "astra", "worker", "reviewer"]) {
       const role = await api<RoleProfile>("/roles", 201, "POST", { handle, displayName: handle, rolePrompt: "",
@@ -185,7 +193,7 @@ async function verify() {
     const room = await api<Room>("/workspaces/" + ws.id + "/rooms", 201, "POST", { title: "A and B before C" });
     const path = "/rooms/" + room.id, view = () => api<Room>(path, 200);
     await api(path, 200, "PATCH", { team: { ...room.taskState.team, maxConcurrency: 2 } });
-    await api(path + "/messages", 202, "POST", { text: "@astra Build the dependency fixture", mode: "work" });
+    await api(path + "/messages", 202, "POST", { text: "Build the dependency fixture", mode: "work" });
     await until(async () => (await lines(join(root, "workers-started"))).length >= 2 ? true : undefined, "A and B never overlapped");
     let active = await view();
     const nodes = () => active.taskState.organization!.nodes.filter(n => n.planItemKey);
@@ -243,6 +251,15 @@ async function verify() {
     assert.deepEqual(finalC.inputs, boundInputs);
     assert.deepEqual(JSON.parse(await readFile(join(root, "observed-c-inputs.json"), "utf8")), boundInputs);
     assert(done.taskState.finalCommitSha);
+    assert.equal(done.taskState.baseCommitSha, targetHead);
+    const delivery = await api<{ defaultBranch: string; defaultHead: string; mode: string }>(path + "/delivery/preflight", 200);
+    assert.equal(delivery.defaultBranch, "feat/existing");
+    assert.equal(delivery.defaultHead, targetHead);
+    assert.equal(delivery.mode, "fast_forward");
+    assert.equal((await targetGit("rev-parse", "HEAD")).stdout.trim(), targetHead);
+    assert.equal((await targetGit("status", "--porcelain")).stdout, "");
+    assert.equal((await git("rev-parse", "HEAD")).stdout.trim(), mainHead);
+    assert.equal(await readFile(join(repo, "main.txt"), "utf8"), "local edit to preserve");
     const store = new Store(join(data, "data.sqlite"));
     const bindings = store.workAssignments(room.id,store.roomEventCursor(room.id),[source!]);
     const cBinding = bindings.find(e => (e.payload as { planItemKey:string }).planItemKey === "c");

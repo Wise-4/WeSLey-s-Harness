@@ -33,6 +33,8 @@ function search(url: string) {
 
 async function fixture() {
   const agy = process.argv.includes("--p1-agy-mcp-names");
+  const codex = process.argv.includes("--p1-codex-mcp-rebind");
+  let localSessionOpen = false;
   let sessionId: string = randomUUID();
   let url: string | undefined;
   let oldUrl: string | undefined;
@@ -63,17 +65,26 @@ async function fixture() {
     }
   }
   const peer = agent().onRequest(methods.agent.initialize, ({ params }) => ({ protocolVersion: params.protocolVersion,
-    agentCapabilities: { loadSession: true, mcpCapabilities: { http: !agy } },
+    agentCapabilities: { loadSession: true, mcpCapabilities: { http: !agy }, ...(codex && { sessionCapabilities: { close: {} } }) },
+    ...(codex && { agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.13.0" } }),
     ...(agy && { _meta: { antigravity: { systemPrompt: { append: true } } } }),
   })).onRequest(methods.agent.session.new, ({ params }) => {
     connect(params.mcpServers);
+    localSessionOpen = true;
     return { sessionId, modes, configOptions: options() };
+  }).onRequest(methods.agent.session.close, ({ params }) => {
+    assert(codex && localSessionOpen);
+    assert.equal(params.sessionId, sessionId);
+    localSessionOpen = false;
+    return {};
   }).onRequest(methods.agent.session.load, ({ params }) => {
     if (process.argv.includes("--p1-reject-cold-load") && params.sessionId !== sessionId) {
       throw RequestError.internalError({ message: "Fixture refused the previous process's ACP session" });
     }
     sessionId = params.sessionId;
-    connect(params.mcpServers);
+    // Codex can return a successful load of an open thread while retaining its previous MCP connection.
+    if (!codex || !localSessionOpen) connect(params.mcpServers);
+    localSessionOpen = true;
     loaded = true;
     return { modes, configOptions: options() };
   }).onRequest(methods.agent.session.setConfigOption, ({ params }) => {
@@ -350,6 +361,22 @@ async function verifyRuntime(root: string) {
     assert.equal(shutdown.sessionId, agyFirst.sessionId);
     assert.notEqual(shutdown.serverName, agyFirst.serverName);
     assert.equal(shutdown.priorTokenStatus, 404);
+    await request("/api/roles", { ...role, handle: "codex-fixture", acpArgs: [...fixtureArgs, "--p1-codex-mcp-rebind"] }, 201);
+    const codexRoom = await newRoom("Codex turn-token rebinding");
+    async function runCodexTurn(text: string) {
+      await request(codexRoom + "/messages", { text: "@codex-fixture " + text }, 202);
+      const detail = await waitFor(() => request<View>(codexRoom), view => !view.hasActiveJob);
+      const answer = detail.events.findLast(e => e.kind === "agent_message");
+      assert(answer?.contentText);
+      return JSON.parse(answer.contentText) as Reply;
+    }
+    const firstCodex = await runCodexTurn("open");
+    const nextCodex = await runCodexTurn("rebind");
+    assert.equal(nextCodex.pid, firstCodex.pid);
+    assert.equal(nextCodex.sessionId, firstCodex.sessionId);
+    assert(nextCodex.loaded);
+    assert.notEqual(nextCodex.url, firstCodex.url);
+    assert.equal(nextCodex.priorTokenStatus, 404);
     await daemon.close();
     closed = true;
     assert.equal(processTreeIsAlive(shutdown.wrapper), false);
