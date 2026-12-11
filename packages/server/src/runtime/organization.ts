@@ -115,6 +115,52 @@ export class Organization {
     });
   }
 
+  async planWithNeon(job: Job, prompt: string) {
+    const opening = this.rooms.current(job);
+    const sourceEventId = opening.taskState.taskSourceEventId;
+    const acceptanceRevision = opening.taskState.organization?.engineering?.acceptanceRevision;
+    const requirePlan = () => {
+      const current = this.rooms.current(job);
+      const org = current.taskState.organization;
+      const owner = this.rooms.job(job.roomId);
+      if (!job.side || !owner || owner === job || owner.epoch !== job.epoch || !this.rooms.active(owner) ||
+        owner.publishingCommit || current.taskState.taskSourceEventId !== sourceEventId ||
+        org?.flowVersion !== 9 || org.phase !== "astra" || org.engineering?.stage !== "implement" ||
+        org.engineering.acceptanceRevision !== acceptanceRevision || org.engineering.result ||
+        org.decision || org.revisionLimitReview) {
+        throw new HttpError(409, "The authorized engineering plan changed or is no longer accepting assignments");
+      }
+      return current;
+    };
+    const room = requirePlan();
+    const team = room.taskState.team!;
+    const role = this.role(team.neonRoleId);
+    const original = room.taskState.organization!;
+    const text = [
+      "You are Neon assisting the current authorized engineering plan. You may declare concrete worker assignments that meet this plan's acceptance criteria. Preserve an existing planItemKey when retrying the same assignment. Astra remains responsible for engineering decisions and integration. This is a read-only planning conversation; only the main engineering job executes queued workers.",
+      this.roster(job), original.request,
+      JSON.stringify({ taskSourceEventId: sourceEventId, acceptance: original.engineering!.acceptance,
+        acceptanceRevision, nodes: original.nodes.filter(node => node.planItemKey) }),
+      prompt,
+    ].join("\n\n");
+    await this.read(job, role, text, {
+      tier: "direct", instanceId: randomUUID(), actions: ["assign_workers"],
+      onAction: async (action, checkTurn) => {
+        const current = requirePlan();
+        if (action.type !== "assign_workers") throw new Error("Only worker assignments are available in this conversation");
+        const astra = current.taskState.organization!.nodes.find(node => node.tier === "astra")!;
+        for (const task of action.tasks) {
+          this.reviewRole(job, task.roleId);
+          if (task.reworkOf) this.workerEvidenceNode(job, astra.id, task.reworkOf);
+        }
+        await this.queueWorkers(job, astra.id, action.tasks, () => {
+          checkTurn();
+          requirePlan();
+        });
+      },
+    });
+  }
+
   private repoRoot(job: Job) {
     return this.rooms.workspace(this.rooms.current(job).workspaceId).repoRoot;
   }

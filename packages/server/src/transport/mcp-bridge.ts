@@ -124,7 +124,7 @@ const memoryEntryInput = z.object({
   provenance: z.object({
     kind: z.enum(["explicit", "observed", "inferred"]),
     sourceEventId: z.number().int().positive(),
-    quote: z.string().min(1).max(4096).optional(),
+    quote: z.string().min(1).max(600).optional(),
   }).strict().optional(),
 }).strict().refine(({ action, content }) => action !== "upsert" || content !== undefined, "Upsert requires content");
 function content(value: unknown) {
