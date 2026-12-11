@@ -71,4 +71,4 @@ node --import tsx scripts/integration/ux-chat-timeline-browser.ts "<Chrome 或 C
 
 真实模型另行运行 `node --import tsx scripts/probes/probe-astra-live.ts`（需已配置 Codex/Astra、agy/Gemini 及对应认证；`MYHARNESS_LIVE_ROLES_DB` 可指定只读角色来源）。它自建两个真实 Git 树和验证记录，检查 go、并发咨询及润色，关闭后清理认证副本。该命令消耗模型配额，不加入常规回归。
 
-一次同题三入口探针：`node --import tsx scripts/probes/probe-codex-comparison.ts`。同一份公开材料分别交给 Codex exec、直连 Codex ACP 和工作台里的 Astra 旁聊。每臂独立会话，记录答案、六个指定事实、工具调用及耗时；不等价的系统提示/工具集在输出里注明，不作通用性能排名。
+一次同题三入口探针：`node --import tsx scripts/probes/probe-codex-comparison.ts`。设置 `MYHARNESS_CODEX_EXECUTABLE` 为与适配器兼容的 Codex 绝对路径（本案 0.172.0）。同一份公开材料分别交给 Codex exec、直连 Codex ACP 和工作台里的 Astra 旁聊。每臂独立会话，记录答案、六个指定事实、工具调用及耗时；不等价的系统提示/工具集在输出里注明，不作通用性能排名。

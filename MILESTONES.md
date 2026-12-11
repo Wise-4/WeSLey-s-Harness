@@ -89,3 +89,5 @@
 - 在隔离认证、临时仓库和 SQLite 上使用实际 `gpt-6.2-astra/xhigh` 和 `gemini-4-neon/high`。一次完整模型探针用时 191 秒：Astra 正确引用整改验证、并发点名遵守原任务、Neon 保留未测项。只生成一份诊断，0 次代码提交。小鲸鱼的 Claude Code ACP 另作独立派工代码审查，修正了跨平台路径归属的大小写与 Unicode 归一问题。
 - 集成候选 `pnpm typecheck`、Web build 及 `pnpm p2:accept` 通过。主入口原始大小 312,434 字节（基线 312,367），46/46 集成通过（38 既有 + 8 新增），并发 4、217.98 秒，浏览器指定本机 Chrome。DuckDB 2.0.1 两项离线重建/对账测试通过；在线 daemon 不依赖 DuckDB。
 - Windows 实机和操作者主动用时尚无实测，不能据上述样本宣称普遍提速或 100 倍收益。[本人同题验收方法](docs/V9-EXPERIENCE.md)。
+
+同一完整材料题的原生 Codex、直接 ACP 和 V9 咨询均答对 6/6 个事实（各一次），详见[三入口实验](docs/V9-EXPERIENCE.md)。
