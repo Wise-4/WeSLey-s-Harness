@@ -8,6 +8,24 @@ export interface WorkContextSource {
   actorId: string;
   text: string;
   truncated: boolean;
+  references?: {
+    fileReferences?: Array<{ source: "repo" | "task"; path: string }>;
+    attachments?: Array<{ id: string; name: string; mimeType: string }>;
+    diffReview?: { noteIds: string[]; version: string; head: string };
+  };
+  evidence?: {
+    turnId?: string;
+    nodeId?: string;
+    taskSourceEventId?: number;
+    head?: string;
+    tree?: string;
+    indexTree?: string;
+    command?: CommandSpec;
+    exitCode?: number;
+    timedOut?: boolean;
+    acceptanceRevision?: number;
+    commit?: string;
+  };
 }
 
 export interface WorkAttemptReceipt {
@@ -36,8 +54,10 @@ export interface WorkContextDelivery {
   throughEventId: number;
   requestEventId?: number;
   taskSourceEventId?: number;
+  acceptanceRevision?: number;
   eventIds: number[];
   receiptReplyIds: number[];
+  expandedEventIds?: number[];
   inputBytes: number;
   state: "provided" | "unconfirmed";
 }

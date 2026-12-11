@@ -45,14 +45,31 @@ export function publicWorkSource(event: RoomEvent): RoomEvent {
     "turnId", "nodeId", "instanceId", "taskSourceEventId", "requestEventId", "stopReason", "timeoutKind",
     "command", "code", "exitCode", "timedOut", "head", "tree", "indexTree", "commit", "refId",
     "cardId", "optionId", "text", "id", "kind", "question", "options", "summary", "files", "verification",
+    "fileReferences", "attachments", "diffReview", "mode", "acceptanceRevision",
   ];
   const safe = Object.fromEntries(Object.entries(payload).filter(([key]) => allowed.includes(key)));
   return { ...original, payload: safe };
 }
 
 function source(event: RoomEvent): WorkContextSource {
+  const payload = event.payload as WorkContextSource["references"] | undefined;
+  const references = event.kind === "human_message" && payload ? {
+    ...(payload.fileReferences?.length && { fileReferences: payload.fileReferences }),
+    ...(payload.attachments?.length && { attachments: payload.attachments.map(({ id, name, mimeType }) => ({ id, name, mimeType })) }),
+    ...(payload.diffReview && { diffReview: payload.diffReview }),
+  } : undefined;
+  const verification = event.payload as WorkContextSource["evidence"] & { code?: number };
+  const evidence = ["test_result", "commit_created", "agent_artifact"].includes(event.kind) && verification ? {
+    turnId: verification.turnId, nodeId: verification.nodeId, taskSourceEventId: verification.taskSourceEventId,
+    head: verification.head, tree: verification.tree, indexTree: verification.indexTree,
+    command: verification.command, acceptanceRevision: verification.acceptanceRevision,
+    ...(event.kind === "test_result" && { exitCode: verification.exitCode ??
+      (verification.timedOut ? -1 : verification.code ?? -1), timedOut: !!verification.timedOut }),
+    ...(event.kind === "commit_created" ? { commit: event.contentText } : { commit: verification.commit }),
+  } : undefined;
   return { eventId: event.id, kind: event.kind, actorId: event.actorId, actorType: event.actorType,
-    ...excerpt(publicText(event), maxSourceBytes) };
+    ...excerpt(publicText(event), maxSourceBytes),
+    ...(references && Object.keys(references).length && { references }), ...(evidence && { evidence }) };
 }
 
 function encode(value: unknown): string {
@@ -66,20 +83,21 @@ export function prepareWorkContext(store: Store, room: RoomRecord, selection: Co
   const organization = room.taskState.organization;
   const taskSourceEventId = room.taskState.taskSourceEventId;
   const sourceEventIds = [...new Set([
-    requestEventId, taskSourceEventId,
-    ...(organization?.sourceEventIds ?? []), ...(organization?.steeringEventIds ?? []),
-    ...(organization?.materialEventIds ?? []),
+    ...(organization?.steeringEventIds ?? []).slice().reverse(), requestEventId,
+    ...(organization?.materialEventIds ?? []).slice().reverse(), taskSourceEventId,
+    ...(organization?.sourceEventIds ?? []).slice().reverse(),
   ].filter((id): id is number => id !== undefined))];
   const history = store.contextHistory(room.id, throughEventId, sourceEventIds);
+  const byId = new Map(history.map(event => [event.id, event]));
+  const pinned = sourceEventIds.flatMap(id => byId.has(id) ? [byId.get(id)!] : []);
   const query = [
+    ...pinned.slice(0, 4).map(publicText),
     organization?.request, organization?.assignment?.goal,
     organization?.assignment?.background, organization?.assignment?.constraints.join(" "),
-    ...history.filter(event => sourceEventIds.includes(event.id)).map(publicText),
     ...history.filter(event => event.kind === "agent_message" || event.kind === "briefing").slice(-2).map(publicText),
   ].filter(Boolean).join(" ");
   const recalled = store.recallContext(room.id, throughEventId, query);
   const selected = new Map<number, WorkContextSource>();
-  const pinned = history.filter(event => sourceEventIds.includes(event.id));
   const recent = history.filter(event => !sourceEventIds.includes(event.id)).reverse();
   const candidates = [...pinned, ...recalled, ...recent];
   const receipts = taskSourceEventId === undefined ? []

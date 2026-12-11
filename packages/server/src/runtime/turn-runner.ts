@@ -11,6 +11,7 @@ import type { createTaskWorktree } from "../git/git-guard.js";
 import { ProcessExitUnconfirmedError, runCommand, type ProcessSupervisor } from "../process/process-supervisor.js";
 import type { AttachmentStore } from "../storage/attachments.js";
 import type { MemoryProfiles } from "../storage/memory-profiles.js";
+import { workerExecutionSnapshot } from "../storage/worker-attribution.js";
 import type { MemoryHit, RoomEvent, RoomRoleSessionRecord, Store } from "../storage/store.js";
 import { workerExperienceTool, type McpBridge, type DispatchReceipt, type OrganizationAction, type WorkerExperienceInput } from "../transport/mcp-bridge.js";
 import { workspaceSetupCommand } from "./workspace-setup.js";
@@ -399,7 +400,8 @@ export class TurnRunner {
       }
     };
     let workerOutcome: WorkerOutcome = "failed";
-    let contextThroughEventId: number | undefined;
+    let contextThroughEventId = usesWorkContext(room) ? this.store.roomEventCursor(room.id) : undefined;
+    const expandedEventIds = new Set<number>();
     try {
       if (options.worker) this.store.startWorkerAttempt(room, role.id, { ...options.worker, turnId, startedAt: Date.now() });
       const capabilities = await Promise.race([lease.ready, interrupted]);
@@ -433,19 +435,29 @@ export class TurnRunner {
           const event = this.room.getMemorySource(room.workspaceId, eventId);
           if (contextThroughEventId !== undefined) {
             if (event.id > contextThroughEventId) throw new HttpError(409, "Source is newer than this turn's context. Read it on a subsequent turn");
+            if (event.roomId !== room.id && ![...sources.values()].some(source => source.sourceEventId === event.id)) {
+              throw new HttpError(404, "Find this source through the visible memory tools before opening it");
+            }
+            expandedEventIds.add(event.id);
             return publicWorkSource(event);
           }
           return event;
         },
         listKnowledge: (scope, limit) => this.store.listKnowledgeIndex(knowledgeContext(), scope, limit),
         searchMemory: (query, scope, limit) => {
-          const hits = this.store.searchScopedMemory(knowledgeContext(), query, scope, limit);
+          const hits = this.store.searchScopedMemory(knowledgeContext(), query, scope, limit, 0, contextThroughEventId);
           hits.forEach(rememberSource);
           return hits;
         },
         readMemorySection: (selector) => {
           const result = this.store.readMemorySection(knowledgeContext(), selector);
-          if (result?.kind === "section") rememberSource(result.item);
+          if (result?.kind === "section") {
+            if (contextThroughEventId !== undefined && result.item.sourceEventId !== undefined && result.item.sourceEventId > contextThroughEventId) {
+              throw new HttpError(409, "Memory source is newer than this turn's context. Read it on a subsequent turn");
+            }
+            rememberSource(result.item);
+            if (contextThroughEventId !== undefined && result.item.sourceEventId !== undefined) expandedEventIds.add(result.item.sourceEventId);
+          }
           return result;
         },
         upsertMemoryEntry: (entry) => {
@@ -480,11 +492,19 @@ export class TurnRunner {
       }), interrupted]);
       active.sessionId = created.sessionId;
       currentTurn();
+      if (options.worker) {
+        const execution = await workerExecutionSnapshot(role, created.configOptions, {
+          sessionMode: resumed ? "load" : "new", taskKind: mode === "edit" ? "implementation"
+            : (options.actions as readonly string[] | undefined)?.includes("submit_audit") ? "review" : "investigation",
+        });
+        currentTurn();
+        this.store.recordWorkerExecution(turnId, execution);
+      }
       const cursor = resumed ? roleSession?.lastSeenEventId ?? 0 : 0;
       const checkpointCursor = this.store.roomEventCursor(room.id);
       const workContext = usesWorkContext(room)
         ? prepareWorkContext(this.store, this.room.getRoom(room.id), {
-          throughEventId: checkpointCursor, requestEventId: job.sourceEventId, nodeId: options.worker?.nodeId,
+          throughEventId: checkpointCursor, requestEventId: job.sourceEventId, nodeId: mode === "edit" ? options.worker?.nodeId : undefined,
         }) : undefined;
       if (workContext) contextThroughEventId = checkpointCursor;
       const delta = workContext ? [] : this.store.promptEvents(room.id, cursor, job.epoch);
@@ -502,10 +522,11 @@ export class TurnRunner {
         taskBranch: state.taskBranch, baseCommitSha: state.baseCommitSha, openingTree: state.lastShadowTreeSha,
         lastTestCommand: state.lastTestCommand, lastTestExitCode: state.lastTestExitCode, auditedTree: state.lastAuditedTreeSha,
       });
-      const sourceIds = [job.sourceEventId, ...(!job.side ? state.organization?.steeringEventIds ?? [] : [])];
+      const sourceIds = [...new Set([job.sourceEventId, ...(!job.side ? state.organization?.steeringEventIds ?? [] : []),
+        ...(workContext ? this.room.getRoom(room.id).taskState.organization?.materialEventIds ?? [] : [])])];
       const media = sourceIds.flatMap((id) => {
         const event = id === undefined ? undefined : this.store.getEvent(room.workspaceId, id);
-        return event?.roomId === room.id && event.kind === "human_message"
+        return event?.roomId === room.id && event.kind === "human_message" && event.id <= checkpointCursor
           ? [{ id: event.id, media: event.payload as MessageMedia | undefined }] : [];
       });
       const imageDescriptors = media.flatMap(({ media }) => media?.attachments ?? []);
@@ -542,8 +563,9 @@ export class TurnRunner {
         retainedContext + (redact ? redact(memory) : memory) + mediaContext + text;
       if (workContext) {
         workContext.delivery.inputBytes = Buffer.byteLength(retainedContext);
+        workContext.delivery.acceptanceRevision = state.organization?.engineering?.acceptanceRevision;
         this.room.append(currentTurn(), system("context_prepared", undefined, {
-          turnId, roleId: role.id, nodeId: options.nodeId, requestEventId: job.sourceEventId,
+          turnId, roleId: role.id, nodeId: options.nodeId, requestEventId: job.sourceEventId, mandateEpoch: job.epoch,
           taskSourceEventId: state.taskSourceEventId, ...workContext.delivery, access: mode, tier,
         }));
       }
@@ -628,6 +650,7 @@ export class TurnRunner {
         payload: { turnId, nodeId: options.nodeId, instanceId: options.instanceId, stopReason, durationMs,
           requestEventId: job.sourceEventId, configOptions: created.configOptions, memorySources: [...sources.values()],
           ...(workContext && { contextDelivery: { ...workContext.delivery,
+            expandedEventIds: [...expandedEventIds],
             state: result || promptObserved ? "provided" : "unconfirmed" } }),
           ...(job.side && { sideDiscussion: true }),
           ...(interruptedTurn instanceof AcpTurnTimeoutError && { timeoutKind: interruptedTurn.kind }),

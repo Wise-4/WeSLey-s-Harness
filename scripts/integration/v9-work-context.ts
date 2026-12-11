@@ -60,25 +60,40 @@ async function fixture(root: string) {
     await appendFile(join(root, "prompts.jsonl"), JSON.stringify({ sessionId, prompt, cwd, mode } satisfies Trace) + "\n");
     const packet = promptPacket(prompt);
     assert(packet.sources.length > 0);
+    if (prompt.endsWith("fail-before-output")) throw new Error("Controlled provider failure before any output");
     const reply = async (text: string) => client.notify(methods.client.session.update, {
       sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
     });
+    const call = async (name: string, args: unknown) => {
+      const response = await fetch(mcp, { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
+      const body = await response.json() as { result: { isError?: boolean; content: Array<{ text: string }> } };
+      return body.result;
+    };
     if (prompt.endsWith("hold-context")) {
       await reply("Context received; waiting");
       await until(() => readFile(join(root, "release"), "utf8").catch(() => ""), value => !!value);
     }
     if (prompt.endsWith("@astra read-public-source") || prompt.endsWith("hold-context")) {
       const sourceId = JSON.parse(await readFile(join(root, "source.json"), "utf8")) as number;
-      const response = await fetch(mcp, { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_memory_source", arguments: { event_id: sourceId } } }) });
-      const body = await response.json() as { result: { isError?: boolean; content: Array<{ text: string }> } };
-      const text = body.result.content.map(block => block.text).join("");
+      const result = await call("get_memory_source", { event_id: sourceId });
+      const text = result.content.map(block => block.text).join("");
       if (prompt.endsWith("hold-context")) {
-        assert.equal(body.result.isError, true);
+        assert.equal(result.isError, true);
         assert(text.includes("newer than this turn"));
+        const found = await call("search_memory", { query: "futureSourceMarker", scope: "workspace", limit: 1 });
+        assert.equal(found.isError, undefined);
+        assert.deepEqual(JSON.parse(found.content[0]!.text), []);
+        const itemId = Number(await readFile(join(root, "future-item"), "utf8"));
+        assert.equal((await call("read_memory_section", { item_id: itemId })).isError, true);
       } else {
         assert(!text.includes("private thought"));
         assert(text.includes("Source public answer"));
+        const foreignId = Number(await readFile(join(root, "foreign-source"), "utf8"));
+        assert.equal((await call("get_memory_source", { event_id: foreignId })).isError, true);
+        const found = await call("search_memory", { query: "foreignSourceMarker", scope: "workspace", limit: 10 });
+        assert(found.content[0]!.text.includes(String(foreignId)));
+        assert.equal((await call("get_memory_source", { event_id: foreignId })).isError, undefined);
       }
     }
     await reply("Context receipt verified");
@@ -133,7 +148,10 @@ async function verify() {
     const message = (text: string, payload: unknown, roleId = astra.id) => store!.appendEvent(room, { kind: "agent_message", actorType: "agent", actorId: roleId, contentText: text, payload });
     const system = (kind: "test_result" | "decision_requested" | "agent_artifact" | "briefing", text: string, payload: unknown) =>
       store!.appendEvent(room, { kind, actorType: "system", actorId: "daemon", contentText: text, payload });
-    const independent = store.appendEvent(store.getRoom(foreign.id)!, { kind: "human_message", actorType: "human", actorId: "operator", contentText: "foreign scope marker 双工作树" });
+    const independent = store.appendEvent(store.getRoom(foreign.id)!, { kind: "human_message", actorType: "human", actorId: "operator", contentText: "foreignSourceMarker 双工作树" });
+    store.indexMemory({ workspaceId: room.workspaceId, roomId: foreign.id, sourceEventId: independent.id,
+      sourceKind: "conclusion", title: "Known foreign source", rawText: independent.contentText! });
+    await writeFile(join(root, "foreign-source"), String(independent.id));
     const old = human("必须采用双工作树，stable 的使用不能被开发干扰");
     const archive = human("主会话要能连续工作，每个角色的完整历史可回查");
     for (let i = 0; i < 43; i++) human("Unrelated filler " + i);
@@ -144,7 +162,7 @@ async function verify() {
     const initialPacket = promptPacket(initial.prompt);
     assert(eventIds(initialPacket).includes(old.id), "FTS must recover the older double-worktree constraint");
     assert(eventIds(initialPacket).includes(go.id));
-    assert(!initial.prompt.includes("foreign scope marker"));
+    assert(!initial.prompt.includes("foreignSourceMarker"));
     assert(initial.delivery.inputBytes <= 25 * 1024);
     assert(store.recallContext(room.id, go.id, "双工作树").some(event => event.id === old.id));
     assert(!store.contextHistory(room.id, go.id, [independent.id]).some(event => event.id === independent.id));
@@ -209,6 +227,7 @@ async function verify() {
     await writeFile(join(root, "source.json"), String(malicious.id));
     room = bindRoom(store, room, go.id, [proposal.id, old.id, archive.id]);
     room.taskState.organization!.materialEventIds = [answer.id];
+    room.taskState.organization!.engineering = { stage: "communicate", acceptance: ["Match the recorded tree"], acceptanceRevision: 4 };
     store.updateRoom(room);
     const sessionId = "main-session-stays-bound";
     store.putRoomRoleSession({ roomId: room.id, roleId: astra.id, acpSessionId: sessionId, cwd: repo,
@@ -227,7 +246,10 @@ async function verify() {
     assert(during.hasActiveJob, "The held role turn should continue during the side reply");
     store = new Store(join(data, "data.sqlite"));
     const future = store.appendEvent(store.getRoom(room.id)!, { kind: "human_message", actorType: "human", actorId: "operator",
-      contentText: "This source was written after the held prompt started" });
+      contentText: "futureSourceMarker was written after the held prompt started" });
+    const futureItem = store.indexMemory({ workspaceId: room.workspaceId, roomId: room.id,
+      sourceEventId: future.id, sourceKind: "conclusion", title: "Later memory", rawText: future.contentText! });
+    await writeFile(join(root, "future-item"), String(futureItem));
     store.close();
     store = undefined;
     await writeFile(join(root, "source.json"), String(future.id));
@@ -239,9 +261,15 @@ async function verify() {
       const delivery = (event.payload as { contextDelivery: WorkContextDelivery }).contextDelivery;
       assert.equal(delivery.state, "provided");
       assert.equal(delivery.taskSourceEventId, go.id);
+      assert.equal(delivery.acceptanceRevision, 4);
       assert(delivery.eventIds.includes(old.id));
       assert(delivery.eventIds.includes(answer.id));
       assert(delivery.throughEventId < event.id);
+      if ((event.payload as { requestEventId: number }).requestEventId !== ask.id) {
+        assert(delivery.expandedEventIds?.includes(independent.id));
+        assert(delivery.expandedEventIds?.includes(malicious.id));
+      }
+      assert(!delivery.expandedEventIds?.includes(future.id));
       const prepared = done.events.find(entry => entry.kind === "context_prepared" &&
         (entry.payload as { turnId?: string }).turnId === (event.payload as { turnId: string }).turnId)!;
       assert(prepared && prepared.contentText === undefined);
@@ -258,6 +286,13 @@ async function verify() {
       assert(packet.attempts.some(receipt => receipt.turnId === "first-timeout" && receipt.verification.state === "unknown"));
       assert(!trace.prompt.includes("private thought"));
     }
+    await api(path + "/messages", 202, "POST", { text: "@astra fail-before-output" });
+    const failed = await until(() => api<View>(path), value => !value.hasActiveJob);
+    const unknown = failed.events.findLast(event => event.kind === "agent_message" && event.actorId === astra.id)!;
+    const unknownDelivery = (unknown.payload as { contextDelivery: WorkContextDelivery }).contextDelivery;
+    assert.equal(unknownDelivery.state, "unconfirmed");
+    assert(failed.events.some(event => event.kind === "context_prepared" &&
+      (event.payload as { turnId: string }).turnId === (unknown.payload as { turnId: string }).turnId));
     console.log("V9 context passed: bounded FTS recall, room/cutoff isolation, per-turn test binding, ambiguous legacy downgrade, real ACP cold/parallel direct turns and persisted delivery receipts.");
   } finally {
     store?.close();

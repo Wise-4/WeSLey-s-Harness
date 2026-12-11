@@ -1040,13 +1040,15 @@ export class Store {
       AND (item.doc_id IS NULL OR item.doc_id NOT LIKE ?)`).run(id, ...visible.values, memoryProfileDocPrefix + "%").changes;
   }
 
-  searchScopedMemory(context: MemoryContext, query: string, scope: MemoryScopeFilter, limit = 20, offset = 0): ScopedMemoryHit[] {
+  searchScopedMemory(context: MemoryContext, query: string, scope: MemoryScopeFilter, limit = 20, offset = 0,
+    throughEventId = Number.MAX_SAFE_INTEGER): ScopedMemoryHit[] {
     const match = buildSearchMatch(query);
     if (!match) return [];
     const visible = visibleMemory(context, scope, "item");
     return this.all<ScopedMemoryRow>(`SELECT ${scopedMemoryColumns} FROM memory_fts
       JOIN memory_items AS item ON item.id = memory_fts.rowid WHERE memory_fts MATCH ? AND ${visible.sql}
-      ORDER BY bm25(memory_fts), item.id DESC LIMIT ? OFFSET ?`, match, ...visible.values, memoryPageSize(limit), Math.max(0, offset))
+        AND (item.source_event_id IS NULL OR item.source_event_id <= ?)
+      ORDER BY bm25(memory_fts), item.id DESC LIMIT ? OFFSET ?`, match, ...visible.values, throughEventId, memoryPageSize(limit), Math.max(0, offset))
       .map(decodeScopedMemory);
   }
 
