@@ -181,4 +181,3 @@ try {
   store.close();
   await rm(root, { recursive: true, force: true });
 }
-

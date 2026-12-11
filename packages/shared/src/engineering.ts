@@ -44,4 +44,3 @@ export interface EngineeringState {
   publishing?: { summary: string; snapshot: GitSnapshot; verificationEventId: number; auditEventId: number; acceptanceRevision: number };
   result?: EngineeringResult;
 }
-

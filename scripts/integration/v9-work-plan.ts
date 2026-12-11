@@ -270,4 +270,3 @@ async function verify() {
 
 if (process.argv[2] === "--fixture") await fixture(process.argv[3]!, process.argv[4]!);
 else await verify();
-
