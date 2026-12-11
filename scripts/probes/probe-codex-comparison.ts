@@ -201,7 +201,7 @@ try {
   await run("git", ["commit", "-qm", "Initial comparison fixture"], { cwd });
   const cli = (await run(nativeExecutable, ["--version"])).stdout.trim();
   const results: Result[] = [];
-  const failures: Array<{ entry: string; error: string; kind?: string }> = [];
+  const failures: Array<{ entry: string; error: string; kind?: string; key?: string; requested?: string; detail: string }> = [];
   for (const kind of ["native", "direct", "harness"]) {
     const config = join(root, kind + "-codex");
     await isolatedCodexConfiguration(config, cwd);
@@ -212,8 +212,9 @@ try {
       results.push(result);
       console.log("RESULT", JSON.stringify({ ...result, assessment: grade(result.text) }));
     } catch (cause) {
-      const failure = cause as Error & { kind?: string };
-      failures.push({ entry: kind, error: failure.name, kind: failure.kind });
+      const failure = cause as Error & { kind?: string; key?: string; value?: string };
+      failures.push({ entry: kind, error: failure.name, kind: failure.kind, key: failure.key, requested: failure.value,
+        detail: /^(Native Codex ended with|Harness comparison|Direct ACP deadline)/.test(failure.message) ? failure.message : "The entry did not produce a completed response" });
       console.log("INCOMPLETE", JSON.stringify(failures.at(-1)));
     }
   }
