@@ -55,6 +55,8 @@ export const schema = `
     UNIQUE (room_id, id),
     FOREIGN KEY (room_id, workspace_id) REFERENCES rooms(id, workspace_id)
   );
+  CREATE INDEX IF NOT EXISTS work_plan_history ON events(room_id,json_extract(payload_json,'$.taskSourceEventId'),id)
+    WHERE kind IN ('agent_assigned','work_inputs_bound') AND json_extract(payload_json,'$.planItemKey') IS NOT NULL;
   CREATE INDEX IF NOT EXISTS agent_history_by_role ON events(room_id, actor_id, id)
     WHERE kind IN ('agent_message', 'agent_assigned', 'agent_artifact', 'tool_denied');
   CREATE INDEX IF NOT EXISTS agent_history_system ON events(room_id, kind, id)

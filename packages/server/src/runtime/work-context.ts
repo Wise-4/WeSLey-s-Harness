@@ -45,7 +45,7 @@ export function publicWorkSource(event: RoomEvent): RoomEvent {
     "turnId", "nodeId", "instanceId", "taskSourceEventId", "requestEventId", "stopReason", "timeoutKind",
     "command", "code", "exitCode", "timedOut", "head", "tree", "indexTree", "commit", "refId",
     "cardId", "optionId", "text", "id", "kind", "question", "options", "summary", "files", "verification",
-    "fileReferences", "attachments", "diffReview", "mode", "acceptanceRevision",
+    "fileReferences", "attachments", "diffReview", "mode", "acceptanceRevision", "planItemKey", "rationale", "writeScope", "dependsOn", "inputs", "base",
     "sourceEventIds", "evidenceEventIds", "snapshot", "limitations", "verdict", "coverage", "acceptedAt", "experiment", "findings",
   ];
   const safe = Object.fromEntries(Object.entries(payload).filter(([key]) => allowed.includes(key)));
@@ -53,6 +53,12 @@ export function publicWorkSource(event: RoomEvent): RoomEvent {
 }
 
 function source(event: RoomEvent): WorkContextSource {
+  const plan = event.payload as WorkContextSource["assignment"];
+  if ((event.kind === "work_inputs_bound" || event.kind === "agent_assigned") && plan?.planItemKey) {
+    const {nodeId,planItemKey,writeScope,dependsOn,rationale,inputs,base} = plan;
+    return { eventId:event.id, kind:event.kind, actorId:event.actorId, actorType:event.actorType,
+      ...excerpt(publicText(event),maxSourceBytes), assignment:{nodeId,planItemKey,writeScope,dependsOn,rationale,inputs,base} };
+  }
   const payload = event.payload as WorkContextSource["references"] | undefined;
   const references = (event.kind === "human_message" || event.kind === "work_proposed") && payload ? {
     ...(payload.fileReferences?.length && { fileReferences: payload.fileReferences }),
@@ -104,7 +110,8 @@ export function prepareWorkContext(store: Store, room: RoomRecord, selection: Co
   const recalled = store.recallContext(room.id, throughEventId, query);
   const selected = new Map<number, WorkContextSource>();
   const recent = history.filter(event => !sourceEventIds.includes(event.id)).reverse();
-  const candidates = [...pinned, ...recalled, ...recent];
+  const assignments = store.workAssignments(room.id,throughEventId,sourceEventIds);
+  const candidates = [...pinned, ...recalled, ...assignments, ...recent];
   const receipts = taskSourceEventId === undefined ? []
     : store.taskAttemptReceipts(room.id, taskSourceEventId, throughEventId);
   const receiptCandidates = nodeId

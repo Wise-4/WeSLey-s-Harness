@@ -591,6 +591,7 @@ export interface RoomStateChanged {
 
 export type RoomEventKind =
   | "work_proposed"
+  | "work_inputs_bound"
   | "work_audit"
   | "technical_result"
   | "context_prepared"

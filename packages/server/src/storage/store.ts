@@ -737,10 +737,20 @@ export class Store {
     if (sourceEventIds.length) {
       collect(this.all<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND id <= ?
         AND id IN (${sourceEventIds.map(() => "?").join(",")}) AND kind IN
-        ('human_message', 'agent_message', 'briefing', 'decision_requested', 'test_result', 'commit_created', 'agent_assigned','work_proposed','work_audit','technical_result')`,
+        ('human_message', 'agent_message', 'briefing', 'decision_requested', 'test_result', 'commit_created', 'agent_assigned','work_inputs_bound','work_proposed','work_audit','technical_result')`,
       roomId, throughEventId, ...sourceEventIds));
     }
     return [...selected.values()].sort((left, right) => left.id - right.id);
+  }
+
+  workAssignments(roomId: string, throughEventId: number, sourceEventIds: number[]) {
+    if (!sourceEventIds.length) return [];
+    return this.all<EventRow>(`SELECT ${eventColumns} FROM events WHERE id IN (
+      SELECT max(id) FROM events WHERE room_id=? AND id<=? AND kind IN ('agent_assigned','work_inputs_bound')
+      AND json_extract(payload_json,'$.planItemKey') IS NOT NULL
+      AND json_extract(payload_json,'$.taskSourceEventId') IN (SELECT value FROM json_each(?))
+      GROUP BY json_extract(payload_json,'$.nodeId') ORDER BY max(id) DESC LIMIT 16
+    ) ORDER BY id DESC`,roomId,throughEventId,JSON.stringify(sourceEventIds)).map(decodeEvent);
   }
 
   recallContext(roomId: string, throughEventId: number, query: string, limit = 8): RoomEvent[] {

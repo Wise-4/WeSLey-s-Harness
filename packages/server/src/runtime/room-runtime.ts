@@ -615,6 +615,13 @@ export class RoomRuntime {
                 planItemKey: node.planItemKey, writeScope: node.writeScope, dependsOn: node.dependsOn, rationale: node.rationale }) },
             }));
           }
+          if (node.planItemKey && node.inputs && !prior?.inputs) {
+            events.push(this.store.appendEvent(updated, {
+              kind: "work_inputs_bound", actorType: "system", actorId: node.roleId, contentText: node.goal,
+              payload: { ...payload, planItemKey: node.planItemKey, writeScope: node.writeScope, dependsOn: node.dependsOn, rationale: node.rationale,
+                inputs: node.inputs, base: taskState.organization?.workerBatch?.base },
+            }));
+          }
           if (node.tier === "subagent" && node.commit && prior?.commit !== node.commit) {
             events.push(this.store.appendEvent(updated, {
               kind: "agent_artifact", actorType: "system", actorId: node.roleId, payload: { ...payload, commit: node.commit, turnId: node.completionTurnId },

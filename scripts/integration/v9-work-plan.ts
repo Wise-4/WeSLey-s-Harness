@@ -11,6 +11,7 @@ import { promisify } from "node:util";
 import { agent, methods, ndJsonStream } from "@agentclientprotocol/sdk/unstable";
 import type { RoleProfile } from "../../packages/shared/src/index.js";
 import { startDaemon } from "../../packages/server/src/index.js";
+import { prepareWorkContext } from "../../packages/server/src/runtime/work-context.js";
 import { Store, type RoomEvent, type RoomRecord } from "../../packages/server/src/storage/store.js";
 
 interface Scene { worker: string; reviewer: string }
@@ -243,7 +244,19 @@ async function verify() {
     assert.deepEqual(JSON.parse(await readFile(join(root, "observed-c-inputs.json"), "utf8")), boundInputs);
     assert(done.taskState.finalCommitSha);
     const store = new Store(join(data, "data.sqlite"));
+    const bindings = store.workAssignments(room.id,store.roomEventCursor(room.id),[source!]);
+    const cBinding = bindings.find(e => (e.payload as { planItemKey:string }).planItemKey === "c");
+    assert.equal(cBinding?.kind,"work_inputs_bound");
+    assert.deepEqual((cBinding!.payload as {inputs:unknown[]}).inputs,boundInputs);
+    assert.equal(store.workAssignments(room.id,source!,[source!]).length,0);
     const childResults = store.listEvents(room.id).filter(e => e.kind === "test_result" && (e.payload as { nodeId?: string }).nodeId === b.id);
+    const archivedPlan = store.getRoom(room.id)!;
+    const nextRequest = store.appendEvent(archivedPlan,{kind:"human_message",actorType:"human",actorId:"operator",contentText:"Explain C's inputs from the previous job"});
+    const subsequent: RoomRecord = {...archivedPlan,taskState:{...archivedPlan.taskState,taskSourceEventId:nextRequest.id,
+      organization:{flowVersion:9,request:nextRequest.contentText!,phase:"neon",nodes:[],revisionCount:0,sourceEventIds:[source!]} }};
+    store.updateRoom(subsequent);
+    const later = prepareWorkContext(store,store.getRoom(room.id)!,{requestEventId:nextRequest.id,throughEventId:nextRequest.id});
+    assert(later.delivery.eventIds.includes(cBinding!.id) && boundInputs.every(input=>later.prompt.includes(input.commit)));
     store.close();
     assert(childResults.some(e => (e.payload as { code?: number }).code !== 0));
     assert(childResults.some(e => (e.payload as { code?: number }).code === 0));

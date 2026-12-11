@@ -1,4 +1,4 @@
-import type { CommandSpec, GitSnapshot, StoredEventKind } from "./index.js";
+import type { CommandSpec, ExecutionNode, GitSnapshot, StoredEventKind } from "./index.js";
 import type { EngineeringCoverage } from "./engineering.js";
 
 /** Only public event fields are included; raw payloads and model thought blocks stay out. */
@@ -9,6 +9,7 @@ export interface WorkContextSource {
   actorId: string;
   text: string;
   truncated: boolean;
+  assignment?: Pick<ExecutionNode, "planItemKey" | "writeScope" | "dependsOn" | "rationale" | "inputs"> & { nodeId:string; base?:string };
   references?: {
     fileReferences?: Array<{ source: "repo" | "task"; path: string }>;
     attachments?: Array<{ id: string; name: string; mimeType: string }>;
