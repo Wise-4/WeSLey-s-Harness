@@ -3,7 +3,8 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -15,7 +16,7 @@ const run = promisify(execFile);
 const timeoutMs = Number(process.env.MYHARNESS_LIVE_TIMEOUT_MS ?? 300_000);
 const sourceDb = process.env.MYHARNESS_LIVE_ROLES_DB ?? join(homedir(), ".myharness", "data.sqlite");
 
-type RegisteredRole = {
+export type RegisteredRole = {
   handle: string; command: string; args: string[];
   model?: string; effort?: string; speedTier?: "standard" | "fast";
 };
@@ -29,7 +30,7 @@ type LiveRoom = RoomRecord & {
   liveTurns: Array<{ turnId: string; roleId: string; requestEventId?: number }>;
 };
 
-function registered(handle: string): RegisteredRole {
+export function registered(handle: string): RegisteredRole {
   const db = new DatabaseSync(sourceDb, { readOnly: true });
   try {
     const row = db.prepare("SELECT handle, acp_command AS command, acp_args_json AS args, model, effort, speed_tier AS speedTier FROM roles WHERE handle = ?").get(handle) as
@@ -40,7 +41,7 @@ function registered(handle: string): RegisteredRole {
   } finally { db.close(); }
 }
 
-async function isolatedCodexConfiguration(directory: string, repository: string): Promise<void> {
+export async function isolatedCodexConfiguration(directory: string, repository: string): Promise<void> {
   await mkdir(directory);
   await copyFile(join(homedir(), ".codex", "auth.json"), join(directory, "auth.json"));
   const original = await readFile(join(homedir(), ".codex", "config.toml"), "utf8");
@@ -62,7 +63,7 @@ async function isolatedCodexConfiguration(directory: string, repository: string)
   ].join("\n"), { mode: 0o600 });
 }
 
-async function launcher(root: string, name: string, source: RegisteredRole, env: Record<string, string>, args = source.args): Promise<string> {
+export async function launcher(root: string, name: string, source: RegisteredRole, env: Record<string, string>, args = source.args): Promise<string> {
   const path = join(root, name + "-launch.mjs");
   await writeFile(path, [
     'import { spawn } from "node:child_process";',
@@ -275,4 +276,4 @@ async function main() {
   }
 }
 
-await main();
+if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) await main();
