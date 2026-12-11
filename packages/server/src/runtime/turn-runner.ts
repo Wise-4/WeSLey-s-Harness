@@ -17,6 +17,7 @@ import { workspaceSetupCommand } from "./workspace-setup.js";
 import { HttpError, type OverrideInput } from "./inputs.js";
 import { inspectToolPermission, prohibitedCommand } from "./permission-policy.js";
 import { memoryProfileContext, memoryWritingInstructions } from "./memory-context.js";
+import { prepareWorkContext, publicWorkSource, usesWorkContext } from "./work-context.js";
 import { system, type RoomStateOperations } from "./room-state.js";
 
 export interface LiveAgent {
@@ -398,6 +399,7 @@ export class TurnRunner {
       }
     };
     let workerOutcome: WorkerOutcome = "failed";
+    let contextThroughEventId: number | undefined;
     try {
       if (options.worker) this.store.startWorkerAttempt(room, role.id, { ...options.worker, turnId, startedAt: Date.now() });
       const capabilities = await Promise.race([lease.ready, interrupted]);
@@ -423,7 +425,12 @@ export class TurnRunner {
         },
         source: (eventId) => {
           currentToolTurn();
-          return this.room.getMemorySource(room.workspaceId, eventId);
+          const event = this.room.getMemorySource(room.workspaceId, eventId);
+          if (contextThroughEventId !== undefined) {
+            if (event.id > contextThroughEventId) throw new HttpError(409, "Source is newer than this turn's context. Read it on a subsequent turn");
+            return publicWorkSource(event);
+          }
+          return event;
         },
         listKnowledge: (scope, limit) => this.store.listKnowledgeIndex(knowledgeContext(), scope, limit),
         searchMemory: (query, scope, limit) => {
@@ -438,7 +445,9 @@ export class TurnRunner {
         },
         upsertMemoryEntry: (entry) => {
           const current = currentToolTurn();
-          if (mode === "readonly") throw new Error("Read-only turns cannot change memory");
+          const preferenceReception = usesWorkContext(current) && entry.target === "preference" &&
+            options.tier === "neon" && !options.instanceId && current.taskState.team?.neonRoleId === role.id;
+          if (mode === "readonly" && !preferenceReception) throw new Error("Read-only turns cannot change memory");
           if (entry.target === "preference" && (options.tier !== "neon" || current.taskState.team?.neonRoleId !== role.id)) {
             throw new Error("Only the neon turn may update global preferences");
           }
@@ -468,7 +477,12 @@ export class TurnRunner {
       currentTurn();
       const cursor = resumed ? roleSession?.lastSeenEventId ?? 0 : 0;
       const checkpointCursor = this.store.roomEventCursor(room.id);
-      const delta = this.store.promptEvents(room.id, cursor, job.epoch);
+      const workContext = usesWorkContext(room)
+        ? prepareWorkContext(this.store, this.room.getRoom(room.id), {
+          throughEventId: checkpointCursor, requestEventId: job.sourceEventId, nodeId: options.worker?.nodeId,
+        }) : undefined;
+      if (workContext) contextThroughEventId = checkpointCursor;
+      const delta = workContext ? [] : this.store.promptEvents(room.id, cursor, job.epoch);
       const redact = options.astraRouting?.redact;
       const history = delta.map(({ id, kind, actorType, contentText, payload }) => {
         const answer = kind === "human_message" ? payload as DecisionInput | undefined : undefined;
@@ -517,8 +531,17 @@ export class TurnRunner {
         `Use only tools starting with mcp_${mcpServer.name}_ for this turn's myHarness work. Prior myharness-mcp tools and aliases are expired.\n` +
         "</active_mcp_server>\n\n" : "";
       const memory = memoryProfileContext(this.memoryProfiles, room.workspaceId, options.tier === "neon");
+      const retainedContext = workContext ? (redact ? redact(workContext.prompt) : workContext.prompt) : "";
       const prompt = "<pinned_task_state>\n" + taskHeader + "\n</pinned_task_state>\n<room_delta>\n" +
-        history + "\n</room_delta>\n\n" + mcpContext + (redact ? redact(memory) : memory) + mediaContext + text;
+        history + "\n</room_delta>\n\n" + mcpContext +
+        retainedContext + (redact ? redact(memory) : memory) + mediaContext + text;
+      if (workContext) {
+        workContext.delivery.inputBytes = Buffer.byteLength(retainedContext);
+        this.room.append(currentTurn(), system("context_prepared", undefined, {
+          turnId, roleId: role.id, nodeId: options.nodeId, requestEventId: job.sourceEventId,
+          taskSourceEventId: state.taskSourceEventId, ...workContext.delivery,
+        }));
+      }
       const checkpoint: RoomRoleSessionRecord = {
         ...roleSession, roomId: room.id, roleId: role.id, profileVersion: role.profileVersion,
         acpSessionId: created.sessionId, cwd, routingContext, sessionStatus: "running", updatedAt: Date.now(),
@@ -532,6 +555,7 @@ export class TurnRunner {
       prompting = true;
       const started = performance.now();
       let promptFailure: unknown;
+      let promptObserved = false;
       const result = await Promise.race([client.prompt({
         sessionId: created.sessionId, text: prompt, images,
         onActivity: recordActivity,
@@ -543,6 +567,7 @@ export class TurnRunner {
         },
         onEvent: ({ channel, delta, toolUpdate, previousToolCategory }) => {
           if ((!delta && !toolUpdate) || !turnActive()) return;
+          promptObserved = true;
           if (toolUpdate && (toolUpdate.status || !toolStatuses.has(toolUpdate.id))) {
             toolStatuses.set(toolUpdate.id, toolUpdate.status);
           }
@@ -597,6 +622,8 @@ export class TurnRunner {
         mandateEpoch: job.epoch, contentText: finalText,
         payload: { turnId, nodeId: options.nodeId, instanceId: options.instanceId, stopReason, durationMs,
           requestEventId: job.sourceEventId, configOptions: created.configOptions, memorySources: [...sources.values()],
+          ...(workContext && { contextDelivery: { ...workContext.delivery,
+            state: result || promptObserved ? "provided" : "unconfirmed" } }),
           ...(job.side && { sideDiscussion: true }),
           ...(interruptedTurn instanceof AcpTurnTimeoutError && { timeoutKind: interruptedTurn.kind }),
           ...(acpStopReason === "cancelled" && !interruptedTurn && { acpStopReason }),

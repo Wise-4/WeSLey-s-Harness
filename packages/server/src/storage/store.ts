@@ -13,6 +13,7 @@ import { decodeKnowledgeDoc, decodeKnowledgeIndex, decodeKnowledgeSource, decode
 import { buildSearchMatch, indexSearchText } from "./memory-tokenizer.js";
 import { roomActivityKinds, roomMilestoneLabels } from "@myharness/shared";
 import { backfillRoomSearch, knowledgeIndexes, memoryItemColumns, roomSearchSchema, schema } from "./schema.js";
+import type { WorkAttemptReceipt } from "../../../shared/src/work-context.js";
 
 export type { KnowledgeDocInput, KnowledgeDocSource } from "./knowledge.js";
 
@@ -683,6 +684,120 @@ export class Store {
   writeRequestReceipt(roomId: string, id: string, digest: string, result: unknown) {
     this.statement(`INSERT INTO room_requests VALUES (?,?,?,?) ON CONFLICT(room_id,request_id) DO UPDATE SET response_json = excluded.response_json
       WHERE digest = excluded.digest`).run(roomId, id, digest, JSON.stringify(result));
+  }
+
+  /** Public context candidates. The event cutoff is applied before every bounded selection. */
+  contextHistory(roomId: string, throughEventId: number, sourceEventIds: number[] = []): RoomEvent[] {
+    const selected = new Map<number, RoomEvent>();
+    const collect = (rows: EventRow[]) => {
+      for (const row of rows) selected.set(row.id, decodeEvent(row));
+    };
+    collect(this.all<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND id <= ?
+      AND kind = 'human_message' AND content_text <> '' ORDER BY id DESC LIMIT 16`, roomId, throughEventId));
+    collect(this.all<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND id <= ?
+      AND (kind IN ('decision_requested', 'briefing', 'test_result', 'commit_created') OR
+        (kind = 'agent_message' AND actor_id IN (
+          SELECT json_extract(task_state_json, '$.team.neonRoleId') FROM rooms WHERE id = ?
+          UNION SELECT json_extract(task_state_json, '$.team.astraRoleId') FROM rooms WHERE id = ?
+        ))) ORDER BY id DESC LIMIT 12`, roomId, throughEventId, roomId, roomId));
+    if (sourceEventIds.length) {
+      collect(this.all<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND id <= ?
+        AND id IN (${sourceEventIds.map(() => "?").join(",")}) AND kind IN
+        ('human_message', 'agent_message', 'briefing', 'decision_requested', 'test_result', 'commit_created', 'agent_assigned')`,
+      roomId, throughEventId, ...sourceEventIds));
+    }
+    return [...selected.values()].sort((left, right) => left.id - right.id);
+  }
+
+  recallContext(roomId: string, throughEventId: number, query: string, limit = 8): RoomEvent[] {
+    const terms = query.toLowerCase().match(/\p{Script=Han}+|[a-z][a-z0-9_$-]{2,}/gu) ?? [];
+    const tokens = [...new Set(terms.flatMap(term => {
+      const chars = [...term];
+      return /\p{Script=Han}/u.test(term) ? chars.slice(1).map((_, index) => chars.slice(index, index + 2).join("")) : [term];
+    }))].slice(0, 48);
+    if (!tokens.length) return [];
+    const match = tokens.map(token => buildSearchMatch(token)).filter(Boolean).join(" OR ");
+    return this.all<EventRow>(`SELECT ${eventColumns.split(", ").map(column => "e." + column).join(", ")}
+      FROM room_search_fts AS f
+      JOIN room_search_entries AS entry ON entry.id = f.rowid
+      JOIN events AS e ON e.id = entry.event_id AND e.room_id = entry.room_id
+      WHERE room_search_fts MATCH ? AND e.room_id = ? AND e.id <= ? AND e.kind = 'human_message'
+      ORDER BY bm25(room_search_fts), e.id DESC LIMIT ?`, match, roomId, throughEventId, limit)
+      .map(decodeEvent);
+  }
+
+  workVerificationEvent(roomId: string, taskSourceEventId: number, tree: string, acceptanceRevision: number,
+    command: WorkerTestEvidence["command"], throughEventId = Number.MAX_SAFE_INTEGER): RoomEvent | undefined {
+    const row = this.get<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND id <= ?
+      AND kind = 'test_result' AND json_extract(payload_json, '$.taskSourceEventId') = ?
+      AND json_extract(payload_json, '$.tree') = ? AND json_extract(payload_json, '$.acceptanceRevision') = ?
+      AND json_extract(payload_json, '$.command') = ? ORDER BY id DESC LIMIT 1`,
+    roomId, throughEventId, taskSourceEventId, tree, acceptanceRevision, JSON.stringify(command));
+    return row && decodeEvent(row);
+  }
+
+  /** Receipt identity comes from the original reply; current node summaries never enrich history. */
+  taskAttemptReceipts(roomId: string, taskSourceEventId: number, throughEventId: number, limit = 24): WorkAttemptReceipt[] {
+    const replies = this.all<{
+      id: number; roleId: string; turnId: string; nodeId: string | null; stopReason: string | null;
+      summary: string | null; summaryTruncated: number; testJson: string | null;
+    }>(`SELECT e.id, e.actor_id AS roleId, json_extract(e.payload_json, '$.turnId') AS turnId,
+      COALESCE(json_extract(e.payload_json, '$.nodeId'), json_extract(e.payload_json, '$.instanceId')) AS nodeId,
+      json_extract(e.payload_json, '$.stopReason') AS stopReason, substr(e.content_text, 1, 640) AS summary,
+      length(e.content_text) > 640 AS summaryTruncated, a.test_json AS testJson
+      FROM events AS e LEFT JOIN worker_attempts AS a
+        ON a.turn_id = json_extract(e.payload_json, '$.turnId') AND a.room_id = e.room_id AND a.role_id = e.actor_id
+      WHERE e.room_id = ? AND e.id <= ? AND e.kind = 'agent_message'
+        AND json_extract(e.payload_json, '$.turnId') IS NOT NULL
+        AND COALESCE(json_extract(e.payload_json, '$.taskSourceEventId'), json_extract(e.payload_json, '$.requestEventId')) = ?
+      ORDER BY e.id DESC LIMIT ?`, roomId, throughEventId, taskSourceEventId, limit);
+    return replies.reverse().map(row => {
+      const receipt: WorkAttemptReceipt = {
+        replyEventId: row.id, turnId: row.turnId, roleId: row.roleId, taskSourceEventId,
+        ...(row.nodeId && { nodeId: row.nodeId }), stopReason: row.stopReason ?? "unknown",
+        summary: row.summary ?? "", summaryTruncated: !!row.summaryTruncated,
+        verification: { state: "unknown" },
+      };
+      if (row.stopReason !== "end_turn" || !row.nodeId) return receipt;
+      const next = this.get<{ id: number | null }>(`SELECT MIN(id) AS id FROM events WHERE room_id = ? AND id > ?
+        AND kind = 'agent_message'
+        AND COALESCE(json_extract(payload_json, '$.nodeId'), json_extract(payload_json, '$.instanceId')) = ?
+        AND json_extract(payload_json, '$.turnId') IS NOT NULL`, roomId, row.id, row.nodeId)?.id;
+      const events = this.all<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND id > ? AND id <= ?
+        AND kind IN ('test_result', 'agent_artifact') AND json_extract(payload_json, '$.nodeId') = ?
+        AND COALESCE(json_extract(payload_json, '$.taskSourceEventId'), json_extract(payload_json, '$.requestEventId')) = ?
+        AND (json_extract(payload_json, '$.turnId') = ? OR
+          (json_extract(payload_json, '$.turnId') IS NULL AND id < ?))
+        ORDER BY id`, roomId, row.id, throughEventId, row.nodeId, taskSourceEventId, row.turnId,
+        next ?? Number.MAX_SAFE_INTEGER).map(decodeEvent);
+      const savedTest = row.testJson ? JSON.parse(row.testJson) as WorkerTestEvidence : undefined;
+      const checks = events.filter(event => {
+        if (event.kind !== "test_result") return false;
+        const payload = event.payload as {
+          turnId?: string; tree?: string; command?: WorkerTestEvidence["command"]; code?: number;
+          exitCode?: number; timedOut?: boolean;
+        };
+        return payload.turnId === row.turnId || savedTest && payload.tree === savedTest.tree &&
+          JSON.stringify(payload.command) === JSON.stringify(savedTest.command) &&
+          (payload.exitCode ?? (payload.timedOut ? -1 : payload.code ?? -1)) === savedTest.exitCode;
+      });
+      if (checks.length === 1) {
+        const check = checks[0]!;
+        const payload = check.payload as {
+          tree: string; command: WorkerTestEvidence["command"]; code?: number; exitCode?: number; timedOut?: boolean;
+        };
+        receipt.verification = { state: "recorded", eventId: check.id, command: payload.command,
+          tree: payload.tree, exitCode: payload.exitCode ?? (payload.timedOut ? -1 : payload.code ?? -1),
+          timedOut: !!payload.timedOut };
+      }
+      const artifacts = events.filter(event => event.kind === "agent_artifact");
+      if (artifacts.length === 1) {
+        const artifact = artifacts[0]!;
+        const { commit } = artifact.payload as { commit: string };
+        receipt.artifact = { eventId: artifact.id, commit };
+      }
+      return receipt;
+    });
   }
 
   latestRestart(roomId: string): RoomEvent | undefined {
