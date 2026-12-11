@@ -68,6 +68,8 @@ export interface WorkContextDelivery {
   eventIds: number[];
   receiptReplyIds: number[];
   expandedEventIds?: number[];
+  /** Retained work context only; full prompt text excludes binary media and provider-side framing. */
   inputBytes: number;
+  promptTextBytes?: number;
   state: "provided" | "unconfirmed";
 }

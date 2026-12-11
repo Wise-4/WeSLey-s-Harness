@@ -1,4 +1,4 @@
-# V8 共享契约
+# V8 / V9 共享契约
 
 跨端类型在 `packages/shared/src/index.ts`，运行时入口校验在 `runtime/inputs.ts` 和 `transport/mcp-bridge.ts`。以下路径均以 `/api` 为前缀，WS 与当轮 MCP 除外。
 
@@ -136,3 +136,23 @@ astra 的功能性问题先回到 neon。neon 可签发 `functional` 待决策�
 - `POST /rooms/:id/stop` 停止房间，`POST /rooms/:id/turns/:turnId/stop` 停指定回合，`POST /rooms/:id/turns/:turnId/retry` 重试可重试回合。角色临时设置使用 `POST /rooms/:id/roles/:roleId/override`。
 - `GET /rooms/:id/attachments/:attachmentId` 只返回所属房间的图片。消息可附 PNG、JPEG、WebP、GIF，最多三张、每张 5 MiB。文件引用最多 12 个，按所选工作树验证可见性。支持图像的 ACP 接收原始图片块，其余适配器收到文字提示并产生 attachment_notice。
 - `POST /rooms/:id/revert-turn` 接受 `{expected:{head,worktreeTree,indexTree}}`，按停止时快照恢复。
+
+## V9 增量契约
+
+**版本与路由。** `MYHARNESS_FLOW_VERSION=8|9`，缺省 8。每个新组织任务记录 `organization.flowVersion=9` 或沿用 V8 的无版本表示；恢复、未决卡和最终验收依据持久版本。显式 `POST /api/rooms/:id/messages`：
+
+| 请求 | 生效条件与回执 |
+| --- | --- |
+| 普通文字；当前提案后单独说 `go` | 默认 Neon 接待。已结束波次有与其原始委托匹配的 `work_proposed` 时，短授权引用原件、提案和本条消息，进入 Astra。闲聊不会自动复活旧委托。 |
+| `{"text":"@astra …","mode":"work"}` | 开启正式委托。当前已授权的实现中，显式 `@neon` 配合 `mode:work` 可旁路登记同一个计划的任务；不能执行批次或改变验收。 |
+| `@astra …` 或 `mode:consult` + 点名 | V9 旁聊使用独立只读实例；主会话、工作树和纪元不变。指定 `queue` 仍走原有 FIFO。 |
+| `mode:supplement` / `mode:steer` + `expectedEpoch` | 补材料只追加原件，后续回合可取，不撤销当前回合；强纠偏撤销旧执行，保留工作现场，旧验收失效。纪元不符返回 409。 |
+| `requestId` / `sourceEventIds`（可选） | 稳定请求键最长 120；同房间同键同参数返回既有事件或排队回执，同键改参 409。入队、接受与回执原子落库；已撤销的队列项不自动重放。显式来源上限 32 条，必须属于同房间。 |
+
+**工程授权。** Astra 在 understand 阶段只读，可以 `explore`、记录提案或提供 `report(kind=diagnosis|poc)`。须指出证据原件和范围；POC 要有预期、观察、适用范围。`begin_engineering` 冻结验收问题和审核角色。写者以 `report(kind=change,test)` 结束实现，daemon 实测后由独立只读实例 `submit_audit`，覆盖功能、工程质量及性能。Astra 在相同 Git HEAD、索引树、工作树和验收版本下 `accept_result`；`technical_result` 与接受状态先入库，Neon 只补说明。读写阶段有明确的功能拍板与返工上限。
+
+**计划和恢复。** `assign_workers.tasks[]` 在 V9 必须给 `planItemKey, writeScope, rationale`，可给 `dependsOn,test,reworkOf`；任务键在本委托内跨角色唯一，同参数重放返回原来的 `items:[{planItemKey,nodeId}]`，不同参数拒绝。有消费者的上游要有独立测试；未知依赖和环不允许。路径归属按相对路径组件、NFC、大小写归一判断；单个 `*` 代表整个目录树。归属用于排程，不是文件系统写入白名单。父批次只有一个激活者，冻结基线后并行执行互不覆盖的就绪任务。依赖只认合入父树的提交；C 的 `inputs` 记录上游键、节点和实际提交。冲突原件保留，Astra 在父树处置并通过 `resolve_worker` 的独立检查后才释放依赖。可按授权继续恢复已知失败；写请求丢失回执而无可核对产出时保留现场，不自动重新发送。
+
+**证据。** `context_prepared` 先记 cutoff、来源事件、尝试 ID 和提供的上下文字节。`inputBytes` 统计历史材料，`promptTextBytes` 统计整段发往 ACP 的文本（不含二进制图片和供应端封装）。`agent_message.payload.contextDelivery.state` 区分已送达与未确认；实际展开的原件另记 `expandedEventIds`，送达不代表模型理解。回执按 room、taskSourceEventId、nodeId、turnId 与测试/产出事件关联；旧记录无法唯一匹配时为 unknown。独立测试版本绑定具体树和验收修订。工程提交前先登记 publishing 意图，Git 原子写入任务分支与 `refs/myharness/deliveries/<room>/<source>-<revision>`；恢复时对账后只补结果。`work_proposed, work_audit, technical_result` 皆为公开事件。V9 过程消息附 `audience:progress`，保留角色历史/全量时间线及当前状态，不推高工作区未读或默认简报流。已结案后历史事件不能派工。
+
+**记忆和统计。** Markdown 保持偏好/项目事实的真源，SQLite 保存来源、可撤销更新和可搜索副本。V9 用户偏好必须能回到用户明确原话；观察和推断带标签。执行开始后记录适配器实际配置及新建/续接状态；未知保持空值。按工作区、角色、宿主、模型、努力、角色配置版本和任务类别分组，节点、尝试、独立测试、超时、冲突分列。可选离线分析见 [worker-feedback.py](scripts/analysis/worker-feedback.py)，无在线 DuckDB 写入或新 daemon 依赖。

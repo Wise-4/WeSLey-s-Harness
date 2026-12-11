@@ -563,6 +563,7 @@ export class TurnRunner {
         retainedContext + (redact ? redact(memory) : memory) + mediaContext + text;
       if (workContext) {
         workContext.delivery.inputBytes = Buffer.byteLength(retainedContext);
+        workContext.delivery.promptTextBytes = Buffer.byteLength(prompt);
         workContext.delivery.acceptanceRevision = state.organization?.engineering?.acceptanceRevision;
         this.room.append(currentTurn(), system("context_prepared", undefined, {
           turnId, roleId: role.id, nodeId: options.nodeId, requestEventId: job.sourceEventId, mandateEpoch: job.epoch,

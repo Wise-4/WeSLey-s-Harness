@@ -52,3 +52,20 @@ node --import tsx scripts/integration/ux-chat-timeline-browser.ts "<Chrome 或 C
 ```
 
 分别覆盖热切首帧与草稿、通知交互与权限、长时间线阅读锚点与流更新。以相同的 Playwright 配置运行 `node --import tsx scripts/integration/p1-acp-pool.ts --browser`，可经由真实 daemon 和 Vite 代理验证人工解绑的 PID 展示、取消、二次确认及时间线记录。系统桌面横幅及商业模型单独实机验收。
+
+## V9 专项
+
+可单独运行 `node --import tsx scripts/integration/<名称>.ts`。常规集成使用真实 ACP 协议测试子进程、临时 Git/SQLite，不消耗商业模型配额。
+
+| 名称 | 核对的用户路径 |
+| --- | --- |
+| v9-operator-messages | 普通消息→提案→go，重复提交、即时只读咨询、补材和开关回退后的旧回执。 |
+| v9-work-context / v9-cutoff-replay | 有界召回、过期和未来证据、旧尝试未知、冷启动与 Mine 截止点对照。 |
+| v9-engineering-ownership | 三类结案、独立审查、修订撤销、相同树复验、Neon 冷恢复只补简报。 |
+| v9-publication-recovery | Git 引用已发布、SQLite 事务未完成时只补结算；未确认写入先核对；晚到补材刷新审查与接受。 |
+| v9-work-plan | 两主脑重放、实际并行、独立检查失败、冷启动和 C 的提交输入。 |
+| v9-memory-feedback | 来源、撤销、权限与 host/model 配置；按节点和尝试分别计算。 |
+
+离线示例：`python3 scripts/analysis/worker-feedback.py --database <SQLite路径> --workspace-id <工作区ID>`；额外传 `--duckdb <独立分析文件>` 时才需本机 Python 安装 DuckDB。对账测试：`uv run --no-project --isolated --with duckdb==2.0.1 python scripts/analysis/test-worker-feedback.py`。
+
+真实模型另行运行 `node --import tsx scripts/probes/probe-astra-live.ts`（需已配置 Codex/Astra、agy/Gemini 及对应认证；`MYHARNESS_LIVE_ROLES_DB` 可指定只读角色来源）。它自建两个真实 Git 树和验证记录，检查 go、并发咨询及润色，关闭后清理认证副本。该命令消耗模型配额，不加入常规回归。

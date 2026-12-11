@@ -259,6 +259,7 @@ async function verify() {
     assert.equal(events.length, 2);
     for (const event of events) {
       const delivery = (event.payload as { contextDelivery: WorkContextDelivery }).contextDelivery;
+      assert((delivery.promptTextBytes ?? 0) > delivery.inputBytes);
       assert.equal(delivery.state, "provided");
       assert.equal(delivery.taskSourceEventId, go.id);
       assert.equal(delivery.acceptanceRevision, 4);

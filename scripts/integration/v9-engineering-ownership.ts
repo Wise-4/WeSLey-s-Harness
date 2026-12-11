@@ -37,7 +37,7 @@ async function fixture(handle: string, root: string) {
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
     });
     assert.equal(response.status, 200);
-    return await response.json() as { result?: { tools?: { name: string }[]; isError?: boolean }; error?: unknown };
+    return await response.json() as { result?: { tools?: { name: string }[]; isError?: boolean; content?: {text?:string}[] }; error?: unknown };
   }
   async function call(name: string, args: unknown) {
     const result = await rpc("tools/call", { name, arguments: args });
@@ -112,11 +112,16 @@ async function fixture(handle: string, root: string) {
         await call("propose_work", { summary: "Propose a focused repair and its acceptance test", sourceEventIds: [scene.source] });
       } else if (["change", "rework", "fuse", "stale", "acceptance"].includes(scene.scenario)) {
         await call("begin_engineering", { acceptance: ["output.txt contains the requested value"], reviewerRoleId: scene.reviewer });
+      } else if (scene.scenario === "foreign") {
+        const denied = await rpc("tools/call",{ name:"report", arguments: { kind:"diagnosis",summary:"Wrong room",
+          evidenceEventIds:[scene.foreign],limitations:["Unrelated evidence"] } });
+        assert(denied.result?.isError && denied.result.content?.some(e=>e.text?.includes("existing visible event")), JSON.stringify(denied));
+        await writeFile(join(root,"foreign-denied"),"rejected at the live MCP boundary");
       } else {
         await call("report", {
           kind: scene.scenario === "poc" ? "poc" : "diagnosis",
           summary: scene.scenario === "poc" ? "The tiny experiment separates the two hypotheses" : "The observed input explains the behavior",
-          evidenceEventIds: [scene.scenario === "foreign" ? scene.foreign : scene.source],
+          evidenceEventIds: [scene.source],
           limitations: ["This result applies to the supplied input"],
           ...(scene.scenario === "poc" && { experiment: {
             expectation: "The supplied example should distinguish two outcomes",
@@ -220,7 +225,9 @@ async function verify() {
       if (scenario === "foreign") {
         assert.equal(done.status, "paused");
         assert.equal(done.taskState.organization?.engineering?.result, undefined);
-        assert.match(done.taskState.pauseReason!, /existing visible event/);
+        assert.equal(await readFile(join(root,"foreign-denied"),"utf8"),"rejected at the live MCP boundary");
+        assert.match(done.taskState.pauseReason!, /Astra must record/);
+        assert(!done.events.some(e => e.kind === "technical_result"));
         continue;
       }
       if (scenario === "fuse") {
