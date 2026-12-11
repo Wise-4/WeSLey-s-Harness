@@ -234,7 +234,8 @@ async function main() {
     }
     assert.equal(payload(sideReply).sideDiscussion, true);
     const expectedTree = finalTree.slice(0, 12);
-    for (const [label, text] of [["Astra result", accepted.summary], ["side consult", sideReply.contentText ?? ""], ["Neon summary", summary.contentText ?? ""]]) {
+    const resultText = [accepted.summary, ...accepted.limitations].join("\n");
+    for (const [label, text] of [["Astra result", resultText], ["side consult", sideReply.contentText ?? ""], ["Neon summary", summary.contentText ?? ""]]) {
       assert(text!.includes(constraint), label + " lost the early constraint marker");
       assert(text!.includes(expectedTree), label + " lost the relevant verification tree");
       assert(text!.includes(scopeLimit), label + " lost the unmeasured-effect limitation");
