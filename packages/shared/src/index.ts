@@ -283,7 +283,8 @@ export const messageMediaLimits = { imageBytes: 5 * 1024 * 1024, images: 3, file
 
 export type MessageDelivery =
   | { mode?: "queue" | "work" | "consult"; expectedEpoch?: never }
-  | { mode: "steer" | "supplement"; expectedEpoch: number };
+  | { mode: "steer"; expectedEpoch: number }
+  | { mode: "supplement"; expectedEpoch: number };
 
 export interface MessageImageInput {
   name: string;

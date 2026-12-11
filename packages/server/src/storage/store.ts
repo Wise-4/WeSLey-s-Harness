@@ -189,6 +189,7 @@ export class Store {
       this.db.function("search_text", { deterministic: true }, (text) => indexSearchText(text as string));
       this.transaction(() => {
         this.db.exec(schema);
+        this.db.exec("CREATE TABLE IF NOT EXISTS room_requests (room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE, request_id TEXT NOT NULL, digest TEXT NOT NULL, response_json TEXT NOT NULL, PRIMARY KEY(room_id,request_id)) WITHOUT ROWID");
         if (!this.db.prepare("PRAGMA table_info(workspaces)").all().some(({ name }) => name === "settings_json")) {
           this.db.exec("ALTER TABLE workspaces ADD COLUMN settings_json TEXT");
         }
@@ -666,6 +667,22 @@ export class Store {
     return this.all<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND id > ? AND mandate_epoch <= ?
       AND kind NOT IN ('agent_assigned', 'agent_artifact') AND content_text <> '' ORDER BY id DESC LIMIT 20`,
       roomId, afterId, throughEpoch).reverse().map(decodeEvent);
+  }
+
+  workProposal(room: RoomRecord): RoomEvent | undefined {
+    if (room.taskState.organization?.phase !== "done" || !room.taskState.taskSourceEventId) return;
+    const row = this.get<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND kind = 'work_proposed'
+      AND json_extract(payload_json, '$.taskSourceEventId') = ? ORDER BY id DESC LIMIT 1`, room.id, room.taskState.taskSourceEventId);
+    return row && decodeEvent(row);
+  }
+
+  requestReceipt(roomId: string, id: string) {
+    return this.get<{ digest: string; json: string }>("SELECT digest, response_json AS json FROM room_requests WHERE room_id = ? AND request_id = ?", roomId,id);
+  }
+
+  writeRequestReceipt(roomId: string, id: string, digest: string, result: unknown) {
+    this.statement(`INSERT INTO room_requests VALUES (?,?,?,?) ON CONFLICT(room_id,request_id) DO UPDATE SET response_json = excluded.response_json
+      WHERE digest = excluded.digest`).run(roomId, id, digest, JSON.stringify(result));
   }
 
   latestRestart(roomId: string): RoomEvent | undefined {

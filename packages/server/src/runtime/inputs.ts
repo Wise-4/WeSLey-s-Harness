@@ -33,6 +33,8 @@ export type RoleInput = Omit<RoleProfile, "id" | "profileVersion" | "defaultAcce
 export type OverrideInput = Pick<RoomRoleOverride, "model" | "effort" | "speedTier">;
 
 export type MessageInput = MessageRouteInput & MessageDelivery & {
+  requestId?: string;
+  sourceEventIds?: number[];
   attachments?: MessageImageInput[];
   fileReferences?: RoomFileReference[];
   test?: CommandSpec;
@@ -271,7 +273,7 @@ export function processAcknowledgementInput(value: unknown): PreviousProcessAckn
 
 export function messageInput(value: unknown): MessageInput {
   const data = object(value);
-  if (Object.keys(data).some((key) => !["text", "attachments", "fileReferences", "test", "reviewTaskHead", "mode", "expectedEpoch"].includes(key))) {
+  if (Object.keys(data).some((key) => !["text", "attachments", "fileReferences", "test", "reviewTaskHead", "mode", "expectedEpoch", "requestId", "sourceEventIds"].includes(key))) {
     throw new HttpError(400, "Unsupported message field");
   }
   const attachments = mediaInputs(data.attachments, messageMediaLimits.images, "attachments", (item): MessageImageInput => {
@@ -290,10 +292,15 @@ export function messageInput(value: unknown): MessageInput {
   if (Buffer.byteLength(text) > 1024 * 1024) throw new HttpError(413, "Message text exceeds 1 MiB");
   const reviewTaskHead = optional(data.reviewTaskHead, "review task commit");
   if (reviewTaskHead && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(reviewTaskHead)) throw new HttpError(400, "Invalid review task commit");
-  const input = { text, attachments, fileReferences, reviewTaskHead, test: command(data.test) };
+  if (data.requestId !== undefined && (typeof data.requestId !== "string" || !/^[a-zA-Z0-9_.:-]{1,120}$/u.test(data.requestId))) throw new HttpError(400, "Invalid requestId");
+  const refs = data.sourceEventIds;
+  if (refs !== undefined && (!Array.isArray(refs) || refs.length > 32 || refs.some(n => !Number.isSafeInteger(n) || n <= 0))) throw new HttpError(400, "Invalid sourceEventIds");
+  const input = { text, attachments, fileReferences, reviewTaskHead, test: command(data.test), requestId: data.requestId as string | undefined,
+    sourceEventIds: refs === undefined ? undefined : [...new Set(refs as number[])] };
   if (data.mode === "steer") return { ...input, mode: "steer", expectedEpoch: number(data.expectedEpoch, "expectedEpoch") };
-  if ((data.mode !== undefined && data.mode !== "queue") || data.expectedEpoch !== undefined) {
-    throw new HttpError(400, "Expected queue or steer, with expectedEpoch required for steer");
+  if (data.mode === "supplement") return { ...input, mode: "supplement", expectedEpoch: number(data.expectedEpoch, "expectedEpoch") };
+  if ((data.mode !== undefined && data.mode !== "queue" && data.mode !== "work" && data.mode !== "consult") || data.expectedEpoch !== undefined) {
+    throw new HttpError(400, "Invalid message mode or unexpected epoch");
   }
   return { ...input, mode: data.mode };
 }
