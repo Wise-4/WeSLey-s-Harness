@@ -24,7 +24,7 @@ async function verify() {
     store.putWorkspace({ id: workspaceId, name: "Replay", repoRoot: join(root, "repo"), defaultBranch: "main", createdAt: Date.now() });
     const role = (handle: string): RoleProfile => ({
       id: randomUUID(), handle, displayName: handle, acpCommand: process.execPath, acpArgs: [],
-      profileVersion: 1, defaultAccess: "edit", rolePrompt: "",
+      profileVersion: 1, defaultAccess: "code", rolePrompt: "",
     });
     const neon = role("neon");
     const astra = role("astra");

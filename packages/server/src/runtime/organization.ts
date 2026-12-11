@@ -238,7 +238,7 @@ export class Organization {
         }), () => this.store.recordWorkerTest(result.turnId, evidence));
         if (org.flowVersion === 9 && evidence.exitCode !== 0) throw new Error("Independent worker check failed; output cannot satisfy a dependency");
       }
-      return { text: result.text, action, turnId: result.turnId };
+      return { text: result.text, action, turnId: result.turnId, throughEventId:result.throughEventId };
     } catch (error) {
       if (!node.workerStage && this.rooms.active(job)) this.setNode(job, id, { status: "failed", endedAt: Date.now(), summary: errorMessage(error) });
       throw error;
@@ -389,6 +389,10 @@ export class Organization {
     return this.update(job, { ...changes, engineering: { ...this.engineering(job), ...patch } }, status);
   }
 
+  private newerMaterial(job: Job, through: number | undefined) {
+    return (this.org(job).materialEventIds?.at(-1) ?? 0) > (through ?? 0);
+  }
+
   private sources(job: Job, eventIds: number[]): number[] {
     const room = this.rooms.current(job);
     const latest = this.store.roomEventCursor(room.id);
@@ -510,6 +514,10 @@ export class Organization {
         : await this.edit(job, astra, prompt, ["assign_workers", "resolve_worker", "explore", "report", "escalate_functional"]);
       const action = response.action;
       if (!action) throw new Error("Astra must record a proposal, result, delegated task or product decision");
+      if ((action.type === "report" || action.type === "propose_work" || action.type === "begin_engineering") && this.newerMaterial(job,response.throughEventId)) {
+        this.update(job,{feedback:"New operator material arrived during this turn. Read the supplement and retained results before recording the next step. Do not repeat completed work."});
+        continue;
+      }
       if (action.type === "explore") await this.investigate(job, astra, action.tasks);
       else if (action.type === "begin_engineering") {
         if (!understanding || org.revisionLimitReview) throw new Error("This round has no authorization to begin implementation");
@@ -631,7 +639,7 @@ export class Organization {
         org.request, JSON.stringify({ acceptance: engine.acceptance, acceptanceRevision: engine.acceptanceRevision }),
         JSON.stringify(evidence), patch.slice(0, 48000),
       ].join("\n\n");
-      const { action } = await this.turn(job, reviewer, prompt, ["submit_audit", "escalate_functional"]);
+      const { action, throughEventId } = await this.turn(job, reviewer, prompt, ["submit_audit", "escalate_functional"]);
       if (action?.type === "escalate_functional") {
         this.setEngineering(job, { stage: org.revisionLimitReview ? "audit" : "implement", audit: undefined });
         this.decision(job, action, org.revisionLimitReview ? "review" : "astra");
@@ -641,8 +649,12 @@ export class Organization {
       if (action.verdict === "pass" && (action.findings.length || action.coverage.functional.status !== "passed")) {
         throw new Error("A passing audit requires functional coverage and no unresolved findings");
       }
+      if (this.newerMaterial(job,throughEventId)) {
+        this.setNode(job,reviewer,{status:"completed",endedAt:Date.now(),summary:"New material arrived; review will be refreshed."});
+        return;
+      }
       const audit: EngineeringAudit = {
-        nodeId: reviewer, snapshot: current, acceptanceRevision: engine.acceptanceRevision,
+        nodeId: reviewer, throughEventId, snapshot: current, acceptanceRevision: engine.acceptanceRevision,
         verdict: action.verdict, summary: action.summary, findings: action.findings, coverage: action.coverage,
       };
       this.setNode(job, reviewer, { status: "completed", endedAt: Date.now(), summary: action.summary });
@@ -652,7 +664,7 @@ export class Organization {
     }
 
     const audit = engine.audit;
-    if (audit.acceptanceRevision !== engine.acceptanceRevision || !snapshotMatches(audit.snapshot, current)) {
+    if (this.newerMaterial(job,audit.throughEventId) || audit.acceptanceRevision !== engine.acceptanceRevision || !snapshotMatches(audit.snapshot, current)) {
       this.setEngineering(job, { stage: "audit", audit: undefined });
       return;
     }
@@ -673,7 +685,7 @@ export class Organization {
       "You are Astra, responsible for the final engineering decision. The daemon ran the regression command and an independent session reviewed this exact candidate. Inspect their evidence and limitations. Accept using accept_result only when the original goal is met. Use escalate_functional for an unresolved product decision. This round is read-only.",
       org.request, JSON.stringify({ acceptance: engine.acceptance, acceptanceRevision: engine.acceptanceRevision }), JSON.stringify(evidence), JSON.stringify(audit),
     ].join("\n\n");
-    const { action } = await this.turn(job, astra, prompt, ["accept_result", "escalate_functional"]);
+    const { action, throughEventId } = await this.turn(job, astra, prompt, ["accept_result", "escalate_functional"]);
     if (action?.type === "escalate_functional") {
       this.setEngineering(job, { stage: org.revisionLimitReview ? "audit" : "implement", audit: undefined });
       this.decision(job, action, org.revisionLimitReview ? "review" : "astra");
@@ -692,6 +704,10 @@ export class Organization {
     if (!verification) throw new Error("The accepted candidate has no matching verification event");
     const auditEvent = this.store.workAuditEvent(job.roomId, job.sourceEventId!, audit.nodeId, engine.acceptanceRevision);
     if (!auditEvent) throw new Error("The independent review has no matching audit event");
+    if (this.newerMaterial(job,throughEventId) || this.newerMaterial(job,audit.throughEventId)) {
+      this.setEngineering(job,{stage:"audit",audit:undefined});
+      return;
+    }
     this.setEngineering(job, { publishing: { summary: action.summary, snapshot: current, verificationEventId: verification.id,
       auditEventId: auditEvent.id, acceptanceRevision: engine.acceptanceRevision } });
     await this.publishAcceptedChange(job);

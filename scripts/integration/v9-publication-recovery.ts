@@ -181,7 +181,7 @@ async function verify() {
         await api(path + "/resume", 202, "POST", {});
         current = await settle(room.id);
         const decision = current.taskState.organization!.decision;
-        assert(decision?.question.includes("未收到执行回执"), JSON.stringify(current.taskState));
+        assert(decision && decision.question.includes("未收到执行回执"), JSON.stringify(current.taskState));
         assert.equal(await lineCount(marker + "-implementations"), 1);
         assert.equal(await lineCount(marker + "-side-effects"), 1);
         await api(path + "/decision", 202, "POST", { cardId: decision.id, optionId: "reconciled", text: "The existing file and external action are present." });

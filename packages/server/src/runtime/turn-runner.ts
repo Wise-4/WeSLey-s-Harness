@@ -55,7 +55,7 @@ interface TurnRetry {
   resume: () => void;
 }
 
-interface TurnResult { text: string; turnId: string }
+interface TurnResult { text: string; turnId: string; throughEventId?: number }
 
 export interface TurnOptions {
   tier?: "neon" | "astra" | "subagent" | "direct";
@@ -675,7 +675,7 @@ export class TurnRunner {
       }
       retainProcess = persistentSession && capabilities.supportsLoadSession;
       workerOutcome = "completed";
-      return { text: finalText, turnId };
+      return { text: finalText, turnId, throughEventId:contextThroughEventId };
     } catch (error) {
       if (error instanceof AcpTurnTimeoutError) {
         workerOutcome = "timeout";

@@ -13,6 +13,7 @@ export interface EngineeringCoverage {
 
 export interface EngineeringAudit {
   nodeId: string;
+  throughEventId?: number;
   snapshot: GitSnapshot;
   acceptanceRevision: number;
   verdict: "pass" | "revise";
