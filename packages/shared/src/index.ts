@@ -1,3 +1,6 @@
+import type { EngineeringState } from "./engineering.js";
+export type { EngineeringAudit, EngineeringCoverage, EngineeringCoverageItem, EngineeringResult, EngineeringState } from "./engineering.js";
+
 export type EffortLevel = string;
 export type SpeedTier = "standard" | "fast";
 export type RoleAccess = "discuss" | "code" | "audit";
@@ -278,7 +281,9 @@ export const imageMimeTypes = ["image/png", "image/jpeg", "image/webp", "image/g
 export type ImageMimeType = typeof imageMimeTypes[number];
 export const messageMediaLimits = { imageBytes: 5 * 1024 * 1024, images: 3, fileReferences: 12 } as const;
 
-export type MessageDelivery = { mode?: "queue"; expectedEpoch?: never } | { mode: "steer"; expectedEpoch: number };
+export type MessageDelivery =
+  | { mode?: "queue" | "work" | "consult"; expectedEpoch?: never }
+  | { mode: "steer" | "supplement"; expectedEpoch: number };
 
 export interface MessageImageInput {
   name: string;
@@ -311,6 +316,12 @@ export interface MemoryProfile {
   docId?: string;
 }
 
+export interface MemoryEntryProvenance {
+  kind: "explicit" | "observed" | "inferred";
+  sourceEventId: number;
+  quote?: string;
+}
+
 export interface MemoryEntryInput {
   target: MemoryProfileTarget;
   section: string;
@@ -318,9 +329,10 @@ export interface MemoryEntryInput {
   content?: string;
   action: "upsert" | "remove";
   reason: string;
+  provenance?: MemoryEntryProvenance;
 }
 
-export interface MemoryUpdatedPayload extends Pick<MemoryEntryInput, "target" | "section" | "key" | "action" | "reason"> {
+export interface MemoryUpdatedPayload extends Pick<MemoryEntryInput, "target" | "section" | "key" | "action" | "reason" | "provenance"> {
   workspaceId?: string;
   entryId: string;
 }
@@ -418,6 +430,14 @@ export interface ExecutionNode {
   status: "running" | "completed" | "failed" | "stopped" | "waiting";
   /** Immutable assignment, present on newly dispatched nodes. */
   goal?: string;
+  /** Durable per-work key, independent of the assigning role, epoch and ACP turn. */
+  planItemKey?: string;
+  writeScope?: string[];
+  dependsOn?: string[];
+  rationale?: string;
+  /** Immutable producer identities actually consumed by this assignment. */
+  inputs?: Array<{ planItemKey: string; nodeId: string; commit: string }>;
+  completionTurnId?: string;
   /** Durable dispatch phase for isolated editing workers. */
   workerStage?: "queued" | "running" | "committed" | "merged" | "conflict" | "interrupted" | "failed";
   workerSetup?: WorktreeSetup;
@@ -487,6 +507,11 @@ export interface WorkerBatch {
 }
 
 export interface OrganizationState {
+  /** Missing on V8 waves, including older paused and pending work. */
+  flowVersion?: 9;
+  sourceEventIds?: number[];
+  materialEventIds?: number[];
+  engineering?: EngineeringState;
   nodes: ExecutionNode[];
   diffReview?: { eventId: number; opening?: GitSnapshot };
   workerBatch?: WorkerBatch;
@@ -560,6 +585,10 @@ export interface RoomStateChanged {
 }
 
 export type RoomEventKind =
+  | "work_proposed"
+  | "work_audit"
+  | "technical_result"
+  | "context_prepared"
   | "agent_silent"
   | "agent_assigned"
   | "agent_artifact"
