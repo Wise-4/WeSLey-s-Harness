@@ -263,12 +263,15 @@ async function main() {
     if (retained) console.error("Synthetic artifacts", root);
     process.exitCode = 1;
   } finally {
-    if (daemon) await daemon.close();
-    if (oldVersion === undefined) delete process.env.MYHARNESS_FLOW_VERSION;
-    else process.env.MYHARNESS_FLOW_VERSION = oldVersion;
-    await rm(codexConfig, { recursive: true, force: true });
-    await rm(geminiConfig, { recursive: true, force: true });
-    if (!retained) await rm(root, { recursive: true, force: true });
+    try {
+      if (daemon) await daemon.close();
+    } finally {
+      if (oldVersion === undefined) delete process.env.MYHARNESS_FLOW_VERSION;
+      else process.env.MYHARNESS_FLOW_VERSION = oldVersion;
+      await rm(codexConfig, { recursive: true, force: true });
+      await rm(geminiConfig, { recursive: true, force: true });
+      if (!retained) await rm(root, { recursive: true, force: true });
+    }
   }
 }
 
