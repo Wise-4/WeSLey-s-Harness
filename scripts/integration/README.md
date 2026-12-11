@@ -64,8 +64,11 @@ node --import tsx scripts/integration/ux-chat-timeline-browser.ts "<Chrome 或 C
 | v9-engineering-ownership | 三类结案、独立审查、修订撤销、相同树复验、Neon 冷恢复只补简报。 |
 | v9-publication-recovery | Git 引用已发布、SQLite 事务未完成时只补结算；未确认写入先核对；晚到补材刷新审查与接受。 |
 | v9-work-plan | 两主脑重放、实际并行、独立检查失败、冷启动和 C 的提交输入。 |
+| v9-conflict-recovery | 四个真实 Git 文本冲突由 Astra 修复；依赖只能消费验证后的父树提交，核对工作区通知数量。 |
 | v9-memory-feedback | 来源、撤销、权限与 host/model 配置；按节点和尝试分别计算。 |
 
 离线示例：`python3 scripts/analysis/worker-feedback.py --database <SQLite路径> --workspace-id <工作区ID>`；额外传 `--duckdb <独立分析文件>` 时才需本机 Python 安装 DuckDB。对账测试：`uv run --no-project --isolated --with duckdb==2.0.1 python scripts/analysis/test-worker-feedback.py`。
 
 真实模型另行运行 `node --import tsx scripts/probes/probe-astra-live.ts`（需已配置 Codex/Astra、agy/Gemini 及对应认证；`MYHARNESS_LIVE_ROLES_DB` 可指定只读角色来源）。它自建两个真实 Git 树和验证记录，检查 go、并发咨询及润色，关闭后清理认证副本。该命令消耗模型配额，不加入常规回归。
+
+一次同题三入口探针：`node --import tsx scripts/probes/probe-codex-comparison.ts`。同一份公开材料分别交给 Codex exec、直连 Codex ACP 和工作台里的 Astra 旁聊。每臂独立会话，记录答案、六个指定事实、工具调用及耗时；不等价的系统提示/工具集在输出里注明，不作通用性能排名。
