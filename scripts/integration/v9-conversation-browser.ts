@@ -8,7 +8,7 @@ import { launchTestBrowser } from "./fixtures/test-browser.js";
 
 const workspaceId = "addressed-workspace";
 const roomId = "addressed-room";
-const roles = [{ id: "engineer", handle: "astra" }, { id: "interpreter", handle: "neon" }];
+const roles = [{ id: "engineer", handle: "astra" }, { id: "interpreter", handle: "neon" }, { id: "other", handle: "ferry" }];
 const taskState: RoomDetail["taskState"] = {
   roomId, mandateEpoch: 3, inboxGroup: "decision", pauseReason: "Turn stopped by operator",
   team: { neonRoleId: "interpreter", astraRoleId: "engineer", subagentRoleIds: [], maxConcurrency: 2 },
@@ -41,6 +41,13 @@ const room: RoomDetail = {
   displayState: {status:"paused",inboxGroup:"decision",conversationRoleId:"engineer"},
   resumeTarget: { kind: "conversation", roleId: "engineer", requestEventId: 18 }, organizationResumeRoleId: "interpreter",
 };
+room.events = Array.from({ length: 26 }, (_, n) => ({
+  workspaceId, roomId, id: n + 23, seq: n + 1, actorId: n % 2 ? "engineer" : "operator", actorType: n % 2 ? "agent" : "human",
+  mandateEpoch: 1, kind: n % 2 ? "agent_message" : "human_message", contentText: "用相同样本复核分页边界。".repeat(4),
+  createdAt: n + 1, payload: n % 2 ? { sideDiscussion: true, stopReason: "end_turn" } : { recipientRoleId: "engineer" },
+}));
+room.events.push({ workspaceId, roomId, id: 51, seq: 28, actorType: "agent", actorId: "engineer", mandateEpoch: 3, kind: "work_proposed",
+  contentText: "优先修正执行风险，再验证真实链路。", createdAt: 28, payload: { scope: "dialogue" } });
 const other = {...room, id: "another-room", title: "另一个房间", displayState: undefined};
 const webRequire = createRequire(new URL("../../packages/web/package.json", import.meta.url));
 const { preview: serve } = await import(webRequire.resolve("vite"));
@@ -72,7 +79,8 @@ try {
       const request = route.request();
       const { pathname } = new URL(request.url());
       let json: unknown = [], status = 200;
-      if (pathname === "/api/workspaces") json = [{id: workspaceId, name: "Fixture", defaultBranch: "main", repoRoot: server.config.root, createdAt: 1}];
+      if (pathname === "/api/runtime") json = { newFlow: 9 };
+      else if (pathname === "/api/workspaces") json = [{id: workspaceId, name: "Fixture", defaultBranch: "main", repoRoot: server.config.root, createdAt: 1}];
       else if (pathname === `/api/workspaces/${workspaceId}/rooms`) {
         json = [room,other];
         if (nextList) {
@@ -94,7 +102,7 @@ try {
       else if (pathname === `/api/rooms/${roomId}`) json = room;
       else if (pathname.endsWith("/milestones")) json = { milestones: [], throughId: 0 };
       else if (pathname.endsWith("/proposal")) json = showProposal ? {
-        proposal: {eventId: 51, seq: 28, summary: "优先修正执行风险，再验证真实链路。", roleId: "engineer",
+        proposal: {eventId: 51, seq: 28, summary: "优先修正执行风险，再验证真实链路。", roleId: "engineer", canSwitchToAstra: true,
           branches: [{branch:"main",head:"b".repeat(40)},{branch,head}], suggestedBranch: branch},
       } : {};
       else if (pathname.endsWith("/diffs")) { diffLoads++; json = {files:[],stat:"",patch:""}; }
@@ -105,7 +113,10 @@ try {
       }
       await route.fulfill({ json, status });
     });
-    await page.goto(url.href);
+    let releaseEditor!: () => void;
+    const editorReady = new Promise<void>(resolve => { releaseEditor = resolve; });
+    await page.route("**/MarkdownComposer-*.js", async route => { await editorReady; await route.continue(); });
+    await page.goto(url.href, { waitUntil: "domcontentloaded" });
     const address = page.getByRole("status", {name:"消息接收方"});
     const editor = page.getByRole("textbox", {name:"发消息"});
     const send = page.getByRole("button", {name:"发送",exact:true});
@@ -117,7 +128,18 @@ try {
     const badge = page.getByRole("status",{name:"房间状态"});
     const backgroundTask = page.locator(".room-task-context details");
     const row = (group: string, text: string) => page.locator(`.harness-inbox-group[data-group="${group}"]`).getByRole("button",{name:text,exact:true});
+    const atBottom = async () => {
+      const transcript = page.locator(".mh-timeline-scroll");
+      await transcript.waitFor();
+      const gap = await transcript.evaluate(async node => {
+        await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+        return node.scrollHeight - node.scrollTop - node.clientHeight;
+      });
+      assert(gap < 2, "Opening a conversation must stay at its newest reply, got " + gap + "px of hidden content");
+    };
+    try { await atBottom(); } finally { releaseEditor(); }
     await editor.waitFor();
+    await atBottom();
     await page.getByRole("button", {name:"角色管理",exact:true}).click();
     const model = page.getByRole("combobox",{name:"模型",exact:true});
     const effort = page.getByRole("combobox",{name:"思考深度（effort）",exact:true});
@@ -208,7 +230,7 @@ try {
     otherFrame(2,ready,1); // the side job settled without changing the paused task
     await row("idle","另一个房间，可继续与 @astra 对话").waitFor();
     otherFrame(3,undefined,1);
-    await row("decision","另一个房间，待我拍板").waitFor();
+    await row("decision","另一个房间，已暂停").waitFor();
 
     // A new listing wins over a stale cached socket event. A frame arriving during the GET wins over that GET.
     const listArrives = () => page.waitForResponse(response=>response.url().endsWith("/workspaces/"+workspaceId+"/rooms"));
@@ -216,7 +238,7 @@ try {
     otherFrame(4,active,100);
     await row("running","另一个房间，@astra 正在回复").waitFor();
     await Promise.all([listArrives(),refreshList()]);
-    await row("decision","另一个房间，待我拍板").waitFor();
+    await row("decision","另一个房间，已暂停").waitFor();
     let onEnter!: () => void, onRelease!: () => void;
     const entered = new Promise<void>(resolve=>{onEnter=resolve;});
     const release = new Promise<void>(resolve=>{onRelease=resolve;});
@@ -228,7 +250,7 @@ try {
     await row("idle","另一个房间，可继续与 @astra 对话").waitFor();
     onRelease();
     await delayed;
-    await row("decision","列表已刷新，待我拍板").waitFor();
+    await row("decision","列表已刷新，已暂停").waitFor();
     await row("idle","另一个房间，可继续与 @astra 对话").waitFor();
 
     frame(6,ready,{hasActiveJob:false,resumeTarget:{kind:"organization",roleId:"interpreter"},organizationResumeRoleId:"interpreter"});
@@ -245,8 +267,9 @@ try {
 
     const decision = {kind:"functional" as const,id:"plan",question:"选择验收范围",options:[{id:"current",label:"当前版本"}]};
     frame(7,{...ready,inboxGroup:"decision"},{status:"awaiting_approval",taskState:{...taskState,organization:{...taskState.organization!,phase:"decision",decision}}});
-    await row("decision","实际问题复现，可继续与 @astra 对话").waitFor();
-    assert(await badge.filter({hasText:"可继续与 @astra 对话"}).isVisible());
+    await row("decision","实际问题复现，待你决定").waitFor();
+    assert(await badge.filter({hasText:"待你决定"}).isVisible());
+    assert.equal((await address.innerText()).trim(),"直聊 @astra");
     await page.getByText(decision.question,{exact:true}).waitFor();
     frame(8,undefined,{status:"needs_check",taskState:{...taskState,processCheck:{status:"paused"}},resumeTarget:undefined,organizationResumeRoleId:undefined});
     await badge.filter({hasText:"待核对"}).waitFor();
@@ -257,6 +280,16 @@ try {
       taskState:{...taskState,organization:undefined,inboxGroup:"idle"}});
     const execute = page.getByRole("button",{name:"交给 Astra 执行",exact:true});
     await execute.waitFor();
+    await editor.fill("这份草稿直接给角色");
+    await page.getByRole("combobox", { name:"其他直聊角色" }).selectOption("other");
+    assert.equal((await address.innerText()).trim(),"直聊 @ferry");
+    assert((await editor.innerText()).includes("这份草稿直接给角色"));
+    await action("/messages",()=>send.click(),{text:"这份草稿直接给角色",recipientRoleId:"other"});
+    await editor.locator(".cm-placeholder").waitFor();
+    await page.getByRole("button", { name:"发给 @astra" }).click();
+    await editor.fill("正文保留");
+    await action("/messages",()=>send.click(),{text:"正文保留",recipientRoleId:"engineer"});
+    await editor.locator(".cm-placeholder").waitFor();
     await editor.fill("@neon 帮我解释一下");
     await execute.waitFor({state:"hidden"});
     await editor.fill("按刚才分工实做");
@@ -269,6 +302,13 @@ try {
     const panel = page.getByRole("complementary",{name:"活体工作舞台"});
     const plan = panel.getByRole("region",{name:"待执行方案"});
     await plan.waitFor();
+    await page.getByRole("button",{name:"隐藏工作舞台"}).click();
+    await page.getByRole("button",{name:"核对方案 #28 和执行目标"}).click();
+    await plan.waitFor();
+    assert.equal(await page.locator(".room-task-context").count(),0,"A superseded intake must not cover the new answer");
+    await page.getByRole("button",{name:"团队配置",exact:true}).click();
+    await page.getByRole("button",{name:"保留方案，改由 Astra 负责"}).waitFor();
+    await page.getByRole("button",{name:"取消",exact:true}).click();
     assert.equal(await plan.getByLabel("执行基线").inputValue(),branch);
     await editor.fill("这条草稿要保留");
     await action("/messages",()=>plan.getByRole("button",{name:"按方案执行"}).click(),{
@@ -276,6 +316,10 @@ try {
     });
     assert((await editor.innerText()).includes("这条草稿要保留"));
     await plan.getByLabel("执行基线").selectOption("main");
+    await editor.fill("要不要按照路线持续推进？");
+    await send.waitFor();
+    await editor.fill("按照路线持续推进吧");
+    await address.filter({hasText:"执行方案 · @astra"}).waitFor();
     await editor.fill("ok 去改吧");
     await address.filter({hasText:"执行方案 · @astra"}).waitFor();
     const approved = page.waitForResponse(response => response.url().endsWith("/messages") && response.request().method() === "POST");
@@ -290,7 +334,7 @@ try {
           {id:"second",roleId:"engineer",tier:"subagent",status:"waiting",planItemKey:"integration",workerStage:"queued",dependsOn:["mapping"],goal:"回归验证",summary:"回归验证",startedAt:1}] } };
     frame(11,ready,{status:"coding",hasActiveJob:true,taskState:work});
     await panel.getByText("核对映射",{exact:true}).waitFor();
-    await panel.getByText(/等待 mapping/u).waitFor();
+    await panel.getByText(/等待 核对映射/u).waitFor();
     await editor.fill("还需验证空结果");
     await action("/messages",()=>page.getByRole("button",{name:"补充给任务"}).click(),{
       text:"还需验证空结果",mode:"supplement",expectedEpoch:6,
@@ -300,10 +344,59 @@ try {
     assert.equal(diffLoads,1);
     await panel.getByRole("tab",{name:"进展"}).click();
     await panel.getByText("核对映射",{exact:true}).waitFor();
+    const conflict = structuredClone(work);
+    conflict.organization!.nodes[0]!.workerStage = "conflict";
+    frame(12, { ...ready, inboxGroup:"running" }, { taskState:conflict });
+    await panel.getByText(/1 项存在冲突/u).waitFor();
+    await badge.filter({hasText:"正在实现"}).waitFor();
+    await row("running","实际问题复现，正在实现").waitFor();
+    assert.equal(await page.locator(".mh-timeline").getByText(/冲突/u).count(),0);
     await page.setViewportSize({width:390,height:844});
     if (!await panel.isVisible()) await page.getByRole("button",{name:"打开工作舞台"}).click();
     await panel.getByText("核对映射",{exact:true}).waitFor();
     assert(await panel.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+    const commit = "c".repeat(40);
+    const result = { kind: "change" as const, commit, acceptedAt: 15, evidenceEventIds: [62,64],
+      summary:"已修正分页边界，同一组数据回归通过。", limitations:["尚未测试峰值负载"] };
+    const audit = { nodeId:"audit", acceptanceRevision:1, snapshot:{head,indexTree:head,worktreeTree:head},
+      summary:"候选的功能验证通过", verdict:"pass" as const, findings:[],
+      coverage:{functional:{status:"passed",detail:"边界样例 4/4"},quality:{status:"passed",detail:"接口未改"},
+        performance:{status:"unverified",detail:"尚未测试峰值负载"}} as const };
+    const finished: RoomDetail["taskState"] = { ...work, finalCommitSha: commit, inboxGroup: "merge",
+      deliveryTarget:{repoRoot:"fixture", defaultBranch:branch}, team:{...taskState.team!,neonRoleId:undefined},
+      organization:{ ...work.organization!, phase:"done",
+        nodes:[...work.organization!.nodes.map(node=>({...node,status:"completed" as const,workerStage:"merged" as const})),
+          {id:"audit",roleId:"engineer",tier:"subagent",status:"completed",summary:audit.summary,startedAt:1}],
+        engineering:{ ...work.organization!.engineering!, stage:"communicate", result, audit } } };
+    function append(seq: number, id: number, kind: RoomDetail["events"][number]["kind"], payload: object, text: string) {
+      const entry: RoomDetail["events"][number] = { id, workspaceId, roomId, kind, mandateEpoch:6, seq, payload, contentText:text, createdAt:seq,
+        actorId:kind === "agent_message" ? "engineer" : "system", actorType:kind === "agent_message" ? "agent" : "system" };
+      room.events.push(entry);
+      socket!.send(JSON.stringify({roomId,seq,type:"event.appended",ts:seq,payload:entry}));
+    }
+    const observed = { audience:"progress",configOptions:[{key:"model",currentValue:"fixture-model"}] };
+    append(13,60,"agent_message",{nodeId:"first",...observed},"fixture implementation");
+    append(14,62,"test_result",{ code:0, output:"fixtures 4/4", audience:"progress" }, "fixture checks");
+    append(15,63,"agent_message",{nodeId:"audit",...observed},"fixture review");
+    append(16,64,"work_audit",audit,"审查记录");
+    append(17,65,"technical_result",{...result, taskSourceEventId:60},result.summary);
+    append(18,66,"briefing",{...result, taskSourceEventId:60, technical:true, authorRoleId:"engineer", files:[], verification:""}, result.summary);
+    frame(19, { ...ready, inboxGroup:"merge" }, { hasActiveJob:false, status:"idle", taskState:finished });
+    await panel.getByRole("button",{name:"预检合入目标分支"}).waitFor();
+    await panel.getByText(/独立审查 · 通过 · 与实现者同模型/).waitFor();
+    const delivery = await panel.getByRole("button",{name:"预检合入目标分支"}).boundingBox();
+    assert(delivery && delivery.y + delivery.height <= 844, "A long completed work list must not push preflight off the screen");
+    assert.equal(await panel.getByText("核对映射",{exact:true}).isVisible(),false);
+    await panel.getByText("任务分工 · 已整合 2 / 2").click();
+    await panel.getByText("核对映射",{exact:true}).waitFor();
+    await panel.locator(".mh-pending-coverage").filter({hasText:"尚未测试峰值负载"}).waitFor();
+    await badge.filter({hasText:"待合入"}).waitFor();
+    await panel.getByRole("button",{name:"审查原文"}).click();
+    await page.locator("#event-64[data-memory-target]").waitFor();
+    const timeline = page.locator(".mh-timeline");
+    assert.equal(await timeline.getByText(result.summary,{exact:true}).count(),1);
+    assert.equal(await timeline.getByText(/neon 简报/).count(),0);
+    await timeline.locator(".mh-result-limit").filter({hasText:"尚未测试峰值负载"}).waitFor();
     assert.deepEqual(errors,[]);
     console.log("PASS V9 addressed routing, bound resume/reconciliation and foreground status across room/workspace sockets, real decisions and process checks");
   } finally { await browser.close(); }

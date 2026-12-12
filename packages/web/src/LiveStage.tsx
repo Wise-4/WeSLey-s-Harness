@@ -196,6 +196,9 @@ export function NodeDetails({ node, role, organization, updatedAt, onModel }: {
     <dl>
       {worker ? <>
         {node.goal && <DetailMarkdown label="子任务目标" text={node.goal} />}
+        {node.rationale && <DetailMarkdown label="分工依据" text={node.rationale} />}
+        {!!node.writeScope?.length && <div><dt>写入范围</dt><dd>{node.writeScope.join("、")}</dd></div>}
+        {!!node.dependsOn?.length && <div><dt>前置任务</dt><dd>{node.dependsOn.join("、")}</dd></div>}
       </> : <>
         <DetailMarkdown label="背景" text={background} />
         {assignment?.goal && <DetailMarkdown label="目标" text={assignment.goal} />}

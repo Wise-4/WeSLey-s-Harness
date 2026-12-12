@@ -171,13 +171,14 @@ export class MemoryProfiles {
       throw new HttpError(400, "Provide a valid memory section, key, single-line content for an upsert, and reason");
     }
     const location = this.location(target, target === "facts" ? room.workspaceId : undefined);
-    const provenance = action === "upsert" ? this.validateProvenance(room, input) : undefined;
+    const provenance = action === "upsert" || target === "preference" ? this.validateProvenance(room, input) : undefined;
     const current = this.disk(location);
     const parsed = parse(current.markdown);
     const before = entryValue(parsed.entries.get(key));
     const retained = provenance?.kind === "inferred" && !content!.startsWith("[待验证推断] ") ? "[待验证推断] " + content : content;
     const after = action === "upsert" ? { section, content: retained! } : undefined;
     if (!parsed.malformed && equalEntry(before, after)) {
+      if (action === "remove") return { changed: false };
       const profile = this.syncIndex(location, current);
       const oldEvidence = profile.evidence?.find(entry => entry.key === key)?.provenance;
       if (JSON.stringify(oldEvidence) === JSON.stringify(provenance)) return { changed: false };
@@ -200,7 +201,9 @@ export class MemoryProfiles {
   private validateProvenance(room: RoomRecord, input: MemoryEntryInput & { provenance?: MemoryEntryProvenance }): MemoryEntryProvenance | undefined {
     const provenance = input.provenance;
     if (!provenance) {
-      if (room.taskState.organization?.flowVersion === 9) throw new HttpError(400, "Memory writes require a public source event and its evidence kind");
+      if (room.taskState.organization?.flowVersion === 9 || room.taskState.conversation) {
+        throw new HttpError(400, "Memory writes require a public source event and its evidence kind");
+      }
       return;
     }
     if (!["explicit", "observed", "inferred"].includes(provenance.kind) ||
@@ -214,7 +217,7 @@ export class MemoryProfiles {
     }
     if (provenance.kind === "explicit") {
       if (source.kind !== "human_message" || !provenance.quote?.trim() ||
-        !source.contentText?.includes(provenance.quote) || input.content?.trim() !== provenance.quote.trim()) {
+        !source.contentText?.includes(provenance.quote) || input.action === "upsert" && input.content?.trim() !== provenance.quote.trim()) {
         throw new HttpError(400, "Explicit memory must retain an exact excerpt of the operator's source message");
       }
     }

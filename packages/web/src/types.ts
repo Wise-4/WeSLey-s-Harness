@@ -96,3 +96,27 @@ export function dialogueStatusLabel(state: RoomDisplayState, roles: readonly Pic
     default: return statusLabels[state.status];
   }
 }
+
+export function roomHeadline(room: RoomSummary, roles: readonly RoleProfile[]) {
+  const { status, displayState: focus, taskState } = room;
+  if (room.archivedAt != null) return { status, label: "已归档" };
+  const group = focus?.inboxGroup ?? taskState.inboxGroup;
+  if (status === "needs_check" || status === "stopping") return { status, label: statusLabels[status] };
+  if (focus && focus.status !== "idle") return { status: focus.status, label: dialogueStatusLabel(focus, roles) };
+  if (group === "decision" && taskState.organization?.decision) return { status: "awaiting_approval", label: "待你决定" };
+  if (group === "merge") return { status, label: "待合入" };
+  if (group === "running") {
+    if (taskState.organization?.engineering?.stage === "communicate" && taskState.organization.phase !== "done") {
+      return { status, label: "正在整理简报" };
+    }
+    if (status === "coding") return { status, label: "正在实现" };
+    if (status === "auditing") {
+      const stage = taskState.organization?.engineering?.stage;
+      const label = stage === "audit" ? "独立审查中" : stage === "accept" ? "Astra 验收中" : "验证中";
+      return { status, label };
+    }
+    if (status === "discussing" && taskState.organization?.phase === "astra") return { status, label: "Astra 分析中" };
+    if (status === "idle") return { status: "discussing", label: "执行中" };
+  }
+  return focus ? { status: focus.status, label: dialogueStatusLabel(focus, roles) } : { status, label: statusLabels[status] };
+}

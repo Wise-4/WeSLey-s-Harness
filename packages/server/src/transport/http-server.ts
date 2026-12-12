@@ -7,7 +7,7 @@ import { isRoomActivity, type MemoryContext, type MemoryScopeFilter, type Memory
 import {
   decisionInput, deliveryHeadsInput, diffReviewCreateInput, diffReviewDeleteInput, diffReviewDispatchInput, diffReviewResolveInput, diffReviewUpdateInput,
   HttpError, roomResumeInput, memoryInput, memoryProfileSaveInput, memoryProfileTarget, memoryUndoInput, messageInput, overrideInput, revertInput, roleInput, roomInput,
-  processAcknowledgementInput, roomUpdateInput, workerExperienceInput, workspaceInput, workspaceOpenInput, workspaceSettingsInput, worktreeRemovalInput,
+  operatorInstructionsInput, processAcknowledgementInput, roomUpdateInput, workerExperienceInput, workspaceInput, workspaceOpenInput, workspaceSettingsInput, worktreeRemovalInput,
 } from "../runtime/inputs.js";
 import type { RoomRuntime } from "../runtime/room-runtime.js";
 import type { RoomEvent, RoomRecord } from "../storage/store.js";
@@ -177,7 +177,7 @@ async function handleKnowledgeMemory(runtime: RoomRuntime, request: IncomingMess
     if (target === "preference" && query.has("workspaceId")) throw new HttpError(400, "Personal preference is global");
     const workspaceId = target === "facts" ? context("workspace").workspaceId : undefined;
     if (method === "GET") return respond(response, 200, runtime.memoryProfiles.read(target, workspaceId));
-    if (target === "preference") throw new HttpError(403, "Ask neon to update global preferences");
+    if (target === "preference") throw new HttpError(403, "Ask the room lead to update global preferences");
     const { markdown, expectedRevision } = memoryProfileSaveInput(await readJsonBody(request));
     return respond(response, 200, runtime.memoryProfiles.save(target, workspaceId, markdown, expectedRevision));
   }
@@ -263,6 +263,17 @@ async function handleApi(
   const post = request.method === "POST";
 
   if (resource === "memory") return handleKnowledgeMemory(runtime, request, response, url, parts);
+  if (get && resource === "runtime" && parts.length === 2) return respond(response, 200, { newFlow: runtime.newFlow });
+
+  if (resource === "instructions" && parts.length === 2) {
+    if (get) return respond(response, 200, runtime.store.operatorInstructions());
+    if (request.method === "PUT") {
+      const { text, scope, expectedRevision } = operatorInstructionsInput(await readJsonBody(request));
+      const saved = runtime.store.saveOperatorInstructions(text, scope, expectedRevision);
+      if (!saved) throw new HttpError(409, "Personal instructions changed. Reload the latest version before saving.");
+      return respond(response, 200, saved);
+    }
+  }
 
   if (resource === "workspaces") {
     if (parts.length === 2) {

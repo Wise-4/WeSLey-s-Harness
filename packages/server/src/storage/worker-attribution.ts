@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
-import type { RoleProfile } from "@myharness/shared";
-import type { WorkerExecutionSnapshot } from "../../../shared/src/worker-evidence.js";
+import { matchingWorkerCombinations, type OverrideInput, type RoleProfile, type WorkerExecutionSnapshot,
+  type WorkerFeedback, type WorkerHost } from "@myharness/shared";
 import type { AcpConfigOptionView } from "../acp/options.js";
 
 async function adapterPackage(path: string): Promise<{ name: string; version: string } | undefined> {
@@ -21,25 +21,40 @@ async function adapterPackage(path: string): Promise<{ name: string; version: st
   }
 }
 
-export async function workerExecutionSnapshot(
-  role: Pick<RoleProfile, "acpCommand" | "acpArgs" | "profileVersion">,
-  options: readonly AcpConfigOptionView[],
-  context: Pick<WorkerExecutionSnapshot, "sessionMode" | "taskKind">,
-): Promise<WorkerExecutionSnapshot> {
+type WorkerLaunch = Pick<RoleProfile, "acpCommand" | "acpArgs" | "profileVersion">;
+
+async function workerHost(role: WorkerLaunch): Promise<WorkerHost> {
   const executable = basename(role.acpCommand).replace(/\.exe$/iu, "");
   const entry = role.acpArgs.find((arg) => isAbsolute(arg) && /\.[cm]?js$/iu.test(arg));
   let adapter: { name: string; version: string } | undefined;
   if (entry) adapter = await adapterPackage(entry);
   const name = adapter?.name ?? "";
-  const host = ["@agentclientprotocol/codex-acp", "@zed-industries/codex-acp"].includes(name) || executable === "codex" ? "codex"
-    : name === "@agentclientprotocol/claude-agent-acp" || executable === "claude" ? "claude-code"
+  const host = ["@agentclientprotocol/codex-acp", "@zed-industries/codex-acp"].includes(name) || executable === "codex" || executable === "codex-acp" ? "codex"
+    : name === "@agentclientprotocol/claude-agent-acp" || executable === "claude" || executable === "claude-agent-acp" ? "claude-code"
     : executable === "agy" ? "antigravity" : "custom";
+  return { executable, host, adapter: adapter?.name ?? null, adapterVersion: adapter?.version ?? null, profileVersion: role.profileVersion };
+}
+
+export async function workerSelectionEvidence(role: RoleProfile, settings: OverrideInput, feedback: WorkerFeedback) {
+  const current = await workerHost(role);
+  const combinations = matchingWorkerCombinations(current, settings, feedback.combinations ?? []);
+  return {
+    host: current.host, model: settings.model ?? null, effort: settings.effort ?? null, speedTier: settings.speedTier ?? null,
+    profileVersion: current.profileVersion, cost: role.routing?.cost ?? null, combinations,
+    excludedTurns: feedback.attempts.length - combinations.reduce((sum, group) => sum + group.turns, 0),
+  };
+}
+
+export async function workerExecutionSnapshot(
+  role: WorkerLaunch, options: readonly AcpConfigOptionView[],
+  context: Pick<WorkerExecutionSnapshot, "sessionMode" | "taskKind">,
+): Promise<WorkerExecutionSnapshot> {
   const configured = (key: string) => options.find((option) => option.key === key)?.currentValue;
   const model = configured("model");
   const effort = configured("effort");
   return {
-    executable, host, adapter: adapter?.name ?? null, adapterVersion: adapter?.version ?? null,
+    ...await workerHost(role),
     model: typeof model === "string" ? model : null, effort: typeof effort === "string" ? effort : null,
-    speed: configured("speed") ?? null, profileVersion: role.profileVersion, ...context,
+    speed: configured("speed") ?? null, ...context,
   };
 }

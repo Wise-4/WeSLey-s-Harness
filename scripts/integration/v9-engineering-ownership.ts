@@ -300,7 +300,8 @@ async function verify() {
         assert.match(done.taskState.pauseReason!, /review checkout differs/);
         assert.equal(done.taskState.organization?.engineering?.result,undefined);
         assert.equal(done.taskState.finalCommitSha,undefined);
-        await api("/rooms/" + room.id + "/resume",202,"POST",{});
+        const resumed = await api<RoomRecord>("/rooms/" + room.id + "/resume",202,"POST",{});
+        assert.equal(resumed.status, "auditing", "Restoring an independent review must not report a new discussion");
         done = await settled(room.id);
         assert.equal(done.status,"paused",JSON.stringify(done.taskState));
         const engine = done.taskState.organization!.engineering!;

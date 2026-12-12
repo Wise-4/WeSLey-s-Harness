@@ -32,8 +32,13 @@ export function savePreference(key: string, value: string | number | boolean | o
   }
 }
 
+export function limitOperatorName(name: string): string {
+  // Match Unicode code points without expanding the entire pasted value into an array.
+  return name.match(/^.{0,32}/su)![0];
+}
+
 function operatorProfile({ name, avatar }: { name?: unknown; avatar?: unknown }): OperatorProfile {
-  const displayName = typeof name === "string" ? name.trim().slice(0, 32) : "";
+  const displayName = typeof name === "string" ? limitOperatorName(name.trim()) : "";
   const picture = typeof avatar === "string" && avatar.length <= 512_000 && !avatar.includes("\0") ? avatar : undefined;
   return { name: displayName || defaultOperatorProfile.name, ...(picture && { avatar: picture }) };
 }
@@ -56,11 +61,12 @@ export function saveSidebarCollapsed(collapsed: boolean): void {
   savePreference(sidebarCollapsedKey, collapsed ? "1" : "0");
 }
 
-export function readDefaultTeam(): TeamConfig | undefined {
+export function readDefaultTeam(v9 = false): TeamConfig | undefined {
   const { neonRoleId, astraRoleId, subagentRoleIds, maxConcurrency } = readPreferenceObject(defaultTeamKey);
-  if (typeof neonRoleId === "string" && typeof astraRoleId === "string" && Array.isArray(subagentRoleIds) &&
+  if (neonRoleId !== undefined && (typeof neonRoleId !== "string" || !neonRoleId || neonRoleId === astraRoleId)) return;
+  if ((v9 || neonRoleId) && typeof astraRoleId === "string" && astraRoleId && Array.isArray(subagentRoleIds) &&
     subagentRoleIds.every((id) => typeof id === "string") && typeof maxConcurrency === "number" && Number.isSafeInteger(maxConcurrency) && maxConcurrency > 0) {
-    return { neonRoleId, astraRoleId, subagentRoleIds, maxConcurrency };
+    return { ...(neonRoleId && { neonRoleId }), astraRoleId, subagentRoleIds, maxConcurrency };
   }
 }
 

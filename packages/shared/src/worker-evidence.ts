@@ -1,4 +1,8 @@
-import type { WorkerAttempt, WorkerFeedback } from "./index.js";
+import type { OverrideInput, SpeedTier, WorkerAttempt, WorkerFailure, WorkerFeedback } from "./index.js";
+
+export const speedTierValues: Record<SpeedTier, readonly (boolean | string)[]> = {
+  fast: [true, "fast", "on"], standard: [false, "standard", "normal", "default", "off"],
+};
 
 export interface WorkerExecutionSnapshot {
   executable: string;
@@ -25,6 +29,14 @@ export interface WorkerCombinationSummary {
   completedTurns: number;
   timeoutTurns: number;
   failedTurns: number;
+  failureCauses?: Partial<Record<WorkerFailure, number>>;
+  emptyReplyTurns: number;
+  cancelledTurns: number;
+  timedTurns: number;
+  totalDurationMs: number;
+  failedTestTurns: number;
+  testTimeouts: number;
+  reworks: number;
   tests: { passed: number; failed: number; unknown: number };
   conflicts: number;
   sessions: { new: number; load: number; unknown: number };
@@ -48,7 +60,8 @@ export function summarizeWorkerCombinations(attempts: readonly RecordedWorkerAtt
     let group = groups.get(key);
     if (!group) {
       group = {
-        summary: { execution, nodes: 0, turns: 0, completedTurns: 0, timeoutTurns: 0, failedTurns: 0,
+        summary: { execution, nodes: 0, turns: 0, completedTurns: 0, timeoutTurns: 0, failedTurns: 0, emptyReplyTurns: 0,
+          cancelledTurns: 0, timedTurns: 0, totalDurationMs: 0, failedTestTurns: 0, testTimeouts: 0, reworks: 0,
           tests: { passed: 0, failed: 0, unknown: 0 }, conflicts: 0, sessions: { new: 0, load: 0, unknown: 0 } },
         latest: new Map(),
         conflicts: new Set(),
@@ -61,20 +74,51 @@ export function summarizeWorkerCombinations(attempts: readonly RecordedWorkerAtt
       group.latest.set(identity, attempt);
     }
     if (attempt.conflict) group.conflicts.add(identity);
-    group.summary.turns++;
-    if (attempt.outcome === "completed") group.summary.completedTurns++;
-    if (attempt.outcome === "timeout") group.summary.timeoutTurns++;
-    if (["failed", "empty_reply"].includes(attempt.outcome ?? "")) group.summary.failedTurns++;
-    group.summary.sessions[attempt.execution?.sessionMode ?? "unknown"]++;
+    const { summary } = group;
+    summary.turns++;
+    if (attempt.outcome === "completed") summary.completedTurns++;
+    if (attempt.outcome === "timeout") summary.timeoutTurns++;
+    if (attempt.outcome === "cancelled") summary.cancelledTurns++;
+    if (attempt.outcome === "empty_reply") summary.emptyReplyTurns++;
+    if (attempt.outcome === "failed" || attempt.outcome === "empty_reply") summary.failedTurns++;
+    if (attempt.failure) {
+      const causes = summary.failureCauses ??= {};
+      causes[attempt.failure] = (causes[attempt.failure] ?? 0) + 1;
+    }
+    if (attempt.durationMs !== undefined) {
+      summary.timedTurns++;
+      summary.totalDurationMs += attempt.durationMs;
+    }
+    if (attempt.test?.timedOut) summary.testTimeouts++;
+    if (attempt.test && (attempt.test.timedOut || attempt.test.exitCode !== 0)) summary.failedTestTurns++;
+    summary.sessions[attempt.execution?.sessionMode ?? "unknown"]++;
   }
   return [...groups.values()].map(({ summary, latest, conflicts }) => {
     summary.nodes = latest.size;
     summary.conflicts = conflicts.size;
     for (const attempt of latest.values()) {
+      if (attempt.reworkOf) summary.reworks++;
       if (!attempt.test) summary.tests.unknown++;
-      else if (attempt.test.exitCode === 0) summary.tests.passed++;
+      else if (!attempt.test.timedOut && attempt.test.exitCode === 0) summary.tests.passed++;
       else summary.tests.failed++;
     }
     return summary;
+  });
+}
+
+export type WorkerHost = Pick<WorkerExecutionSnapshot, "executable" | "host" | "adapter" | "adapterVersion" | "profileVersion">;
+
+/** Compare observed executions with this room's effective request. Unknown defaults are not a match. */
+export function matchingWorkerCombinations(current: WorkerHost, { model, effort, speedTier }: OverrideInput,
+  groups: readonly WorkerCombinationSummary[]) {
+  const speeds = speedTier ? speedTierValues[speedTier] : [null];
+  return groups.flatMap(({ execution, sessions, failedTurns, ...summary }) => {
+    if (!execution || !model || !effort || execution.taskKind === "unknown" ||
+        execution.host !== current.host || execution.executable !== current.executable ||
+        execution.adapter !== current.adapter || execution.adapterVersion !== current.adapterVersion ||
+        execution.profileVersion !== current.profileVersion || execution.model !== model || execution.effort !== effort ||
+        !speeds.some(value => execution.speed === value)) return [];
+    return [{ kind: execution.taskKind, speed: execution.speed, ...summary,
+      errorTurns: failedTurns - summary.emptyReplyTurns, testedNodes: summary.tests.passed + summary.tests.failed }];
   });
 }

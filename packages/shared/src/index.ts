@@ -34,6 +34,7 @@ export const workerExperienceLimit = 400;
 export const routingCapabilityLimit = 120;
 
 export type WorkerOutcome = "completed" | "failed" | "empty_reply" | "timeout" | "cancelled";
+export type WorkerFailure = "auth_required" | "quota_exhausted" | "provider_error" | "configuration" | "tool_denied" | "tools_failed";
 
 export interface WorkerTestEvidence {
   command: CommandSpec;
@@ -48,6 +49,7 @@ export interface WorkerAttempt {
   turnId: string;
   startedAt: number;
   outcome?: WorkerOutcome;
+  failure?: WorkerFailure;
   durationMs?: number;
   test?: WorkerTestEvidence;
   conflict?: boolean;
@@ -74,8 +76,10 @@ export function summarizeWorkerAttempts(attempts: WorkerAttempt[]) {
   let durationMs = 0;
   let timedAttempts = 0;
   for (const attempt of attempts) {
-    if (!latest.has(attempt.nodeId)) latest.set(attempt.nodeId, attempt);
-    if (attempt.conflict) conflicts.add(attempt.nodeId);
+    const key = attempt.roomId + ":" + attempt.nodeId;
+    const previous = latest.get(key);
+    if (!previous || previous.startedAt < attempt.startedAt) latest.set(key, attempt);
+    if (attempt.conflict) conflicts.add(key);
     outcomes[attempt.outcome ?? "unfinished"]++;
     if (attempt.durationMs !== undefined) {
       durationMs += attempt.durationMs;
@@ -84,11 +88,11 @@ export function summarizeWorkerAttempts(attempts: WorkerAttempt[]) {
   }
   const nodes = [...latest.values()];
   const tests = nodes.flatMap(({ test }) => test ? [test] : []);
+  const passed = tests.filter(({ exitCode, timedOut }) => !timedOut && exitCode === 0).length;
   return {
     nodes: nodes.length, turns: attempts.length, outcomes, timedAttempts,
     averageDurationMs: timedAttempts ? Math.round(durationMs / timedAttempts) : null,
-    tests: { passed: tests.filter(({ exitCode }) => exitCode === 0).length, failed: tests.filter(({ exitCode }) => exitCode !== 0).length,
-      unknown: nodes.length - tests.length },
+    tests: { passed, failed: tests.length - passed, unknown: nodes.length - tests.length },
     conflicts: conflicts.size, reworks: nodes.filter(({ reworkOf }) => reworkOf).length,
   };
 }
@@ -331,6 +335,7 @@ export interface RoomProposal {
   seq: number;
   summary: string;
   roleId: string;
+  canSwitchToAstra?: true;
   branches: Array<{ branch: string; head: string }>;
   suggestedBranch?: string;
   targetIssue?: string;
@@ -467,7 +472,8 @@ export interface RoomRenameInput {
 }
 
 export interface TeamConfig {
-  neonRoleId: string;
+  /** V9 allows Astra to handle reception and final communication on its own. */
+  neonRoleId?: string;
   astraRoleId: string;
   /** An empty list allows assignments to any registered role. */
   subagentRoleIds: string[];
@@ -475,7 +481,7 @@ export interface TeamConfig {
 }
 
 export function suggestedTeam(roles: readonly Pick<RoleProfile, "id" | "handle">[]): TeamConfig {
-  const neonRoleId = roles.find(({ handle }) => handle === "neon")?.id ?? "";
+  const neonRoleId = roles.find(({ handle }) => handle === "neon")?.id;
   const astraRoleId = roles.find(({ handle }) => handle === "astra")?.id ?? "";
   return { neonRoleId, astraRoleId, maxConcurrency: 10, subagentRoleIds: [] };
 }
@@ -596,6 +602,7 @@ export type InboxGroup = "decision" | "running" | "merge" | "idle";
 export interface RoomUpdateInput {
   title?: string;
   team?: TeamConfig;
+  takeoverProposalId?: number;
 }
 
 export interface DeleteResult {
@@ -603,7 +610,7 @@ export interface DeleteResult {
   deleted: true;
 }
 
-/** The operator's last addressed read-only conversation, separate from the organization owner. */
+/** The operator's last addressed conversation, separate from the organization owner. */
 export interface RoomConversation {
   roleId: string;
   requestEventId: number;
@@ -685,6 +692,7 @@ export interface RoomStateChanged extends RoomConversationRouting {
 }
 
 export type RoomEventKind =
+  | "acp_setup_retry"
   | "work_proposed"
   | "work_inputs_bound"
   | "work_audit"
@@ -887,7 +895,7 @@ export interface WsEnvelope<T = unknown> {
 
 export { findRoleMentions, maskRoleMentionCode, isRoleHandle, normalizeRoleHandle, roleHandlePattern, type RoleMention } from "./mentions.js";
 
-export { resolveMessageRoutePreview, type MessageRouteInput, type MessageRoutePreview, type RoomConversationRouting, type RoomResumeInput } from "./message-route.js";
+export { hasExplicitRecipient, resolveMessageRoutePreview, type MessageRouteInput, type MessageRoutePreview, type RoomConversationRouting, type RoomResumeInput } from "./message-route.js";
 
 export { parsePatch, type PatchFile, type PatchLine } from "./patch.js";
 export * from "./diff-review.js";
@@ -895,3 +903,10 @@ export * from "./diff-review.js";
 export * from "./work-context.js";
 export * from "./worker-evidence.js";
 export * from "./memory-evidence.js";
+
+export const operatorInstructionsLimit = 8192;
+export interface OperatorInstructions {
+  text: string;
+  scope: "all" | "leads";
+  revision: number;
+}

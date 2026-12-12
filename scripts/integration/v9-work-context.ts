@@ -287,9 +287,10 @@ async function verify() {
       assert(packet.attempts.some(receipt => receipt.turnId === "first-timeout" && receipt.verification.state === "unknown"));
       assert(!trace.prompt.includes("private thought"));
     }
-    await api(path + "/messages", 202, "POST", { text: "@astra fail-before-output" });
+    const failure = await api<RoomEvent>(path + "/messages", 202, "POST", { text: "@astra fail-before-output" });
     const failed = await until(() => api<View>(path), value => !value.hasActiveJob);
     const unknown = failed.events.findLast(event => event.kind === "agent_message" && event.actorId === astra.id)!;
+    assert.equal((unknown.payload as {requestEventId: number}).requestEventId, failure.id);
     const unknownDelivery = (unknown.payload as { contextDelivery: WorkContextDelivery }).contextDelivery;
     assert.equal(unknownDelivery.state, "unconfirmed");
     assert(failed.events.some(event => event.kind === "context_prepared" &&

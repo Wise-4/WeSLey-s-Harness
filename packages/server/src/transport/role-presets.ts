@@ -71,7 +71,7 @@ async function discoverRolePresetOptions(id: PresetId, requestedModel: string | 
   const cwd = await mkdtemp(join(tmpdir(), "myharness-acp-options-"));
   const client = new AcpClient({ command: preset.acpCommand, args: preset.acpArgs, cwd });
   try {
-    const { configOptions } = await client.createOrLoadSession({ cwd, rolePrompt: "", model: requestedModel ?? undefined });
+    const { configOptions } = await client.createOrLoadSession({ cwd, rolePrompt: "", model: requestedModel ?? undefined, discoverModels: true });
     return { configOptions: configOptions.filter(({ key }) => key === "model" || key === "effort" || key === "speed") };
   } catch (error) {
     if (error instanceof AcpConfigurationError) {

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { conversationApproval, dialogueText, explicitWorktree, requestsReadOnly, findDiffAnchor, formatDiffReview, parsePatch, resolveMessageRoutePreview,
+import { conversationApproval, dialogueText, explicitWorktree, requestsReadOnly, findDiffAnchor, formatDiffReview, hasExplicitRecipient, parsePatch, resolveMessageRoutePreview,
   type DecisionCard, type DecisionInput, type RoomProposal, type RoomConversation, type RoomDisplayState, type RoomResumeInput,
   type RoomConversationRouting, type DeleteResult, type DiffReviewNote, type MessageMedia, type OrganizationState,
   type PreviousProcessAcknowledgement, type RoleProfile, type RoomStatus, type RoomUpdateInput, type RoomFileReference,
@@ -64,7 +64,7 @@ export class RoomRuntime {
   readonly terminal: TerminalService;
   private readonly turns: TurnRunner;
   private readonly organization: Organization;
-  private readonly newFlow: 8 | 9;
+  readonly newFlow: 8 | 9;
   private queuesReady = false;
   private closing = false;
 
@@ -210,7 +210,7 @@ export class RoomRuntime {
     const now = Date.now();
     const room: RoomRecord = {
       id, workspaceId, title, status: "idle", createdAt: now, updatedAt: now, archivedAt: null,
-      taskState: { roomId: id, mandateEpoch: 0, inboxGroup: "idle", team: this.store.defaultTeam() },
+      taskState: { roomId: id, mandateEpoch: 0, inboxGroup: "idle", team: this.store.defaultTeam(this.newFlow) },
     };
     this.store.createRoom(room);
     return room;
@@ -219,17 +219,27 @@ export class RoomRuntime {
   updateRoom(roomId: string, input: RoomUpdateInput): RoomRecord {
     const room = this.getRoom(roomId);
     this.available(room);
-    if (input.team) {
-      if (this.roomJobs(roomId).length || room.taskState.organization && room.taskState.organization.phase !== "done") conflict("Finish the task before changing team slots");
-      const team = input.team;
-      const ids = [team.neonRoleId, team.astraRoleId, ...team.subagentRoleIds];
+    const { team, takeoverProposalId } = input;
+    const state = room.taskState;
+    let next = state;
+    if (team) {
+      if (this.roomJobs(roomId).length || this.store.hasQueuedMessage(roomId)) conflict("请等待本轮和排队消息完成");
+      if (!team.neonRoleId && this.newFlow !== 9) throw new HttpError(400, "V8 需要配置 Neon 和 Astra");
+      if (takeoverProposalId !== undefined) {
+        const event = state.team && this.currentProposal(room)?.event;
+        if (!event || event.id !== takeoverProposalId || !this.canSwitchToAstra(room, event) ||
+            team.neonRoleId || team.astraRoleId !== state.team!.astraRoleId) conflict("方案或接待状态已变化，请重新确认。");
+        next = { ...state, organization: { ...state.organization!, phase: "done" }, mandateEpoch: state.mandateEpoch + 1, pauseReason: undefined };
+      } else if (hasUnfinishedTask(state)) conflict("Finish the task before changing team slots");
+      const ids = [team.astraRoleId, ...team.subagentRoleIds];
+      if (team.neonRoleId) ids.push(team.neonRoleId);
       new Set(ids).forEach((id) => this.role(id));
+      const changedLead = state.team?.astraRoleId !== team.astraRoleId || state.team.neonRoleId !== team.neonRoleId;
+      const focus = changedLead && this.conversation(room);
+      const clearFocus = focus && focus.roleId !== team.astraRoleId && this.store.conversationStopReason(roomId, focus) === "end_turn";
+      next = { ...next, team, ...(clearFocus && { conversation: null }) };
     }
-    const updated = { ...room, title: input.title ?? room.title, updatedAt: Date.now(),
-      taskState: { ...room.taskState, team: input.team ?? room.taskState.team } };
-    this.store.updateRoom(updated);
-    this.publishState(updated);
-    return updated;
+    return this.saveState({ ...room, title: input.title ?? room.title }, takeoverProposalId ? "idle" : room.status, next);
   }
 
   setRoomArchived(roomId: string, archived: boolean): RoomRecord {
@@ -279,12 +289,14 @@ export class RoomRuntime {
 
   async deleteRole(roleId: string): Promise<DeleteResult> {
     this.role(roleId);
-    if (this.roleAssigned(roleId) ||
-      this.store.listRooms().some(({ taskState: { team, organization } }) =>
-        (team && [team.neonRoleId, team.astraRoleId, ...team.subagentRoleIds].includes(roleId)) ||
-        organization?.nodes.some(node => node.roleId === roleId && organization.workerBatch?.nodeIds.includes(node.id)))) {
-      conflict("Role is still assigned to a running or unfinished task");
-    }
+    const assigned = this.store.listRooms().some(({ taskState: { team, organization: org } }) => {
+      if (team && [team.neonRoleId, team.astraRoleId, ...team.subagentRoleIds].includes(roleId)) return true;
+      if (!org || org.phase === "done" || org.engineering?.result) return false;
+      if (org.engineering?.reviewerRoleId === roleId) return true;
+      return org.nodes.some(node => node.roleId === roleId &&
+        (org.workerBatch?.nodeIds.includes(node.id) || node.planItemKey && node.workerStage !== "merged"));
+    });
+    if (assigned) conflict("Role is still assigned to a running or unfinished task");
     await this.changeRole(roleId, () => this.store.deleteRole(roleId));
     return { id: roleId, deleted: true };
   }
@@ -428,7 +440,8 @@ export class RoomRuntime {
       }
       const team = state.team;
       if (!team) conflict("请先配置房间主脑");
-      this.role(team.neonRoleId);
+      if (team.neonRoleId) this.role(team.neonRoleId);
+      else if (this.newFlow !== 9) conflict("New V9 work is disabled");
       this.role(team.astraRoleId);
       const notes = input.notes.map(({ id, revision }) => this.diffReviewNote(roomId, id, revision));
       if (notes.some((note) => note.dispatchEventId || note.version !== review.id || note.taskBranch !== state.taskBranch)) {
@@ -458,7 +471,7 @@ export class RoomRuntime {
         return { next, event };
       });
       this.emit(roomId, "event.appended", event);
-      this.begin(next, (job) => this.organization.run(job), [team.neonRoleId, team.astraRoleId], event.id);
+      this.begin(next, (job) => this.organization.run(job), [team.astraRoleId], event.id);
       return event;
     } finally {
       this.releaseMaintenance(roomId);
@@ -585,6 +598,12 @@ export class RoomRuntime {
   }
 
   private updatedRoom(room: RoomRecord, status: RoomStatus, taskState: TaskState): RoomRecord {
+    const org = taskState.organization;
+    if (executing.has(status) && org?.flowVersion === 9 && org.phase !== "done") {
+      const stage = org.engineering?.stage;
+      if (stage === "implement") status = "coding";
+      if (stage === "verify" || stage === "audit" || stage === "accept") status = "auditing";
+    }
     taskState.inboxGroup = taskState.organization?.decision || ["paused", "interrupted_on_restart", "needs_check", "awaiting_approval"].includes(status) ? "decision"
       : status !== "idle" ? "running" : taskState.finalCommitSha && taskState.finalCommitSha !== taskState.deliveredTaskSha ? "merge" : "idle";
     return { ...room, status, taskState, updatedAt: Date.now() };
@@ -676,7 +695,7 @@ export class RoomRuntime {
 
   private messageFlowVersion(room: RoomRecord): 8 | 9 {
     return room.taskState.organization?.flowVersion ?? (hasUnfinishedTask(room.taskState) ? 8 :
-      room.taskState.conversation ? 9 : this.newFlow);
+      room.taskState.conversation || room.taskState.team && !room.taskState.team.neonRoleId ? 9 : this.newFlow);
   }
 
   private conversation(room: RoomRecord): RoomConversation | undefined {
@@ -804,6 +823,7 @@ export class RoomRuntime {
   private requestDigest(input: MessageInput) {
     return createHash("sha256").update(JSON.stringify([input.text, input.mode, input.expectedEpoch, input.test,
       input.reviewTaskHead, input.attachments, input.fileReferences, input.sourceEventIds, ...(input.recipient ? [input.recipient] : []),
+      ...(input.recipientRoleId ? [{ roleId: input.recipientRoleId }] : []),
       ...(input.proposal ? [input.proposal] : [])])).digest("hex");
   }
 
@@ -1024,8 +1044,13 @@ export class RoomRuntime {
       }
     }
     if (input.sourceEventIds?.some(id => this.store.getEvent(room.workspaceId,id)?.roomId !== room.id)) throw new HttpError(400, "Source must belong to this room");
-    if (input.reviewTaskHead && (route.kind !== "neon" || room.taskState.finalCommitSha !== input.reviewTaskHead)) {
-      conflict("Review comments must target the current reviewed task");
+    if (input.reviewTaskHead) {
+      const team = room.taskState.team;
+      const singleOwner = !team?.neonRoleId && route.roleId === team?.astraRoleId && input.mode === "work" &&
+        input.recipient === "team" && !hasExplicitRecipient(input.text);
+      if ((route.kind !== "neon" && !singleOwner) || room.taskState.finalCommitSha !== input.reviewTaskHead) {
+        conflict("Review comments must target the current reviewed task");
+      }
     }
     return route;
   }
@@ -1175,6 +1200,11 @@ export class RoomRuntime {
       !this.store.intakeMayHaveWritten(room.id, taskSourceEventId);
   }
 
+  private canSwitchToAstra(room: RoomRecord, event: RoomEvent) {
+    return (room.status === "paused" || room.status === "interrupted_on_restart") &&
+      event.actorId === room.taskState.team?.astraRoleId && this.canReplaceReception(room);
+  }
+
   private currentProposal(room: RoomRecord) {
     const roleId = room.taskState.team!.astraRoleId;
     const dialogue = this.store.dialogueProposal(room, roleId);
@@ -1210,6 +1240,7 @@ export class RoomRuntime {
     const { targets, selected, targetIssue } = await this.proposalTargets(room, current);
     return {
       eventId: event.id, seq: event.seq, summary: event.contentText!,
+      ...(this.canSwitchToAstra(room, event) && { canSwitchToAstra: true }),
       roleId: event.actorType === "agent" ? event.actorId : plan.roleId ?? room.taskState.team.astraRoleId,
       branches: targets.map(({ defaultBranch, head }) => ({ branch: defaultBranch, head })),
       suggestedBranch: selected?.defaultBranch, targetIssue,
@@ -1271,7 +1302,7 @@ export class RoomRuntime {
     const conversation = dialogue ? this.conversation(room) ?? null : null;
     const refs = [...new Set([...(input.sourceEventIds ?? []), ...(dialogue?.refs ?? [])])];
     const payload = { ...media, mode: dialogue ? "work" : input.mode, ...(refs.length && { sourceEventIds: refs }),
-      ...(dialogue && { recipientRoleId: state.team!.astraRoleId }),
+      ...((dialogue || input.mode === "work") && { recipientRoleId: state.team!.astraRoleId }),
       ...(resume ? { taskSourceEventId: state.taskSourceEventId } : proposal && { proposalEventId: proposal.id, target }) };
     const accepted = this.recordMessage(room, input, payload, id => {
       const organization: OrganizationState = resume

@@ -1,4 +1,11 @@
 export const schema = `
+  CREATE TABLE IF NOT EXISTS operator_instructions (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    text TEXT NOT NULL,
+    scope TEXT NOT NULL CHECK (scope IN ('all', 'leads')),
+    revision INTEGER NOT NULL
+  );
+  INSERT INTO operator_instructions (id, text, scope, revision) VALUES (1, '', 'all', 0) ON CONFLICT (id) DO NOTHING;
   CREATE TABLE IF NOT EXISTS workspaces (
     id TEXT PRIMARY KEY NOT NULL,
     name TEXT NOT NULL,
@@ -136,6 +143,7 @@ export const schema = `
     node_id TEXT NOT NULL,
     started_at INTEGER NOT NULL,
     outcome TEXT,
+    failure_kind TEXT,
     duration_ms INTEGER,
     test_json TEXT,
     merge_conflict INTEGER NOT NULL DEFAULT 0,

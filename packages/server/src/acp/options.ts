@@ -1,5 +1,5 @@
 import type { SessionConfigOption, SessionModeState } from "@agentclientprotocol/sdk/unstable";
-import type { AcpConfigOptionView } from "@myharness/shared";
+import { speedTierValues, type AcpConfigOptionView } from "@myharness/shared";
 export type { AcpConfigOptionView } from "@myharness/shared";
 
 export type AcpConfigKey = NonNullable<AcpConfigOptionView["key"]>;
@@ -55,9 +55,9 @@ export function configViews(options: SessionConfigOption[], modes?: SessionModeS
 }
 
 export function configValue(option: AcpConfigOptionView, key: AcpConfigKey, requested: string): string | boolean | undefined {
-  let candidates: Array<string | boolean> = [requested];
+  let candidates: readonly (string | boolean)[] = [requested];
   if (key === "speed") {
-    candidates = requested === "fast" ? [true, "fast", "on"] : [false, "standard", "normal", "default", "off"];
+    candidates = speedTierValues[requested === "fast" ? "fast" : "standard"];
   }
   if (key === "mode") {
     candidates = requested === "readonly"

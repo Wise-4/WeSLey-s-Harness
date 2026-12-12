@@ -10,7 +10,8 @@ export function useProposal(room?: RoomDetail) {
   const [attempt, setAttempt] = useState(0);
   const [snapshot, setSnapshot] = useState<{ key: string; proposal?: RoomProposal; error?: string }>();
   const [choice, setChoice] = useState<{ eventId: number; branch: string }>();
-  const key = JSON.stringify([id, room?.taskState.mandateEpoch, room?.events.at(-1)?.id, attempt]);
+  const team = room?.taskState.team;
+  const key = JSON.stringify([id, team?.astraRoleId, team?.neonRoleId, room?.taskState.mandateEpoch, room?.events.at(-1)?.id, attempt]);
 
   useEffect(() => {
     if (!id) return;

@@ -1,7 +1,7 @@
 import { ImagePlus, Type, X } from "lucide-react";
 import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { avatarGlyph, avatarPresets, RoleAvatar } from "./Avatar.js";
-import { defaultOperatorProfile, type OperatorProfile } from "./preferences.js";
+import { defaultOperatorProfile, limitOperatorName, type OperatorProfile } from "./preferences.js";
 import "./profile.css";
 
 const maxImageBytes = 10 * 1024 * 1024;
@@ -93,8 +93,8 @@ export function ProfileDialog({ profile, onSave, onClose }: {
         </div>
         <label className="harness-field">
           我的显示名称
-          <input data-dialog-focus value={name} maxLength={24} placeholder="例如 小林"
-            onChange={(event) => { setName(event.currentTarget.value); setError(""); }} />
+          <input data-dialog-focus value={name} placeholder="例如 小林"
+            onChange={(event) => { setName(limitOperatorName(event.currentTarget.value)); setError(""); }} />
         </label>
       </section>
       <fieldset className="harness-avatar-selector">

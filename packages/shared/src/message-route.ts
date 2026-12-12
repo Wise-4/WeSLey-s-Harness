@@ -1,7 +1,7 @@
 import type { RoleProfile, TaskState } from "./index.js";
 import { findRoleMentions } from "./mentions.js";
 
-export interface MessageRouteInput { text: string; recipient?: "team" }
+export interface MessageRouteInput { text: string; recipient?: "team"; recipientRoleId?: string }
 
 export type MessageRoutePreview =
   | { kind: "neon" | "direct"; roleId: string }
@@ -61,8 +61,12 @@ function addressedHandles(text: string, v9: boolean): string[] {
   return [...addresses];
 }
 
+export function hasExplicitRecipient(text: string) {
+  return addressedHandles(text, true).length > 0;
+}
+
 export function resolveMessageRoutePreview(
-  { text, recipient }: MessageRouteInput, roles: readonly Pick<RoleProfile, "id" | "handle">[],
+  { text, recipient, recipientRoleId }: MessageRouteInput, roles: readonly Pick<RoleProfile, "id" | "handle">[],
   { taskState }: { taskState: Pick<TaskState, "team"> }, options?: { flowVersion: 8 | 9; conversationRoleId?: string },
 ): MessageRoutePreview {
   const v9 = options?.flowVersion === 9;
@@ -72,9 +76,15 @@ export function resolveMessageRoutePreview(
     const role = roles.find(({ handle }) => handle === handles[0]);
     return role ? { kind: "direct", roleId: role.id } : { kind: "invalid", status: 400, message: "点名的角色不存在" };
   }
+  if (recipientRoleId) {
+    if (!v9) return { kind: "invalid", status: 400, message: "此房间请在正文开头点名" };
+    return roles.some(role => role.id === recipientRoleId) ? { kind: "direct", roleId: recipientRoleId }
+      : { kind: "invalid", status: 400, message: "收件角色已移除，请重新选择" };
+  }
   if (v9 && recipient !== "team" && options.conversationRoleId && roles.some(r => r.id === options.conversationRoleId)) {
     return { kind: "direct", roleId: options.conversationRoleId };
   }
   const roleId = taskState.team?.neonRoleId;
+  if (v9 && !roleId && taskState.team) return { kind: "direct", roleId: taskState.team.astraRoleId };
   return roleId ? { kind: "neon", roleId } : { kind: "invalid", status: 409, message: "请先配置房间团队，或用 @角色 直聊" };
 }

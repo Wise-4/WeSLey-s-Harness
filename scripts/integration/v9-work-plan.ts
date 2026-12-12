@@ -8,8 +8,8 @@ import { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { agent, methods, ndJsonStream } from "@agentclientprotocol/sdk/unstable";
-import type { RoleProfile, RoomProposal } from "../../packages/shared/src/index.js";
+import { agent, methods, ndJsonStream, RequestError } from "@agentclientprotocol/sdk/unstable";
+import { isRoomActivity, type RoleProfile, type RoomProposal, type WorkerFeedback } from "../../packages/shared/src/index.js";
 import { startDaemon } from "../../packages/server/src/index.js";
 import { prepareWorkContext } from "../../packages/server/src/runtime/work-context.js";
 import { Store, type RoomEvent, type RoomRecord } from "../../packages/server/src/storage/store.js";
@@ -87,7 +87,12 @@ async function fixture(handle: string, root: string) {
       } else if (prompt.endsWith("INVESTIGATE_MARKER") && handle === "astra") {
         assert.equal(mode, "readonly");
         assert(tools.includes("explore"));
-        await call("explore", { tasks: [{ roleId: scene.worker, task: "read-only inquiry" }] });
+        await call("explore", { tasks: [
+          { roleId: scene.worker, task: "read-only inquiry" },
+          { roleId: scene.worker, task: "inquiry lacking provider login" },
+        ] });
+      } else if (prompt.endsWith("inquiry lacking provider login") && handle === "worker") {
+        throw RequestError.authRequired();
       } else if (prompt.endsWith("read-only inquiry") && handle === "worker") {
         assert.equal(mode, "readonly");
         assert.notEqual(cwd, join(root, "repo"));
@@ -252,8 +257,16 @@ async function verify() {
     }, message);
     await api(path + "/messages", 202, "POST", { text: "LEGACY_INTAKE" });
     assert.equal((await settled("Neon did not pause")).taskState.organization?.phase, "neon");
-    await api(path + "/messages", 202, "POST", { text: "@astra 只读调查 INVESTIGATE_MARKER" });
-    assert((await settled("Inquiry did not settle")).events.some(event => event.contentText === "Research finished"));
+    const inquiry = await api<RoomEvent>(path + "/messages", 202, "POST", { text: "@astra 只读调查 INVESTIGATE_MARKER" });
+    const replies = (await settled("Inquiry did not settle")).events.filter(event => event.id > inquiry.id && event.kind === "agent_message");
+    assert.deepEqual(replies.filter(isRoomActivity).map(event => event.contentText), ["Research finished"]);
+    assert(replies.some(event => event.contentText === "Isolated inquiry result"));
+    const feedback = await api<WorkerFeedback>("/workspaces/" + ws.id + "/worker-feedback/" + roles.worker, 200);
+    assert.equal(feedback.combinations?.[0]?.execution?.taskKind, "investigation");
+    assert.equal(feedback.attempts.length, 2);
+    assert.deepEqual(feedback.combinations[0].failureCauses, { auth_required: 1 });
+    assert.equal(feedback.attempts.find(attempt => attempt.outcome === "failed")?.failure, "auth_required");
+    assert.equal((feedback.attempts[0] as { taskSourceEventId?: number }).taskSourceEventId, inquiry.id);
     await api(path + "/messages", 202, "POST", { text: "@astra PLAN_ANCHOR" });
     const planned = await settled("Astra did not propose work");
     const proposal = planned.events.find(event => event.kind === "work_proposed")!;
@@ -308,6 +321,7 @@ async function verify() {
     await writeFile(join(root, "release-b"), "continue");
     const paused = await until(async () => { const current = await view(); return !current.hasActiveJob ? current : undefined; }, "Failed B did not pause");
     assert.equal(paused.status, "paused", JSON.stringify(paused.taskState));
+    await api("/roles/" + roles.reviewer, 409, "DELETE");
     const b = paused.taskState.organization!.nodes.find(n => n.planItemKey === "b")!;
     assert(!b.commit, "An independently failed child must not be published");
     assert.equal((await lines(join(root, "c-starts"))).length, 0);
@@ -328,6 +342,7 @@ async function verify() {
       return inputs;
     }, "Recovered A/B did not publish bound input commits");
     await api(path + "/messages", 202, "POST", { text: "@astra 继续" });
+    assert.equal((await view()).status, "coding", "Resumed workers must be visible as active implementation");
     const boundInputs = await inputsReady;
     const done = await until(async () => { const current = await view(); return !current.hasActiveJob ? current : undefined; }, "Recovered plan did not finish");
     assert.equal(done.taskState.organization?.phase, "done", JSON.stringify(done.taskState));
@@ -428,9 +443,31 @@ async function verify() {
         const current = await api<Room>(legacyPath, 200);
         return current.hasActiveJob ? undefined : current;
       }, "Legacy dialogue did not settle");
+      if (variant === "COMPAT") {
+        await api(legacyPath + "/messages", 202, "POST", { text: "LEGACY_INTAKE" });
+        assert.equal((await settledLegacy()).status, "paused");
+      }
       await api(legacyPath + "/messages", 202, "POST", { text: "@astra 简短告诉我后续应该怎么做？ LEGACY_PLAN_" + variant });
       const beforeApproval = await settledLegacy();
       assert(!beforeApproval.events.some(event => event.kind === "work_proposed"));
+      if (variant === "COMPAT") {
+        const proposal = async () => (await api<{proposal: RoomProposal}>(legacyPath + "/proposal", 200)).proposal;
+        const pending = await proposal();
+        assert.equal(pending.canSwitchToAstra, true);
+        const team = { ...legacy.taskState.team, neonRoleId: undefined };
+        await api(legacyPath, 409, "PATCH", { team });
+        await api(legacyPath, 409, "PATCH", { team, takeoverProposalId: pending.eventId + 1 });
+        await api(legacyPath, 409, "PATCH", { team: { ...team, astraRoleId: roles.worker }, takeoverProposalId: pending.eventId });
+        await api(legacyPath, 200, "PATCH", { team, takeoverProposalId: pending.eventId });
+        const switched = await settledLegacy();
+        assert.equal(switched.status, "idle");
+        assert.equal(switched.taskState.team?.neonRoleId, undefined);
+        assert.deepEqual(switched.taskState.conversation, beforeApproval.taskState.conversation);
+        assert.deepEqual(switched.events, beforeApproval.events);
+        assert.equal((await proposal()).eventId, pending.eventId);
+        assert.equal((await proposal()).canSwitchToAstra, undefined);
+        await api(legacyPath, 409, "PATCH", { team, takeoverProposalId: pending.eventId });
+      }
       const approvalText = "@astra 好，直接按上轮方案推进吧";
       if (variant === "AMBIGUOUS") {
         const rejected = await api<{ error: string }>(legacyPath + "/messages", 409, "POST", { text: approvalText });
@@ -448,7 +485,7 @@ async function verify() {
         const first = await api<RoomEvent>(legacyPath + "/messages", 202, "POST", choose);
         assert.equal((await api<RoomEvent>(legacyPath + "/messages", 202, "POST", choose)).id, first.id);
       } else {
-        const text = variant === "AMBIGUOUS" ? approvalText + "，目标工作树：feat/existing" : "@astra ok 去改吧";
+        const text = variant === "AMBIGUOUS" ? approvalText + "，目标工作树：feat/existing" : "按照路线持续推进吧";
         await api(legacyPath + "/messages", 202, "POST", { text });
       }
       const resumed = await settledLegacy();

@@ -3,12 +3,12 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { MemoryEntryInput, RoleProfile } from "../../packages/shared/src/index.js";
+import { summarizeWorkerAttempts, type MemoryEntryInput, type RoleProfile } from "../../packages/shared/src/index.js";
 import { summarizeWorkerCombinations, type WorkerExecutionSnapshot } from "../../packages/shared/src/worker-evidence.js";
 import { Store, type RoomRecord } from "../../packages/server/src/storage/store.js";
 import { MemoryProfiles } from "../../packages/server/src/storage/memory-profiles.js";
 import { memoryProfileContext } from "../../packages/server/src/runtime/memory-context.js";
-import { workerExecutionSnapshot } from "../../packages/server/src/storage/worker-attribution.js";
+import { workerExecutionSnapshot, workerSelectionEvidence } from "../../packages/server/src/storage/worker-attribution.js";
 
 const command = { command: process.execPath, args: ["verify.mjs"] };
 const role: RoleProfile = {
@@ -87,6 +87,15 @@ try {
   profiles.undo(room, revised.id);
   assert.deepEqual(profiles.read("preference"), initial);
   assert.throws(() => profiles.undo(room, revised.id), /already been undone/);
+  const remove = write("preference", "cost", "", { action: "remove" });
+  assert.throws(() => profiles.upsert(room, role.id, remove), /source event/);
+  const quote = "删除刚才记录的费用偏好";
+  const removal = store.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: quote });
+  const deletion = profiles.upsert(room, role.id, { ...remove, provenance: { kind: "explicit", sourceEventId: removal.id, quote } }).event!;
+  assert(!profiles.read("preference").markdown.includes("Ferry"));
+  assert.equal(profiles.upsert(room, role.id, { ...remove, provenance: { kind: "explicit", sourceEventId: removal.id, quote } }).changed, false);
+  profiles.undo(room, deletion.id);
+  assert.deepEqual(profiles.read("preference"), initial);
 
   for (const sourceEventId of [selfReport.id, failed.id]) {
     assert.throws(() => profiles.upsert(room, role.id, write("facts", "build", "Verified build command", {
@@ -135,6 +144,11 @@ try {
   assert.equal(timed.test, undefined);
   assert.equal(timed.conflict, false);
   assert.equal(done.execution?.model, "actual-model");
+  const total = summarizeWorkerAttempts([timed, done,
+    { ...done, roomId: sibling.id, test: { ...done.test!, timedOut: true } }]);
+  assert.deepEqual(total.tests, { passed: 1, failed: 1, unknown: 0 });
+  assert.equal(total.nodes, 2);
+  assert.equal(total.turns, 3);
   assert.equal(done.test?.tree, "tree-v2");
   assert.equal(done.taskSourceEventId, source);
   assert.equal(done.conflict, true);
@@ -166,17 +180,78 @@ try {
   assert.equal(unknown.model, null);
   assert.equal(unknown.effort, null);
 
+  const worker: RoleProfile = { ...role, acpArgs: [entry], routing: { cost: "metered" } };
+  const settings = { model: "actual-model", effort: "xhigh", speedTier: "standard" } as const;
+  const changedAdapter = await workerSelectionEvidence(worker, settings, feedback);
+  assert.deepEqual(changedAdapter.combinations, [], "A changed adapter version invalidates historical comparisons");
+  assert.equal(changedAdapter.excludedTurns, 4);
+  await writeFile(join(packageRoot, "package.json"), JSON.stringify({ name: execution.adapter, version: execution.adapterVersion }));
+  const selected = await workerSelectionEvidence(worker, settings, feedback);
+  assert.equal(selected.host, "codex");
+  assert.equal(selected.cost, "metered");
+  assert.equal(selected.model, settings.model);
+  assert.equal(selected.effort, settings.effort);
+  assert.equal(selected.speedTier, "standard");
+  const noSpeed = await workerSelectionEvidence(worker, { model: settings.model, effort: settings.effort }, feedback);
+  assert.equal(noSpeed.speedTier, null);
+  assert.deepEqual(noSpeed.combinations, [], "Unconfirmed speed must not inherit results from explicit tiers");
+  assert.equal(selected.profileVersion, worker.profileVersion);
+  assert.equal(selected.excludedTurns, 2, "Unattributed history and the previous model must not count");
+  assert.equal(selected.combinations.length, 1);
+  assert.equal(selected.combinations[0]!.totalDurationMs, 32);
+  assert.equal((await workerSelectionEvidence(worker, role, feedback)).combinations.length, 0);
+  assert.equal((await workerSelectionEvidence(worker, { model: settings.model }, feedback)).combinations.length, 0);
+  assert.equal((await workerSelectionEvidence({ ...worker, profileVersion: 3 }, settings, feedback)).combinations.length, 0);
+  assert.equal((await workerSelectionEvidence(worker, { ...settings, speedTier: "fast" }, feedback)).combinations.length, 0);
+
+  for (const [id, changes] of [
+    ["other-host", { host: "antigravity" }], ["other-effort", { effort: "high" }], ["unknown-kind", { taskKind: "unknown" }],
+    ["review", { taskKind: "review" }], ["investigation", { taskKind: "investigation" }],
+  ] as const) {
+    attempt(id, id, 100, { ...execution, ...changes });
+    store.finishWorkerAttempt(id, "completed", 5);
+  }
+  // The same node ID in another room is a separate result. A retry in this room is one result and two costs.
+  store.startWorkerAttempt(sibling, role.id, { nodeId: "same-node", turnId: "sibling-turn", startedAt: 110, reworkOf: "prior" });
+  store.recordWorkerExecution("sibling-turn", execution);
+  store.finishWorkerAttempt("sibling-turn", "completed", 3);
+  store.recordWorkerTest("sibling-turn", { command, tree: "failed", exitCode: 1, timedOut: false });
+  for (const [id, started, durationMs, timedOut] of [["timeout-test", 120, 8, true], ["passed-retry", 130, 4, false]] as const) {
+    attempt("retry", id, started, execution);
+    store.finishWorkerAttempt(id, "completed", durationMs);
+    store.recordWorkerTest(id, { command, tree: id, exitCode: timedOut ? -1 : 0, timedOut });
+  }
+  for (const [outcome, duration] of [["empty_reply", 6], ["failed", 7], ["cancelled", 3]] as const) {
+    attempt(outcome, outcome, 140, execution);
+    store.finishWorkerAttempt(outcome, outcome, duration, outcome === "failed" ? "provider_error" : outcome === "empty_reply" ? "tool_denied" : undefined);
+  }
+  attempt("pending", "pending", 150, execution);
+  const mixed = await workerSelectionEvidence(worker, settings, store.workerFeedback("primary", role.id));
+  assert.equal(mixed.excludedTurns, 5);
+  assert.deepEqual(mixed.combinations.map(group => group.kind).sort(), ["implementation", "investigation", "review"]);
+  assert.deepEqual(mixed.combinations.find(group => group.kind === "implementation"), {
+    kind: "implementation", speed: false, nodes: 7, turns: 9, completedTurns: 4, errorTurns: 1,
+    failureCauses: { provider_error: 1, tool_denied: 1 },
+    timeoutTurns: 1, emptyReplyTurns: 1, cancelledTurns: 1, timedTurns: 8, totalDurationMs: 63,
+    tests: { passed: 2, failed: 1, unknown: 4 }, testedNodes: 3, failedTestTurns: 2, testTimeouts: 1, reworks: 1, conflicts: 1,
+  });
+  assert.deepEqual(mixed.combinations.find(group => group.kind === "review")!.tests, { passed: 0, failed: 0, unknown: 1 });
+  const fresh = await workerSelectionEvidence(role, settings, store.workerFeedback("other", role.id));
+  assert.equal(fresh.cost, null);
+  assert.deepEqual(fresh.combinations, []);
+
   store.close();
   const legacyDb = new DatabaseSync(dbPath);
-  legacyDb.exec("ALTER TABLE worker_attempts DROP COLUMN execution_json; ALTER TABLE worker_attempts DROP COLUMN task_source_event_id;");
+  legacyDb.exec("ALTER TABLE worker_attempts DROP COLUMN execution_json; ALTER TABLE worker_attempts DROP COLUMN task_source_event_id; ALTER TABLE worker_attempts DROP COLUMN failure_kind;");
   legacyDb.close();
   store = new Store(dbPath);
-  assert(store.workerFeedback("primary", role.id).attempts.every(a => a.execution === undefined && a.taskSourceEventId === undefined));
+  assert(store.workerFeedback("primary", role.id).attempts.every(a => a.execution === undefined && a.taskSourceEventId === undefined && a.failure === undefined));
   assert.equal(store.workerFeedback("primary", role.id).combinations?.length, 1);
+  assert.deepEqual((await workerSelectionEvidence(worker, settings, store.workerFeedback("primary", role.id))).combinations, []);
   const reopenedProfiles = new MemoryProfiles(store, root);
   assert.equal(reopenedProfiles.read("preference").evidence?.[0]?.provenance.sourceEventId, source);
   assert.equal((await readFile(join(root, "memory", "preference.md"), "utf8")), initial.markdown);
-  console.log("PASS V9 evidence provenance, explicit preference boundary, inference labeling/search, undo, manual correction, workspace isolation, immutable configured execution identity, independent node statistics and legacy migration.");
+  console.log("PASS V9 memory provenance, workspace isolation, model-specific routing evidence, independent node outcomes, retry costs and legacy migration.");
 } finally {
   store.close();
   await rm(root, { recursive: true, force: true });

@@ -8,12 +8,12 @@ import { workerFeedbackSampleSize, type RoomMilestone, type AgentHistoryDetail, 
   type AgentParticipant, type DiffReviewNote, type TurnActivity, type KnowledgeDoc, type KnowledgeDocIndex, type MemoryContext, type MemoryScopeFilter, type MemorySectionResult, type MemorySectionSelector,
   type MessageImage, type RoleProfile, type RoomEvent, type RoomEventKind, type RoomQueueItem, type RoomRecord, type RoomRoleOverride, type RoomSearchPage,
   type ScopedMemoryHit, type TaskState, type TeamConfig, type WorkerAttempt, type WorkerExperience,
-  type WorkerOutcome, type WorkerTestEvidence, type WorkspaceRecord, type WorkspaceSettings } from "@myharness/shared";
+  type WorkerFailure, type WorkerOutcome, type WorkerTestEvidence, type WorkspaceRecord, type WorkspaceSettings } from "@myharness/shared";
 import { decodeKnowledgeDoc, decodeKnowledgeIndex, decodeKnowledgeSource, decodeScopedMemory, globalMemoryWorkspace, indexResult,
   memoryOwner, memoryProfileDocPrefix, sectionResult, visibleMemory, type KnowledgeDocInput, type KnowledgeDocRow, type KnowledgeDocSource,
   type ScopedMemoryRow, type SectionIndexItem } from "./knowledge.js";
 import { buildSearchMatch, indexSearchText } from "./memory-tokenizer.js";
-import { roomActivityKinds, roomMilestoneLabels, suggestedTeam } from "@myharness/shared";
+import { roomActivityKinds, roomMilestoneLabels, suggestedTeam, type OperatorInstructions } from "@myharness/shared";
 import { backfillRoomSearch, knowledgeIndexes, memoryItemColumns, roomSearchSchema, schema } from "./schema.js";
 import type { WorkAttemptReceipt } from "../../../shared/src/work-context.js";
 
@@ -169,6 +169,7 @@ export class Store {
         }
         const attemptFields = new Set(this.db.prepare("PRAGMA table_info(worker_attempts)").all().map(({ name }) => name));
         if (!attemptFields.has("execution_json")) this.db.exec("ALTER TABLE worker_attempts ADD COLUMN execution_json TEXT");
+        if (!attemptFields.has("failure_kind")) this.db.exec("ALTER TABLE worker_attempts ADD COLUMN failure_kind TEXT");
         if (!attemptFields.has("task_source_event_id")) this.db.exec("ALTER TABLE worker_attempts ADD COLUMN task_source_event_id INTEGER");
         const roomFields = new Set(this.db.prepare("PRAGMA table_info(rooms)").all().map(({ name }) => name));
         if (!roomFields.has("archived_at")) this.db.exec("ALTER TABLE rooms ADD COLUMN archived_at INTEGER");
@@ -244,6 +245,16 @@ export class Store {
     return this.statement(sql).all(...values) as T[];
   }
 
+  operatorInstructions(): OperatorInstructions {
+    return this.get<OperatorInstructions>("SELECT text, scope, revision FROM operator_instructions WHERE id = 1")!;
+  }
+
+  saveOperatorInstructions(text: string, scope: OperatorInstructions["scope"], expectedRevision: number): OperatorInstructions | undefined {
+    return this.get<OperatorInstructions>(`UPDATE operator_instructions
+      SET revision = revision + (text <> ? OR scope <> ?), text = ?, scope = ?
+      WHERE id = 1 AND revision = ? RETURNING text, scope, revision`, text, scope, text, scope, expectedRevision);
+  }
+
   listWorkspaces(): WorkspaceRecord[] {
     return this.all<WorkspaceRow>(`SELECT ${workspaceColumns} FROM workspaces WHERE id <> ? ORDER BY created_at, id`,
       globalMemoryWorkspace).map(decodeWorkspace);
@@ -267,9 +278,9 @@ export class Store {
     return this.all<RoleRow>(`SELECT ${roleColumns} FROM roles ORDER BY handle`).map(decodeRole);
   }
 
-  defaultTeam(): TeamConfig | undefined {
+  defaultTeam(flow: 8 | 9 = 8): TeamConfig | undefined {
     const team = suggestedTeam(this.listRoles());
-    if (team.neonRoleId && team.astraRoleId) return team;
+    if (team.astraRoleId && (team.neonRoleId || flow === 9)) return team;
   }
 
   getRole(id: string): RoleProfile | undefined {
@@ -290,11 +301,12 @@ export class Store {
         role.isolateHostPlugins === undefined ? null : Number(role.isolateHostPlugins), JSON.stringify(role.routing) ?? null, Date.now());
   }
 
-  startWorkerAttempt(room: RoomRecord, roleId: string, attempt: Pick<WorkerAttempt, "nodeId" | "turnId" | "startedAt" | "reworkOf">): void {
+  startWorkerAttempt(room: RoomRecord, roleId: string, attempt: Pick<WorkerAttempt, "nodeId" | "turnId" | "startedAt" | "reworkOf">,
+    source = room.taskState.taskSourceEventId): void {
     this.statement(`INSERT INTO worker_attempts (workspace_id, room_id, role_id, node_id, turn_id, started_at, rework_of, task_source_event_id)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (turn_id) DO NOTHING`)
       .run(room.workspaceId, room.id, roleId, attempt.nodeId, attempt.turnId, attempt.startedAt, attempt.reworkOf ?? null,
-        room.taskState.taskSourceEventId ?? null);
+        source ?? null);
   }
 
   recordWorkerExecution(turnId: string, execution: WorkerExecutionSnapshot): void {
@@ -302,9 +314,9 @@ export class Store {
       .run(JSON.stringify(execution), turnId);
   }
 
-  finishWorkerAttempt(turnId: string, outcome: WorkerOutcome, durationMs: number): void {
-    this.statement("UPDATE worker_attempts SET outcome = ?, duration_ms = ? WHERE turn_id = ? AND outcome IS NULL")
-      .run(outcome, durationMs, turnId);
+  finishWorkerAttempt(turnId: string, outcome: WorkerOutcome, durationMs: number, failure?: WorkerFailure): void {
+    this.statement("UPDATE worker_attempts SET outcome = ?, duration_ms = ?, failure_kind = ? WHERE turn_id = ? AND outcome IS NULL")
+      .run(outcome, durationMs, failure ?? null, turnId);
   }
 
   recordWorkerTest(turnId: string, test: WorkerTestEvidence): void {
@@ -350,7 +362,7 @@ export class Store {
   workerFeedback(workspaceId: string, roleId: string): AttributedWorkerFeedback {
     type Row = Pick<WorkerAttempt, "roomId" | "nodeId" | "turnId" | "startedAt"> & {
       outcome: WorkerOutcome | null; durationMs: number | null; testJson: string | null; conflict: number; reworkOf: string | null;
-      executionJson: string | null; taskSourceEventId: number | null;
+      executionJson: string | null; taskSourceEventId: number | null; failure: WorkerFailure | null;
     };
     const attempts = this.all<Row>(`
       WITH recent AS (
@@ -359,11 +371,12 @@ export class Store {
       )
       SELECT room_id AS roomId, node_id AS nodeId, turn_id AS turnId, started_at AS startedAt, outcome,
         duration_ms AS durationMs, test_json AS testJson, merge_conflict AS conflict, rework_of AS reworkOf,
-        execution_json AS executionJson, task_source_event_id AS taskSourceEventId
+        execution_json AS executionJson, task_source_event_id AS taskSourceEventId, failure_kind AS failure
       FROM worker_attempts WHERE workspace_id = ? AND role_id = ? AND (room_id, node_id) IN (SELECT room_id, node_id FROM recent)
       ORDER BY started_at DESC, rowid DESC`, workspaceId, roleId, workerFeedbackSampleSize, workspaceId, roleId);
-    const recorded: RecordedWorkerAttempt[] = attempts.map(({ outcome, durationMs, testJson, conflict, reworkOf, executionJson, taskSourceEventId, ...attempt }) => ({
+    const recorded: RecordedWorkerAttempt[] = attempts.map(({ outcome, durationMs, testJson, conflict, reworkOf, executionJson, taskSourceEventId, failure, ...attempt }) => ({
       ...attempt, ...(outcome !== null && { outcome }), ...(durationMs !== null && { durationMs }),
+      ...(failure && { failure }),
       ...(testJson !== null && { test: JSON.parse(testJson) as WorkerTestEvidence }),
       conflict: !!conflict, ...(reworkOf !== null && { reworkOf }),
       ...(executionJson !== null && { execution: JSON.parse(executionJson) as WorkerExecutionSnapshot }),

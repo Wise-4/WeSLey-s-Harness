@@ -3,7 +3,7 @@ import { messageMediaLimits, type ImageMimeType, type RoomFileReference } from "
 export interface DraftImage { id: string; name: string; mimeType: ImageMimeType; file: File; url: string }
 
 interface DraftState {
-  content: { text: string; reviewTaskHead?: string; recipient?: "team" };
+  content: { text: string; reviewTaskHead?: string; recipient?: "team"; recipientRoleId?: string };
   images: DraftImage[];
   references: RoomFileReference[];
   phase?: "encoding" | "sending";
@@ -41,7 +41,8 @@ function readContent(id: string): DraftState["content"] {
     const saved = JSON.parse(localStorage.getItem(draftKey(id)) ?? "null");
     if (typeof saved?.text === "string") {
       return { text: saved.text, reviewTaskHead: typeof saved.reviewTaskHead === "string" ? saved.reviewTaskHead : undefined,
-        ...(saved.recipient === "team" && { recipient: "team" }) };
+        ...(saved.recipient === "team" ? { recipient: "team" } :
+          typeof saved.recipientRoleId === "string" && { recipientRoleId: saved.recipientRoleId }) };
     }
   } catch { /* Editing is still available in this tab. */ }
   return emptyDraft.content;

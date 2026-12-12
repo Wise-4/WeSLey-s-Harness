@@ -1,7 +1,7 @@
 .mh-composer-input .cm-editor.cm-focused { outline: none; }
 .mh-composer-input .cm-scroller { max-height: 220px; font: inherit; scrollbar-gutter: stable; }
 .mh-composer-input .cm-content {
-  min-height: calc(2 * 1.6em + 20px);
+  min-height: var(--editor-height);
   padding: 10px 13px;
   caret-color: var(--text);
 }

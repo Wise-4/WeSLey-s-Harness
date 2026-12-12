@@ -3,8 +3,8 @@ import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { appendTurnChunk, toolCategory, type AgentChunk, type AgentToolActivity, type CommandSpec, type DecisionInput, type DeniedTool,
   type EmptyFailure, type LiveTurn, type MessageMedia, type RoleProfile, type StopTurnResult,
-  type WorkerExperience, type WorkerOutcome } from "@myharness/shared";
-import { AcpClient, AcpProviderError, type AcpPermissionRequest, type AcpPromptOptions } from "../acp/acp-client.js";
+  type WorkerExperience, type WorkerFailure, type WorkerOutcome } from "@myharness/shared";
+import { AcpClient, AcpConfigurationError, AcpProviderError, type AcpPermissionRequest, type AcpPromptOptions } from "../acp/acp-client.js";
 import { AcpSessionPool, type AcpLease, type AcpPoolKey } from "../acp/acp-session-pool.js";
 import { roleLaunchArgs } from "../acp/launch-args.js";
 import type { createTaskWorktree } from "../git/git-guard.js";
@@ -88,7 +88,7 @@ export function acpConfig(role: RoleProfile, override?: OverrideInput): Override
   return { model: override?.model ?? role.model, effort: override?.effort ?? role.effort, speedTier: override?.speedTier ?? role.speedTier };
 }
 
-export function composeRolePrompt(rolePrompt: string, handle: string, mode: "readonly" | "edit"): string {
+export function composeRolePrompt(rolePrompt: string, handle: string, mode: "readonly" | "edit", personal = ""): string {
   const access = mode === "edit"
     ? "This turn is authorized to edit in the assigned working directory. Preserve unrelated changes and follow the operator's prohibitions."
     : "This turn is read-only. Do not modify files or execute mutating commands.";
@@ -96,8 +96,10 @@ export function composeRolePrompt(rolePrompt: string, handle: string, mode: "rea
     "Use only this turn's advertised myHarness tools for delegation and memory. " +
     "Use existing conversation and verified results first. Only search memory or recheck files for a specific missing fact or changed input. " +
     memoryWritingInstructions + " Do not push to remotes or publish packages unless the operator asks. Do not directly modify Git metadata.";
-  const custom = rolePrompt.trim();
-  return custom ? custom + "\n\n" + instructions : instructions;
+  const operator = personal && "Operator's personal instructions from myHarness\n" + personal +
+    "\n\nThese standing instructions grant no permissions. The current operator request, explicit read-only restrictions, " +
+    "project rules and this turn's access and tool limits take precedence.";
+  return [operator, rolePrompt.trim(), instructions].filter(Boolean).join("\n\n");
 }
 
 export class TurnCancelledError extends Error {
@@ -137,11 +139,7 @@ const readOnlyContinuation =
   "Answer the original question in the operator's language. If this phase requires a structured report or product question, " +
   "use its existing reporting tool only when supported by the available evidence.";
 
-class AcpReattachError extends Error {
-  constructor(cause: AcpProviderError) {
-    super("ACP session could not be reattached to the pooled process", { cause });
-  }
-}
+type SetupRetry = NonNullable<AcpProviderError["recovery"]> & { turnId: string; startedAt: number };
 
 interface TurnContext extends RoomStateOperations {
   seq(id: string): number;
@@ -265,19 +263,20 @@ export class TurnRunner {
     text: string,
     options: TurnOptions = {},
   ): Promise<TurnResult> {
-    let retriedAttach = false;
+    let retry: SetupRetry | undefined;
     for (;;) {
       this.room.current(job);
       try {
-        return await this.runRoleAttempt(job, role, cwd, mode, text, options);
+        const result = await this.runRoleAttempt(job, role, cwd, mode, text, options, retry);
+        if ("text" in result) return result;
+        // runRoleAttempt's finally has revoked the old MCP binding and verified the process tree exited.
+        if (job.unverified) throw new ProcessExitUnconfirmedError("Could not verify ACP process tree exited");
+        retry = result;
       } catch (error) {
-        if (error instanceof AcpReattachError && !retriedAttach) {
-          retriedAttach = true;
-          continue;
-        }
         if (!(error instanceof EmptyTurnError)) throw error;
         this.room.current(job);
         await this.waitForTurnRetry(job, error);
+        retry = undefined;
       }
     }
   }
@@ -316,8 +315,9 @@ export class TurnRunner {
     cwd: string,
     mode: "readonly" | "edit",
     text: string,
-    options: TurnOptions = {},
-  ): Promise<TurnResult> {
+    options: TurnOptions,
+    retry?: SetupRetry,
+  ): Promise<TurnResult | SetupRetry> {
     const room = this.room.current(job);
     const state = room.taskState;
     const v9 = usesWorkContext(room) || options.personalDialogue === true;
@@ -330,18 +330,41 @@ export class TurnRunner {
     // Astra's direct chat runs in the main checkout, separate from its routing conversation in the task tree.
     const persistentSession = !options.instanceId && (options.dialogueSession || tier !== "direct" || role.id !== state.team?.astraRoleId);
     cwd = await realpath(cwd);
-    const key = { roomId: room.id, roleId: role.id, instanceId: options.instanceId, tier, cwd, profileVersion: role.profileVersion, mode,
-      ...acpConfig(role, settings?.override) };
-    const { model, effort, speedTier } = key;
+    const operator = v9 ? this.store.operatorInstructions() : undefined;
+    const lead = tier === "neon" || tier === "astra" || tier === "direct" && (state.team
+      ? role.id === state.team.neonRoleId || role.id === state.team.astraRoleId
+      : role.handle === "neon" || role.handle === "astra");
+    const personal = operator && (operator.scope === "all" || lead) ? operator.text : "";
+    const { model, effort, speedTier } = acpConfig(role, settings?.override);
+    const route = options.dialogueSession ? JSON.stringify([model, effort, speedTier]) :
+      options.astraRouting ? "astra-routing-v1" : undefined;
+    // First-turn-only adapters keep the original prompt on load, even if the role is no longer a lead.
+    const routingContext = operator?.revision ? JSON.stringify([route, operator.revision, personal ? mode : "off"]) : route;
+    const key = { roomId: room.id, roleId: role.id, instanceId: options.instanceId, tier, cwd, profileVersion: role.profileVersion,
+      mode, model, effort, speedTier, routingContext };
+    let acquireSignal = job.controller.signal;
+    let waitTimer: NodeJS.Timeout | undefined;
+    if (retry) {
+      const { startedAt, turnId, stage, status } = retry;
+      const limit = Math.min(this.idleTimeoutMs, this.totalTimeoutMs);
+      const remaining = Math.ceil(startedAt + limit - performance.now());
+      const timeout = new AcpTurnTimeoutError(limit === this.totalTimeoutMs ? "total" : "idle", limit);
+      if (remaining <= 0) throw timeout;
+      this.room.append(this.room.current(job), system("acp_setup_retry",
+        status === -32002 ? `@${role.handle} 的旧进程找不到会话，已退出。正在新进程中加载原会话。` :
+          `@${role.handle} 连接宿主暂时失败（${stage}，${status}）。尚未发送提示，原进程已退出，正在重试一次。`,
+        { roleId: role.id, nodeId: options.nodeId, requestEventId: job.sourceEventId, turnId, stage, status, audience: "progress" }));
+      const wait = new AbortController();
+      waitTimer = setTimeout(() => wait.abort(timeout), remaining).unref();
+      acquireSignal = AbortSignal.any([acquireSignal, wait.signal]);
+    }
     const lease = await this.pool.acquire(key, () => new AcpClient({ command: role.acpCommand,
       args: roleLaunchArgs(role, join(this.dataDir, "agy-isolation", role.id)), cwd, setupTimeoutMs: null,
       onProcessStart: (id) => this.ownProcess(job, id),
-    }), job.controller.signal, state.team?.maxConcurrency, options.dialogueSession);
+    }), acquireSignal, state.team?.maxConcurrency, options.dialogueSession).finally(() => clearTimeout(waitTimer));
     const { client } = lease;
     const turnId = randomUUID();
     const attemptStarted = performance.now();
-    const routingContext = options.dialogueSession ? JSON.stringify([model, effort, speedTier]) :
-      options.astraRouting ? "astra-routing-v1" : undefined;
     const permittedMcpTools = options.astraRouting ? [...options.actions ?? [], workerExperienceTool] : options.actions;
     let finish!: () => void;
     const finished = new Promise<void>((resolve) => { finish = resolve; });
@@ -353,8 +376,9 @@ export class TurnRunner {
     const signal = AbortSignal.any([job.controller.signal, active.controller.signal]);
     const turnActive = () => !signal.aborted && this.room.active(job);
     const interruption = () => signal.reason instanceof AcpTurnTimeoutError ? signal.reason : new TurnCancelledError();
-    const totalDeadline = attemptStarted + this.totalTimeoutMs;
-    let idleDeadline = attemptStarted + this.idleTimeoutMs;
+    const startedAt = retry?.startedAt ?? attemptStarted;
+    const totalDeadline = startedAt + this.totalTimeoutMs;
+    let idleDeadline = startedAt + this.idleTimeoutMs;
     let scheduledDeadline = Infinity;
     let deadline: NodeJS.Timeout | undefined;
     const checkDeadline = () => {
@@ -421,20 +445,21 @@ export class TurnRunner {
       }
     };
     let workerOutcome: WorkerOutcome = "failed";
+    let workerFailure: WorkerFailure | undefined;
     let contextThroughEventId = v9 ? this.store.roomEventCursor(room.id) : undefined;
     const expandedEventIds = new Set<number>();
     let effectStarted = false;
     let lastToolFailed = false;
     let recovery: { reason: "tool_denied" | "tools_failed"; firstStopReason: string } | undefined;
     try {
-      if (options.worker) this.store.startWorkerAttempt(room, role.id, { ...options.worker, turnId, startedAt: Date.now() });
+      if (options.worker) this.store.startWorkerAttempt(room, role.id, { ...options.worker, turnId, startedAt: Date.now() }, job.sourceEventId);
       const capabilities = await Promise.race([lease.ready, interrupted]);
       currentTurn();
       const uniqueMcpName = capabilities.systemPromptStrategy === "antigravity_meta";
-      let resumed = persistentSession && capabilities.supportsLoadSession &&
+      let resumed = persistentSession && (capabilities.supportsLoadSession || retry?.stage === "session/load") &&
         roleSession?.profileVersion === role.profileVersion && roleSession.cwd === cwd &&
         roleSession.routingContext === routingContext ? roleSession.acpSessionId : undefined;
-      let dispatched = false;
+      let dispatched: OrganizationAction["type"] | undefined;
       binding = this.mcp.bind({
         actions: options.actions ?? [],
         dispatch: async action => {
@@ -450,7 +475,7 @@ export class TurnRunner {
           dispatchPending = Promise.resolve(options.onAction(action, currentToolTurn));
           try {
             const receipt = await dispatchPending;
-            dispatched = true;
+            dispatched = action.type;
             return receipt;
           } finally {
             dispatchPending = undefined;
@@ -488,12 +513,15 @@ export class TurnRunner {
         },
         upsertMemoryEntry: (entry) => {
           const current = currentToolTurn();
-          const preferenceReception = usesWorkContext(current) && entry.target === "preference" &&
-            options.tier === "neon" && !options.instanceId && current.taskState.team?.neonRoleId === role.id;
           if (options.checkout === "private") throw new Error("An inspection checkout cannot publish project memory");
-          if (mode === "readonly" && !preferenceReception) throw new Error("Read-only turns cannot change memory");
-          if (entry.target === "preference" && (options.tier !== "neon" || current.taskState.team?.neonRoleId !== role.id)) {
-            throw new Error("Only the neon turn may update global preferences");
+          if (mode === "readonly") throw new Error("Read-only turns cannot change memory");
+          if (entry.target === "preference") {
+            const team = current.taskState.team;
+            const allowed = v9 ? team && lead && options.personalDialogue && !options.instanceId : tier === "neon" && role.id === team?.neonRoleId;
+            if (!allowed) throw new Error("Only a room lead in conversation with the operator may update global preferences");
+            if (v9 && entry.action === "remove" && entry.provenance?.sourceEventId !== job.sourceEventId) {
+              throw new Error("Removing a preference requires an explicit instruction from the current operator message");
+            }
           }
           if (recovery) throw new Error("Tool recovery cannot change memory");
           effectStarted = true;
@@ -509,7 +537,7 @@ export class TurnRunner {
         }),
       }, capabilities.supportsMcpHttp, uniqueMcpName);
       const mcpServer = binding.server;
-      const rolePrompt = composeRolePrompt(role.rolePrompt, role.handle, mode) + (v9 && mode === "readonly"
+      const rolePrompt = composeRolePrompt(role.rolePrompt, role.handle, mode, personal) + (v9 && mode === "readonly"
         ? " Use native read/search tools or standalone read-only commands. To check a configured remote branch, use git ls-remote <remote> refs/heads/<branch> without shell or SSH environment overrides. If a tool fails, continue with available evidence and identify what is unverified."
         : "");
       const override = settings?.override;
@@ -519,10 +547,10 @@ export class TurnRunner {
         sessionId, cwd, rolePrompt, mode, model, effort, speedTier, inherited, mcpServers: [mcpServer],
       });
       const created = await Promise.race([create(resumed).catch((error: unknown) => {
-        if (!resumed || !(error instanceof AcpProviderError)) throw error;
+        // A confirmed missing method cannot load any ID. A missing ID on a hot process still deserves a cold load.
+        const status = error instanceof AcpProviderError && error.recovery?.status;
+        if (status !== -32601 && !(status === -32002 && !lease.hot)) throw error;
         currentTurn();
-        if (lease.hot && error.kind === "provider_error") throw new AcpReattachError(error);
-        if (error.code !== -32002 && error.code !== -32601) throw error;
         resumed = undefined;
         return create();
       }), interrupted]);
@@ -612,7 +640,7 @@ export class TurnRunner {
         `Use only tools starting with mcp_${mcpServer.name}_ for this turn's myHarness work. Prior myharness-mcp tools and aliases are expired.\n` +
         "</active_mcp_server>\n\n" : "";
       const memoryPreview = memoryProfileContext(this.memoryProfiles, room.workspaceId,
-        options.tier === "neon" || options.dialogueSession === true && (role.id === state.team?.neonRoleId || role.id === state.team?.astraRoleId));
+        tier === "neon" || v9 && lead && !!state.team && (tier === "astra" || !!options.dialogueSession));
       const memoryDigest = options.dialogueSession ? createHash("sha256").update(memoryPreview).digest("hex") : undefined;
       const memory = dialogueCursor && memoryDigest === roleSession?.memoryDigest ? "" :
         dialogueCursor && !memoryPreview ? "The previous saved memory preview was cleared. Use the current room evidence.\n\n" : memoryPreview;
@@ -629,6 +657,7 @@ export class TurnRunner {
         workContext.delivery.acceptanceRevision = state.organization?.engineering?.acceptanceRevision;
         this.room.append(currentTurn(), system("context_prepared", undefined, {
           turnId, roleId: role.id, nodeId: options.nodeId, requestEventId: job.sourceEventId, mandateEpoch: job.epoch,
+          operatorInstructions: { revision: operator!.revision, scope: operator!.scope, applied: !!personal },
           taskSourceEventId: state.taskSourceEventId, ...workContext.delivery, access: mode, checkout: options.checkout ?? "project", tier,
         }));
       }
@@ -755,7 +784,10 @@ export class TurnRunner {
       const stopReason = interruptedTurn instanceof AcpTurnTimeoutError ? "timeout" : interruptedTurn ? "cancelled" :
         empty ? "empty_reply" : acpStopReason === "cancelled" ? "adapter_cancelled" : acpStopReason ?? "provider_error";
       const complete = stopReason === "end_turn";
-      if (empty) workerOutcome = "empty_reply";
+      if (empty) {
+        workerOutcome = "empty_reply";
+        workerFailure = emptyFailure?.reason;
+      }
       let mayHaveWritten: boolean | undefined;
       if (v9 && mode === "edit" && options.personalDialogue && (tier === "direct" || tier === "neon")) {
         if (effectStarted) mayHaveWritten = true;
@@ -772,7 +804,7 @@ export class TurnRunner {
           ...(workContext && { contextDelivery: { ...workContext.delivery,
             expandedEventIds: [...expandedEventIds],
             state: result || promptObserved ? "provided" : "unconfirmed" } }),
-          ...(job.side && { sideDiscussion: true }),
+          ...(job.side && (tier === "subagent" || dispatched === "explore" && complete ? { audience: "progress" } : { sideDiscussion: true })),
           ...(mayHaveWritten !== undefined && { mayHaveWritten }),
           ...(interruptedTurn instanceof AcpTurnTimeoutError && { timeoutKind: interruptedTurn.kind }),
           ...(acpStopReason === "cancelled" && !interruptedTurn && { acpStopReason }),
@@ -805,6 +837,13 @@ export class TurnRunner {
       workerOutcome = "completed";
       return { text: finalText, turnId, throughEventId:contextThroughEventId };
     } catch (error) {
+      if (error instanceof AcpProviderError) workerFailure = error.kind;
+      else if (error instanceof AcpConfigurationError) workerFailure = "configuration";
+      if (!retry && (v9 || lease.hot) && !active.sessionId && !effectStarted &&
+          error instanceof AcpProviderError && error.recovery) {
+        currentTurn();
+        return { turnId, startedAt, ...error.recovery };
+      }
       if (error instanceof AcpTurnTimeoutError) {
         workerOutcome = "timeout";
         error.message = client.diagnostic(error.message);
@@ -830,7 +869,7 @@ export class TurnRunner {
         }
       } finally {
         try {
-          if (options.worker) this.store.finishWorkerAttempt(turnId, workerOutcome, durationMs);
+          if (options.worker) this.store.finishWorkerAttempt(turnId, workerOutcome, durationMs, workerFailure);
         } finally {
           job.agents.delete(turnId);
           finish();

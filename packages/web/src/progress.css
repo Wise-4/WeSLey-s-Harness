@@ -1,5 +1,5 @@
 .mh-inspector-bar[data-progress] {
-  height: 44px;
+  height: 48px;
   padding-inline: 14px 8px;
   gap: 4px;
 }
@@ -28,14 +28,14 @@
 }
 .mh-inspector-content[data-panel="progress"] { padding: 0; }
 .mh-progress {
-  padding: 21px 20px 0;
+  padding: 22px 22px 0;
   color: var(--text);
   font-size: var(--fs-control);
   line-height: 1.65;
   overflow-wrap: anywhere;
 }
 .mh-progress :is(p, h2, h3) { margin: 0; }
-.mh-progress h2 { font-size: 15px; font-weight: 620; }
+.mh-progress h2 { font-size: 16px; font-weight: 620; }
 .mh-progress h3, .mh-plan-start label { font-size: 12px; font-weight: 590; color: var(--muted); }
 .mh-progress-heading {
   display: flex;
@@ -44,6 +44,23 @@
   min-width: 0;
 }
 .mh-progress-heading > svg { color: var(--accent-ink); }
+.mh-progress-heading[data-tone="warning"] > svg { color: var(--warning); }
+.mh-proposal-seq { font: var(--fs-meta)/1.3 var(--mono); color: var(--faint); }
+.mh-progress .mh-plan-content { display: grid; gap: 14px; }
+.mh-progress-section { display: grid; gap: 11px; border-top: 1px solid var(--line); padding-top: 14px; }
+.mh-progress > .mh-progress-section { margin-top: 18px; }
+.mh-progress .mh-work-next {
+  background: var(--accent-soft); border-radius: 8px; padding: 9px 12px; color: var(--accent-ink); font-size: var(--fs-control);
+}
+.mh-progress .mh-work-next[data-warning] { background: var(--warning-soft); color: var(--warning); }
+.mh-plan-scope { font-size: var(--fs-meta); color: var(--muted); text-wrap: pretty; }
+.mh-audit-record > p { margin-top: 8px; }
+.mh-work-evidence [data-passed="true"] { color: var(--good); }
+.mh-work-evidence [data-passed="false"] { color: var(--danger); }
+.mh-work-evidence .mh-evidence-links { flex-wrap: wrap; justify-content: flex-start; gap: 14px; }
+.mh-work-summary { max-height: 32vh; overflow: auto; }
+.mh-current-work ol { padding-inline-start: 1.4em; }
+.mh-current-work li + li { margin-top: 4px; }
 .mh-progress-heading > :is(.mh-progress-link, span:last-child) { margin-inline-start: auto; }
 .mh-progress-heading > span:last-child { color: var(--muted); font-size: var(--fs-meta); }
 .mh-progress-link {
@@ -58,31 +75,36 @@
 }
 .mh-progress-link:hover, .mh-progress summary:hover, .mh-progress-history > summary:hover { color: var(--accent-ink); }
 .mh-plan, .mh-current-work { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
-.mh-plan-headline { font-size: 15px; line-height: 1.65; font-weight: 565; text-wrap: pretty; }
+.mh-plan-headline { font-size: 15px; line-height: 1.7; font-weight: 560; text-wrap: pretty; }
 .mh-plan-steps {
+  counter-reset: step;
   display: grid;
   gap: 14px;
   list-style: none;
   padding: 3px 0 0;
   margin: 0;
 }
-.mh-plan-steps li { position: relative; padding-inline-start: 21px; }
+.mh-plan-steps li { position: relative; padding-inline-start: 32px; counter-increment: step; }
 .mh-plan-steps li::before {
-  content: "";
+  content: counter(step);
+  display: grid;
+  place-items: center;
   position: absolute;
-  top: .55em;
-  left: 3px;
-  width: 6px;
-  height: 6px;
-  border: 1.5px solid var(--muted);
+  top: 0;
+  left: 0;
+  height: 21px;
+  width: 21px;
+  border: 1px solid var(--outline);
+  font: 11px var(--mono);
   border-radius: 50%;
+  color: var(--muted);
 }
 .mh-plan-steps li:not(:last-child)::after {
   content: "";
   position: absolute;
-  top: calc(.55em + 12px);
-  bottom: calc(-.55em - 10px);
-  left: 6.5px;
+  top: 24px;
+  bottom: -11px;
+  left: 10px;
   border-inline-start: 1px solid var(--outline);
 }
 .mh-progress summary, .mh-progress-history > summary {
@@ -129,13 +151,14 @@
 }
 .mh-plan-picker select option { background: var(--surface); }
 .mh-progress code { font-size: 11px; }
-.mh-plan-start .button.primary { min-height: 36px; gap: 7px; }
+.mh-progress .button.primary { min-height: 37px; gap: 7px; border-radius: 9px; }
+.mh-plan-picker select { font-family: var(--mono); }
 .mh-progress-roles, .mh-work-evidence, .mh-progress-history {
   margin-top: 21px;
   padding-block: 15px;
   border-top: 1px solid var(--line);
 }
-.mh-progress-roles h3 { margin-bottom: 8px; }
+.mh-progress-roles summary span { margin-left: 5px; font: var(--fs-meta) var(--mono); color: var(--faint); }
 .mh-progress-roles button, .mh-work-items button {
   display: flex;
   gap: 10px;
@@ -157,7 +180,11 @@
 .mh-progress-history { margin: 0 20px; }
 .mh-progress-history[open] summary { margin-bottom: 10px; }
 .mh-progress-history .mh-stage-tree-scroll { padding-inline: 0; max-height: none; }
-.mh-work-branch code { margin-inline-start: auto; }
+.mh-work-branch {
+  background: var(--canvas); padding: 8px 10px; border-radius: var(--radius-sm);
+  font: var(--fs-meta)/1.55 var(--mono); color: var(--text);
+}
+.mh-work-branch code { margin-inline-start: auto; color: var(--muted); }
 .mh-work-goal, .mh-work-items strong {
   display: -webkit-box;
   overflow: hidden;
@@ -168,6 +195,8 @@
 .mh-current-work progress::-webkit-progress-bar { background: var(--line); border-radius: 4px; }
 .mh-current-work progress::-webkit-progress-value { background: var(--accent); border-radius: 4px; }
 .mh-work-items { list-style: none; margin: 0; padding: 0; }
+.mh-work-history { border-top: 1px solid var(--line); padding-top: 14px; }
+.mh-work-items small { display: -webkit-box; overflow: hidden; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .mh-work-items [data-stage="running"] svg:first-child { color: var(--running); }
 .mh-work-items [data-stage="merged"] svg:first-child { color: var(--accent-ink); }
 .mh-work-items :is([data-stage="conflict"], [data-stage="failed"]) svg:first-child { color: var(--danger); }

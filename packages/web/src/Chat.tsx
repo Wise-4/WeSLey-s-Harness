@@ -11,7 +11,7 @@ import type { EditorView } from "@codemirror/view";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
-  conversationApproval, decisionTextLimit, dialogueText, explicitWorktree, findRoleMentions, maskRoleMentionCode, normalizeRoleHandle, resolveMessageRoutePreview, roleHandlePattern,
+  conversationApproval, decisionTextLimit, dialogueText, explicitWorktree, findRoleMentions, hasExplicitRecipient, maskRoleMentionCode, normalizeRoleHandle, resolveMessageRoutePreview, roleHandlePattern,
   type CommandSpec, type DecisionCard, type DecisionInput, type EmptyFailure, type MemoryUndonePayload, type MemoryUpdatedPayload, type MessageMedia,
   type OrganizationState, type RoleProfile, type RoomFileReference,
 } from "@myharness/shared";
@@ -34,7 +34,7 @@ import "./chat.css";
 
 const timeFormat = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
 const visibleEvents = new Set<RoomEvent["kind"]>([
-  "human_message", "agent_message", "test_result", "commit_created", "technical_result", "decision_requested", "briefing",
+  "human_message", "agent_message", "test_result", "commit_created", "technical_result", "work_proposed", "work_audit", "acp_setup_retry", "decision_requested", "briefing",
   "restart_detected", "previous_processes_detached", "quota_exhausted", "paused", "stopped",
   "tool_denied", "attachment_notice", "worktree_missing", "memory.updated", "agent_silent",
 ]);
@@ -290,9 +290,10 @@ function FailedReply({ failure, turnId, onRetry, busy, recovered }: { failure: E
   </div>;
 }
 
-function ChatMessage({ event, role, rolesByHandle, display, operator, focused, onOpenSource, retryableTurnIds, onRetry, retryBusy, folds, collapseAllSignal }: {
+function ChatMessage({ event, role, recipient, rolesByHandle, display, operator, focused, onOpenSource, retryableTurnIds, onRetry, retryBusy, folds, collapseAllSignal }: {
   event: RoomEvent;
   role?: RoleProfile;
+  recipient?: RoleProfile;
   rolesByHandle: ReadonlyMap<string, RoleProfile>;
   display: ChatDisplay;
   operator: OperatorProfile;
@@ -326,6 +327,7 @@ function ChatMessage({ event, role, rolesByHandle, display, operator, focused, o
     <RoleAvatar role={human ? operatorRole : author} />
     <div className="mh-message-content">
       <MessageHeading role={role} human={human} humanName={operator.name} at={event.createdAt} options={display === "briefing" ? undefined : payload?.configOptions}>
+        {recipient && !hasExplicitRecipient(body ?? "") && <span className="mh-handle" data-role-tone={roleTone(recipient)}>→ @{recipient.handle}</span>}
         {human && payload?.mode === "supplement" && <span className="mh-model-tag">已补充给主任务</span>}
         {human && payload?.mode === "steer" && <span className="mh-model-tag">已纠偏</span>}
         <CopyMarkdown text={body} />
@@ -397,7 +399,9 @@ function BriefingCard({ event, focused, omitSummary, roles, folds, collapseAllSi
   collapseAllSignal?: CollapseAllSignal;
 }) {
   const brief = event.payload as NonNullable<OrganizationState["briefing"]>;
-  const title = omitSummary ? "交付验证与改动" : "neon 简报";
+  const authorId = (event.payload as { authorRoleId?: string }).authorRoleId;
+  const author = authorId && [...roles.values()].find(role => role.id === authorId);
+  const title = omitSummary ? "交付验证与改动" : author ? author.displayName + " 的简报" : "任务简报";
   const preview = omitSummary ? `${brief.files.length} 个改动文件` : brief.summary;
   const [collapsed, setCollapsed] = useMessageFold(folds, event.id, collapseAllSignal);
   const folded = collapsed && !focused;
@@ -510,6 +514,7 @@ const TimelineEvent = memo(function TimelineEvent({ event, roles, rolesByHandle,
     case "human_message":
     case "agent_message":
       return <ChatMessage event={event} role={role} rolesByHandle={rolesByHandle} display={display} operator={operator} focused={focused}
+        recipient={event.kind === "human_message" ? roles.get((event.payload as { recipientRoleId?: string })?.recipientRoleId ?? "") : undefined}
         onOpenSource={onOpenSource} retryableTurnIds={retryableTurnIds} onRetry={onRetry} retryBusy={retryBusy}
         folds={folds} collapseAllSignal={collapseAllSignal} />;
     case "test_result":
@@ -521,12 +526,45 @@ const TimelineEvent = memo(function TimelineEvent({ event, roles, rolesByHandle,
         {event.contentText && <code className="mh-commit-sha">{event.contentText}</code>}
       </EvidenceCard>;
     }
+    case "acp_setup_retry":
+      return <EvidenceCard event={event} focused={focused} Icon={RotateCcw} title="正在重新连接模型">
+        <p>{event.contentText}</p>
+      </EvidenceCard>;
+    case "work_proposed": {
+      const owner = role ?? roles.get((event.payload as { roleId?: string }).roleId ?? "");
+      return <details id={`event-${event.id}`} className="mh-recorded-plan" key={String(focused)}
+        tabIndex={-1} data-memory-target={focused || undefined} open={focused || undefined}>
+        <summary><ListChecks size={15} />{owner?.displayName ?? "团队"} 的方案 · #{event.seq}
+          <ChevronDown size={14} /><Timestamp at={event.createdAt} /></summary>
+        <MessageMarkdown text={event.contentText ?? ""} roles={rolesByHandle} />
+      </details>;
+    }
+    case "work_audit": {
+      const audit = event.payload as import("@myharness/shared").EngineeringAudit;
+      return <EvidenceCard event={event} focused={focused} Icon={ListChecks} title="独立审查"
+        result={audit.verdict === "pass" ? "通过" : "需修订"} tone={audit.verdict === "pass" ? "good" : "warn"}>
+        <MessageMarkdown text={audit.summary} roles={rolesByHandle} />
+        {audit.findings.map((finding, index) => <p key={index}>{finding}</p>)}
+        {Object.values(audit.coverage).map((item, index) => <p key={index}>{item.status === "unverified" && "未验证 · "}{item.detail}</p>)}
+      </EvidenceCard>;
+    }
     case "technical_result": {
       const result = event.payload as import("@myharness/shared").EngineeringResult;
-      return <EvidenceCard event={event} focused={focused} Icon={ListChecks} title="Astra 的工程结论" tone="good">
-        <p>{result.summary}</p>
-        {result.limitations.map((item,i) => <p key={i}>未覆盖：{item}</p>)}
-        {result.evidenceEventIds.map(id => <button key={id} onClick={() => onOpenSource({id,roomId:event.roomId,sourceEventId:id,title:"工程证据 #"+id,snippet:"",createdAt:event.createdAt})}>证据 #{id}</button>)}
+      const title = { change: "改动已验收", diagnosis: "诊断结论", poc: "实验结论" }[result.kind];
+      return <EvidenceCard event={event} focused={focused} Icon={ListChecks} title={title} tone="good"
+        controls={<CopyMarkdown text={result.summary} />}>
+        <MessageMarkdown text={result.summary} roles={rolesByHandle} />
+        {result.experiment && <dl className="mh-experiment">
+          <dt>预期</dt><dd>{result.experiment.expectation}</dd>
+          <dt>实测</dt><dd>{result.experiment.observation}</dd>
+          <dt>范围</dt><dd>{result.experiment.scope}</dd>
+        </dl>}
+        {result.limitations.map((item,i) => <p className="mh-result-limit" key={i}>未验证 · {item}</p>)}
+        <div className="mh-result-links">{result.evidenceEventIds.map((id,i) => {
+          const label = result.kind === "change" && i < 2 ? (i === 0 ? "回归结果" : "审查记录") : "证据 " + (i + 1);
+          return <button type="button" key={id} onClick={() => onOpenSource({id,roomId:event.roomId,sourceEventId:id,title:label,snippet:"",createdAt:event.createdAt})}>
+            {label}<ArrowRight size={13} /></button>;
+        })}</div>
       </EvidenceCard>;
     }
     case "decision_requested":
@@ -573,6 +611,8 @@ const TimelineEvent = memo(function TimelineEvent({ event, roles, rolesByHandle,
 });
 
 interface ChatTimelineProps {
+  proposalId?: number;
+  onShowPlan?(): void;
   room: RoomDetail;
   roles: RoleProfile[];
   display?: ChatDisplay;
@@ -599,7 +639,7 @@ type ProcessPayload = {
   emptyFailure?: EmptyFailure; code?: number; timedOut?: boolean; signal?: string;
 };
 
-function RoomTimeline({ room, roles, display = "briefing", operator = defaultOperatorProfile, focusedSource, historyTarget,
+function RoomTimeline({ room, roles, proposalId, onShowPlan, display = "briefing", operator = defaultOperatorProfile, focusedSource, historyTarget,
   onOpenSource, onStopTurn, stoppingTurnIds, onRetry, retryBusy, onLoadHistory, onDecide, onOpenStage, collapseAllSignal }: ChatTimelineProps) {
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [historyError, setHistoryError] = useState<{ message: string; until?: number }>();
@@ -640,6 +680,8 @@ function RoomTimeline({ room, roles, display = "briefing", operator = defaultOpe
   const roleByHandle = useMemo(() => new Map(roles.map((role) => [normalizeRoleHandle(role.handle), role])), [roles]);
   const { organization, team, mandateEpoch, taskSourceEventId, finalCommitSha, taskBranch } = room.taskState;
   const activeCard = organization?.decision;
+  const partnerId = room.conversationRoleId ?? team?.neonRoleId ?? team?.astraRoleId;
+  const partner = partnerId && roleById.get(partnerId);
   const [accepted, setAccepted] = useState<DecisionInput>();
   const [submitting, setSubmitting] = useState(false);
   const deciding = useRef(false);
@@ -659,10 +701,16 @@ function RoomTimeline({ room, roles, display = "briefing", operator = defaultOpe
 
   const { events, undoneMemory, answers, activeCardEvent } = useMemo(() => {
     const list: RoomEvent[] = [];
+    const reported = new Set<number>();
     const undoneMemory = new Set<number>();
     const answers = new Map<string, DecisionInput>();
     let activeCardEvent: RoomEvent | undefined;
     for (const event of room.events) {
+      if (event.kind === "technical_result") reported.add((event.payload as {taskSourceEventId: number}).taskSourceEventId);
+      if (event.kind === "briefing" && event.id !== target?.id) {
+        const brief = event.payload as { technical?: boolean; taskSourceEventId: number };
+        if (brief?.technical && reported.has(brief.taskSourceEventId)) continue;
+      }
       if (event.kind === "memory.undone") undoneMemory.add((event.payload as MemoryUndonePayload).eventId);
       if (event.kind === "human_message") {
         const answer = event.payload as DecisionInput | undefined;
@@ -716,7 +764,7 @@ function RoomTimeline({ room, roles, display = "briefing", operator = defaultOpe
     for (const event of events) {
       const payload = event.payload as ProcessPayload | undefined;
       const focused = target?.id === event.id;
-      if (!focused && (event.payload as {audience?:string} | undefined)?.audience === "progress") continue;
+      if (!focused && (event.kind === "work_audit" || (event.payload as {audience?:string} | undefined)?.audience === "progress")) continue;
       if (!focused && event.kind === "technical_result" && narrated.has((event.payload as {taskSourceEventId:number}).taskSourceEventId)) continue;
       const isAgent = event.kind === "agent_message";
       const role = roleById.get(event.actorId);
@@ -831,10 +879,15 @@ function RoomTimeline({ room, roles, display = "briefing", operator = defaultOpe
         {expanded && <div className="mh-process-history">{entry.map((event) => renderEvent(event, "timeline"))}</div>}
       </div>;
     }
-    return <div key={id} data-timeline-row={id} className="mh-timeline-row">{renderEvent(entry)}</div>;
+    return <div key={id} data-timeline-row={id} className="mh-timeline-row">
+      {renderEvent(entry)}
+      {id === proposalId && onShowPlan && <button type="button" className="mh-review-plan" onClick={onShowPlan}>
+        <ListChecks size={15} /> 核对方案 #{entry.seq} 和执行目标 <ArrowRight size={14} />
+      </button>}
+    </div>;
   }), [entries, start, end, roleById, roleByHandle, organization, mandateEpoch, taskSourceEventId, onOpenStage,
     display, operator, target?.id, finalCommitSha, taskBranch, onOpenSource, retryableTurnIds, onRetry, retryBusy,
-    undoneMemory, decisionProps, omitBriefingIds, folds, collapseAllSignal, expandedProcesses, toggleProcess]);
+    undoneMemory, decisionProps, omitBriefingIds, folds, collapseAllSignal, expandedProcesses, toggleProcess, proposalId, onShowPlan]);
   const historyBusy = loadingHistory || until !== undefined && autoHistory.current !== until;
   return <section className="mh-timeline" aria-label="房间消息" data-display={display}>
     <div className="mh-timeline-scroll" ref={timeline.view} onScroll={trackScroll} tabIndex={0}>
@@ -847,8 +900,8 @@ function RoomTimeline({ room, roles, display = "briefing", operator = defaultOpe
         </div>}
         {entries.length === 0 && !activeCard && room.liveTurns.length === 0 && <div className="mh-chat-empty">
           <span><MessageSquare size={22} aria-hidden="true" /></span>
-          <strong>发一条消息开始协作</strong>
-          <p>直接给 neon 发消息，或在开头 @ 单个角色直聊。</p>
+          <strong>{partner ? "和 " + partner.displayName + " 聊聊这件事" : "发一条消息开始协作"}</strong>
+          <p>{partner ? "把你知道的情况和想解决的问题发过来。可以先讨论，再决定是否执行。" : "点名一个角色开始对话，或在团队配置里选定负责人。"}</p>
           <div className="mh-chat-empty-hints">
             <span><kbd>@</kbd> 点名角色</span>
             <span><kbd>Enter</kbd> 发送</span>
@@ -866,10 +919,10 @@ function RoomTimeline({ room, roles, display = "briefing", operator = defaultOpe
           const role = roleById.get(turn.roleId);
           const stopping = stoppingTurnIds?.has(turn.turnId) ?? false;
           const onStop = () => onStopTurn(turn.turnId);
-          const worker = turn.nodeId ? organization?.nodes.find(({ id, tier }) => id === turn.nodeId && tier !== "neon") : undefined;
-          if (display === "briefing" && worker) {
-            return <ProcessCapsule key={turn.turnId} label={`@${role?.handle ?? turn.roleId} · 执行中`} live
-              onOpenStage={onOpenStage} nodeId={worker.id}>
+          const node = turn.nodeId ? organization?.nodes.find(({ id }) => id === turn.nodeId) : undefined;
+          if (display === "briefing" && turn.nodeId && node?.tier !== "neon") {
+            return <ProcessCapsule key={turn.turnId} label={`@${role?.handle ?? turn.roleId} · ${node ? "执行中" : "独立调查中"}`} live
+              onOpenStage={node ? onOpenStage : onShowPlan} nodeId={node?.id}>
               <button type="button" className="icon-button" disabled={stopping} onClick={onStop}
                 aria-label={role ? `停止 @${role.handle}` : "停止回合"} title="仅停止此回合"><Square size={11} /></button>
             </ProcessCapsule>;
@@ -916,6 +969,8 @@ export interface ComposerHandle {
 }
 
 interface ComposerProps {
+  newWork?: boolean;
+  onModel?(roleId: string): void;
   plan?: ProposalView;
   onShowPlan?(): void;
   showPlanLink?: boolean;
@@ -931,9 +986,9 @@ export function Composer(props: ComposerProps) {
   return <RoomComposer key={props.room.id} {...props} />;
 }
 
-function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref, plan, showPlanLink, onShowPlan }: ComposerProps) {
+function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref, plan, showPlanLink, onShowPlan, onModel, newWork = true }: ComposerProps) {
   const [draftStore] = useState(() => roomDraft(room.id));
-  const { content: { text, reviewTaskHead, recipient: draftRecipient }, images, references, phase, error } =
+  const { content: { text, reviewTaskHead, recipient: draftRecipient, recipientRoleId }, images, references, phase, error } =
     useSyncExternalStore(draftStore.subscribe, draftStore.read, draftStore.read);
   const [caret, setCaret] = useState<number | undefined>(0);
   const [index, setIndex] = useState(0);
@@ -958,22 +1013,24 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref, plan,
   const expanded = !!currentMention;
   const activeOptionId = expanded && optionCount ? `${listId}-${highlight}` : undefined;
   const hasContent = !!text.trim() || images.length > 0;
-  const flowVersion = room.messageFlowVersion ?? room.taskState.organization?.flowVersion ?? 8;
-  const routeOptions = { flowVersion, conversationRoleId: room.conversationRoleId };
-  const teamDraft = flowVersion === 9 && (!!reviewTaskHead || draftRecipient === "team");
-  const route = (!composing && hasContent) || flowVersion === 9
-    ? resolveMessageRoutePreview({ text: composing ? "" : text, recipient: teamDraft ? "team" : undefined }, roles, room, routeOptions) : undefined;
-  const partner = flowVersion === 9 && room.conversationRoleId ? roles.find(role => role.id === room.conversationRoleId) : undefined;
-  const canSwitchRecipient = partner && !reviewTaskHead &&
-    (!text.includes("@") || resolveMessageRoutePreview({ text, recipient: "team" }, roles, room, routeOptions).kind === "neon");
+  const { team, organization: org } = room.taskState;
+  const flowVersion = room.messageFlowVersion ?? org?.flowVersion ?? 8;
+  const v9 = flowVersion === 9;
+  const address = !v9 ? {} : reviewTaskHead || draftRecipient === "team" ? { recipient: "team" as const } : { recipientRoleId };
+  const route = v9 || (!composing && hasContent)
+    ? resolveMessageRoutePreview({ text: composing ? "" : text, ...address }, roles, room,
+      { flowVersion, conversationRoleId: room.conversationRoleId }) : undefined;
+  const explicitRecipient = v9 && !composing && hasExplicitRecipient(text);
+  const leads = useMemo(() => [team?.astraRoleId, team?.neonRoleId]
+    .map(id => roles.find(role => role.id === id)).filter(role => role !== undefined), [roles, team]);
+  const others = useMemo(() => roles.filter(role => !leads.includes(role)), [roles, leads]);
   const staleReview = !!reviewTaskHead && reviewTaskHead !== room.taskState.finalCommitSha;
-  const directReview = !!reviewTaskHead && route?.kind === "direct";
-  const invalidRoute = staleReview || directReview || route?.kind === "invalid";
-  const org = room.taskState.organization;
-  const astraRole = flowVersion === 9 ? roles.find(({ id }) => id === room.taskState.team?.astraRoleId) : undefined;
-  const workRoute = astraRole && !reviewTaskHead
-    ? resolveMessageRoutePreview({ text }, roles, room, { flowVersion }) : undefined;
-  const workTarget = workRoute?.kind === "neon" || (workRoute?.kind === "direct" && workRoute.roleId === astraRole?.id);
+  const soloReview = v9 && !!reviewTaskHead && !!team && !team.neonRoleId && !explicitRecipient;
+  const directReview = !!reviewTaskHead && route?.kind === "direct" && !soloReview;
+  const invalidRoute = staleReview || directReview || soloReview && !newWork || route?.kind === "invalid";
+  const astraRole = v9 ? roles.find(({ id }) => id === team?.astraRoleId) : undefined;
+  const workTarget = newWork && astraRole && !reviewTaskHead && route?.kind !== "invalid" &&
+    (!(explicitRecipient || recipientRoleId) || route?.roleId === astraRole.id);
   const canStartWork = !!workTarget && (!org || org.phase === "done") &&
     !room.taskState.processCheck && !room.hasActiveJob && room.status === "idle";
   const queueSend = room.hasActiveJob && route?.kind === "neon" && !org?.decision;
@@ -981,20 +1038,28 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref, plan,
     !org.engineering?.publishing && !org.engineering?.result && !reviewTaskHead && hasContent &&
     ["discussing", "coding", "auditing"].includes(room.status);
   const canSupplement = activeWork && (route?.kind === "neon" || route?.kind === "direct" &&
-    [room.taskState.team?.neonRoleId, room.taskState.team?.astraRoleId].includes(route.roleId));
+    [team?.neonRoleId, team?.astraRoleId].includes(route.roleId));
   const canSteer = (queueSend || activeWork && route?.kind === "direct" && route.roleId === astraRole?.id) && org && org.phase !== "done" && !reviewTaskHead &&
     !org.engineering?.publishing && !org.engineering?.result &&
     !org.nodes.some(node => node.workerSetup?.status === "running") && room.taskState.setup?.status !== "running" && ["discussing", "coding", "auditing"].includes(room.status);
   const sendDisabled = sending || !!phase || composing || !hasContent || invalidRoute || room.status === "stopping";
   const recipient = route && route.kind !== "invalid" ? roles.find(({ id }) => id === route.roleId) : undefined;
-  const approval = !composing && !reviewTaskHead && plan?.proposal && recipient &&
-    (recipient.id === astraRole?.id || recipient.id === room.taskState.team?.neonRoleId) &&
-    conversationApproval(dialogueText(text, recipient.handle)) && !explicitWorktree(text) ? plan.proposal : undefined;
+  const model = v9 && recipient && (room.sessions.find(item => item.roleId === recipient.id)?.override?.model ?? recipient.model);
+  const approving = !composing && !reviewTaskHead && recipient &&
+    (recipient.id === astraRole?.id || recipient.id === team?.neonRoleId) &&
+    conversationApproval(dialogueText(text, recipient.handle)) && !explicitWorktree(text);
+  const approval = approving ? plan?.proposal : undefined;
+  const waitingForPlan = approving && (plan?.loading || !!plan?.error);
   const destination = approval && plan?.selected;
   const routeLabel = approval ? "执行方案 · @" + astraRole?.handle
+    : soloReview && recipient ? `修订任务 · @${recipient.handle}`
     : route?.kind === "direct" && recipient ? `直聊 @${recipient.handle}`
-    : flowVersion === 9 ? (route?.kind === "neon" && recipient ? `团队 · @${recipient.handle}` : "未选择接收方") : "neon";
+    : v9 ? (route?.kind === "neon" && recipient ? `团队 · @${recipient.handle}` : "未选择接收方") : "neon";
+  const routePreview = <span className="mh-composer-route" role="status" aria-label="消息接收方" title={routeLabel}>
+    <ArrowRight size={13} aria-hidden="true" /><span>{routeLabel}</span>
+  </span>;
   const hint = staleReview ? "批注所基于的提交已变更，请核对后重新选择。"
+    : soloReview && !newWork ? "当前服务未开启 V9 新委托。可切到 V9 后继续交办这条批注。"
     : directReview ? "任务批注由团队接收。请移除收件人点名，或取消沿用原提交。"
     : route?.kind === "invalid" ? route.message : "";
   const lastHumanText = useMemo(() =>
@@ -1077,23 +1142,28 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref, plan,
   useImperativeHandle(ref, () => ({ insertReviewDraft, focus: () => editor.current?.focus() }));
 
   function cancelReviewBase() {
-    draftStore.update({ content: { text, recipient: draftRecipient } });
+    draftStore.update({ content: { text, recipient: draftRecipient, recipientRoleId } });
+  }
+
+  function selectRecipient(roleId?: string) {
+    draftStore.update({ content: { ...draftStore.read().content, recipient: roleId ? undefined : "team", recipientRoleId: roleId }, error: undefined });
+    editor.current?.focus();
   }
 
   async function submit(mode?: "steer" | "work" | "supplement") {
     const submitted = draftStore.read();
     if (sendDisabled || editor.current?.compositionStarted || submitted.phase ||
         (mode === "steer" && !canSteer) || (mode === "work" && !canStartWork) || (mode === "supplement" && !canSupplement)) return;
-    if (approval && !destination) {
+    if (waitingForPlan || approval && !destination) {
       onShowPlan?.();
       return;
     }
     const draft: MessageDraft = {
-      ...submitted.content,
-      ...(teamDraft && { recipient: "team" }),
+      text: submitted.content.text, reviewTaskHead, ...address,
       ...(approval && destination ? { mode: "work" as const, proposal: { eventId: approval.eventId, ...destination },
         requestId: crypto.randomUUID() }
-        : mode === "steer" || mode === "supplement" ? { mode, expectedEpoch: room.taskState.mandateEpoch } : mode === "work" ? { mode }
+        : mode === "steer" || mode === "supplement" ? { mode, expectedEpoch: room.taskState.mandateEpoch }
+        : mode === "work" || soloReview ? { mode: "work" as const }
         : queueSend ? { mode: "queue" } : {}),
       ...(submitted.references.length > 0 && { fileReferences: submitted.references }),
     };
@@ -1195,9 +1265,31 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref, plan,
             onClick={cancelReviewBase}><X size={13} aria-hidden="true" /></button>
         </div>
       </div>}
+      {v9 && <div className="mh-composer-address">
+        {routePreview}
+        {approval ? <small>{destination ? `${destination.branch} · ${destination.head.slice(0, 8)}` : "请选择执行分支"}</small>
+          : explicitRecipient ? <small>正文点名优先</small>
+          : !reviewTaskHead && <div className="mh-composer-recipients" role="group" aria-label="选择下一条消息的接收方">
+            {team && route?.kind !== "neon" && (team.neonRoleId || recipient?.id !== team.astraRoleId) &&
+              <button type="button" disabled={sending || !!phase || composing} onClick={() => selectRecipient()}>切回团队</button>}
+            {leads.map(role => route?.kind === "direct" && role.id === route.roleId ? null :
+              <button type="button" key={role.id} disabled={sending || !!phase || composing}
+                title={`与 ${role.displayName} 直聊`} aria-label={`${role.id === room.conversationRoleId ? "切回" : "发给"} @${role.handle}`}
+                onClick={() => selectRecipient(role.id)}>@{role.handle}</button>)}
+            {others.length > 0 && <select aria-label="其他直聊角色" value="" disabled={sending || !!phase || composing}
+              onChange={event => selectRecipient(event.target.value)}>
+              <option value="" disabled>{leads.length ? "其他角色" : "选择角色"}</option>
+              {others.map(role => <option key={role.id} value={role.id}>@{role.handle}</option>)}
+            </select>}
+          </div>}
+        {model && recipient && !approval && !reviewTaskHead && onModel && <button type="button" className="mh-recipient-model"
+          aria-label={`设置 @${recipient.handle} 的房间模型`} title={`房间配置 · ${model}`} onClick={() => onModel(recipient.id)}>
+          <span>{model}</span><ChevronDown size={13} />
+        </button>}
+      </div>}
       {hint && <p className="mh-composer-error" role="status">{hint}</p>}
       <div className="mh-composer-field" data-composing={composing || undefined} onScrollCapture={positionMentions}>
-        <Suspense fallback={<div className="mh-composer-input mh-composer-loading" aria-busy="true" />}>
+        <Suspense fallback={<div className="mh-composer-input" aria-busy="true" />}>
           <MarkdownComposer editor={editor} text={text} source={source} listId={activeOptionId ? listId : undefined}
             activeOptionId={activeOptionId} onChange={updateText} onSelection={trackSelection}
             onFocus={setFocused} onComposition={setComposing} onKeyDown={handleKey} onSubmit={() => { void submit(); }} />
@@ -1230,7 +1322,7 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref, plan,
       </div>
       <DraftMedia images={images} references={references} warning={[error, media.warning].filter(Boolean).join("\n")}
         onRemoveImage={media.removeImage} onRemoveReference={media.removeReference} />
-      <div className="mh-composer-bar" data-v9={flowVersion === 9 || undefined}>
+      <div className="mh-composer-bar">
         <AddImagesButton onAdd={media.addImages} />
         <button type="button" className="icon-button mh-mention-button" onClick={() => insertAtCaret("@")}
           aria-label={roles.length ? "点名角色" : "引用文件"} title="点名角色或查找文件">
@@ -1241,31 +1333,28 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref, plan,
           aria-label={source ? "返回 Markdown 排版" : "Markdown 源码"} title={source ? "返回 Markdown 排版" : "Markdown 源码"}>
           <Code2 size={16} aria-hidden="true" />
         </button>
-        <span className="mh-composer-route" role="status" aria-label="消息接收方" title={routeLabel}>
-          {route?.kind !== "direct" && <ArrowRight size={13} aria-hidden="true" />}{routeLabel}
-        </span>
-        {canSwitchRecipient && <button type="button" className="button secondary" disabled={sending || !!phase}
-          title={teamDraft ? "下一条消息沿用上次直聊" : "下一条消息交给团队"} onClick={() => {
-            draftStore.update({ content: { ...draftStore.read().content, recipient: teamDraft ? undefined : "team" } });
-            editor.current?.focus();
-          }}>{teamDraft ? `切回 @${partner.handle}` : "切回团队"}</button>}
-        {canSupplement && <button type="button" className="button secondary mh-steer" disabled={sendDisabled}
-          title="把补充信息交给当前主任务，正在运行的工作继续" onClick={() => { void submit("supplement"); }}>补充给任务</button>}
-        {canSteer && <button type="button" className="button secondary mh-steer" title="中断当前执行并按新要求调整，保留已有产出"
-          disabled={sendDisabled} onClick={() => { void submit("steer"); }}>
-          立即纠偏
-        </button>}
-        {showPlanLink && plan?.proposal && !approval && <button type="button" className="button secondary mh-steer"
-          onClick={onShowPlan}>查看方案</button>}
-        {workTarget && !plan?.proposal && (!org || org.phase === "done") && <button type="button" className="button secondary mh-steer"
-          title="从当前工作区发起工程委托，Astra 可派发子任务并组织验收"
-          disabled={sendDisabled || !canStartWork} onClick={() => { void submit("work"); }}>
-          交给 Astra 执行
-        </button>}
-        <button type="submit" className="button primary mh-send" disabled={sendDisabled}
-          aria-keyshortcuts="Control+Enter Meta+Enter" title="⌘ / Ctrl + Enter 发送">
-          {encoding ? "读取图片中" : sending || phase ? "发送中" : approval ? destination ? "执行" : "选择目标" : queueSend ? "排在当前轮后" : "发送"} <ArrowUp size={15} aria-hidden="true" />
-        </button>
+        {!v9 && routePreview}
+        <div className="mh-composer-actions">
+          {canSupplement && <button type="button" className="button" disabled={sendDisabled} aria-label="补充给任务"
+            title="把补充信息交给当前主任务，正在运行的工作继续" onClick={() => { void submit("supplement"); }}>
+            补充给任务<small>不中断执行</small>
+          </button>}
+          {canSteer && <button type="button" className="button mh-steer" aria-label="立即纠偏" title="中断当前执行并按新要求调整，保留已有产出"
+            disabled={sendDisabled} onClick={() => { void submit("steer"); }}>
+            立即纠偏<small>中断后调整</small>
+          </button>}
+          {showPlanLink && plan?.proposal && !approval && <button type="button" className="button"
+            onClick={onShowPlan}>查看方案</button>}
+          {workTarget && !plan?.proposal && (!org || org.phase === "done") && <button type="button" className="button"
+            title="从当前工作区发起工程委托，Astra 可派发子任务并组织验收"
+            disabled={sendDisabled || !canStartWork} onClick={() => { void submit("work"); }}>
+            交给 Astra 执行
+          </button>}
+          <button type="submit" className="button primary mh-send" disabled={sendDisabled || !!(waitingForPlan && plan?.loading)}
+            aria-keyshortcuts="Control+Enter Meta+Enter" title="⌘ / Ctrl + Enter 发送">
+            {encoding ? "读取图片中" : sending || phase ? "发送中" : waitingForPlan ? plan?.loading ? "核对中" : "核对方案" : approval ? destination ? "执行" : "选择目标" : queueSend ? "排在当前轮后" : "发送"} <ArrowUp size={15} aria-hidden="true" />
+          </button>
+        </div>
       </div>
     </form>
   </div>;

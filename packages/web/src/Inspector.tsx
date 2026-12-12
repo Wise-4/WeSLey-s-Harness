@@ -343,6 +343,7 @@ interface StageProps {
   onSend(draft: MessageDraft): Promise<void>;
   onResume(): void;
   onDiffVisible(visible: boolean): void;
+  onDelivery?(): void;
   archived?: boolean;
   deliveryActions?: ReactNode;
   room: RoomDetail;
@@ -361,7 +362,7 @@ interface StageProps {
 const noNodes: ExecutionNode[] = [];
 
 function InspectorTabs({ room, archived = room.archivedAt != null, onLocateEvent, onOpenSource, onOpenMemory, onModel, onClose, roles, onComposeReview,
-  deliveryActions, stageRequest, busy, onRestored, onSend, onResume, onDiffVisible, plan }: StageProps) {
+  deliveryActions, stageRequest, busy, onRestored, onSend, onResume, onDiffVisible, onDelivery, plan }: StageProps) {
   const id = useId();
   const scroller = useRef<HTMLDivElement>(null);
   const tabButtons = useRef<Array<HTMLButtonElement | null>>([]);
@@ -410,6 +411,7 @@ function InspectorTabs({ room, archived = room.archivedAt != null, onLocateEvent
   useEffect(() => {
     if (stageRequest?.roomId !== room.id) return;
     setView(stageRequest.nodeId ? { nodeId: stageRequest.nodeId } : stageRequest.progress && v9 ? "progress" : "diff");
+    if (stageRequest.progress && scroller.current) scroller.current.scrollTop = 0;
     if (stageRequest.source) setSource(stageRequest.source);
   }, [stageRequest, room.id, v9]);
 
@@ -504,7 +506,7 @@ function InspectorTabs({ room, archived = room.archivedAt != null, onLocateEvent
         className="mh-inspector-content" data-panel={value} id={`${id}-panel-${value}`} aria-labelledby={`${id}-tab-${value}`}>
         {tab === "progress" && value === "progress" && <>
           <RoomProgress room={room} plan={plan} roles={roles} busy={busy} onSend={onSend} onResume={onResume}
-            onLocateEvent={onLocateEvent} onDiff={() => setView("diff")}
+            onLocateEvent={onLocateEvent} onDiff={() => setView("diff")} onDelivery={onDelivery}
             onNode={node => setView({ nodeId: node.id, roleId: node.roleId })}
             onParticipant={roleId => {
               const node = nodes.find(item => item.roleId === roleId && item.tier !== "subagent");

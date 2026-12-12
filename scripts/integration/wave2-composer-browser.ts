@@ -56,7 +56,9 @@ try {
       const { pathname, searchParams } = new URL(request.url());
       let json: unknown = [];
       let status = 200;
-      if (pathname === "/api/workspaces") {
+      if (pathname === "/api/runtime") {
+        json = { newFlow: 8 };
+      } else if (pathname === "/api/workspaces") {
         json = [{ id: workspaceId, name: "Fixture", defaultBranch: "main", repoRoot: server.config.root, createdAt: 1 }];
       } else if (pathname === `/api/workspaces/${workspaceId}/rooms`) {
         json = [alpha, beta];

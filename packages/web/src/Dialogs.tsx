@@ -1,8 +1,8 @@
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ArrowUp, ChevronRight, Folder, FolderGit2, Plus, RotateCcw, Type, X } from "lucide-react";
-import { routingCapabilityLimit, suggestedTeam, summarizeWorkerAttempts, workerExperienceLimit, workerFeedbackSampleSize,
+import { routingCapabilityLimit, speedTierValues, suggestedTeam, summarizeWorkerAttempts, workerExperienceLimit, workerFeedbackSampleSize,
   type DeliveryPreview, type ManagedWorktree, type PreviousProcessAcknowledgement, type RoleProfile, type RoleRouting, type SpeedTier, type TeamConfig,
-  type WorkerExperience, type WorkerFeedback, type WorkerOutcome, type WorkspaceSettingsUpdate, type WorktreePruneResult } from "@myharness/shared";
+  type WorkerCombinationSummary, type WorkerExperience, type WorkerFailure, type WorkerFeedback, type WorkerOutcome, type WorkspaceSettingsUpdate, type WorktreePruneResult } from "@myharness/shared";
 import { api, ApiError, errorText, roomPath, workspacePath } from "./api.js";
 import { avatarGlyph, avatarPresets, RoleAvatar } from "./Avatar.js";
 import { readDefaultTeam, saveDefaultTeam } from "./preferences.js";
@@ -18,11 +18,12 @@ export type DialogRequest =
   | { kind: "delivery"; room: RoomSummary }
   | { kind: "roles"; roleId?: string }
   | { kind: "renameRoom" | "deleteRoom"; room: RoomSummary }
-  | { kind: "team"; room?: RoomSummary }
+  | { kind: "team"; room?: RoomSummary; takeoverProposalId?: number }
   | { kind: "override" | "deleteRole"; roleId: string };
 
 interface DialogsProps {
   dialog: DialogRequest;
+  v9?: boolean;
   roles: RoleProfile[];
   presets: RolePreset[];
   workspaces: Workspace[];
@@ -34,7 +35,7 @@ interface DialogsProps {
   onRenameRoom(roomId: string, title: string): Promise<void>;
   onDeleteRoom(roomId: string): Promise<void>;
   onDetachProcesses(roomId: string, acknowledgement: PreviousProcessAcknowledgement): Promise<void>;
-  onSaveTeam(roomId: string, team: TeamConfig): Promise<void>;
+  onSaveTeam(roomId: string, team: TeamConfig, takeoverProposalId?: number): Promise<void>;
   onSaveWorkspace(workspaceId: string, input: WorkspaceSettingsUpdate): Promise<void>;
   onOpenDirectory(workspaceId: string, worktreeId?: string): Promise<void>;
   onWorktreeRemoved(): void;
@@ -336,8 +337,8 @@ function optionsFor(options: ConfigOption[], key: "model" | "effort" | "speed") 
 }
 
 function speedTier(value: string | boolean): SpeedTier | undefined {
-  if (value === true || value === "fast" || value === "on") return "fast";
-  if (value === false || value === "standard" || value === "normal" || value === "default" || value === "off") return "standard";
+  if (speedTierValues.fast.includes(value)) return "fast";
+  if (speedTierValues.standard.includes(value)) return "standard";
 }
 
 function availableHandle(name: string, preset: RolePreset | undefined, roles: RoleProfile[]): string {
@@ -489,6 +490,58 @@ const workerOutcomeLabels: Record<WorkerOutcome, string> = {
   completed: "回合完成", failed: "执行失败", empty_reply: "空回", timeout: "超时", cancelled: "已取消",
 };
 
+const workerTasks = { implementation: "实现", review: "审查", investigation: "调查", unknown: "任务类别未知" };
+const workerFailures: Record<WorkerFailure, string> = {
+  auth_required: "需要登录", quota_exhausted: "额度不足", provider_error: "宿主或服务错误",
+  configuration: "配置不兼容", tool_denied: "工具被拒绝", tools_failed: "工具调用失败",
+};
+
+function WorkerCombination({ group }: { group: WorkerCombinationSummary }) {
+  const { execution, tests } = group;
+  const speed = execution?.speed;
+  const tier = speed == null ? undefined : speedTier(speed);
+  return <li>
+    {execution ? <>
+      <strong>{workerTasks[execution.taskKind]} · {execution.host} · {execution.model ?? "模型未知"}</strong>
+      <span>角色配置 v{execution.profileVersion} · 思考 {execution.effort ?? "未知"} · 速度 {tier ? speedLabel[tier] : speed ?? "未知"}</span>
+      <span>启动程序 {execution.executable} · 适配器 {execution.adapter ?? "未知"} {execution.adapterVersion}</span>
+    </> : <strong>历史配置未知，无法比较</strong>}
+    <span>{group.nodes} 个子任务，{group.turns} 回合。返工 {group.reworks ?? "未知"}，冲突 {group.conflicts}。</span>
+    <span>独立测试通过 {tests.passed}，失败 {tests.failed}，未知 {tests.unknown}。</span>
+    <span>失败或空回 {group.failedTurns}，回合超时 {group.timeoutTurns}，测试超时 {group.testTimeouts ?? "未知"}。</span>
+  </li>;
+}
+
+const WorkerHistory = memo(function WorkerHistory({ feedback }: { feedback: WorkerFeedback }) {
+  const { attempts, combinations } = feedback;
+  if (!attempts.length) return <p className="harness-dialog-hint">当前工作区暂无派单记录。</p>;
+  const { nodes, turns, timedAttempts, averageDurationMs, tests, conflicts, reworks, outcomes } = summarizeWorkerAttempts(attempts);
+  return <>
+    <p className="harness-dialog-hint">最近 {nodes} 个子任务，共 {turns} 回合。独立测试通过 {tests.passed}，失败 {tests.failed}，未知 {tests.unknown}。
+      <small className="harness-worker-note">跨版本合计仅供回顾，不作派工评分。</small>
+    </p>
+    {combinations?.length ? <details className="harness-command-panel">
+      <summary>按运行配置和任务查看（{combinations.length} 组）</summary>
+      <p className="harness-worker-note">配置或任务类别未知时无法比较。每组按子任务最后一回合统计测试结果，跨组重试的子任务会重复出现。</p>
+      <ul className="harness-worker-groups">{combinations.map((group, index) =>
+        <WorkerCombination key={index} group={group} />)}</ul>
+    </details> : <p className="harness-dialog-hint">历史配置未知，无法比较。</p>}
+    <details className="harness-command-panel">
+      <summary>执行证据</summary>
+      <p className="harness-worker-note">取最近 {workerFeedbackSampleSize} 个子任务。平均耗时 {averageDurationMs === null ? "未知" : `${(averageDurationMs / 1000).toFixed(1)} 秒（${timedAttempts} 次计时）`}。
+        空回 {outcomes.empty_reply}，超时 {outcomes.timeout}，其他失败 {outcomes.failed}，冲突 {conflicts}，返工 {reworks}。</p>
+      <ul>{attempts.map((attempt) => <li key={attempt.turnId}>
+        {new Date(attempt.startedAt).toLocaleString()} · {attempt.outcome ? workerOutcomeLabels[attempt.outcome] : "未记录结果"}
+        {attempt.failure && " · " + workerFailures[attempt.failure]}
+        {" · "}{attempt.test ? <span title={JSON.stringify([attempt.test.command.command, ...attempt.test.command.args])}>
+          {attempt.test.timedOut ? "测试超时" : `测试 exit=${attempt.test.exitCode}`}
+        </span> : "独立测试未知"}
+        <div style={{ overflowWrap: "anywhere" }} title={`回合 ${attempt.turnId}`}>节点 <code>{attempt.nodeId}</code></div>
+      </li>)}</ul>
+    </details>
+  </>;
+});
+
 function WorkerExperienceEditor({ roleId, workspace, actions }: { roleId: string; workspace: Workspace; actions: FormActions }) {
   const path = workspacePath(workspace.id) + "/worker-feedback/" + encodeURIComponent(roleId);
   const [feedback, setFeedback] = useState<WorkerFeedback>();
@@ -519,21 +572,9 @@ function WorkerExperienceEditor({ roleId, workspace, actions }: { roleId: string
   if (!feedback) return <Section title={`派单档案 · ${workspace.name}`}>
     {loadError ? <p role="alert" className="harness-dialog-error">{loadError}</p> : <p role="status">正在读取派单档案…</p>}
   </Section>;
-  const { nodes, turns, timedAttempts, averageDurationMs, tests, conflicts, reworks, outcomes } = summarizeWorkerAttempts(feedback.attempts);
   return <Section title={`派单档案 · ${workspace.name}`}>
-    <p className="harness-dialog-hint">最近 {nodes} 个子任务（最多 {workerFeedbackSampleSize} 个），{turns} 次回合。平均耗时 {averageDurationMs === null ? "未知" : `${(averageDurationMs / 1000).toFixed(1)} 秒（${timedAttempts} 次计时）`}。</p>
-    <p className="harness-dialog-hint">独立测试通过 {tests.passed}，失败 {tests.failed}，未知 {tests.unknown}。空回 {outcomes.empty_reply}，超时 {outcomes.timeout}，其他失败 {outcomes.failed}，冲突 {conflicts}，返工 {reworks}。</p>
-    {feedback.attempts.length > 0 && <details className="harness-command-panel">
-      <summary>执行证据</summary>
-      <ul>{feedback.attempts.map((attempt) => <li key={attempt.turnId}>
-        {new Date(attempt.startedAt).toLocaleString()} · {attempt.outcome ? workerOutcomeLabels[attempt.outcome] : "未记录结果"}
-        {" · "}{attempt.test ? <span title={JSON.stringify([attempt.test.command.command, ...attempt.test.command.args])}>
-          {attempt.test.timedOut ? "测试超时" : `测试 exit=${attempt.test.exitCode}`}
-        </span> : "独立测试未知"}
-        <div style={{ overflowWrap: "anywhere" }} title={`回合 ${attempt.turnId}`}>节点 <code>{attempt.nodeId}</code></div>
-      </li>)}</ul>
-    </details>}
-    <label className="harness-field">Astra 经验
+    <WorkerHistory feedback={feedback} />
+    <label className="harness-field">Astra 经验（可选）
       <input name="workerExperience" maxLength={workerExperienceLimit} value={note} disabled={actions.pending}
         onChange={(event) => setNote(event.currentTarget.value)} />
     </label>
@@ -699,13 +740,16 @@ function RoleManager({ roles, presets, roleId, workspace, actions, onSave, onReq
   );
 }
 
-function TeamSettings({ room, roles, actions, onSave }: {
-  room?: RoomSummary; roles: RoleProfile[]; actions: FormActions; onSave: DialogsProps["onSaveTeam"];
+function TeamSettings({ room, roles, actions, onSave, v9, takeoverProposalId }: {
+  takeoverProposalId?: number;
+  room?: RoomSummary & Pick<RoomDetail, "hasActiveJob" | "queue">;
+  roles: RoleProfile[]; actions: FormActions; onSave: DialogsProps["onSaveTeam"]; v9: boolean;
 }) {
   const [scope, setScope] = useState(room ? "room" : "default");
   const target = scope === "room" ? room : undefined;
-  const saved = target?.taskState.team ?? readDefaultTeam() ?? suggestedTeam(roles);
-  const locked = target?.taskState.organization && target.taskState.organization.phase !== "done";
+  const saved = target?.taskState.team ?? readDefaultTeam(v9) ?? suggestedTeam(roles);
+  const org = target?.taskState.organization;
+  const locked = target?.hasActiveJob || target?.queue?.length || org && org.phase !== "done";
   return <>
     {room && <div className="harness-team-scope" role="group" aria-label="团队配置范围">
       <button type="button" aria-pressed={scope === "room"} disabled={actions.pending}
@@ -713,32 +757,44 @@ function TeamSettings({ room, roles, actions, onSave }: {
       <button type="button" aria-pressed={scope === "default"} disabled={actions.pending}
         onClick={() => { setScope("default"); actions.clearError(); }}>新房间默认</button>
     </div>}
-    <TeamForm key={scope} saved={saved} roles={roles} actions={actions} locked={!!locked} isDefault={!target}
+    {target && takeoverProposalId && org?.phase === "neon" && !target.hasActiveJob && !target.queue?.length
+      ? <form className="harness-dialog-body" onSubmit={actions.submit(() =>
+        onSave(target.id, { ...saved, neonRoleId: undefined }, takeoverProposalId))}>
+        <Section title="上次接待已中断">
+          <p>将结束上次接待，让 Astra 直接接收问题、负责工程和汇总结论。仍可点名其他角色。</p>
+          <p className="harness-dialog-hint">保留本房间的对话、草稿、待执行方案和执行池。切换后需要你另行授权才会开工。</p>
+        </Section>
+        <Footer actions={actions} label="保留方案，改由 Astra 负责" />
+      </form>
+      : <TeamForm key={scope} saved={saved} roles={roles} actions={actions} locked={!!locked} isDefault={!target} v9={v9}
       onSave={async (team) => {
         if (target) await onSave(target.id, team);
         else saveDefaultTeam(team);
-      }} />
+      }} />}
   </>;
 }
 
-function TeamForm({ saved, roles, actions, isDefault, locked, onSave }: {
+function TeamForm({ saved, roles, actions, isDefault, locked, onSave, v9 }: {
   saved: TeamConfig; roles: RoleProfile[]; actions: FormActions; isDefault: boolean; locked: boolean;
+  v9: boolean;
   onSave(team: TeamConfig): Promise<void>;
 }) {
-  const [neon, setNeon] = useState(() => roles.some(({ id }) => id === saved.neonRoleId) ? saved.neonRoleId : "");
-  const [astra, setAstra] = useState(() => roles.some(({ id }) => id === saved.astraRoleId) ? saved.astraRoleId : "");
+  const existing = (id?: string) => roles.find(role => role.id === id)?.id ?? "";
+  const [astra, setAstra] = useState(() => v9 && roles.length === 1 ? roles[0]!.id : existing(saved.astraRoleId));
+  const [neon, setNeon] = useState(() => saved.neonRoleId === astra ? "" : existing(saved.neonRoleId));
   const [pool, setPool] = useState(saved.subagentRoleIds);
   const subagentRoleIds = roles.filter(({ id }) => pool.includes(id)).map(({ id }) => id);
+  const owner = { label: v9 ? "负责人 Astra" : "工程主脑 astra", value: astra, set: setAstra, other: neon, required: true };
+  const reception = { label: v9 ? "接待与说明 Neon（可选）" : "交互主脑 neon", value: neon, set: setNeon, other: astra, required: !v9 };
   return <form className="harness-dialog-body" onSubmit={actions.submit((data) => onSave({
-    neonRoleId: neon, astraRoleId: astra, subagentRoleIds, maxConcurrency: Number(field(data, "maxConcurrency")),
+    ...(neon && { neonRoleId: neon }), astraRoleId: astra, subagentRoleIds, maxConcurrency: Number(field(data, "maxConcurrency")),
   }))}>
     {isDefault && <p className="harness-dialog-hint">应用于此浏览器创建的新房间。</p>}
-    {locked && <p className="harness-dialog-hint">当前任务结束后可更改房间团队。</p>}
-    {([{ label: "交互主脑 neon", value: neon, set: setNeon, other: astra },
-      { label: "工程主脑 astra", value: astra, set: setAstra, other: neon }] as const).map(({ label, value, set, other }) =>
+    {locked && <p className="harness-dialog-hint">当前任务和排队消息处理完后可更改房间团队。</p>}
+    {(v9 ? [owner, reception] : [reception, owner]).map(({ label, value, set, other, required }) =>
       <label className="harness-field" key={label}>{label}
-        <select required value={value} onChange={(event) => set(event.currentTarget.value)} disabled={actions.pending || locked}>
-          <option value="">选择角色</option>
+        <select required={required} value={value} onChange={(event) => set(event.currentTarget.value)} disabled={actions.pending || locked}>
+          <option value="">{required ? "选择角色" : "不设置，直接与 Astra 对话"}</option>
           {roles.map(({ id, handle, displayName }) => <option key={id} value={id} disabled={id === other}>
             @{handle} · {displayName}
           </option>)}
@@ -757,7 +813,7 @@ function TeamForm({ saved, roles, actions, isDefault, locked, onSave }: {
         }} /> @{handle} · {displayName}
       </label>)}
     </Section>
-    <Footer actions={actions} label={isDefault ? "保存默认团队" : "保存团队"} disabled={locked || !neon || !astra || neon === astra} />
+    <Footer actions={actions} label={isDefault ? "保存默认团队" : "保存团队"} disabled={locked || !astra || (!v9 && !neon) || neon === astra} />
   </form>;
 }
 
@@ -960,7 +1016,7 @@ function DeliveryForm({ roomId, actions, onConfirm }: {
   </form>;
 }
 
-function DialogView({ dialog, roles, presets, workspaces, workspace, room, onClose, onRegisterWorkspace, onCreateRoom, onRenameRoom, onDeleteRoom, onDetachProcesses, onSaveTeam,
+function DialogView({ dialog, roles, presets, workspaces, workspace, room, v9 = room?.messageFlowVersion === 9, onClose, onRegisterWorkspace, onCreateRoom, onRenameRoom, onDeleteRoom, onDetachProcesses, onSaveTeam,
   onSaveWorkspace, onOpenDirectory, onWorktreeRemoved, onManageWorktrees, onConfirmDelivery,
   onSaveRole, onDeleteRole, onRequestDeleteRole, onOverrideRole, onResetRoleSession }: DialogsProps) {
   const [modelLoading, setModelLoading] = useState(false);
@@ -1055,7 +1111,8 @@ function DialogView({ dialog, roles, presets, workspaces, workspace, room, onClo
   }
 
   if (dialog.kind === "team") return <Modal title="团队配置" context={dialog.room?.title} actions={actions}>
-    <TeamSettings room={room?.id === dialog.room?.id ? room : dialog.room} roles={roles} actions={actions} onSave={onSaveTeam} />
+    <TeamSettings room={room?.id === dialog.room?.id ? room : dialog.room} roles={roles} actions={actions} onSave={onSaveTeam} v9={v9}
+      takeoverProposalId={dialog.takeoverProposalId} />
   </Modal>;
 
   if (dialog.kind === "roles") {

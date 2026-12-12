@@ -11,7 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { agent, methods, ndJsonStream, RequestError, type McpServer, type SessionConfigOption } from "@agentclientprotocol/sdk/unstable";
-import { AcpClient } from "../../packages/server/src/acp/acp-client.js";
+import { AcpClient, AcpConfigurationError } from "../../packages/server/src/acp/acp-client.js";
 import { AcpSessionPool, type AcpPoolKey } from "../../packages/server/src/acp/acp-session-pool.js";
 import { createTaskWorktree } from "../../packages/server/src/git/git-guard.js";
 import { startDaemon } from "../../packages/server/src/index.js";
@@ -34,6 +34,8 @@ function search(url: string) {
 async function fixture() {
   const agy = process.argv.includes("--p1-agy-mcp-names");
   const codex = process.argv.includes("--p1-codex-mcp-rebind");
+  const catalog = process.argv.includes("--claude-catalog");
+  let generation = 0;
   let localSessionOpen = false;
   let sessionId: string = randomUUID();
   let url: string | undefined;
@@ -45,7 +47,8 @@ async function fixture() {
   const modes = { currentModeId: "edit", availableModes: [{ id: "edit", name: "Edit" }] };
   const options = (): SessionConfigOption[] => [{
     id: "model", category: "model", name: "Model", type: "select", currentValue: model,
-    options: [{ value: "fixture-small", name: "Small" }, { value: "fixture-large", name: "Large" }],
+    options: [{ value: "fixture-small", name: "Small" },
+      ...(!catalog || generation > 1 ? [{ value: "fixture-large", name: "Large" }] : [])],
   }];
   function connect(servers: McpServer[]) {
     oldUrl = url;
@@ -65,19 +68,28 @@ async function fixture() {
     }
   }
   const peer = agent().onRequest(methods.agent.initialize, ({ params }) => ({ protocolVersion: params.protocolVersion,
-    agentCapabilities: { loadSession: true, mcpCapabilities: { http: !agy }, ...(codex && { sessionCapabilities: { close: {} } }) },
+    agentCapabilities: { loadSession: true, mcpCapabilities: { http: !agy }, ...((codex || catalog) && { sessionCapabilities: { close: {} } }) },
+    ...(catalog && { agentInfo: { name: "@agentclientprotocol/claude-agent-acp", version: "0.114.0" } }),
     ...(codex && { agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.13.0" } }),
     ...(agy && { _meta: { antigravity: { systemPrompt: { append: true } } } }),
   })).onRequest(methods.agent.session.new, ({ params }) => {
+    if (catalog) {
+      assert(!localSessionOpen);
+      sessionId = "catalog-" + (++generation);
+    }
     connect(params.mcpServers);
     localSessionOpen = true;
     return { sessionId, modes, configOptions: options() };
   }).onRequest(methods.agent.session.close, ({ params }) => {
-    assert(codex && localSessionOpen);
+    assert((codex || catalog) && localSessionOpen);
     assert.equal(params.sessionId, sessionId);
     localSessionOpen = false;
     return {};
   }).onRequest(methods.agent.session.load, ({ params }) => {
+    if (catalog) {
+      assert(!localSessionOpen);
+      generation++;
+    }
     if (process.argv.includes("--p1-reject-cold-load") && params.sessionId !== sessionId) {
       throw RequestError.internalError({ message: "Fixture refused the previous process's ACP session" });
     }
@@ -129,6 +141,26 @@ async function waitFor<T>(poll: () => Promise<T>, ready: (value: T) => boolean):
     if (ready(value)) return value;
     assert(Date.now() < deadline, JSON.stringify(value));
     await delay(30);
+  }
+}
+
+async function verifyCatalog(cwd: string) {
+  const mcpServers = [{ type: "http" as const, name: "myharness-mcp", url: "http://127.0.0.1:1/fixture", headers: [] }];
+  for (const [model, existing] of [["fixture-large"], ["fixture-small"], ["missing"], [], ["fixture-large", "prior-thread"]] as const) {
+    const client = new AcpClient({ command: process.execPath, args: [...fixtureArgs, "--claude-catalog"], cwd });
+    try {
+      const open = client.createOrLoadSession({ cwd, rolePrompt: "", mcpServers, model, sessionId: existing, discoverModels: !model });
+      if (model === "missing") {
+        await assert.rejects(open, (error: unknown) => error instanceof AcpConfigurationError && error.key === "model" &&
+          error.configOptions.some(item => item.options.length === 2));
+      } else {
+        const { sessionId, configOptions } = await open;
+        assert.equal(sessionId, existing ?? (model === "fixture-small" ? "catalog-1" : "catalog-2"));
+        const current = configOptions.find(item => item.key === "model")!;
+        if (model) assert.equal(current.currentValue, model);
+        else assert.equal(current.options.length, 2);
+      }
+    } finally { assert((await client.forceKillTree()).verifiedExited); }
   }
 }
 
@@ -623,6 +655,7 @@ if (process.argv.includes(flag)) await fixture();
 else {
   const root = await realpath(await mkdtemp(join(tmpdir(), "myharness-p1-pool-")));
   try {
+    await verifyCatalog(root);
     await verifyCapacity(root);
     await verifyDelayedExit(root);
     await verifyGroupOutlivesLeader(root);

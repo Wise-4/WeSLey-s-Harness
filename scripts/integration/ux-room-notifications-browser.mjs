@@ -38,6 +38,7 @@ try {
   const back = summary("b", "primary", "Background B", 25);
   const other = summary("c", "other", "Cross-workspace C");
   const responses = new Map([
+    ["/api/runtime", { newFlow: 8 }],
     ["/api/workspaces", [
       { id: "primary", name: "Primary", defaultBranch: "main", repoRoot: "/primary" },
       { id: "other", name: "Other", defaultBranch: "main", repoRoot: "/other" },
@@ -113,7 +114,7 @@ try {
   assert.deepEqual(roomConnections, ["a", "b"]);
 
   frame(back, 5, 29, "failure", "paused", "decision");
-  await page.getByRole("button", { name: /Background B，待我拍板/u }).waitFor();
+  await page.getByRole("button", { name: /Background B，已暂停/u }).waitFor();
   await counts(2, 1);
   await changeVisibility(false);
   frame(back, 6, 30, "failure", "paused", "decision");
@@ -122,7 +123,10 @@ try {
   await changeVisibility(true);
   await waitForTitle("Background B · Strata");
 
-  await page.getByRole("button", { name: "静音通知声音" }).click();
+  const more = page.getByRole("button", { name: "更多房间操作" });
+  await more.click();
+  await page.getByRole("menuitem", { name: "静音通知声音" }).click();
+  await page.keyboard.press("Escape");
   frame(other, 1, 31, "delivery", "idle", "merge");
   await page.getByText("任务已通过终审，等待合入").waitFor();
   await counts(4, 2);
@@ -132,8 +136,10 @@ try {
     window.notificationTest.permission = "default";
     window.dispatchEvent(new Event("focus"));
   });
-  await page.getByRole("button", { name: "启用桌面通知" }).click();
-  await page.getByRole("button", { name: "浏览器已禁止桌面通知" }).waitFor();
+  await more.click();
+  await page.getByRole("menuitem", { name: "启用桌面通知" }).click();
+  await page.getByRole("menuitem", { name: "浏览器已禁止桌面通知" }).waitFor();
+  await page.keyboard.press("Escape");
   frame(other, 2, 32, "failure", "paused", "decision");
   await page.getByText("任务遇到异常，等待处理").waitFor();
   await waitForTitle("(1) Background B · Strata");

@@ -116,7 +116,11 @@ async function verify() {
     assert(conversationApproval(dialogueText(text, handle)), text);
     assert.equal(explicitWorktree(text), target);
   }
-  for (const text of ["go，目标工作树：feat/foo\n先等我确认", "go，目标分支：", "执行，目标分支：main？", "go，目标分支 main，别改代码"]) {
+  for (const text of ["按照路线持续推进吧", "按计划继续推进", "按方案执行", "按上轮方案开始实施", "按照这个思路选择合适的subagent去完成推进"]) {
+    assert(conversationApproval(text), text);
+  }
+  for (const text of ["按计划继续讨论", "要不要按照路线持续推进？", "先不要按方案执行", "按方案执行，先别改代码", "按路线推进\n只读",
+    "go，目标工作树：feat/foo\n先等我确认", "go，目标分支：", "执行，目标分支：main？", "go，目标分支 main，别改代码"]) {
     assert.equal(conversationApproval(text), false, text);
     assert.equal(explicitWorktree(text), undefined, text);
   }
@@ -180,6 +184,27 @@ async function verify() {
     await writeFile(join(root, "release-read-only"), "continue");
     await until(() => read(header.id), r => !r.hasActiveJob && r.events.some(e => e.contentText === "queued-read reply"), "Queued read did not finish");
     assert.equal((await roleAttempt("queued-read", "astra")).mode, "readonly");
+    const picker = await createRoom("Recipient picker");
+    const picked = { text: "原文保持不变", recipientRoleId: ids.astra, requestId: randomUUID() };
+    await step("picker", "cancel");
+    const sent = await send(picker.id, picked.text, picked);
+    const pickerPaused = await settle(picker.id);
+    assert.equal(sent.contentText, picked.text);
+    assert.equal(pickerPaused.resumeTarget?.kind, "conversation");
+    assert.equal((await send(picker.id, picked.text, picked)).id, sent.id);
+    await api("/rooms/" + picker.id + "/messages", "POST", { ...picked, recipientRoleId: ids.neon }, 409);
+    await api("/rooms/" + picker.id + "/messages", "POST", { text: picked.text, recipientRoleId: "removed" }, 400);
+    await api("/rooms/" + picker.id, "PATCH", { team: { astraRoleId: ids.astra, subagentRoleIds: [], maxConcurrency: 2 } });
+    const solo = await read(picker.id);
+    assert.deepEqual(solo.resumeTarget, pickerPaused.resumeTarget, "Switching to a single lead must preserve interrupted direct turns");
+    await step("picker-resume", "ok");
+    await resume(picker.id, { target:"conversation",requestEventId:sent.id });
+    await settle(picker.id);
+    await roleAttempt("picker-resume","astra");
+    await step("explicit-over-picker", "ok");
+    await send(picker.id, "@neon 帮我解释", { recipientRoleId: ids.astra });
+    await settle(picker.id);
+    await roleAttempt("explicit-over-picker", "neon");
 
     // One actual primary session and a separate operator-directed writer in the same room.
     const personal = await createRoom("Personal workspace actions");
@@ -406,7 +431,9 @@ async function verify() {
     await daemon.close(); daemon = undefined;
     process.env.MYHARNESS_FLOW_VERSION = "8";
     daemon = await startDaemon(data,0);
-    const oldFlow = await createRoom("V8 unchanged"); await step("v8","ok"); await send(oldFlow.id,"@astra 你好");
+    const oldFlow = await createRoom("V8 unchanged");
+    await api("/rooms/" + oldFlow.id + "/messages","POST",{text:"旧版收件人",recipientRoleId:ids.astra},400);
+    await step("v8","ok"); await send(oldFlow.id,"@astra 你好");
     const unchanged = await settle(oldFlow.id);
     assert.equal(unchanged.messageFlowVersion,8); assert.equal(unchanged.displayState,undefined);
     assert.equal(unchanged.conversationRoleId,undefined); await roleAttempt("v8","astra");

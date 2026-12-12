@@ -35,14 +35,14 @@
   color: var(--accent-ink);
 }
 
-.harness-workspaces { padding: 4px 10px 12px; }
+.harness-workspaces { padding: 5px 12px 18px; }
 .harness-workspace-picker {
   display: flex;
   align-items: center;
   gap: 8px;
   width: 100%;
-  min-height: 42px;
-  padding: 5px 8px;
+  min-height: 50px;
+  padding: 8px 10px;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   background: var(--surface);
@@ -52,7 +52,7 @@
 }
 .harness-workspace-picker:is(:hover, [aria-expanded="true"]) { background: var(--hover); border-color: var(--outline); }
 .harness-workspace-picker > svg { flex: none; color: var(--faint); }
-.harness-workspace-copy { display: grid; flex: 1; min-width: 0; }
+.harness-workspace-copy { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; flex: 1; min-width: 0; }
 .harness-workspace-copy strong, .harness-room-link strong, .harness-profile-button strong {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -70,7 +70,7 @@
   font: var(--fs-meta)/1.3 var(--mono);
 }
 
-.harness-rooms { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.harness-rooms { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; }
 .harness-nav-heading {
   display: flex;
   align-items: center;
@@ -113,7 +113,7 @@
   text-align: center;
 }
 
-.harness-room-list { display: grid; gap: 1px; margin: 0; padding: 0; list-style: none; }
+.harness-room-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; margin: 0; padding: 0; list-style: none; }
 .harness-room-row {
   display: flex;
   align-items: center;
@@ -138,7 +138,7 @@
   text-align: start;
   font-size: var(--fs-control);
 }
-.harness-room-link { flex: 1; min-height: 33px; }
+.harness-room-link { flex: 1; min-height: 38px; }
 .harness-room-link > strong { flex: 1; }
 .harness-room-indicator { display: grid; place-items: center; flex: 0 0 14px; color: var(--inbox-tone); }
 .harness-room-indicator i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
@@ -160,9 +160,11 @@
 
 .harness-sidebar-footer { display: grid; gap: 4px; border-top: 1px solid var(--line); padding: 8px 10px; background: color-mix(in srgb, var(--sidebar-bg) 88%, var(--surface)); }
 .harness-footer-actions, .harness-account { display: flex; gap: 3px; }
+.harness-sidebar-footer:has([aria-label="个人指令"]) .harness-footer-actions { display: grid; }
+.harness-account { border-top: 1px solid var(--line); margin-top: 5px; padding-top: 8px; }
 .harness-footer-actions > button, .harness-profile-button { flex: 1; }
 .harness-profile-button, .harness-role-button { min-height: 31px; border-radius: var(--radius-sm); }
-.harness-role-button { color: var(--muted); white-space: nowrap; transition: background-color .12s, color .12s; }
+.harness-role-button { color: var(--muted); gap: 10px; white-space: nowrap; transition: background-color .12s, color .12s; }
 .harness-role-button > svg { flex: none; }
 .harness-role-button:is(:hover, [aria-expanded="true"]), .harness-profile-button:hover { background: var(--hover); color: var(--text); }
 .harness-theme-button { gap: 5px; }
@@ -577,6 +579,20 @@
 
 .harness-command-panel summary { color: var(--muted); font-size: var(--fs-control); cursor: pointer; }
 .harness-command-panel > div { display: grid; gap: 10px; margin-top: 10px; }
+
+.harness-worker-note { display: block; margin: 4px 0 0; color: var(--muted); font-size: var(--fs-meta); line-height: 1.6; }
+.harness-worker-groups { margin: 0; padding: 0; list-style: none; font-size: var(--fs-control); }
+.harness-worker-groups li {
+  display: grid;
+  gap: 3px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.harness-worker-groups strong { color: var(--text); font-weight: 600; }
 
 @media (max-width: 580px) {
   .harness-role-manager { grid-template-columns: 1fr; }

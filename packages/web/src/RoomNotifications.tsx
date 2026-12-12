@@ -172,7 +172,7 @@ export function useRoomNotifications(roomId: string | undefined, baseTitle: stri
 
 type Controls = ReturnType<typeof useRoomNotifications>;
 
-export function RoomNotificationButtons({ controls }: { controls: Controls }) {
+export function RoomNotificationButtons({ controls, menu }: { controls: Controls; menu?: boolean }) {
   const { state, desktopMuted, soundMuted, requesting, toggleDesktop, toggleSound } = controls;
   const desktopLabel = state === "denied" ? "浏览器已禁止桌面通知"
     : state === "default" ? "启用桌面通知" : desktopMuted ? "取消静音桌面通知" : "静音桌面通知";
@@ -180,12 +180,12 @@ export function RoomNotificationButtons({ controls }: { controls: Controls }) {
   const DesktopIcon = state === "granted" && !desktopMuted ? Bell : BellOff;
   const SoundIcon = soundMuted ? VolumeX : Volume2;
   return <>
-    {state && <button type="button" className="icon-button" aria-label={desktopLabel} title={desktopLabel}
+    {state && <button type="button" className={menu ? undefined : "icon-button"} role={menu ? "menuitem" : undefined} aria-label={desktopLabel} title={desktopLabel}
       disabled={state === "denied" || requesting} onClick={() => { void toggleDesktop(); }}>
-      <DesktopIcon size={18} aria-hidden="true" />
+      <DesktopIcon size={menu ? 15 : 18} aria-hidden="true" />{menu && desktopLabel}
     </button>}
-    {typeof AudioContext !== "undefined" && <button type="button" className="icon-button" aria-label={soundLabel} title={soundLabel}
-      onClick={toggleSound}><SoundIcon size={18} aria-hidden="true" /></button>}
+    {typeof AudioContext !== "undefined" && <button type="button" className={menu ? undefined : "icon-button"} role={menu ? "menuitem" : undefined} aria-label={soundLabel} title={soundLabel}
+      onClick={toggleSound}><SoundIcon size={menu ? 15 : 18} aria-hidden="true" />{menu && soundLabel}</button>}
   </>;
 }
 

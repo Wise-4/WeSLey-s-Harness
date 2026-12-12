@@ -1,6 +1,6 @@
 import {
   Archive, ArchiveRestore, Check, ChevronDown, Ellipsis, FolderGit2, GitBranch, Network, Palette, PanelLeftClose, Pencil, Plus, Search, Settings2,
-  SlidersHorizontal, Trash2, type LucideIcon,
+  SlidersHorizontal, SquarePen, Trash2, type LucideIcon,
 } from "lucide-react";
 import { useCallback, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
@@ -9,7 +9,7 @@ import { RoleAvatar } from "./Avatar.js";
 import { RoomSearch } from "./RoomSearch.js";
 import { type OperatorProfile } from "./preferences.js";
 import { themes, type Theme } from "./themes.js";
-import { dialogueStatusLabel, statusLabels, type RoomSummary, type Workspace } from "./types.js";
+import { roomHeadline, type RoomSummary, type Workspace } from "./types.js";
 import "./navigation.css";
 
 interface SidebarProps {
@@ -35,6 +35,7 @@ interface SidebarProps {
   onToggleArchives(): void;
   onSearchResult(hit: RoomSearchHit): void;
   onOpenProfile(): void;
+  onInstructions?(): void;
   onThemeChange(theme: Theme): void;
   onCollapseSidebar?(): void;
 }
@@ -143,7 +144,7 @@ function StrataMark() {
 export function Sidebar({
   workspaces, roles, rooms, readActivity, theme, profile, workspaceId, roomId, archivesOpen,
   onWorkspaceChange, onRoomChange, onAddWorkspace, onWorkspaceSettings, onAddRoom, onManageRoles, onRenameRoom, onDeleteRoom,
-  onArchiveRoom, onToggleArchives, onSearchResult, onConfigureTeam, onOpenProfile, onThemeChange, onCollapseSidebar,
+  onArchiveRoom, onToggleArchives, onSearchResult, onConfigureTeam, onOpenProfile, onInstructions, onThemeChange, onCollapseSidebar,
 }: SidebarProps) {
   const [menu, setMenu] = useState<OpenMenu>();
   const [searchWorkspace, setSearchWorkspace] = useState<string>();
@@ -199,7 +200,7 @@ export function Sidebar({
 
       <section className="harness-rooms" aria-labelledby="room-section-title">
         <header className="harness-nav-heading">
-          <h2 id="room-section-title">收件箱</h2>
+          <h2 id="room-section-title">会话</h2>
           <div className="harness-nav-actions">
             <button className="icon-button harness-nav-icon" type="button" aria-label="搜索房间与消息" title="搜索房间与消息"
               aria-expanded={searchOpen} onClick={() => setSearchWorkspace(searchOpen ? undefined : workspaceId)} disabled={!workspaceId}>
@@ -228,8 +229,7 @@ export function Sidebar({
                 {entries.map((item) => {
                   const selected = item.id === roomId;
                   const unread = !selected && readActivity !== undefined && (item.lastActivityId ?? 0) > (readActivity[item.id] ?? 0);
-                  const status = id !== "archived" && item.displayState ? dialogueStatusLabel(item.displayState, roles)
-                    : id === "running" && item.status !== "idle" ? statusLabels[item.status] : label;
+                  const { label: status } = roomHeadline(item, roles);
                   return <li key={item.id} className="harness-room-row" data-selected={selected || undefined}>
                     <button className="harness-room-link" type="button" aria-current={selected ? "page" : undefined}
                       aria-label={`${item.title}，${status}${unread ? "，有未读消息" : ""}`} title={`${item.title} · ${status}`}
@@ -251,12 +251,15 @@ export function Sidebar({
             </section>;
           })}
           {!inboxGroups.some(({ id }) => grouped[id].length) && !archivesOpen && <p className="harness-sidebar-empty">
-            {workspaceId ? "收件箱没有房间。" : "添加本地 Git 仓库后即可新建房间。"}
+            {workspaceId ? "暂无会话。点击 + 新建房间。" : "添加本地 Git 仓库后即可新建房间。"}
           </p>}
         </div>}
       </section>
 
       <div className="harness-sidebar-footer">
+        {onInstructions && <button className="harness-role-button" type="button" aria-label="个人指令" onClick={onInstructions}>
+          <SquarePen size={15} aria-hidden="true" /> 个人指令
+        </button>}
         <div className="harness-footer-actions">
           <button className="harness-role-button" type="button" onClick={onConfigureTeam}>
             <Network size={15} aria-hidden="true" /> 团队配置

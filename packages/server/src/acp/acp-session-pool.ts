@@ -7,6 +7,7 @@ export interface AcpPoolKey extends AcpSessionSettings {
   tier?: string;
   cwd: string;
   profileVersion: number;
+  routingContext?: string;
   mode: "readonly" | "edit";
 }
 
@@ -32,8 +33,8 @@ export interface AcpLease {
   retire(): Promise<Exit>;
 }
 
-const poolId = ({ roomId, roleId, instanceId, tier, cwd, profileVersion, mode, model, effort, speedTier }: AcpPoolKey) =>
-  JSON.stringify([roomId, roleId, instanceId, tier, cwd, profileVersion, mode, model, effort, speedTier]);
+const poolId = ({ roomId, roleId, instanceId, tier, cwd, profileVersion, mode, model, effort, speedTier, routingContext }: AcpPoolKey) =>
+  JSON.stringify([roomId, roleId, instanceId, tier, cwd, profileVersion, mode, model, effort, speedTier, routingContext]);
 const exitRecheckMs = 250;
 
 function poolLimit(name: string, fallback: number, maximum = Number.MAX_SAFE_INTEGER): number {

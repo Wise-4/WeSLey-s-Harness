@@ -48,6 +48,7 @@ const cancelGraceMs = 300;
 export interface AcpCapabilitiesNormalized {
   supportsLoadSession: boolean;
   closeBeforeLoad?: boolean;
+  refreshModelCatalog?: boolean;
   systemPromptStrategy: "standard_session" | "antigravity_meta" | "first_turn_block";
   supportsModes: boolean;
   supportedConfigKeys: string[];
@@ -83,6 +84,7 @@ export type AcpMcpServer =
 
 export interface AcpSessionOptions extends AcpSessionSettings {
   sessionId?: string;
+  discoverModels?: boolean;
   cwd: string;
   rolePrompt: string;
   mcpServers?: AcpMcpServer[];
@@ -109,9 +111,11 @@ export interface AcpAdapter {
 }
 
 export type AcpFailureKind = "quota_exhausted" | "auth_required" | "provider_error";
+type SetupStage = "initialize" | "session/new" | "session/load";
+type SetupRecovery = { stage: SetupStage; status: 502 | 503 | 504 } | { stage: "session/load"; status: -32002 | -32601 };
 
 export class AcpProviderError extends Error {
-  constructor(readonly kind: AcpFailureKind, message: string, readonly code?: number) {
+  constructor(readonly kind: AcpFailureKind, message: string, readonly code?: number, readonly recovery?: SetupRecovery) {
     super(message);
     this.name = "AcpProviderError";
   }
@@ -163,7 +167,7 @@ async function waitWithin<T>(request: Promise<T>, timeout: number, message: stri
   }
 }
 
-function providerFailure(error: unknown): AcpProviderError {
+function providerFailure(error: unknown, stage?: SetupStage, sessionId?: string): AcpProviderError {
   const message = error instanceof Error ? error.message : String(error);
   if (!(error instanceof RequestError)) return new AcpProviderError("provider_error", message);
   const code = error.code;
@@ -178,6 +182,15 @@ function providerFailure(error: unknown): AcpProviderError {
     || data.codexErrorInfo === "usageLimitExceeded" || data.codexErrorInfo === "rateLimitExceeded"
     || /\b(resource_exhausted|quota exhausted|quota exceeded|usage limit reached|too many requests|rate limit exceeded)\b/i.test(detail)) {
     return new AcpProviderError("quota_exhausted", detail, code);
+  }
+  // An RPC error names the failed operation. EOF, stderr and free-form error text do not.
+  const http = status ?? code;
+  if (stage && (code === -32603 || code === http) && (http === 502 || http === 503 || http === 504) && !data.errorKind) {
+    return new AcpProviderError("provider_error", detail, code, { stage, status: http });
+  }
+  if (stage === "session/load" && status === undefined && !data.errorKind &&
+      (code === -32002 && data.sessionId === sessionId || code === -32601 && data.method === methodsSession.load)) {
+    return new AcpProviderError("provider_error", detail, code, { stage, status: code });
   }
   return new AcpProviderError("provider_error", detail, code);
 }
@@ -263,6 +276,8 @@ function capabilitiesFrom(response: InitializeResponse): AcpCapabilitiesNormaliz
     supportsLoadSession: caps?.loadSession === true,
     ...((response.agentInfo?.name === "@agentclientprotocol/codex-acp" || response.agentInfo?.name === "@zed-industries/codex-acp") &&
       caps?.sessionCapabilities?.close != null && { closeBeforeLoad: true }),
+    ...(response.agentInfo?.name === "@agentclientprotocol/claude-agent-acp" &&
+      caps?.sessionCapabilities?.close != null && { refreshModelCatalog: true }),
     systemPromptStrategy,
     supportsModes: false,
     supportedConfigKeys: [],
@@ -367,7 +382,7 @@ export class AcpClient implements AcpAdapter {
       if (response.protocolVersion !== PROTOCOL_VERSION) throw new Error(`Unsupported ACP version ${response.protocolVersion}`);
       return this.capabilities = capabilitiesFrom(response);
     } catch (error) {
-      const failure = await this.failure(error);
+      const failure = await this.failure(error, "initialize");
       await this.forceKillTree();
       throw failure;
     }
@@ -386,26 +401,45 @@ export class AcpClient implements AcpAdapter {
       mcpServers,
       ...roleFields(capabilities.systemPromptStrategy, rolePrompt),
     };
-    let sessionId = input.sessionId;
-    let response: LoadSessionResponse;
-    try {
-      if (sessionId !== undefined) {
+    const open = async () => {
+      if (input.sessionId !== undefined) {
         if (!capabilities.supportsLoadSession) throw new Error("ACP provider does not support session/load");
-        // A live Codex thread keeps its original MCP connections when resumed.
-        // Close its subscription before loading the durable ID with this turn's servers.
-        if (capabilities.closeBeforeLoad && this.sessions.has(sessionId)) {
-          await agent.request(methodsSession.close, { sessionId }, this.setupRequestOptions());
-          this.sessions.delete(sessionId);
+        const sessionId = input.sessionId;
+        const loaded = await agent.request<LoadSessionResponse, LoadSessionRequest>(methodsSession.load,
+          { ...payload, sessionId }, this.setupRequestOptions());
+        return { ...loaded, sessionId };
+      }
+      return agent.request<NewSessionResponse, NewSessionRequest>(methodsSession.new, payload, this.setupRequestOptions());
+    };
+    const close = async (sessionId: string) => {
+      await agent.request(methodsSession.close, { sessionId }, this.setupRequestOptions());
+      this.sessions.delete(sessionId);
+    };
+    const operation = input.sessionId === undefined ? "session/new" : "session/load";
+    let stage: SetupStage | undefined;
+    let response: NewSessionResponse;
+    try {
+      // A live Codex thread keeps its previous MCP connection until its subscription is closed.
+      if (input.sessionId && capabilities.closeBeforeLoad && this.sessions.has(input.sessionId)) await close(input.sessionId);
+      stage = operation;
+      response = await open();
+      // Claude Code can initially advertise only built-in models while gateway discovery warms up.
+      // Reopen before the first prompt only, preserving the exact durable ID on a load.
+      if (capabilities.refreshModelCatalog) {
+        const desired = input.model;
+        const missing = desired && !configViews(response.configOptions ?? [])
+          .some(option => option.key === "model" && configValue(option, "model", desired) !== undefined);
+        if (input.discoverModels || missing) {
+          stage = undefined;
+          await close(response.sessionId);
+          stage = operation;
+          response = await open();
         }
-        response = await agent.request<LoadSessionResponse, LoadSessionRequest>(methodsSession.load, { ...payload, sessionId }, this.setupRequestOptions());
-      } else {
-        const created = await agent.request<NewSessionResponse, NewSessionRequest>(methodsSession.new, payload, this.setupRequestOptions());
-        response = created;
-        sessionId = created.sessionId;
       }
     } catch (error) {
-      throw await this.failure(error);
+      throw await this.failure(error, stage, input.sessionId);
     }
+    const { sessionId } = response;
     this.sessions.set(sessionId, {
       options: response.configOptions ?? [],
       modes: response.modes,
@@ -551,8 +585,8 @@ export class AcpClient implements AcpAdapter {
     }
   }
 
-  private async failure(error: unknown): Promise<AcpProviderError> {
-    const failure = providerFailure(error);
+  private async failure(error: unknown, stage?: SetupStage, sessionId?: string): Promise<AcpProviderError> {
+    const failure = providerFailure(error, stage, sessionId);
     // The SDK can observe stdout EOF before Node drains stderr or emits close.
     if (this.supervisor && (this.connection?.signal.aborted || this.supervisor.child.exitCode !== null)) {
       await waitWithin(this.supervisor.closed, 100, "").catch(() => {});
@@ -567,7 +601,7 @@ export class AcpClient implements AcpAdapter {
 
   private withStderr(failure: AcpProviderError): AcpProviderError {
     const message = this.diagnostic(failure.message);
-    return message === failure.message ? failure : new AcpProviderError(failure.kind, message, failure.code);
+    return message === failure.message ? failure : new AcpProviderError(failure.kind, message, failure.code, failure.recovery);
   }
 
   private agent() {

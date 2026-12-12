@@ -1,4 +1,5 @@
-import { decisionTextLimit, diffReviewBatchLimit, diffReviewBodyLimit, imageMimeTypes, isRoleHandle, messageMediaLimits, normalizeRoleHandle, routingCapabilityLimit, workerExperienceLimit, type CommandSpec, type DecisionInput, type DiffAnchor,
+import { decisionTextLimit, diffReviewBatchLimit, diffReviewBodyLimit, imageMimeTypes, isRoleHandle, messageMediaLimits, normalizeRoleHandle,
+  operatorInstructionsLimit, routingCapabilityLimit, workerExperienceLimit, type CommandSpec, type DecisionInput, type DiffAnchor, type OperatorInstructions,
   type GitSnapshot, type ImageMimeType, type MemoryProfileTarget, type MessageInput, type MessageImageInput, type PreviousProcessAcknowledgement, type RoleInput, type RoomFileReference,
   type RoomRenameInput, type OverrideInput, type RoomUpdateInput, type SpeedTier, type WorkspaceSettingsUpdate } from "@myharness/shared";
 import { mappedPathKey, validMappedPath } from "../git/worktree-environment.js";
@@ -53,15 +54,28 @@ function promptText(value: unknown): string {
   return value;
 }
 
+function revision(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new HttpError(400, "expectedRevision must be a nonnegative integer");
+  }
+  return value;
+}
+
+export function operatorInstructionsInput(value: unknown): { text: string; scope: OperatorInstructions["scope"]; expectedRevision: number } {
+  const { text, scope, expectedRevision } = object(value);
+  if (typeof text !== "string" || text.length > operatorInstructionsLimit || /[\0\ud800-\udfff]/u.test(text)) {
+    throw new HttpError(400, `Provide valid instruction text of at most ${operatorInstructionsLimit} characters`);
+  }
+  if (scope !== "all" && scope !== "leads") throw new HttpError(400, "Expected all or leads");
+  return { text, scope, expectedRevision: revision(expectedRevision) };
+}
+
 export function workerExperienceInput(value: unknown): { note: string; expectedRevision: number } {
   const { note, expectedRevision } = object(value);
   if (typeof note !== "string" || note.length > workerExperienceLimit || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(note)) {
     throw new HttpError(400, `note must fit on one line of at most ${workerExperienceLimit} characters`);
   }
-  if (typeof expectedRevision !== "number" || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
-    throw new HttpError(400, "expectedRevision must be a nonnegative integer");
-  }
-  return { note: note.trim(), expectedRevision };
+  return { note: note.trim(), expectedRevision: revision(expectedRevision) };
 }
 
 function routingInput(value: unknown): RoleInput["routing"] {
@@ -178,17 +192,18 @@ export function roomUpdateInput(value: unknown): RoomUpdateInput {
   const data = object(value);
   const title = optional(data.title, "title");
   if (data.team === undefined) {
-    if (!title) throw new HttpError(400, "Expected title or team");
+    if (!title || data.takeoverProposalId !== undefined) throw new HttpError(400, "Expected title or team");
     return { title };
   }
   const team = object(data.team);
-  const neonRoleId = required(team.neonRoleId, "neonRoleId");
+  const neonRoleId = optional(team.neonRoleId, "neonRoleId");
   const astraRoleId = required(team.astraRoleId, "astraRoleId");
   const subagentRoleIds = strings(team.subagentRoleIds, "subagentRoleIds");
   if (neonRoleId === astraRoleId || new Set(subagentRoleIds).size !== subagentRoleIds.length) {
     throw new HttpError(400, "Choose distinct leads and avoid duplicate execution roles");
   }
-  return { title, team: { neonRoleId, astraRoleId, subagentRoleIds,
+  return { title, ...(data.takeoverProposalId !== undefined && { takeoverProposalId: number(data.takeoverProposalId, "takeoverProposalId") }),
+    team: { neonRoleId, astraRoleId, subagentRoleIds,
     maxConcurrency: team.maxConcurrency === undefined ? 10 : number(team.maxConcurrency, "maxConcurrency") } };
 }
 
@@ -262,7 +277,7 @@ export function processAcknowledgementInput(value: unknown): PreviousProcessAckn
 
 export function messageInput(value: unknown): MessageInput {
   const data = object(value);
-  if (Object.keys(data).some((key) => !["text", "attachments", "fileReferences", "test", "reviewTaskHead", "mode", "expectedEpoch", "requestId", "sourceEventIds", "recipient", "proposal"].includes(key))) {
+  if (Object.keys(data).some((key) => !["text", "attachments", "fileReferences", "test", "reviewTaskHead", "mode", "expectedEpoch", "requestId", "sourceEventIds", "recipient", "recipientRoleId", "proposal"].includes(key))) {
     throw new HttpError(400, "Unsupported message field");
   }
   const attachments = mediaInputs(data.attachments, messageMediaLimits.images, "attachments", (item): MessageImageInput => {
@@ -285,6 +300,8 @@ export function messageInput(value: unknown): MessageInput {
   const refs = data.sourceEventIds;
   if (refs !== undefined && (!Array.isArray(refs) || refs.length > 32 || refs.some(n => !Number.isSafeInteger(n) || n <= 0))) throw new HttpError(400, "Invalid sourceEventIds");
   if (data.recipient !== undefined && data.recipient !== "team") throw new HttpError(400, "Invalid recipient");
+  const recipientRoleId = optional(data.recipientRoleId, "recipientRoleId");
+  if (recipientRoleId && data.recipient) throw new HttpError(400, "Choose one recipient");
   let proposal: MessageInput["proposal"];
   if (data.proposal !== undefined) {
     const bound = object(data.proposal);
@@ -294,7 +311,7 @@ export function messageInput(value: unknown): MessageInput {
     }
     proposal = { eventId: number(bound.eventId, "proposal.eventId"), branch: required(bound.branch, "proposal.branch"), head };
   }
-  const input = { text, attachments, fileReferences, reviewTaskHead, proposal, recipient: data.recipient as "team" | undefined, test: command(data.test), requestId: data.requestId as string | undefined,
+  const input = { text, attachments, fileReferences, reviewTaskHead, proposal, recipientRoleId, recipient: data.recipient as "team" | undefined, test: command(data.test), requestId: data.requestId as string | undefined,
     sourceEventIds: refs === undefined ? undefined : [...new Set(refs as number[])] };
   if (data.mode === "steer") return { ...input, mode: "steer", expectedEpoch: number(data.expectedEpoch, "expectedEpoch") };
   if (data.mode === "supplement") return { ...input, mode: "supplement", expectedEpoch: number(data.expectedEpoch, "expectedEpoch") };

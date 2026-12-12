@@ -20,7 +20,7 @@ pnpm p2:accept
 | `node --import tsx scripts/integration/p2-git-delivery.ts` | 默认分支预检、双端 SHA、快进与合并、脏工作树保护 |
 | `node --import tsx scripts/integration/v7-workbench-tools.ts` | 真实终端进程树、Checkpoint 工作树与暂存区还原、批量清理 |
 | `node --import tsx scripts/integration/v7-parallel-chat-queue.ts` | 独立旁聊与 Stop、FIFO、历史分页和工作区未读推送 |
-| `node --import tsx scripts/integration/p1-acp-pool.ts` | 延迟退出、多个槽位等待者、冷加载失败后重置、重启后的 PID 复检、人工解绑、过期确认拒绝及持久审计 |
+| `node --import tsx scripts/integration/p1-acp-pool.ts` | 延迟退出、槽位等待、冷加载与重启后核对。模拟 Claude 清单在首次创建和冷加载时不完整，验证补读保留原 ID、型号已存在时免补读、缺型号不回落。 |
 | `node --import tsx scripts/integration/acp-turn-deadline.ts` | 握手与配置卡住、活动跨空闲周期、重复工具输出、静默长工具、总上限、Stop 与令牌撤销、真实进程退出及原树恢复 |
 | `node --import tsx scripts/integration/v7-durable-message-queue.ts` | 独立 daemon 正常与异常重启、事务回滚、原始附件、并发取消与 FIFO |
 | `node --import tsx scripts/integration/ux-room-notifications.ts` | 真实跨工作区 WS、单次通知、重连、异常及手动 Stop |
@@ -41,7 +41,7 @@ pnpm p2:accept
 
 ### 浏览器交互回归
 
-`pnpm p2:accept` 先构建 Web，再默认运行 38 套回归。新增浏览器用例使用锁定的 Playwright，可用本机 Chrome，或先运行 `pnpm exec playwright install chromium` 安装匹配的 Chromium。`MYHARNESS_CHROMIUM_EXECUTABLE` 可指定其他安装位置。各专项可用 `node --import tsx scripts/integration/<文件名>` 单独执行。
+`pnpm p2:accept` 先构建 Web，再以四并发运行 [回归清单](../run-integration.ts)。新增浏览器用例使用锁定的 Playwright，可用本机 Chrome，或先运行 `pnpm exec playwright install chromium` 安装匹配的 Chromium。`MYHARNESS_CHROMIUM_EXECUTABLE` 可指定其他安装位置。各专项可用 `node --import tsx scripts/integration/<文件名>` 单独执行。
 
 下列第一波独立用例使用临时浏览器配置和回环端口。先执行 Web 构建；前两项读取已有的 Playwright 安装，可用 `MYHARNESS_PLAYWRIGHT_MODULE` 指定其模块路径，`MYHARNESS_CHROMIUM_EXECUTABLE` 可指定浏览器可执行文件。
 
@@ -64,15 +64,19 @@ node --import tsx scripts/integration/ux-chat-timeline-browser.ts "<Chrome 或 C
 | 名称 | 核对的用户路径 |
 | --- | --- |
 | v9-addressed-resume | 真实项目目录写入、换端读回、直聊续接增量材料、原主任务保持暂停、两个 WS 与列表投影一致，以及断连后的核对不重写。 |
-| v9-conversation-browser | 收件人和顶栏/侧栏状态、后台暂停折叠、恢复按钮、慢 GET 与实时帧竞态。进展栏验证方案审批、文字开工沿用所选分支、草稿保存、任务依赖、追加材料、按需加载 Diff 和窄屏布局。 |
+| v9-conversation-browser | 收件人与状态、延迟加载输入框不遮挡末行、后台暂停折叠、恢复、实时帧竞态、方案原文跳转、按分支授权、草稿保存、任务依赖、冲突、补充、按需加载 Diff、窄屏验收和预检入口。 |
 | v9-tool-continuation | 真实 ACP 失败/拒绝后的有限补答、部分输出、Stop、鉴权、断连、已派工或写入不重放。 |
 | v9-operator-messages | 普通消息→提案→go，重复提交、并发点名追问、补材和开关回退后的旧回执。 |
 | v9-work-context / v9-cutoff-replay | 有界召回、过期和未来证据、旧尝试未知、冷启动与 Mine 截止点对照。 |
-| v9-engineering-ownership | 三类结案、独立审查、修订撤销、相同树复验、Neon 冷恢复只补简报。 |
+| v9-engineering-ownership | 三类结案、独立审查、审查恢复状态、修订撤销、相同树复验、Neon 冷恢复只补简报。 |
 | v9-publication-recovery | Git 引用已发布、SQLite 事务未完成时只补结算；未确认写入先核对；晚到补材刷新审查与接受。 |
-| v9-work-plan | 挂起的旧接待 → Astra 直聊调查和提案 → 普通消息批准 → 同仓 linked worktree 派工。验证冷启动续接、Neon 并行问进度、目标基线、重复批准、失败后对话恢复、A/B/C 的执行次数和输入提交。实测旧方案与移动基线拒绝、脏树拦截、还原后实际合入目标工作树。 |
+| v9-work-plan | 旧接待转单主脑、保护未出场的审查者、调查消息不重复通知、鉴权错误归因。挂起的旧接待 → Astra 直聊调查和提案 → 普通消息批准 → 同仓 linked worktree 派工。验证冷启动续接、Neon 并行问进度、目标基线、重复批准、失败后对话恢复、A/B/C 的执行次数和输入提交。实测旧方案与移动基线拒绝、脏树拦截、还原后实际合入目标工作树。 |
 | v9-conflict-recovery | 四个真实 Git 文本冲突由 Astra 修复；依赖只能消费验证后的父树提交，核对工作区通知数量。 |
-| v9-memory-feedback | 来源、撤销、权限与 host/model 配置；按节点和尝试分别计算。 |
+| v9-memory-feedback | 偏好来源、删除与撤销、旧库迁移、跨房同名节点、配置归因、独立测试和重试成本。 |
+| v9-single-lead | 单主脑普通首句、个人偏好、授权、同角色独立派工与审计、验收后简报事务中断、目标变化时补回结论、版本切回。 |
+| v9-team-editor-browser | 真实 V8 和 V9 服务、当前及新房间默认团队、Unicode 昵称，含按配置查看派工档案、未知配置和键盘操作。 |
+| v9-operator-instructions | 全局个人指令作用域、双窗口并发编辑、旧版本冲突、清空、冷启动、会话隔离、只读约束及 V8 兼容。 |
+| v9-acp-recovery | ACP 临时握手错误、加载原 ID、缺方法、错 ID、旧 MCP 令牌、总时限、Stop 与提示后不重放。 |
 
 离线示例：`python3 scripts/analysis/worker-feedback.py --database <SQLite路径> --workspace-id <工作区ID>`；额外传 `--duckdb <独立分析文件>` 时才需本机 Python 安装 DuckDB。对账测试：`uv run --no-project --isolated --with duckdb==2.0.1 python scripts/analysis/test-worker-feedback.py`。
 
