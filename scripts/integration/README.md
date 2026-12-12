@@ -55,18 +55,20 @@ node --import tsx scripts/integration/ux-chat-timeline-browser.ts "<Chrome 或 C
 
 ## V9 专项
 
+模型设置相关回归覆盖 `personal-room` 中 Codex 宿主优先级、`p1-acp-pool` 中可选继承与显式参数拒绝，以及 `v9-conversation-browser` 中的模型刷新和档位切换。`v9-addressed-resume` 覆盖带冒号的只读指令及多行限制。`v9-work-plan` 核对直聊调查实际读到未提交的项目修改。
+
 可单独运行 `node --import tsx scripts/integration/<名称>.ts`。常规集成使用真实 ACP 协议测试子进程、临时 Git/SQLite，不消耗商业模型配额。
 
 | 名称 | 核对的用户路径 |
 | --- | --- |
-| v9-addressed-resume | 真实项目目录写入、换端读回、原主任务保持暂停、两个 WS 与列表投影一致，以及断连后的核对不重写。 |
-| v9-conversation-browser | 收件人和顶栏/侧栏状态、后台暂停折叠、恢复按钮、慢 GET 与实时帧竞态，以及「交给 Astra 执行」的请求。 |
+| v9-addressed-resume | 真实项目目录写入、换端读回、直聊续接增量材料、原主任务保持暂停、两个 WS 与列表投影一致，以及断连后的核对不重写。 |
+| v9-conversation-browser | 收件人和顶栏/侧栏状态、后台暂停折叠、恢复按钮、慢 GET 与实时帧竞态。进展栏验证方案审批、文字开工沿用所选分支、草稿保存、任务依赖、追加材料、按需加载 Diff 和窄屏布局。 |
 | v9-tool-continuation | 真实 ACP 失败/拒绝后的有限补答、部分输出、Stop、鉴权、断连、已派工或写入不重放。 |
 | v9-operator-messages | 普通消息→提案→go，重复提交、并发点名追问、补材和开关回退后的旧回执。 |
 | v9-work-context / v9-cutoff-replay | 有界召回、过期和未来证据、旧尝试未知、冷启动与 Mine 截止点对照。 |
 | v9-engineering-ownership | 三类结案、独立审查、修订撤销、相同树复验、Neon 冷恢复只补简报。 |
 | v9-publication-recovery | Git 引用已发布、SQLite 事务未完成时只补结算；未确认写入先核对；晚到补材刷新审查与接受。 |
-| v9-work-plan | 从已注册的 linked worktree 发起 Astra 委托，验证基线、现有未提交改动、两主脑重放、实际并行、独立检查失败、冷启动和 C 的提交输入。 |
+| v9-work-plan | 挂起的旧接待 → Astra 直聊调查和提案 → 普通消息批准 → 同仓 linked worktree 派工。验证冷启动续接、Neon 并行问进度、目标基线、重复批准、失败后对话恢复、A/B/C 的执行次数和输入提交。实测旧方案与移动基线拒绝、脏树拦截、还原后实际合入目标工作树。 |
 | v9-conflict-recovery | 四个真实 Git 文本冲突由 Astra 修复；依赖只能消费验证后的父树提交，核对工作区通知数量。 |
 | v9-memory-feedback | 来源、撤销、权限与 host/model 配置；按节点和尝试分别计算。 |
 

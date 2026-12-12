@@ -1,6 +1,6 @@
 # WeSLey's Harness (myHarness)
 
-本地优先、跨平台（macOS & Windows）的多 Agent 协同编程工作台。基于标准 **ACP（Agent Client Protocol）** 直连本机订阅 CLI（Antigravity、Codex、Claude Code 等），以极简的三层组织模型（`你 ↔ neon → astra → subagents`）完成讨论、并行开发、独立 Worktree 验证与本地交付。
+本地多 Agent 工作台。按工作区和房间保留对话，使用标准 ACP 连接 Codex、Claude Code 和 Antigravity。Astra 可以调查、派工、整合和验证，Neon 负责接待与说明。 [合入与迭代方案](docs/ASTRA-CORE-REFACTOR.md)
 
 ---
 
@@ -26,6 +26,7 @@ pnpm dev
 | `MYHARNESS_ACP_TURN_IDLE_TIMEOUT_MS` | `600000` | 取得槽位后的空闲时限（10 分钟）。有效输出与工具进度续期，工具执行中暂停空闲计时 |
 | `MYHARNESS_ACP_TURN_TIMEOUT_MS` | `14400000` | 握手、配置与生成共用的总上限（4 小时）。已有显式配置继续生效 |
 | `MYHARNESS_AGY_EXECUTABLE` / `MYHARNESS_CLAUDE_EXECUTABLE` | 按平台查找 | 覆盖本机 CLI 启动入口 |
+| `CODEX_PATH` / `MYHARNESS_CODEX_EXECUTABLE` | PATH 上的 Codex，缺失时由适配器使用内置版本 | 按左列顺序指定 codex-acp 使用的宿主 |
 
 ---
 
@@ -33,15 +34,23 @@ pnpm dev
 
 在本分支运行 `pnpm dev:v9`，打开 http://127.0.0.1:5189 。默认使用独立目录 `~/.myharness-v9-dev`、daemon 端口 3219；首次启动需在设置里注册角色、工作区和团队。端口或目录可用 `MYHARNESS_WEB_PORT`、`MYHARNESS_PORT`、`MYHARNESS_DATA_DIR` 指定。角色或历史不会从 stable 自动复制。
 
-照常在工作区的会话里交代背景。Neon 接待并转交原件，Astra 可直接交付有依据的诊断或实验，也可先记提案。对当前提案说 `go` 后，Astra 接手派工和工程接受；点名 `@astra` 会在注册项目目录开启独立对话，不打断工程主回合。你要求修改时，改动直接留在这个项目；只要求分析或先给方案时，角色按该范围工作。已有的进度舞台和完整时间线仍可查过程；简报显示结论及证据。独立审查者可标记未测项；Neon 暂时不可用时仍可读 Astra 已接受的结果。
+照常在工作区的会话里交代背景。Neon 接待并转交原件，Astra 可直接交付有依据的诊断或实验，也可先记提案。点名 `@astra` 后，普通追问续接该角色在本房间的 ACP 会话。新对话首轮恢复相关原话和证据，续接后补送新消息、任务变化和已更新的记忆。后台工程和独立审查有各自的工作上下文。
 
 V9 输入框显示当前消息会发给谁。把 `@astra` 放在开头、单独一行，或第一行背景的末尾再换行提问，都可进入 Astra 直聊。此后直接输入即可；要改收件人可重新点名，或在输入框切回团队。顶栏和侧栏显示这条对话的实际状态：角色正在回复、可继续对话、或对话中断。旧的组织任务若已暂停，可展开「后台主任务」单独恢复。若写入中断且结果不明，「核对 @astra 的中断现场」检查当前目录，不自动把上一条写操作再执行一次。新的直聊指令仍可直接编辑。
 
-需要 Astra 派工并组织独立审查时，在空闲房间填好要求，点「交给 Astra 执行」。如果要延续已有分支，先将该分支检出的 Git worktree 目录添加为工作区，再在该工作区建房。委托以这个目录的提交为起点，产出保存在 myHarness 的任务树，验收后可预检是否合入该工作区登记的分支。
+右栏默认打开「进展」。看到方案后，核对目标分支和提交，点击「按方案执行」，或在同一房间输入 `go`。若方案涉及多个工作树，先选目标分支。聊天中的草稿会保留。空闲房间也可直接点「交给 Astra 执行」提交新委托。普通直聊在注册目录处理本地要求，「只读调查」或「别改代码」约束本轮编辑权限。
+
+执行中可以随时追问。要把新信息带进当前工作，在输入框点「补充给任务」。需要中断执行并调整要求时，选「立即纠偏」。进展栏可查看分工、依赖、已整合项、验证与独立审查，执行树和角色历史可展开。中断后在原任务说「继续执行」可沿用现有产出。进入「变更」查看 Diff、预检交付并确认本地合入。 [体验目标与验证记录](docs/V9-EXPERIENCE.md)
 
 只读工具被拒并不等于整项任务必须暂停。符合条件时，系统会让原角色在同一 ACP 会话基于已有材料补答一次，并标明未验证之处。主动停止、登录失败以及可能已产生写入或派工的回合不会自动重放。
 
-普通 `pnpm dev` 保留 V8 默认值。环境开关只影响新波次，切回 V8 后由同一兼容 daemon 恢复已开始的 V9 工作。不要用旧二进制打开尚有未结 V9 工作的试用目录。[消息、恢复和存储契约](CONTRACTS.md#v9-增量契约) · [设计与验收案例](docs/ASTRA-CORE-REFACTOR.md)。
+普通 `pnpm dev` 保留 V8 默认值。环境开关只影响新波次，已开始的 V9 工作由兼容 daemon 恢复。 [消息、恢复和存储契约](CONTRACTS.md#v9-增量契约)
+
+### 角色与模型
+
+在「角色管理」选角色，切换模型后确认思考档位和速度再保存。用「刷新模型」从当前 ACP 重读选项。只想改本房间时，在命令面板选「设置 @astra 的会话」。房间显式设置优先。模型列表由所选宿主和账号提供。
+
+Codex 的个人规则放在 `~/.codex/AGENTS.md`，项目规则放在仓库的 `AGENTS.md`，角色 Prompt 只填该角色独有的要求。执行池及能力标签均可留空，Astra 会从已注册角色中挑选。正式委托仍需在团队里指定两个不同的主脑角色。
 
 ## 核心工作流（V8 三层组织 + 三栏工作台）
 
@@ -87,14 +96,14 @@ V9 输入框显示当前消息会发给谁。把 `@astra` 放在开头、单独�
 packages/shared   # 跨端纯 TypeScript 类型、路由、点名与补丁解析（零 Node 依赖）
 packages/server   # 本地守护进程：ACP 进程池、三层组织状态机、Git Guard、SQLite/FTS5、内置 MCP、终端
 packages/web      # React + Vite 三栏工作台（HTTP + WebSocket）
-scripts/          # M0 底层探针（probes/）与 38 套 4 并发集成测试（integration/ + run-integration.ts）
+scripts/          # 真实进程探针、集成测试和可选离线分析
 docs/             # 系统架构说明（ARCHITECTURE.md）与历史归档（history/）
 ```
 
 ```bash
 pnpm typecheck
 pnpm --filter @myharness/web build
-pnpm p2:accept        # 需本机 Chrome 或 pnpm exec playwright install chromium。 默认 4 并发运行 38 套全量回归；支持 --serial / --concurrency=N
+pnpm p2:accept        # 本机 Chrome 或 Playwright Chromium，默认四并发，支持 --serial / --concurrency=N
 pnpm v8:accept        # 定向运行 V8 三层组织全场景闭环
 ```
 

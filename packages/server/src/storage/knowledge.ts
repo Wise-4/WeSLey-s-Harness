@@ -16,15 +16,7 @@ export interface KnowledgeDocInput extends MemoryContext {
   sections: Array<{ sectionPath: string; title: string; text: string; summary: string }>;
 }
 
-export interface KnowledgeDocSource extends MemoryContext {
-  docId: string;
-  scope: MemoryScope;
-  title: string;
-  tags: string[];
-  sourcePath?: string;
-  importRoot?: string;
-  contentHash: string;
-}
+export type KnowledgeDocSource = Omit<KnowledgeDocInput, "summary" | "sections"> & { docId: string };
 
 export type KnowledgeDocRow = Omit<KnowledgeDocIndex, "tags"> & {
   tagsJson: string;

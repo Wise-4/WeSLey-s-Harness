@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { appendTurnChunk, toolCategory, type AgentChunk, type AgentToolActivity, type CommandSpec, type DecisionInput, type DeniedTool,
@@ -67,6 +67,8 @@ export interface TurnOptions {
   onToolActivity?: (activity: AgentToolActivity) => void;
   conclusion?: boolean;
   personalDialogue?: boolean;
+  dialogueSession?: boolean;
+  instructions?: string;
   checkout?: "task" | "private";
   worker?: { nodeId: string; reworkOf?: string; taskKind: "implementation" | "investigation" | "review" };
   astraRouting?: {
@@ -92,7 +94,7 @@ export function composeRolePrompt(rolePrompt: string, handle: string, mode: "rea
     : "This turn is read-only. Do not modify files or execute mutating commands.";
   const instructions = `You are @${handle} in a myHarness room. ${access} ` +
     "Use only this turn's advertised myHarness tools for delegation and memory. " +
-    "Use list_knowledge_index, search_memory and read_memory_section to explore project knowledge. " +
+    "Use existing conversation and verified results first. Only search memory or recheck files for a specific missing fact or changed input. " +
     memoryWritingInstructions + " Do not push to remotes or publish packages unless the operator asks. Do not directly modify Git metadata.";
   const custom = rolePrompt.trim();
   return custom ? custom + "\n\n" + instructions : instructions;
@@ -319,22 +321,27 @@ export class TurnRunner {
     const room = this.room.current(job);
     const state = room.taskState;
     const v9 = usesWorkContext(room) || options.personalDialogue === true;
-    const roleSession = this.store.getRoomRoleSession(room.id, role.id);
+    const settings = this.store.getRoomRoleSession(room.id, role.id);
+    const readSession = () => options.dialogueSession ? this.store.getDialogueSession(room.id, role.id) : this.store.getRoomRoleSession(room.id, role.id);
+    const saveSession = (session: RoomRoleSessionRecord) => options.dialogueSession
+      ? this.store.putDialogueSession(session) : this.store.putRoomRoleSession(session);
+    const roleSession = options.dialogueSession ? readSession() : settings;
     const tier = options.tier ?? "direct";
     // Astra's direct chat runs in the main checkout, separate from its routing conversation in the task tree.
-    const persistentSession = !options.instanceId && (tier !== "direct" || role.id !== state.team?.astraRoleId);
+    const persistentSession = !options.instanceId && (options.dialogueSession || tier !== "direct" || role.id !== state.team?.astraRoleId);
     cwd = await realpath(cwd);
     const key = { roomId: room.id, roleId: role.id, instanceId: options.instanceId, tier, cwd, profileVersion: role.profileVersion, mode,
-      ...acpConfig(role, roleSession?.override) };
+      ...acpConfig(role, settings?.override) };
     const { model, effort, speedTier } = key;
     const lease = await this.pool.acquire(key, () => new AcpClient({ command: role.acpCommand,
       args: roleLaunchArgs(role, join(this.dataDir, "agy-isolation", role.id)), cwd, setupTimeoutMs: null,
       onProcessStart: (id) => this.ownProcess(job, id),
-    }), job.controller.signal, state.team?.maxConcurrency);
+    }), job.controller.signal, state.team?.maxConcurrency, options.dialogueSession);
     const { client } = lease;
     const turnId = randomUUID();
     const attemptStarted = performance.now();
-    const routingContext = options.astraRouting ? "astra-routing-v1" : undefined;
+    const routingContext = options.dialogueSession ? JSON.stringify([model, effort, speedTier]) :
+      options.astraRouting ? "astra-routing-v1" : undefined;
     const permittedMcpTools = options.astraRouting ? [...options.actions ?? [], workerExperienceTool] : options.actions;
     let finish!: () => void;
     const finished = new Promise<void>((resolve) => { finish = resolve; });
@@ -505,8 +512,11 @@ export class TurnRunner {
       const rolePrompt = composeRolePrompt(role.rolePrompt, role.handle, mode) + (v9 && mode === "readonly"
         ? " Use native read/search tools or standalone read-only commands. To check a configured remote branch, use git ls-remote <remote> refs/heads/<branch> without shell or SSH environment overrides. If a tool fails, continue with available evidence and identify what is unverified."
         : "");
+      const override = settings?.override;
+      const inherited = override?.model && override.model !== role.model
+        ? { effort: !override.effort, speed: !override.speedTier } : undefined;
       const create = (sessionId?: string) => client.createOrLoadSession({
-        sessionId, cwd, rolePrompt, mode, model, effort, speedTier, mcpServers: [mcpServer],
+        sessionId, cwd, rolePrompt, mode, model, effort, speedTier, inherited, mcpServers: [mcpServer],
       });
       const created = await Promise.race([create(resumed).catch((error: unknown) => {
         if (!resumed || !(error instanceof AcpProviderError)) throw error;
@@ -526,11 +536,13 @@ export class TurnRunner {
         this.store.recordWorkerExecution(turnId, execution);
       }
       const cursor = resumed ? roleSession?.lastSeenEventId ?? 0 : 0;
+      const dialogueCursor = options.dialogueSession && roleSession?.sessionStatus === "idle" ? cursor : 0;
       const checkpointCursor = this.store.roomEventCursor(room.id);
       const workContext = v9
         ? prepareWorkContext(this.store, this.room.getRoom(room.id), {
           throughEventId: checkpointCursor, requestEventId: job.sourceEventId, sourceEventIds: job.conversationEventIds,
           nodeId: options.worker?.taskKind === "implementation" ? options.worker.nodeId : undefined,
+          afterEventId: dialogueCursor, dialogueRoleId: role.id,
         }) : undefined;
       if (workContext) contextThroughEventId = checkpointCursor;
       const delta = workContext ? [] : this.store.promptEvents(room.id, cursor, job.epoch);
@@ -543,13 +555,30 @@ export class TurnRunner {
           : redact && actorType !== "human" ? redact(contentText ?? "") : contentText;
         return `[${id} ${actorType}] ${text}`;
       }).join("\n").slice(-24000);
+      const organization = state.organization;
+      const planItems = options.dialogueSession ? organization?.nodes.filter(node => node.planItemKey) ?? [] : [];
       const taskHeader = JSON.stringify({
         mandateEpoch: state.mandateEpoch, tier: options.tier ?? "direct",
         taskBranch: state.taskBranch, baseCommitSha: state.baseCommitSha, openingTree: state.lastShadowTreeSha,
+        targetBranch: organization?.target?.defaultBranch, targetHead: organization?.target?.head,
         lastTestCommand: state.lastTestCommand, lastTestExitCode: state.lastTestExitCode, auditedTree: state.lastAuditedTreeSha,
+        ...(options.dialogueSession && organization && { work: {
+          sourceEventId: state.taskSourceEventId, phase: organization.phase, status: room.status,
+          proposalEventId: organization.conversationPlanEventId, pauseReason: state.pauseReason?.slice(0, 320),
+          currentDecision: organization.decision?.question, verificationExitCode: organization.evidence?.exitCode,
+          audit: organization.engineering?.audit?.verdict,
+          stage: organization.engineering?.stage, acceptanceRevision: organization.engineering?.acceptanceRevision,
+          itemCount: planItems.length, mergedCount: planItems.filter(node => node.workerStage === "merged").length,
+          items: planItems.filter(node => node.workerStage !== "merged").slice(0, 12).map(node => ({
+            key: node.planItemKey, state: node.workerStage, commit: node.resolution?.commit ?? node.commit,
+          })), result: organization.engineering?.result && {
+            commit: organization.engineering.result.commit, summary: organization.engineering.result.summary.slice(0, 600),
+          },
+        } }),
       });
       const sourceIds = [...new Set([job.sourceEventId, ...(job.conversationEventIds ?? []), ...(!job.side ? state.organization?.steeringEventIds ?? [] : []),
-        ...(workContext ? this.room.getRoom(room.id).taskState.organization?.materialEventIds ?? [] : [])])];
+        ...(workContext ? this.room.getRoom(room.id).taskState.organization?.materialEventIds ?? [] : [])])]
+        .filter(id => !dialogueCursor || id === job.sourceEventId || id !== undefined && id > dialogueCursor);
       const media = sourceIds.flatMap((id) => {
         const event = id === undefined ? undefined : this.store.getEvent(room.workspaceId, id);
         return event?.roomId === room.id && event.kind === "human_message" && event.id <= checkpointCursor
@@ -582,14 +611,18 @@ export class TurnRunner {
       const mcpContext = uniqueMcpName ? `<active_mcp_server name="${mcpServer.name}">\n` +
         `Use only tools starting with mcp_${mcpServer.name}_ for this turn's myHarness work. Prior myharness-mcp tools and aliases are expired.\n` +
         "</active_mcp_server>\n\n" : "";
-      const memory = memoryProfileContext(this.memoryProfiles, room.workspaceId, options.tier === "neon");
+      const memoryPreview = memoryProfileContext(this.memoryProfiles, room.workspaceId,
+        options.tier === "neon" || options.dialogueSession === true && (role.id === state.team?.neonRoleId || role.id === state.team?.astraRoleId));
+      const memoryDigest = options.dialogueSession ? createHash("sha256").update(memoryPreview).digest("hex") : undefined;
+      const memory = dialogueCursor && memoryDigest === roleSession?.memoryDigest ? "" :
+        dialogueCursor && !memoryPreview ? "The previous saved memory preview was cleared. Use the current room evidence.\n\n" : memoryPreview;
       const retainedContext = workContext ? (redact ? redact(workContext.prompt) : workContext.prompt) : "";
       const dialogueAccess = options.personalDialogue && mode === "edit"
         ? "This conversation has edit access to the registered project. Use its files and tools for the local changes or investigation requested by the operator. If the operator requests analysis or a plan, explain your findings and wait for authorization before changing project files.\n\n"
         : "";
       const prompt = "<pinned_task_state>\n" + taskHeader + "\n</pinned_task_state>\n<room_delta>\n" +
         history + "\n</room_delta>\n\n" + mcpContext +
-        retainedContext + (redact ? redact(memory) : memory) + mediaContext + dialogueAccess + text;
+        retainedContext + (redact ? redact(memory) : memory) + mediaContext + dialogueAccess + (options.instructions ?? "") + text;
       if (workContext) {
         workContext.delivery.inputBytes = Buffer.byteLength(retainedContext);
         workContext.delivery.promptTextBytes = Buffer.byteLength(prompt);
@@ -601,9 +634,9 @@ export class TurnRunner {
       }
       const checkpoint: RoomRoleSessionRecord = {
         ...roleSession, roomId: room.id, roleId: role.id, profileVersion: role.profileVersion,
-        acpSessionId: created.sessionId, cwd, routingContext, sessionStatus: "running", updatedAt: Date.now(),
+        acpSessionId: created.sessionId, cwd, routingContext, memoryDigest, sessionStatus: "running", updatedAt: Date.now(),
       };
-      if (persistentSession) this.store.putRoomRoleSession(checkpoint);
+      if (persistentSession) saveSession(checkpoint);
       const turn: LiveTurn = {
         turnId, roleId: role.id, nodeId: options.nodeId, requestEventId: job.sourceEventId, startedAt: Date.now(), lastSeq: 0,
         text: "", thought: "", tool: [], configOptions: created.configOptions,
@@ -724,7 +757,7 @@ export class TurnRunner {
       const complete = stopReason === "end_turn";
       if (empty) workerOutcome = "empty_reply";
       let mayHaveWritten: boolean | undefined;
-      if (v9 && mode === "edit" && options.tier === "direct" && options.personalDialogue) {
+      if (v9 && mode === "edit" && options.personalDialogue && (tier === "direct" || tier === "neon")) {
         if (effectStarted) mayHaveWritten = true;
         else if (!interruptedTurn && !promptFailure && result) {
           const answeredWithoutTools = complete && result.finalText.trim() && toolStatuses.size === 0;
@@ -746,7 +779,7 @@ export class TurnRunner {
           ...(emptyFailure && { emptyFailure }),
           ...(recovery && { toolRecovery: recovery }),
           ...(blocks?.length || tool.length ? { activity: { thought, tool, toolActivity, toolCount, toolCounts, blocks } } : {}) } };
-      if (persistentSession && this.room.active(job)) this.store.putRoomRoleSession({
+      if (persistentSession && this.room.active(job)) saveSession({
         ...checkpoint, lastSeenEventId: checkpointCursor || cursor || undefined,
         ...(empty && { acpSessionId: undefined }),
         sessionStatus: complete ? "idle" : "interrupted", updatedAt: Date.now(),
@@ -791,9 +824,9 @@ export class TurnRunner {
           active.unverified = job.unverified = true;
           throw new ProcessExitUnconfirmedError("Could not verify ACP process tree exited");
         }
-        const last = persistentSession && this.store.getRoomRoleSession(room.id, role.id);
+        const last = persistentSession && readSession();
         if (this.room.active(job) && last && last.sessionStatus === "running" && last.acpSessionId === active.sessionId) {
-          this.store.putRoomRoleSession({ ...last, sessionStatus: "interrupted", updatedAt: Date.now() });
+          saveSession({ ...last, sessionStatus: "interrupted", updatedAt: Date.now() });
         }
       } finally {
         try {

@@ -1,4 +1,5 @@
-import type { RoomConversationRouting } from "./message-route.js";
+import type { MessageRouteInput, RoomConversationRouting } from "./message-route.js";
+export { conversationApproval, dialogueText, explicitWorktree, requestsReadOnly } from "./conversation-work.js";
 import type { EngineeringState } from "./engineering.js";
 export type { EngineeringAudit, EngineeringCoverage, EngineeringCoverageItem, EngineeringResult, EngineeringState } from "./engineering.js";
 
@@ -100,6 +101,10 @@ export interface RoomRoleOverride {
   speedTier?: SpeedTier;
 }
 
+export type OverrideInput = Pick<RoomRoleOverride, "model" | "effort" | "speedTier">;
+export type RoleInput = Omit<RoleProfile, "id" | "profileVersion" | "defaultAccess" | "avatar" | "routing"> &
+  Partial<Pick<RoleProfile, "defaultAccess">> & { avatar?: string | null; routing?: RoleRouting | null };
+
 export type RoomStatus =
   | "idle"
   | "discussing"
@@ -127,6 +132,15 @@ export interface WorkspaceSettings {
   symlinkFiles?: string[];
   setupCommand?: CommandSpec;
   opener?: "system" | "code" | "agy";
+}
+
+export interface WorkspaceRecord {
+  id: string;
+  name: string;
+  repoRoot: string;
+  defaultBranch: string;
+  createdAt: number;
+  settings?: WorkspaceSettings;
 }
 
 export type WorkspaceSettingsUpdate = Omit<WorkspaceSettings, "setupCommand"> & { setupCommand?: CommandSpec | null };
@@ -296,6 +310,32 @@ export type MessageDelivery =
   | { mode: "steer"; expectedEpoch: number }
   | { mode: "supplement"; expectedEpoch: number };
 
+export type MessageInput = MessageRouteInput & MessageDelivery & {
+  proposal?: ProposalApproval;
+  requestId?: string;
+  sourceEventIds?: number[];
+  attachments?: MessageImageInput[];
+  fileReferences?: RoomFileReference[];
+  test?: CommandSpec;
+  reviewTaskHead?: string;
+};
+
+export interface ProposalApproval {
+  eventId: number;
+  branch: string;
+  head: string;
+}
+
+export interface RoomProposal {
+  eventId: number;
+  seq: number;
+  summary: string;
+  roleId: string;
+  branches: Array<{ branch: string; head: string }>;
+  suggestedBranch?: string;
+  targetIssue?: string;
+}
+
 export interface MessageImageInput {
   name: string;
   mimeType: ImageMimeType;
@@ -434,6 +474,12 @@ export interface TeamConfig {
   maxConcurrency: number;
 }
 
+export function suggestedTeam(roles: readonly Pick<RoleProfile, "id" | "handle">[]): TeamConfig {
+  const neonRoleId = roles.find(({ handle }) => handle === "neon")?.id ?? "";
+  const astraRoleId = roles.find(({ handle }) => handle === "astra")?.id ?? "";
+  return { neonRoleId, astraRoleId, maxConcurrency: 10, subagentRoleIds: [] };
+}
+
 export interface ExecutionNode {
   id: string;
   parentId?: string;
@@ -522,6 +568,8 @@ export interface WorkerBatch {
 export interface OrganizationState {
   /** Missing on V8 waves, including older paused and pending work. */
   flowVersion?: 9;
+  conversationPlanEventId?: number;
+  target?: { repoRoot: string; defaultBranch: string; head?: string };
   sourceEventIds?: number[];
   materialEventIds?: number[];
   reconciledThroughEventId?: number;
@@ -563,6 +611,7 @@ export interface RoomConversation {
 }
 
 export interface TaskState {
+  proposalsClearedThrough?: number;
   /** Absent on older rooms; null means the operator returned to the team. */
   conversation?: RoomConversation | null;
   roomId: string;
@@ -596,6 +645,31 @@ export interface TaskState {
 export interface PreviousProcessAcknowledgement {
   recoveryId: string;
   pids: number[];
+}
+
+export interface RoomRecord {
+  id: string;
+  workspaceId: string;
+  title: string;
+  status: RoomStatus;
+  taskState: TaskState;
+  createdAt: number;
+  updatedAt: number;
+  archivedAt?: number | null;
+}
+
+export interface RoomEvent {
+  id: number;
+  roomId: string;
+  workspaceId: string;
+  seq: number;
+  kind: StoredEventKind;
+  actorType: "human" | "agent" | "system";
+  actorId: string;
+  mandateEpoch: number;
+  contentText?: string;
+  payload?: unknown;
+  createdAt: number;
 }
 
 export interface RoomStateChanged extends RoomConversationRouting {

@@ -1,12 +1,13 @@
 import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Check, ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleAlert, Command, Ellipsis, FolderGit2, FolderOpen, GitBranch, GitMerge, Menu, MessageSquare, Network, PanelLeftOpen, PanelRight, Play, RefreshCw, RotateCcw, Search, Square, Terminal, X } from "lucide-react";
-import { isRoomActivity, type DecisionInput, type DeleteResult, type DiffSourceKind, type GitSnapshot, type PreviousProcessAcknowledgement, type RoleProfile,
+import { isRoomActivity, type DecisionInput, type DeleteResult, type GitSnapshot, type PreviousProcessAcknowledgement, type RoleProfile,
   type DeliveryPreview, type DeliveryResult, type RoomActivityUpdate, type RoomResumeInput, type RoomSearchHit, type RoomStatus, type StopTurnResult, type TeamConfig, type WorkspaceSettingsUpdate, type WsEnvelope } from "@myharness/shared";
 import { api, ApiError, errorText, roomPath, workspacePath, workspaceRooms } from "./api.js";
 import type { ChatDisplay, CollapseAllSignal, ComposerHandle } from "./Chat.js";
 import type { StageRequest } from "./Inspector.js";
 import type { DialogRequest } from "./Dialogs.js";
-import { readDefaultTeam, readOperatorProfile, readSidebarCollapsed, saveOperatorProfile, saveSidebarCollapsed, type OperatorProfile } from "./preferences.js";
+import { readDefaultTeam, readOperatorProfile, readPreference, readPreferenceObject, readSidebarCollapsed,
+  saveOperatorProfile, savePreference, saveSidebarCollapsed, type OperatorProfile } from "./preferences.js";
 import { RoomNotificationButtons, RoomNotificationToast, useRoomNotifications } from "./RoomNotifications.js";
 import { forgetRoomDraft } from "./room-drafts.js";
 import { Sidebar } from "./Sidebar.js";
@@ -14,6 +15,7 @@ import { applyTheme, readTheme, type Theme } from "./themes.js";
 import { dialogueStatusLabel, statusLabels, type MemoryHit, type MessageDraft, type OverrideInput, type RoleInput, type RolePreset,
   type RoomDetail, type RoomEvent, type RoomSummary, type Workspace } from "./types.js";
 import { useRoom } from "./use-room.js";
+import { useProposal } from "./use-proposal.js";
 
 const chatDisplayKey = "myharness.v8.chat-display";
 const chatDisplays: ReadonlyArray<{ id: ChatDisplay; label: string; title: string }> = [
@@ -22,12 +24,8 @@ const chatDisplays: ReadonlyArray<{ id: ChatDisplay; label: string; title: strin
   { id: "full", label: "完整", title: "显示全部思考、工具与执行细节" },
 ];
 function readChatDisplay(): ChatDisplay {
-  try {
-    const value = localStorage.getItem(chatDisplayKey);
-    return value === "timeline" || value === "full" ? value : "briefing";
-  } catch {
-    return "briefing";
-  }
+  const value = readPreference(chatDisplayKey);
+  return value === "timeline" || value === "full" ? value : "briefing";
 }
 
 const selectionKey = "myharness.selection";
@@ -43,8 +41,11 @@ interface Selection { workspaceId?: string; roomId?: string; archived?: boolean;
 const readActivityKey = "myharness.rooms.read-activity";
 
 function readRoomActivity(): Record<string, number> {
-  try { return JSON.parse(localStorage.getItem(readActivityKey) ?? "{}") ?? {}; }
-  catch { return {}; }
+  const activity: Record<string, number> = {};
+  for (const [id, value] of Object.entries(readPreferenceObject(readActivityKey))) {
+    if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) activity[id] = value;
+  }
+  return activity;
 }
 
 type ObservedActivity = RoomActivityUpdate & { received: number };
@@ -95,7 +96,12 @@ function savedSelection(): Selection {
   const workspaceId = query.get("workspace") ?? undefined;
   const roomId = query.get("room") ?? undefined;
   if (workspaceId || roomId) return { workspaceId, roomId, archived: query.get("archive") === "1" };
-  try { return (JSON.parse(localStorage.getItem(selectionKey) ?? "{}") ?? {}) as Selection; } catch { return {}; }
+  const saved = readPreferenceObject(selectionKey);
+  return {
+    workspaceId: typeof saved.workspaceId === "string" ? saved.workspaceId : undefined,
+    roomId: typeof saved.roomId === "string" ? saved.roomId : undefined,
+    archived: saved.archived === true,
+  };
 }
 
 function storeSelection(selection: Selection) {
@@ -111,7 +117,7 @@ function storeSelection(selection: Selection) {
   if (selection.archived) url.searchParams.set("archive", "1");
   else url.searchParams.delete("archive");
   window.history.replaceState(null, "", url);
-  try { localStorage.setItem(selectionKey, JSON.stringify(selection)); } catch { /* URL remains usable. */ }
+  savePreference(selectionKey, selection);
 }
 
 function Notices({ room, roles, busy, onResume, onAsk, onTeam, onModel, onDismiss, onRecheck, onDetach }: {
@@ -212,6 +218,7 @@ export function App() {
   const [stageOverride, setInspector] = useState<boolean>();
   const [wide, setWide] = useState(() => window.matchMedia("(min-width: 1051px)").matches);
   const inspector = stageOverride ?? wide;
+  const [diffVisible, setDiffVisible] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(readSidebarCollapsed);
   const [collapseAll, setCollapseAll] = useState<CollapseAllSignal>({ collapsed: false, version: 0 });
   const [profile, setProfile] = useState<OperatorProfile>(readOperatorProfile);
@@ -242,7 +249,8 @@ export function App() {
   const source = focusedSource?.workspaceId === workspaceId && focusedSource?.roomId === selection.roomId ? focusedSource : undefined;
   const searchRoomId = selection.workspaceId === workspaceId && selection.searchResult ? selection.roomId : undefined;
   const roomId = source?.roomId ?? searchRoomId ?? selectedRoom?.id;
-  const { room, connection, error: roomError, refresh, forgetRoom, loadHistory, terminalUpdate } = useRoom(roomId, inspector);
+  const { room, connection, error: roomError, refresh, forgetRoom, loadHistory, terminalUpdate } = useRoom(roomId, inspector && diffVisible);
+  const plan = useProposal(room);
   const documentTitle = room?.title ?? selectedRoom?.title;
   const notifications = useRoomNotifications(roomId, documentTitle ? `${documentTitle} · Strata` : "Strata", readActivity, openRoomNotice);
   const observeRoomActivity = useEffectEvent(notifications.observe);
@@ -275,7 +283,7 @@ export function App() {
     return () => document.removeEventListener("visibilitychange", read);
   }, [roomId, observedActivity]);
   useEffect(() => {
-    try { localStorage.setItem(readActivityKey, JSON.stringify(readActivity)); } catch { /* Room state is still tracked in this page. */ }
+    savePreference(readActivityKey, readActivity);
   }, [readActivity]);
 
   useEffect(() => {
@@ -396,6 +404,11 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [alert]);
 
+  const toggleSidebar = useCallback(() => {
+    setSidebarCollapsed(!sidebarCollapsed);
+    saveSidebarCollapsed(!sidebarCollapsed);
+  }, [sidebarCollapsed]);
+
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
       if (event.defaultPrevented) return;
@@ -408,10 +421,7 @@ export function App() {
       }
       if (mod && !event.altKey && (key === "\\" || event.code === "Backslash" || key === "b")) {
         event.preventDefault();
-        setSidebarCollapsed((current) => {
-          saveSidebarCollapsed(!current);
-          return !current;
-        });
+        toggleSidebar();
         return;
       }
       if (mod && !event.altKey && key === "j") {
@@ -435,7 +445,7 @@ export function App() {
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [roomId, paletteOpen, nav, inspector]);
+  }, [roomId, paletteOpen, nav, inspector, toggleSidebar]);
 
   useEffect(() => () => sourceRequest.current?.abort(), []);
 
@@ -694,16 +704,10 @@ export function App() {
 
   const openRoleModel = (roleId: string) => setDialog({ kind: "override", roleId });
   const openTeam = () => setDialog({ kind: "team", room: room ?? selectedRoom });
-  const toggleSidebar = () => {
-    setSidebarCollapsed((current) => {
-      saveSidebarCollapsed(!current);
-      return !current;
-    });
-  };
   const toggleCollapseAll = () => setCollapseAll((current) => ({ collapsed: !current.collapsed, version: current.version + 1 }));
   const changeChatDisplay = (value: ChatDisplay) => {
     setChatDisplay(value);
-    try { localStorage.setItem(chatDisplayKey, value); } catch { /* 仅保留当前页面的选择。 */ }
+    savePreference(chatDisplayKey, value);
   };
   const changeTheme = (value: Theme) => { applyTheme(value); setTheme(value); };
   const openStage = useCallback((request: Omit<StageRequest, "roomId"> = {}) => {
@@ -725,7 +729,10 @@ export function App() {
   const decide = useCallback((input: DecisionInput) => roomAction("/decision", input), [roomAction]);
   const headerRoom = room ?? (selectedRoom?.id === roomId ? selectedRoom : undefined);
   const running = room?.hasActiveJob || headerRoom?.status === "stopping";
-  const headerStatus = headerRoom && (headerRoom.displayState ? dialogueStatusLabel(headerRoom.displayState, roles)
+  const executingWork = room?.taskState.organization?.flowVersion === 9 && room.hasActiveJob &&
+    ["astra", "review"].includes(room.taskState.organization.phase) && room.displayState?.status === "idle";
+  const headerStatus = headerRoom && (executingWork ? (room.status === "auditing" ? "独立审查中" : "Astra 执行中")
+    : headerRoom.displayState ? dialogueStatusLabel(headerRoom.displayState, roles)
     : headerRoom.taskState.organization?.decision && !headerRoom.taskState.processCheck ? "待拍板"
     : room?.retryableTurnIds?.length ? "等待重试" : headerRoom.taskState.inboxGroup === "merge" ? "待合入" : statusLabels[headerRoom.status]);
   const sidebarRooms = room && !rooms.some(({ id }) => id === room.id)
@@ -771,7 +778,7 @@ export function App() {
         </div>
         <div className="header-controls">
           <span className="connection" data-connected={connecting === "online"} role="status"><i />{connectionText}</span>
-          {headerRoom && <span className="status-badge" role="status" aria-label="房间状态" data-status={headerRoom.displayState?.status ?? (room?.retryableTurnIds?.length ? "paused" : headerRoom.status)}>
+          {headerRoom && <span className="status-badge" role="status" aria-label="房间状态" data-status={executingWork ? room.status : headerRoom.displayState?.status ?? (room?.retryableTurnIds?.length ? "paused" : headerRoom.status)}>
             <i className="status-dot" />{headerStatus}</span>}
           {workspace && <button className="icon-button mh-memory-toggle" type="button" onClick={() => setMemoryOpen(true)}
             aria-label="搜索项目记忆" title="搜索项目记忆 (⌘K 可打开命令面板)"><Search size={17} aria-hidden="true" /></button>}
@@ -836,6 +843,7 @@ export function App() {
                   onClick={() => { void archiveRoom(room, false); }}>恢复房间</button></div>
               </div>
             </div> : <Composer ref={composer} key={"composer-" + room.id} room={room} roles={roles} sending={busy} onSend={send}
+              plan={plan} onShowPlan={() => openStage({ progress: true })} showPlanLink={!inspector}
               onCancelQueued={cancelQueued} />}
           </Suspense>
         </> : (
@@ -855,7 +863,8 @@ export function App() {
       </main>
 
       {inspector && room && <Suspense fallback={null}>
-        <Inspector room={room} archived={selectedArchived} onLocateEvent={(id) => {
+        <Inspector room={room} plan={plan} archived={selectedArchived} onSend={send} onResume={() => resume({ target: "organization" })}
+          onDiffVisible={setDiffVisible} onLocateEvent={(id) => {
           sourceRequest.current?.abort();
           setFocusedSource(undefined);
           setHistoryTarget({ roomId: room.id, id });
@@ -868,7 +877,8 @@ export function App() {
           }}
           deliveryActions={workspace && <div className="mh-stage-toolbar-actions">
             {room.taskState.inboxGroup === "merge" && <button type="button" className="button primary mh-stage-merge-btn" disabled={busy || room.hasActiveJob}
-              onClick={() => setDialog({ kind: "delivery", room })}><GitMerge size={14} aria-hidden="true" />合入默认分支</button>}
+              onClick={() => setDialog({ kind: "delivery", room })}><GitMerge size={14} aria-hidden="true" />
+              {room.taskState.organization?.target ? "预检合入目标分支" : "合入默认分支"}</button>}
             <button type="button" className="mh-stage-ghost-btn" title="在本地打开目录" onClick={() => {
               const id = room.taskState.worktreePath && room.taskState.taskBranch?.slice("feat/myharness-".length);
               void openDirectory(workspace.id, id).catch((error: unknown) => setAlert({ tone: "error", text: errorText(error) }));

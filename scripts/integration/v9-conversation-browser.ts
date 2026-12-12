@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import type { WebSocketRoute } from "playwright";
 import { resolveMessageRoutePreview } from "../../packages/shared/src/index.js";
-import type { RoomDetail } from "../../packages/web/src/types.js";
+import type { MessageDraft, RoomDetail } from "../../packages/web/src/types.js";
 import { launchTestBrowser } from "./fixtures/test-browser.js";
 
 const workspaceId = "addressed-workspace";
@@ -55,6 +55,12 @@ try {
     const errors: string[] = [];
     page.on("pageerror", e => errors.push(e.message));
     const requests: Array<{ path: string; body: unknown }> = [];
+    const preset = { id: "codex-acp", label: "Codex", acpCommand: "node", acpArgs: ["fixture.js"] };
+    let refreshed = false;
+    let diffLoads = 0;
+    let showProposal = false;
+    const branch = "feat/uv-inline";
+    const head = "a".repeat(40);
     let socket: WebSocketRoute | undefined, workspaceSocket: WebSocketRoute | undefined;
     let nextList: {entered: () => void; release: Promise<void>} | undefined;
     await page.routeWebSocket("**/ws?*", ws => {
@@ -74,10 +80,24 @@ try {
           const hold = nextList; nextList = undefined; hold.entered(); await hold.release;
         }
       }
-      else if (pathname === "/api/roles") json = roles.map(r => ({...r, displayName: r.handle, defaultAccess: "discuss"}));
+      else if (pathname === "/api/roles") json = roles.map(r => ({...r, displayName: r.handle, defaultAccess: "discuss",
+        acpCommand:preset.acpCommand, acpArgs:preset.acpArgs, model:"previous", effort:"high"}));
+      else if (pathname === "/api/roles/presets") json = [preset];
+      else if (pathname.includes("/worker-feedback/")) json = { attempts: [], experience: { revision: 0, note: "" } };
+      else if (pathname === "/api/roles/presets/codex-acp/options") {
+        const params = new URL(request.url()).searchParams;
+        if (params.get("refresh") === "1") refreshed = true;
+        const choices = (key: string, values: string[]) => ({key, options: values.map(value => ({value, name:value}))});
+        json = {configOptions: [choices("model", refreshed ? ["previous","latest"] : ["previous"]),
+          choices("effort", params.get("model") === "latest" ? ["high","persistent"] : ["high"])]};
+      }
       else if (pathname === `/api/rooms/${roomId}`) json = room;
       else if (pathname.endsWith("/milestones")) json = { milestones: [], throughId: 0 };
-      else if (pathname.endsWith("/diffs")) json = {files:[],stat:"",patch:""};
+      else if (pathname.endsWith("/proposal")) json = showProposal ? {
+        proposal: {eventId: 51, seq: 28, summary: "优先修正执行风险，再验证真实链路。", roleId: "engineer",
+          branches: [{branch:"main",head:"b".repeat(40)},{branch,head}], suggestedBranch: branch},
+      } : {};
+      else if (pathname.endsWith("/diffs")) { diffLoads++; json = {files:[],stat:"",patch:""}; }
       else if (pathname.endsWith("/diff-review")) json = {notes:[]};
       else if (pathname.endsWith("/files")) json = {source:"repo",paths:[],truncated:false};
       else if (request.method() === "POST") {
@@ -98,6 +118,17 @@ try {
     const backgroundTask = page.locator(".room-task-context details");
     const row = (group: string, text: string) => page.locator(`.harness-inbox-group[data-group="${group}"]`).getByRole("button",{name:text,exact:true});
     await editor.waitFor();
+    await page.getByRole("button", {name:"角色管理",exact:true}).click();
+    const model = page.getByRole("combobox",{name:"模型",exact:true});
+    const effort = page.getByRole("combobox",{name:"思考深度（effort）",exact:true});
+    const refresh = page.getByRole("button",{name:"刷新模型"});
+    await refresh.click();
+    await model.selectOption("latest");
+    await effort.selectOption("persistent");
+    await model.selectOption("previous");
+    await refresh.waitFor();
+    assert.equal(await effort.inputValue(),"");
+    await page.getByRole("button",{name:"取消",exact:true}).click();
     await badge.filter({hasText:"与 @astra 的对话已中断"}).waitFor();
     await row("decision","实际问题复现，与 @astra 的对话已中断").waitFor();
     assert.equal((await address.innerText()).trim(),"直聊 @astra","Empty composer must name the persisted partner");
@@ -232,6 +263,47 @@ try {
     await address.filter({hasText:"直聊 @neon"}).waitFor();
     await action("/messages",()=>execute.click(),{text:"按刚才分工实做",mode:"work"});
     await editor.locator(".cm-placeholder").waitFor();
+    assert.equal(diffLoads, 0, "Reading a V9 room must not fetch unrelated worktree changes");
+    showProposal = true;
+    frame(10,ready,{status:"paused",conversationRoleId:"engineer",taskState:{...taskState,mandateEpoch:5}});
+    const panel = page.getByRole("complementary",{name:"活体工作舞台"});
+    const plan = panel.getByRole("region",{name:"待执行方案"});
+    await plan.waitFor();
+    assert.equal(await plan.getByLabel("执行基线").inputValue(),branch);
+    await editor.fill("这条草稿要保留");
+    await action("/messages",()=>plan.getByRole("button",{name:"按方案执行"}).click(),{
+      mode:"work", text:"按第 28 条方案执行，目标分支 " + branch, requestId:"proposal:51:" + head, proposal:{eventId:51,branch,head},
+    });
+    assert((await editor.innerText()).includes("这条草稿要保留"));
+    await plan.getByLabel("执行基线").selectOption("main");
+    await editor.fill("ok 去改吧");
+    await address.filter({hasText:"执行方案 · @astra"}).waitFor();
+    const approved = page.waitForResponse(response => response.url().endsWith("/messages") && response.request().method() === "POST");
+    await page.getByRole("button",{name:"执行",exact:true}).click();
+    assert.equal((await approved).status(),202);
+    assert.deepEqual((requests.at(-1)!.body as MessageDraft).proposal,{eventId:51,branch:"main",head:"b".repeat(40)});
+    showProposal = false;
+    const work: RoomDetail["taskState"] = { ...taskState, mandateEpoch: 6, taskSourceEventId: 60,
+      organization:{...taskState.organization!,phase:"astra",target:{repoRoot:"fixture",defaultBranch:branch,head},
+        engineering:{stage:"implement",acceptance:["Verify the query"],acceptanceRevision:1},
+        nodes:[{id:"first",roleId:"engineer",tier:"subagent",status:"running",planItemKey:"mapping",workerStage:"running",goal:"核对映射",summary:"核对映射",startedAt:1},
+          {id:"second",roleId:"engineer",tier:"subagent",status:"waiting",planItemKey:"integration",workerStage:"queued",dependsOn:["mapping"],goal:"回归验证",summary:"回归验证",startedAt:1}] } };
+    frame(11,ready,{status:"coding",hasActiveJob:true,taskState:work});
+    await panel.getByText("核对映射",{exact:true}).waitFor();
+    await panel.getByText(/等待 mapping/u).waitFor();
+    await editor.fill("还需验证空结果");
+    await action("/messages",()=>page.getByRole("button",{name:"补充给任务"}).click(),{
+      text:"还需验证空结果",mode:"supplement",expectedEpoch:6,
+    });
+    await panel.getByRole("tab",{name:"变更"}).click();
+    await panel.getByText("主仓库没有未提交改动").waitFor();
+    assert.equal(diffLoads,1);
+    await panel.getByRole("tab",{name:"进展"}).click();
+    await panel.getByText("核对映射",{exact:true}).waitFor();
+    await page.setViewportSize({width:390,height:844});
+    if (!await panel.isVisible()) await page.getByRole("button",{name:"打开工作舞台"}).click();
+    await panel.getByText("核对映射",{exact:true}).waitFor();
+    assert(await panel.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
     assert.deepEqual(errors,[]);
     console.log("PASS V9 addressed routing, bound resume/reconciliation and foreground status across room/workspace sockets, real decisions and process checks");
   } finally { await browser.close(); }

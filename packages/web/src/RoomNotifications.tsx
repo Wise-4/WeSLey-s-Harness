@@ -1,6 +1,7 @@
 import { Bell, BellOff, Volume2, VolumeX, X } from "lucide-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import type { RoomActivityUpdate } from "@myharness/shared";
+import { readPreference, savePreference } from "./preferences.js";
 
 const desktopMuteKey = "myharness.notifications.muted";
 const soundMuteKey = "myharness.notifications.sound-muted";
@@ -25,12 +26,7 @@ function permission() {
 }
 
 function savedMute(key: string): boolean {
-  try { return localStorage.getItem(key) === "true"; }
-  catch { return false; }
-}
-
-function saveMute(key: string, value: boolean) {
-  try { localStorage.setItem(key, String(value)); } catch { /* Keep the current tab usable. */ }
+  return readPreference(key) === "true";
 }
 
 function playNotice(audio: AudioContext | undefined) {
@@ -126,7 +122,7 @@ export function useRoomNotifications(roomId: string | undefined, baseTitle: stri
     const current = permission();
     if (current === "granted") {
       setDesktopMuted(!desktopMuted);
-      saveMute(desktopMuteKey, !desktopMuted);
+      savePreference(desktopMuteKey, !desktopMuted);
     }
     if (current !== "default" || requesting) return;
     setRequesting(true);
@@ -135,7 +131,7 @@ export function useRoomNotifications(roomId: string | undefined, baseTitle: stri
       setPermission(granted);
       if (granted === "granted") {
         setDesktopMuted(false);
-        saveMute(desktopMuteKey, false);
+        savePreference(desktopMuteKey, false);
       }
     } catch {
       setPermission(permission());
@@ -147,7 +143,7 @@ export function useRoomNotifications(roomId: string | undefined, baseTitle: stri
   function toggleSound() {
     if (soundMuted) unlockAudio();
     setSoundMuted(!soundMuted);
-    saveMute(soundMuteKey, !soundMuted);
+    savePreference(soundMuteKey, !soundMuted);
   }
 
   function observe(id: string, activity: RoomActivityUpdate) {

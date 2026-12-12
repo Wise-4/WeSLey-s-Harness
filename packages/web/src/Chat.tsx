@@ -11,7 +11,7 @@ import type { EditorView } from "@codemirror/view";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
-  decisionTextLimit, findRoleMentions, maskRoleMentionCode, normalizeRoleHandle, resolveMessageRoutePreview, roleHandlePattern,
+  conversationApproval, decisionTextLimit, dialogueText, explicitWorktree, findRoleMentions, maskRoleMentionCode, normalizeRoleHandle, resolveMessageRoutePreview, roleHandlePattern,
   type CommandSpec, type DecisionCard, type DecisionInput, type EmptyFailure, type MemoryUndonePayload, type MemoryUpdatedPayload, type MessageMedia,
   type OrganizationState, type RoleProfile, type RoomFileReference,
 } from "@myharness/shared";
@@ -27,6 +27,7 @@ import { AddImagesButton, DraftMedia, StoredMessageMedia, encodeDraftImages, fil
 import { defaultOperatorProfile, type OperatorProfile } from "./preferences.js";
 import { RoomNavigator } from "./RoomNavigator.js";
 import { roomDraft } from "./room-drafts.js";
+import type { ProposalView } from "./use-proposal.js";
 import type { ConfigOption, LiveTurn, MemoryHit, MessageDraft, RoomDetail, RoomEvent } from "./types.js";
 import { timelineEntryId, useTimelineWindow, type TimelineEntry } from "./use-timeline-window.js";
 import "./chat.css";
@@ -306,6 +307,7 @@ function ChatMessage({ event, role, rolesByHandle, display, operator, focused, o
   const human = event.kind === "human_message";
   const [collapsed, setCollapsed] = useMessageFold(folds, event.id, human ? undefined : collapseAllSignal);
   const payload = event.payload as (MessageMedia & {
+    mode?: string;
     configOptions?: ConfigOption[]; stopReason?: string; activity?: TurnActivity; emptyFailure?: EmptyFailure; turnId?: string; durationMs?: number; toolRecovery?: unknown;
   }) | undefined;
   const body = event.contentText;
@@ -324,6 +326,8 @@ function ChatMessage({ event, role, rolesByHandle, display, operator, focused, o
     <RoleAvatar role={human ? operatorRole : author} />
     <div className="mh-message-content">
       <MessageHeading role={role} human={human} humanName={operator.name} at={event.createdAt} options={display === "briefing" ? undefined : payload?.configOptions}>
+        {human && payload?.mode === "supplement" && <span className="mh-model-tag">已补充给主任务</span>}
+        {human && payload?.mode === "steer" && <span className="mh-model-tag">已纠偏</span>}
         <CopyMarkdown text={body} />
         <CollapseToggle collapsed={folded} onToggle={() => setCollapsed((value) => !value)} />
       </MessageHeading>
@@ -912,6 +916,9 @@ export interface ComposerHandle {
 }
 
 interface ComposerProps {
+  plan?: ProposalView;
+  onShowPlan?(): void;
+  showPlanLink?: boolean;
   room: RoomDetail;
   roles: RoleProfile[];
   sending: boolean;
@@ -924,7 +931,7 @@ export function Composer(props: ComposerProps) {
   return <RoomComposer key={props.room.id} {...props} />;
 }
 
-function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: ComposerProps) {
+function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref, plan, showPlanLink, onShowPlan }: ComposerProps) {
   const [draftStore] = useState(() => roomDraft(room.id));
   const { content: { text, reviewTaskHead, recipient: draftRecipient }, images, references, phase, error } =
     useSyncExternalStore(draftStore.subscribe, draftStore.read, draftStore.read);
@@ -970,11 +977,22 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
   const canStartWork = !!workTarget && (!org || org.phase === "done") &&
     !room.taskState.processCheck && !room.hasActiveJob && room.status === "idle";
   const queueSend = room.hasActiveJob && route?.kind === "neon" && !org?.decision;
-  const canSteer = queueSend && org && org.phase !== "done" && !reviewTaskHead &&
+  const activeWork = org?.flowVersion === 9 && room.hasActiveJob && org.phase !== "done" && !org.decision &&
+    !org.engineering?.publishing && !org.engineering?.result && !reviewTaskHead && hasContent &&
+    ["discussing", "coding", "auditing"].includes(room.status);
+  const canSupplement = activeWork && (route?.kind === "neon" || route?.kind === "direct" &&
+    [room.taskState.team?.neonRoleId, room.taskState.team?.astraRoleId].includes(route.roleId));
+  const canSteer = (queueSend || activeWork && route?.kind === "direct" && route.roleId === astraRole?.id) && org && org.phase !== "done" && !reviewTaskHead &&
+    !org.engineering?.publishing && !org.engineering?.result &&
     !org.nodes.some(node => node.workerSetup?.status === "running") && room.taskState.setup?.status !== "running" && ["discussing", "coding", "auditing"].includes(room.status);
   const sendDisabled = sending || !!phase || composing || !hasContent || invalidRoute || room.status === "stopping";
   const recipient = route && route.kind !== "invalid" ? roles.find(({ id }) => id === route.roleId) : undefined;
-  const routeLabel = route?.kind === "direct" && recipient ? `直聊 @${recipient.handle}`
+  const approval = !composing && !reviewTaskHead && plan?.proposal && recipient &&
+    (recipient.id === astraRole?.id || recipient.id === room.taskState.team?.neonRoleId) &&
+    conversationApproval(dialogueText(text, recipient.handle)) && !explicitWorktree(text) ? plan.proposal : undefined;
+  const destination = approval && plan?.selected;
+  const routeLabel = approval ? "执行方案 · @" + astraRole?.handle
+    : route?.kind === "direct" && recipient ? `直聊 @${recipient.handle}`
     : flowVersion === 9 ? (route?.kind === "neon" && recipient ? `团队 · @${recipient.handle}` : "未选择接收方") : "neon";
   const hint = staleReview ? "批注所基于的提交已变更，请核对后重新选择。"
     : directReview ? "任务批注由团队接收。请移除收件人点名，或取消沿用原提交。"
@@ -1062,14 +1080,20 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
     draftStore.update({ content: { text, recipient: draftRecipient } });
   }
 
-  async function submit(mode?: "steer" | "work") {
+  async function submit(mode?: "steer" | "work" | "supplement") {
     const submitted = draftStore.read();
     if (sendDisabled || editor.current?.compositionStarted || submitted.phase ||
-        (mode === "steer" && !canSteer) || (mode === "work" && !canStartWork)) return;
+        (mode === "steer" && !canSteer) || (mode === "work" && !canStartWork) || (mode === "supplement" && !canSupplement)) return;
+    if (approval && !destination) {
+      onShowPlan?.();
+      return;
+    }
     const draft: MessageDraft = {
       ...submitted.content,
       ...(teamDraft && { recipient: "team" }),
-      ...(mode === "steer" ? { mode, expectedEpoch: room.taskState.mandateEpoch } : mode === "work" ? { mode }
+      ...(approval && destination ? { mode: "work" as const, proposal: { eventId: approval.eventId, ...destination },
+        requestId: crypto.randomUUID() }
+        : mode === "steer" || mode === "supplement" ? { mode, expectedEpoch: room.taskState.mandateEpoch } : mode === "work" ? { mode }
         : queueSend ? { mode: "queue" } : {}),
       ...(submitted.references.length > 0 && { fileReferences: submitted.references }),
     };
@@ -1206,7 +1230,7 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
       </div>
       <DraftMedia images={images} references={references} warning={[error, media.warning].filter(Boolean).join("\n")}
         onRemoveImage={media.removeImage} onRemoveReference={media.removeReference} />
-      <div className="mh-composer-bar">
+      <div className="mh-composer-bar" data-v9={flowVersion === 9 || undefined}>
         <AddImagesButton onAdd={media.addImages} />
         <button type="button" className="icon-button mh-mention-button" onClick={() => insertAtCaret("@")}
           aria-label={roles.length ? "点名角色" : "引用文件"} title="点名角色或查找文件">
@@ -1225,17 +1249,22 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref }: Com
             draftStore.update({ content: { ...draftStore.read().content, recipient: teamDraft ? undefined : "team" } });
             editor.current?.focus();
           }}>{teamDraft ? `切回 @${partner.handle}` : "切回团队"}</button>}
-        {canSteer && <button type="button" className="button secondary mh-steer" disabled={sendDisabled} onClick={() => { void submit("steer"); }}>
+        {canSupplement && <button type="button" className="button secondary mh-steer" disabled={sendDisabled}
+          title="把补充信息交给当前主任务，正在运行的工作继续" onClick={() => { void submit("supplement"); }}>补充给任务</button>}
+        {canSteer && <button type="button" className="button secondary mh-steer" title="中断当前执行并按新要求调整，保留已有产出"
+          disabled={sendDisabled} onClick={() => { void submit("steer"); }}>
           立即纠偏
         </button>}
-        {workTarget && (!org || org.phase === "done") && <button type="button" className="button secondary mh-steer"
+        {showPlanLink && plan?.proposal && !approval && <button type="button" className="button secondary mh-steer"
+          onClick={onShowPlan}>查看方案</button>}
+        {workTarget && !plan?.proposal && (!org || org.phase === "done") && <button type="button" className="button secondary mh-steer"
           title="从当前工作区发起工程委托，Astra 可派发子任务并组织验收"
           disabled={sendDisabled || !canStartWork} onClick={() => { void submit("work"); }}>
           交给 Astra 执行
         </button>}
         <button type="submit" className="button primary mh-send" disabled={sendDisabled}
           aria-keyshortcuts="Control+Enter Meta+Enter" title="⌘ / Ctrl + Enter 发送">
-          {encoding ? "读取图片中" : sending || phase ? "发送中" : queueSend ? "排在当前轮后" : "发送"} <ArrowUp size={15} aria-hidden="true" />
+          {encoding ? "读取图片中" : sending || phase ? "发送中" : approval ? destination ? "执行" : "选择目标" : queueSend ? "排在当前轮后" : "发送"} <ArrowUp size={15} aria-hidden="true" />
         </button>
       </div>
     </form>

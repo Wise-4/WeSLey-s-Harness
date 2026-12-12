@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { agent, methods, ndJsonStream } from "@agentclientprotocol/sdk/unstable";
-import type { RoleProfile } from "../../packages/shared/src/index.js";
+import type { RoleProfile, RoomProposal } from "../../packages/shared/src/index.js";
 import { startDaemon } from "../../packages/server/src/index.js";
 import { prepareWorkContext } from "../../packages/server/src/runtime/work-context.js";
 import { Store, type RoomEvent, type RoomRecord } from "../../packages/server/src/storage/store.js";
@@ -54,22 +54,66 @@ async function fixture(handle: string, root: string) {
     const result = await rpc("tools/call", { name, arguments: args });
     assert.equal(!!result.result && !result.result.isError && !result.error, succeeds, JSON.stringify(result));
   }
-  await agent().onRequest(methods.agent.initialize, ({ params }) => ({
-    protocolVersion: params.protocolVersion, agentCapabilities: { mcpCapabilities: { http: true } },
-  })).onRequest(methods.agent.session.new, ({ params }) => {
-    cwd = params.cwd; sessionId = randomUUID();
-    const server = params.mcpServers[0];
+  const open = (directory: string, servers: readonly { name: string }[]) => {
+    cwd = directory;
+    const server = servers[0];
     assert(server && "url" in server);
-    url = server.url;
-    return { sessionId, modes: { currentModeId: mode,
-      availableModes: [{ id: "readonly", name: "Read only" }, { id: "edit", name: "Edit" }] } };
+    assert.equal(typeof server.url, "string");
+    url = server.url as string;
+    return { currentModeId: mode, availableModes: [{ id: "readonly", name: "Read only" }, { id: "edit", name: "Edit" }] };
+  };
+  await agent().onRequest(methods.agent.initialize, ({ params }) => ({
+    protocolVersion: params.protocolVersion, agentCapabilities: { mcpCapabilities: { http: true }, loadSession: true },
+  })).onRequest(methods.agent.session.new, ({ params }) => {
+    sessionId = randomUUID();
+    return { sessionId, modes: open(params.cwd, params.mcpServers) };
+  }).onRequest(methods.agent.session.load, ({ params }) => {
+    sessionId = params.sessionId;
+    return { modes: open(params.cwd, params.mcpServers) };
   }).onRequest(methods.agent.session.setMode, ({ params }) => { mode = params.modeId; return {}; })
     .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
       const scene = JSON.parse(await readFile(join(root, "scene.json"), "utf8")) as Scene;
       const tools = (await rpc("tools/list", {})).result!.tools!.map(tool => tool.name);
       const prompt = params.prompt.map(block => block.type === "text" ? block.text : "").join("\n");
       let answer = "Completed " + handle;
-      if (handle === "neon" && tools.includes("assign_workers")) {
+      if (handle === "neon" && tools.includes("assign_astra") && prompt.includes("LEGACY_INTAKE")) {
+        await readFile(join(cwd, "main.txt"), "utf8");
+        await client.notify(methods.client.session.update, {
+          sessionId, update: { sessionUpdate: "tool_call", toolCallId: "intake-read", kind: "read", title: "Read initial file", status: "completed" },
+        });
+        return { stopReason: "cancelled" };
+      } else if (prompt.endsWith("INVESTIGATE_MARKER") && handle === "astra") {
+        assert.equal(mode, "readonly");
+        assert(tools.includes("explore"));
+        await call("explore", { tasks: [{ roleId: scene.worker, task: "read-only inquiry" }] });
+      } else if (prompt.endsWith("read-only inquiry") && handle === "worker") {
+        assert.equal(mode, "readonly");
+        assert.notEqual(cwd, join(root, "repo"));
+        assert.equal(await readFile(join(cwd, "main.txt"), "utf8"), "local edit to preserve");
+        answer = "Isolated inquiry result";
+      } else if (handle === "astra" && prompt.includes("Complete the operator's original request using these investigation results.")) {
+        assert(prompt.includes("Isolated inquiry result"));
+        answer = "Research finished";
+      } else if (handle === "astra" && prompt.endsWith("PLAN_ANCHOR")) {
+        assert(tools.includes("propose_work") && !tools.includes("assign_workers"));
+        await call("propose_work", { summary: "Build three dependency outputs", worktree: "feat/existing" });
+        await appendFile(join(root, "dialogue-trace"), "opening " + sessionId + "\n");
+        answer = "A and B are independent; C uses both. Use feat/existing.";
+      } else if (handle === "astra" && prompt.endsWith("DIALOGUE_FOLLOWUP")) {
+        assert(!prompt.includes("PLAN_ANCHOR"));
+        await appendFile(join(root, "dialogue-trace"), "continued " + sessionId + "\n");
+        answer = "I still have the plan";
+      } else if (handle === "astra" && (prompt.endsWith("LEGACY_PLAN_COMPAT") || prompt.endsWith("LEGACY_PLAN_BUTTON"))) {
+        answer = "LEGACY_DIAGNOSIS: use feature-checkout for the repo and run the existing regression.";
+      } else if (handle === "astra" && prompt.endsWith("LEGACY_PLAN_AMBIGUOUS")) {
+        answer = "LEGACY_DIAGNOSIS: both feature-checkout and alternative-checkout are plausible.";
+      } else if (handle === "neon" && prompt.endsWith("MID_RUN_STATUS")) {
+        assert(prompt.includes('"key":"a"') && prompt.includes('"key":"b"'));
+        answer = "A and B are running; C is waiting.";
+      } else if (tools.includes("propose_work") && !tools.includes("begin_engineering") && handle === "astra") {
+        assert(!tools.includes("assign_workers"));
+        answer = "This is a dialogue, with no new work.";
+      } else if (handle === "neon" && tools.includes("assign_workers")) {
         assert.equal(mode, "edit");
         assert(!tools.includes("accept_result") && !tools.includes("begin_engineering"));
         const original = assignment(scene.worker, "b");
@@ -80,6 +124,9 @@ async function fixture(handle: string, root: string) {
       } else if (tools.includes("begin_engineering")) {
         assert.equal(handle, "astra");
         assert.equal(mode, "edit");
+        assert.equal(cwd, join(root, "feature-checkout"));
+        if (prompt.includes("LEGACY_DIAGNOSIS:")) return { stopReason: "cancelled" };
+        assert(prompt.includes("Build three dependency outputs"));
         await call("begin_engineering", { acceptance: ["a and b are independently verified; c consumes both exactly once"], reviewerRoleId: scene.reviewer });
       } else if (tools.includes("assign_workers")) {
         assert.equal(handle, "astra");
@@ -181,8 +228,8 @@ async function verify() {
     const targetHead = (await targetGit("rev-parse", "HEAD")).stdout.trim();
     await writeFile(join(repo, "main.txt"), "local edit to preserve");
     daemon = await startDaemon(data, 0);
-    const ws = await api<{ id: string; defaultBranch: string }>("/workspaces", 201, "POST", { name: "V9 plans", repoRoot: target });
-    assert.equal(ws.defaultBranch, "feat/existing");
+    const ws = await api<{ id: string; defaultBranch: string }>("/workspaces", 201, "POST", { name: "V9 plans", repoRoot: repo });
+    assert.equal(ws.defaultBranch, "main");
     const roles: Record<string, string> = {};
     for (const handle of ["neon", "astra", "worker", "reviewer"]) {
       const role = await api<RoleProfile>("/roles", 201, "POST", { handle, displayName: handle, rolePrompt: "",
@@ -193,13 +240,51 @@ async function verify() {
     const room = await api<Room>("/workspaces/" + ws.id + "/rooms", 201, "POST", { title: "A and B before C" });
     const path = "/rooms/" + room.id, view = () => api<Room>(path, 200);
     await api(path, 200, "PATCH", { team: { ...room.taskState.team, maxConcurrency: 2 } });
-    await api(path + "/messages", 202, "POST", { text: "Build the dependency fixture", mode: "work" });
+    const settled = (message: string) => until(async () => {
+      const current = await view();
+      return !current.hasActiveJob ? current : undefined;
+    }, message);
+    await api(path + "/messages", 202, "POST", { text: "LEGACY_INTAKE" });
+    assert.equal((await settled("Neon did not pause")).taskState.organization?.phase, "neon");
+    await api(path + "/messages", 202, "POST", { text: "@astra 只读调查 INVESTIGATE_MARKER" });
+    assert((await settled("Inquiry did not settle")).events.some(event => event.contentText === "Research finished"));
+    await api(path + "/messages", 202, "POST", { text: "@astra PLAN_ANCHOR" });
+    const planned = await settled("Astra did not propose work");
+    const proposal = planned.events.find(event => event.kind === "work_proposed")!;
+    assert(proposal && planned.taskState.organization?.phase === "neon");
+    const plan = (await api<{ proposal: RoomProposal }>(path + "/proposal", 200)).proposal;
+    assert.equal(plan.eventId, proposal.id);
+    assert.equal(plan.suggestedBranch, "feat/existing");
+    assert.equal(plan.branches.find(item => item.branch === plan.suggestedBranch)?.head, targetHead);
+    const approve = { eventId: plan.eventId, branch: "feat/existing", head: targetHead };
+    const approveInput = { text: "执行本地方案", mode: "work", requestId: "button", proposal: approve };
+    await api(path + "/messages", 409, "POST", { ...approveInput, proposal: { ...approve, head: mainHead } });
+    await api(path + "/messages", 409, "POST", { ...approveInput, proposal: { ...approve, eventId: plan.eventId + 100 } });
+    assert.equal((await view()).events.length, planned.events.length);
+    await daemon.close(); daemon = await startDaemon(data, 0);
+    await api(path + "/messages", 202, "POST", { text: "@astra DIALOGUE_FOLLOWUP" });
+    await settled("Cold dialogue did not resume");
+    const [first, second] = await lines(join(root, "dialogue-trace"));
+    assert.equal(first!.split(" ")[1], second!.split(" ")[1]);
+    await api(path + "/messages", 202, "POST", { text: "@astra 如果按这个方案继续？" });
+    assert.equal((await settled("Question did not settle")).taskState.organization?.phase, "neon");
+    const approval = { text: "@astra 按照这个思路选择合适的subagent去完成推进", requestId: "approve-plan" };
+    const approved = await api<RoomEvent>(path + "/messages", 202, "POST", approval);
+    assert.equal((await api<RoomEvent>(path + "/messages", 202, "POST", approval)).id, approved.id);
     await until(async () => (await lines(join(root, "workers-started"))).length >= 2 ? true : undefined, "A and B never overlapped");
     let active = await view();
+    assert.equal(active.taskState.organization!.conversationPlanEventId, proposal.id);
+    assert.equal(active.taskState.taskSourceEventId, approved.id);
+    await api(path + "/messages", 409, "POST", approveInput);
+    assert.deepEqual(await api(path + "/proposal", 200), {});
     const nodes = () => active.taskState.organization!.nodes.filter(n => n.planItemKey);
     assert.equal(nodes().length, 3);
     assert.equal(nodes().find(n => n.planItemKey === "c")!.workerStage, "queued");
     assert.deepEqual((await lines(join(root, "workers-started"))).sort(), ["a", "b"]);
+
+    await api(path + "/messages", 202, "POST", { text: "@neon MID_RUN_STATUS" });
+    await until(async () => (await view()).events.some(event => event.contentText === "A and B are running; C is waiting.") ? true : undefined,
+      "Neon could not describe the running task");
 
     const currentBatch = active.taskState.organization!.workerBatch!.id;
     await api(path + "/messages", 202, "POST", { text: "@neon RESUBMIT_SAME", mode: "work" });
@@ -236,7 +321,7 @@ async function verify() {
       await writeFile(join(root, "expected-inputs.json"), JSON.stringify(inputs));
       return inputs;
     }, "Recovered A/B did not publish bound input commits");
-    await api(path + "/resume", 202, "POST", {});
+    await api(path + "/messages", 202, "POST", { text: "@astra 继续" });
     const boundInputs = await inputsReady;
     const done = await until(async () => { const current = await view(); return !current.hasActiveJob ? current : undefined; }, "Recovered plan did not finish");
     assert.equal(done.taskState.organization?.phase, "done", JSON.stringify(done.taskState));
@@ -252,12 +337,28 @@ async function verify() {
     assert.deepEqual(JSON.parse(await readFile(join(root, "observed-c-inputs.json"), "utf8")), boundInputs);
     assert(done.taskState.finalCommitSha);
     assert.equal(done.taskState.baseCommitSha, targetHead);
-    const delivery = await api<{ defaultBranch: string; defaultHead: string; mode: string }>(path + "/delivery/preflight", 200);
+    const delivery = await api<{ defaultBranch: string; defaultHead: string; taskHead: string; mode: string }>(path + "/delivery/preflight", 200);
     assert.equal(delivery.defaultBranch, "feat/existing");
     assert.equal(delivery.defaultHead, targetHead);
     assert.equal(delivery.mode, "fast_forward");
     assert.equal((await targetGit("rev-parse", "HEAD")).stdout.trim(), targetHead);
     assert.equal((await targetGit("status", "--porcelain")).stdout, "");
+    assert.equal((await git("rev-parse", "HEAD")).stdout.trim(), mainHead);
+    assert.equal(await readFile(join(repo, "main.txt"), "utf8"), "local edit to preserve");
+    await api(path + "/messages", 202, "POST", { text: "@astra 按这个方案继续" });
+    assert.equal((await settled("Completed-plan answer did not settle")).taskState.taskSourceEventId, source);
+    const heads = { expectedDefaultHead: delivery.defaultHead, expectedTaskHead: delivery.taskHead };
+    const originalCheck = await readFile(join(target, "check.mjs"), "utf8");
+    await writeFile(join(target, "check.mjs"), originalCheck + "\n// local edit");
+    await api(path + "/delivery/merge", 409, "POST", heads);
+    assert.equal((await targetGit("rev-parse", "HEAD")).stdout.trim(), targetHead);
+    assert.equal(await readFile(join(target, "check.mjs"), "utf8"), originalCheck + "\n// local edit");
+    await writeFile(join(target, "check.mjs"), originalCheck);
+    const merged = await api<{commitSha: string}>(path + "/delivery/merge", 200, "POST", heads);
+    assert.equal(merged.commitSha, delivery.taskHead);
+    assert.equal((await targetGit("rev-parse", "HEAD")).stdout.trim(), delivery.taskHead);
+    assert.equal((await targetGit("status", "--porcelain")).stdout, "");
+    assert.equal(await readFile(join(target, "c.txt"), "utf8"), "ab");
     assert.equal((await git("rev-parse", "HEAD")).stdout.trim(), mainHead);
     assert.equal(await readFile(join(repo, "main.txt"), "utf8"), "local edit to preserve");
     const store = new Store(join(data, "data.sqlite"));
@@ -277,7 +378,45 @@ async function verify() {
     store.close();
     assert(childResults.some(e => (e.payload as { code?: number }).code !== 0));
     assert(childResults.some(e => (e.payload as { code?: number }).code === 0));
-    console.log("PASS V9 A/B parallelism, shared Neon plan idempotence and changed-argument refusal, real failed gate, cold resume with A once/B twice/C once, exact input commits");
+
+    await git("worktree", "add", "-b", "feat/alternative", join(root, "alternative-checkout"));
+    await git("worktree", "add", "-b", "feat/same-project-name", join(root, "unrelated-checkout", "repo"));
+    for (const variant of ["COMPAT", "AMBIGUOUS", "BUTTON"]) {
+      const legacy = await api<Room>("/workspaces/" + ws.id + "/rooms", 201, "POST", { title: "Legacy " + variant });
+      const legacyPath = "/rooms/" + legacy.id;
+      const settledLegacy = () => until(async () => {
+        const current = await api<Room>(legacyPath, 200);
+        return current.hasActiveJob ? undefined : current;
+      }, "Legacy dialogue did not settle");
+      await api(legacyPath + "/messages", 202, "POST", { text: "@astra 简短告诉我后续应该怎么做？ LEGACY_PLAN_" + variant });
+      const beforeApproval = await settledLegacy();
+      assert(!beforeApproval.events.some(event => event.kind === "work_proposed"));
+      const approvalText = "@astra 好，直接按上轮方案推进吧";
+      if (variant === "AMBIGUOUS") {
+        const rejected = await api<{ error: string }>(legacyPath + "/messages", 409, "POST", { text: approvalText });
+        assert.match(rejected.error, /多个工作树/u);
+        assert.equal((await settledLegacy()).taskState.organization, undefined);
+      }
+      if (variant === "BUTTON") {
+        const snapshot = (await api<{proposal: RoomProposal}>(legacyPath + "/proposal", 200)).proposal;
+        const choose = { ...approveInput, proposal: { ...approve, eventId: snapshot.eventId, head: delivery.taskHead } };
+        const before = await targetGit("rev-parse", "HEAD");
+        assert.equal(before.stdout.trim(), delivery.taskHead);
+        await targetGit("-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "New target baseline");
+        await api(legacyPath + "/messages", 409, "POST", choose);
+        choose.proposal.head = (await targetGit("rev-parse", "HEAD")).stdout.trim();
+        const first = await api<RoomEvent>(legacyPath + "/messages", 202, "POST", choose);
+        assert.equal((await api<RoomEvent>(legacyPath + "/messages", 202, "POST", choose)).id, first.id);
+      } else {
+        const text = variant === "AMBIGUOUS" ? approvalText + "，目标工作树：feat/existing" : "@astra ok 去改吧";
+        await api(legacyPath + "/messages", 202, "POST", { text });
+      }
+      const resumed = await settledLegacy();
+      assert.equal(resumed.taskState.organization?.target?.defaultBranch, "feat/existing");
+      assert.equal(resumed.taskState.organization?.phase, "astra");
+      assert.equal(resumed.status, "paused");
+    }
+    console.log("PASS V9 dialogue proposals, cold ACP reuse, linked targets and ambiguity, concurrent Neon status, request replay, and work recovery with A once, B twice, C once");
   } finally {
     await daemon?.close();
     if (previousFlow === undefined) delete process.env.MYHARNESS_FLOW_VERSION; else process.env.MYHARNESS_FLOW_VERSION = previousFlow;

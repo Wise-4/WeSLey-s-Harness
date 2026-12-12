@@ -71,6 +71,13 @@ export const schema = `
     WHERE kind = 'memory.updated';
   CREATE INDEX IF NOT EXISTS memory_undo_sources ON events(room_id, json_extract(payload_json, '$.eventId'))
     WHERE kind = 'memory.undone';
+  CREATE TABLE IF NOT EXISTS room_requests (
+    room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    request_id TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    PRIMARY KEY (room_id, request_id)
+  ) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS room_message_queue (
     position INTEGER PRIMARY KEY,
     room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
@@ -114,6 +121,12 @@ export const schema = `
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (room_id, role_id),
     FOREIGN KEY (room_id, last_seen_event_id) REFERENCES events(room_id, id)
+  );
+  CREATE TABLE IF NOT EXISTS room_dialogue_sessions (
+    room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    role_id TEXT NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+    checkpoint_json TEXT NOT NULL,
+    PRIMARY KEY (room_id, role_id)
   );
   CREATE TABLE IF NOT EXISTS worker_attempts (
     turn_id TEXT PRIMARY KEY NOT NULL,

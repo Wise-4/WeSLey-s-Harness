@@ -1,96 +1,70 @@
-import type { RoleProfile, TeamConfig } from "@myharness/shared";
+import type { TeamConfig } from "@myharness/shared";
 
 export interface OperatorProfile {
   name: string;
   avatar?: string;
 }
 
-export const operatorProfileKey = "myharness.operator.profile";
-export const sidebarCollapsedKey = "myharness.sidebar.collapsed";
+const operatorProfileKey = "myharness.operator.profile";
+const sidebarCollapsedKey = "myharness.sidebar.collapsed";
 const defaultTeamKey = "myharness.team.default";
 
 export const defaultOperatorProfile: OperatorProfile = { name: "你" };
 
-interface StorageLike {
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
+export function readPreference(key: string): string | null {
+  try { return localStorage.getItem(key); }
+  catch { return null; }
 }
 
-function storage(): StorageLike | undefined {
+export function readPreferenceObject(key: string): Record<string, unknown> {
   try {
-    return typeof localStorage === "undefined" ? undefined : localStorage;
-  } catch {
-    return undefined;
-  }
+    const raw = readPreference(key);
+    const value = raw && JSON.parse(raw);
+    return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  } catch { return {}; }
 }
 
-function readJson(key: string): unknown {
+export function savePreference(key: string, value: string | number | boolean | object): void {
   try {
-    const raw = storage()?.getItem(key);
-    return raw ? JSON.parse(raw) : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function writeJson(key: string, value: unknown): void {
-  try {
-    storage()?.setItem(key, JSON.stringify(value));
+    localStorage.setItem(key, typeof value === "object" ? JSON.stringify(value) : String(value));
   } catch {
     // Preferences stay in memory for this page when storage is unavailable.
   }
 }
 
-export function readOperatorProfile(): OperatorProfile {
-  const saved = readJson(operatorProfileKey);
-  if (!saved || typeof saved !== "object") return defaultOperatorProfile;
-  const { name, avatar } = saved as { name?: unknown; avatar?: unknown };
+function operatorProfile({ name, avatar }: { name?: unknown; avatar?: unknown }): OperatorProfile {
   const displayName = typeof name === "string" ? name.trim().slice(0, 32) : "";
   const picture = typeof avatar === "string" && avatar.length <= 512_000 && !avatar.includes("\0") ? avatar : undefined;
   return { name: displayName || defaultOperatorProfile.name, ...(picture && { avatar: picture }) };
 }
 
+export function readOperatorProfile(): OperatorProfile {
+  return operatorProfile(readPreferenceObject(operatorProfileKey));
+}
+
 export function saveOperatorProfile(profile: OperatorProfile): OperatorProfile {
-  const next: OperatorProfile = {
-    name: profile.name.trim().slice(0, 32) || defaultOperatorProfile.name,
-    ...(profile.avatar && { avatar: profile.avatar }),
-  };
-  writeJson(operatorProfileKey, next);
+  const next = operatorProfile(profile);
+  savePreference(operatorProfileKey, next);
   return next;
 }
 
 export function readSidebarCollapsed(): boolean {
-  try {
-    return storage()?.getItem(sidebarCollapsedKey) === "1";
-  } catch {
-    return false;
-  }
+  return readPreference(sidebarCollapsedKey) === "1";
 }
 
 export function saveSidebarCollapsed(collapsed: boolean): void {
-  try {
-    storage()?.setItem(sidebarCollapsedKey, collapsed ? "1" : "0");
-  } catch {
-    // Collapse state stays in memory for this page when storage is unavailable.
-  }
+  savePreference(sidebarCollapsedKey, collapsed ? "1" : "0");
 }
 
 export function readDefaultTeam(): TeamConfig | undefined {
-  const saved = readJson(defaultTeamKey);
-  if (!saved || typeof saved !== "object") return;
-  const { neonRoleId, astraRoleId, subagentRoleIds, maxConcurrency } = saved as Partial<TeamConfig>;
+  const { neonRoleId, astraRoleId, subagentRoleIds, maxConcurrency } = readPreferenceObject(defaultTeamKey);
   if (typeof neonRoleId === "string" && typeof astraRoleId === "string" && Array.isArray(subagentRoleIds) &&
-    subagentRoleIds.every((id) => typeof id === "string") && maxConcurrency && Number.isSafeInteger(maxConcurrency) && maxConcurrency > 0) {
+    subagentRoleIds.every((id) => typeof id === "string") && typeof maxConcurrency === "number" && Number.isSafeInteger(maxConcurrency) && maxConcurrency > 0) {
     return { neonRoleId, astraRoleId, subagentRoleIds, maxConcurrency };
   }
 }
 
 export function saveDefaultTeam(team: TeamConfig): void {
+  // The settings dialog must report a failed save for future rooms.
   localStorage.setItem(defaultTeamKey, JSON.stringify(team));
-}
-
-export function suggestedTeam(roles: RoleProfile[]): TeamConfig {
-  const neonRoleId = roles.find(({ handle }) => handle === "neon")?.id ?? "";
-  const astraRoleId = roles.find(({ handle }) => handle === "astra")?.id ?? "";
-  return { neonRoleId, astraRoleId, maxConcurrency: 10, subagentRoleIds: [] };
 }

@@ -90,6 +90,7 @@ export async function createTaskWorktree(
 
 interface WorktreeRegistration {
   path: string;
+  head?: string;
   ref?: string;
   blocked: boolean;
 }
@@ -101,6 +102,7 @@ export async function registeredWorktrees(repoRoot: string): Promise<WorktreeReg
     if (!root?.startsWith("worktree ")) throw new GitConflictError("Git returned an invalid worktree list");
     return {
       path: resolve(root.slice("worktree ".length)),
+      head: attributes.find(value => value.startsWith("HEAD "))?.slice(5),
       ref: attributes.find((value) => value.startsWith("branch "))?.slice("branch ".length),
       blocked: attributes.some((value) => /^(?:locked|prunable)(?: |$)/u.test(value)),
     };
@@ -112,7 +114,7 @@ export function managedTaskOwner(name: string, ref: string | undefined) {
   if (match && (name === match[1] || name === match[2])) return { id: match[1]!, roomId: match[2]! };
 }
 
-async function gitDirectory(cwd: string, field: "--show-toplevel" | "--git-common-dir"): Promise<string> {
+export async function gitDirectory(cwd: string, field: "--show-toplevel" | "--git-common-dir"): Promise<string> {
   return realpath((await git(cwd, ["rev-parse", "--path-format=absolute", field])).trimEnd());
 }
 
@@ -378,13 +380,14 @@ export async function createExperimentWorktree(
   }
 }
 
-async function captureSnapshot(cwd: string, indexFile: string, indexPath: string): Promise<GitSnapshot> {
-  const [head, sparse, protectedPaths] = await Promise.all([
+async function captureSnapshot(cwd: string, indexFile: string, indexPath: string, excluded: readonly string[] = []): Promise<GitSnapshot> {
+  const [head, sparse, manifest] = await Promise.all([
     currentHead(cwd),
     git(cwd, ["config", "--bool", "--default", "false", "--get", "core.sparseCheckout"]),
     protectedWorkspacePaths(cwd),
   ]);
   if (sparse.trim() === "true") throw new Error("Git snapshots require a full checkout");
+  const protectedPaths = excluded.length ? [...manifest, ...excluded] : manifest;
   const stagedIndex = `${indexFile}-staged`;
   await copyFile(indexPath, stagedIndex).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
@@ -413,8 +416,8 @@ async function captureSnapshot(cwd: string, indexFile: string, indexPath: string
   return { head, worktreeTree, indexTree };
 }
 
-export function snapshot(cwd: string): Promise<GitSnapshot> {
-  return temporaryDirectory(async (directory) => captureSnapshot(cwd, join(directory, "work"), await realIndexPath(cwd)));
+export function snapshot(cwd: string, excluded?: readonly string[]): Promise<GitSnapshot> {
+  return temporaryDirectory(async (directory) => captureSnapshot(cwd, join(directory, "work"), await realIndexPath(cwd), excluded));
 }
 
 const diffArgs = ["-c", "core.quotePath=true", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
@@ -593,7 +596,7 @@ export async function withLockedIndex<T>(
   }
 }
 
-function equalSnapshot(a: GitSnapshot, b: GitSnapshot): boolean {
+export function equalSnapshot(a: GitSnapshot, b: GitSnapshot): boolean {
   return a.head === b.head && a.worktreeTree === b.worktreeTree && a.indexTree === b.indexTree;
 }
 

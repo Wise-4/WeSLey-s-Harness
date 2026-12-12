@@ -1,16 +1,13 @@
 import { randomUUID } from "node:crypto";
-import type { CommandSpec, ExecutionNode } from "@myharness/shared";
+import type { ExecutionNode } from "@myharness/shared";
+import type { WorkerAssignment } from "../transport/mcp-bridge.js";
 
-interface Assignment {
-  roleId: string; task: string; planItemKey?: string; writeScope?: string[]; dependsOn?: string[];
-  rationale?: string; reworkOf?: string; test?: CommandSpec;
-}
 const ordered = (items: string[] = []) => [...new Set(items.map(x => x.trim()))].sort();
 const fingerprint = (n: ExecutionNode) => JSON.stringify([n.roleId, n.goal, n.writeScope, n.dependsOn, n.rationale,
   n.reworkOf ?? null, n.workerTest ? [n.workerTest.command, n.workerTest.args, n.workerTest.timeoutMs ?? null] : null]);
 
 /** Only a new operator mandate creates a new key space. The issuer and its retry count do not. */
-export function registerAssignments(prior: ExecutionNode[], parentId: string, tasks: Assignment[]): ExecutionNode[] {
+export function registerAssignments(prior: ExecutionNode[], parentId: string, tasks: WorkerAssignment[]): ExecutionNode[] {
   const keyed = new Map(prior.filter(n => n.planItemKey).map(n => [n.planItemKey!, n]));
   const added: ExecutionNode[] = [];
   for (const a of tasks) {

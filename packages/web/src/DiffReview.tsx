@@ -1,27 +1,12 @@
 import { Fragment, useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { Check, MessageSquarePlus, Pencil, Send, Trash2 } from "lucide-react";
-import { diffReviewBatchLimit, diffReviewBodyLimit, findDiffAnchor, type DiffReviewNote, type DiffReviewVersion } from "@myharness/shared";
+import { diffAnchor, diffAnchorKey, diffReviewBatchLimit, diffReviewBodyLimit, diffSideLabel, findDiffAnchor, formatDiffReview,
+  type DiffAnchor, type DiffComment, type DiffReviewNote, type DiffReviewVersion, type PatchFile, type PatchLine } from "@myharness/shared";
 import { api, errorText, roomPath } from "./api.js";
-import { diffAnchor, diffAnchorKey, diffSideLabel, formatDiffReview, type DiffAnchor, type DiffComment } from "./diff-review.js";
-import type { PatchFile, PatchLine } from "./patch.js";
 import "./diff-review.css";
 
 const sides = ["before", "after"] as const;
 export type DiffView = "unified" | "split";
-
-const viewKey = "myharness.diff.view";
-
-export function readDiffView(): DiffView {
-  try {
-    return localStorage.getItem(viewKey) === "split" ? "split" : "unified";
-  } catch {
-    return "unified";
-  }
-}
-
-export function saveDiffView(view: DiffView): void {
-  try { localStorage.setItem(viewKey, view); } catch { /* View stays for this page. */ }
-}
 
 function savedComments(key: string): DiffComment[] {
   try {
@@ -232,10 +217,6 @@ export function PatchView({ file, view, review }: { file: PatchFile; view: DiffV
   return view === "split"
     ? <SplitPatch file={file} review={review} saved={saved} active={active || undefined} />
     : <UnifiedPatch file={file} review={review} saved={saved} active={active || undefined} />;
-}
-
-export function PatchLines({ file, review, view = "unified" }: { file: PatchFile; review: ReviewDraft; view?: DiffView }) {
-  return <PatchView file={file} view={view} review={review} />;
 }
 
 function hasAnchor(file: PatchFile, { path, side, line, code }: DiffAnchor): boolean {

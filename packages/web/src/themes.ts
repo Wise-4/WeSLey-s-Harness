@@ -1,3 +1,5 @@
+import { readPreference, savePreference } from "./preferences.js";
+
 export const themes = [
   { id: "dark", label: "深色", swatch: "#0d0e10" },
   { id: "light", label: "浅色", swatch: "#fcfcfb" },
@@ -8,15 +10,11 @@ export type Theme = (typeof themes)[number]["id"];
 const storageKey = "myharness.theme";
 
 export function readTheme(): Theme {
-  try {
-    const saved = localStorage.getItem(storageKey);
-    return saved === "light" || saved === "crystal" || saved === "alabaster" ? "light" : "dark";
-  } catch {
-    return "dark";
-  }
+  const saved = readPreference(storageKey);
+  return saved === "light" || saved === "crystal" || saved === "alabaster" ? "light" : "dark";
 }
 
 export function applyTheme(theme: Theme): void {
   document.documentElement.dataset.theme = theme;
-  try { localStorage.setItem(storageKey, theme); } catch { /* Theme still applies to the current page. */ }
+  savePreference(storageKey, theme);
 }

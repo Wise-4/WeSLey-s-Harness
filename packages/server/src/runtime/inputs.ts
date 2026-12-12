@@ -1,6 +1,6 @@
 import { decisionTextLimit, diffReviewBatchLimit, diffReviewBodyLimit, imageMimeTypes, isRoleHandle, messageMediaLimits, normalizeRoleHandle, routingCapabilityLimit, workerExperienceLimit, type CommandSpec, type DecisionInput, type DiffAnchor,
-  type GitSnapshot, type ImageMimeType, type MemoryProfileTarget, type MessageDelivery, type MessageImageInput, type MessageRouteInput, type PreviousProcessAcknowledgement, type RoleProfile, type RoomFileReference,
-  type RoomRenameInput, type RoomRoleOverride, type RoomUpdateInput, type SpeedTier, type WorkspaceSettingsUpdate } from "@myharness/shared";
+  type GitSnapshot, type ImageMimeType, type MemoryProfileTarget, type MessageInput, type MessageImageInput, type PreviousProcessAcknowledgement, type RoleInput, type RoomFileReference,
+  type RoomRenameInput, type OverrideInput, type RoomUpdateInput, type SpeedTier, type WorkspaceSettingsUpdate } from "@myharness/shared";
 import { mappedPathKey, validMappedPath } from "../git/worktree-environment.js";
 
 export class HttpError extends Error {
@@ -28,18 +28,7 @@ export function memoryUndoInput(value: unknown): { roomId: string; eventId: numb
   return { roomId: required(data.roomId, "roomId"), eventId: number(data.eventId, "eventId") };
 }
 
-export type RoleInput = Omit<RoleProfile, "id" | "profileVersion" | "defaultAccess" | "avatar" | "routing"> &
-  Partial<Pick<RoleProfile, "defaultAccess">> & { avatar?: string | null; routing?: RoleProfile["routing"] | null };
-export type OverrideInput = Pick<RoomRoleOverride, "model" | "effort" | "speedTier">;
-
-export type MessageInput = MessageRouteInput & MessageDelivery & {
-  requestId?: string;
-  sourceEventIds?: number[];
-  attachments?: MessageImageInput[];
-  fileReferences?: RoomFileReference[];
-  test?: CommandSpec;
-  reviewTaskHead?: string;
-};
+export type { MessageInput, OverrideInput, RoleInput };
 
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new HttpError(400, "Expected a JSON object");
@@ -273,7 +262,7 @@ export function processAcknowledgementInput(value: unknown): PreviousProcessAckn
 
 export function messageInput(value: unknown): MessageInput {
   const data = object(value);
-  if (Object.keys(data).some((key) => !["text", "attachments", "fileReferences", "test", "reviewTaskHead", "mode", "expectedEpoch", "requestId", "sourceEventIds", "recipient"].includes(key))) {
+  if (Object.keys(data).some((key) => !["text", "attachments", "fileReferences", "test", "reviewTaskHead", "mode", "expectedEpoch", "requestId", "sourceEventIds", "recipient", "proposal"].includes(key))) {
     throw new HttpError(400, "Unsupported message field");
   }
   const attachments = mediaInputs(data.attachments, messageMediaLimits.images, "attachments", (item): MessageImageInput => {
@@ -296,7 +285,16 @@ export function messageInput(value: unknown): MessageInput {
   const refs = data.sourceEventIds;
   if (refs !== undefined && (!Array.isArray(refs) || refs.length > 32 || refs.some(n => !Number.isSafeInteger(n) || n <= 0))) throw new HttpError(400, "Invalid sourceEventIds");
   if (data.recipient !== undefined && data.recipient !== "team") throw new HttpError(400, "Invalid recipient");
-  const input = { text, attachments, fileReferences, reviewTaskHead, recipient: data.recipient as "team" | undefined, test: command(data.test), requestId: data.requestId as string | undefined,
+  let proposal: MessageInput["proposal"];
+  if (data.proposal !== undefined) {
+    const bound = object(data.proposal);
+    const head = required(bound.head, "proposal.head");
+    if (data.mode !== "work" || reviewTaskHead || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(head)) {
+      throw new HttpError(400, "Invalid proposal approval");
+    }
+    proposal = { eventId: number(bound.eventId, "proposal.eventId"), branch: required(bound.branch, "proposal.branch"), head };
+  }
+  const input = { text, attachments, fileReferences, reviewTaskHead, proposal, recipient: data.recipient as "team" | undefined, test: command(data.test), requestId: data.requestId as string | undefined,
     sourceEventIds: refs === undefined ? undefined : [...new Set(refs as number[])] };
   if (data.mode === "steer") return { ...input, mode: "steer", expectedEpoch: number(data.expectedEpoch, "expectedEpoch") };
   if (data.mode === "supplement") return { ...input, mode: "supplement", expectedEpoch: number(data.expectedEpoch, "expectedEpoch") };

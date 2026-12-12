@@ -1,11 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ArrowUp, ChevronRight, Folder, FolderGit2, Plus, RotateCcw, Type, X } from "lucide-react";
-import { routingCapabilityLimit, summarizeWorkerAttempts, workerExperienceLimit, workerFeedbackSampleSize,
+import { routingCapabilityLimit, suggestedTeam, summarizeWorkerAttempts, workerExperienceLimit, workerFeedbackSampleSize,
   type DeliveryPreview, type ManagedWorktree, type PreviousProcessAcknowledgement, type RoleProfile, type RoleRouting, type SpeedTier, type TeamConfig,
   type WorkerExperience, type WorkerFeedback, type WorkerOutcome, type WorkspaceSettingsUpdate, type WorktreePruneResult } from "@myharness/shared";
-import { api, errorText, roomPath, workspacePath } from "./api.js";
+import { api, ApiError, errorText, roomPath, workspacePath } from "./api.js";
 import { avatarGlyph, avatarPresets, RoleAvatar } from "./Avatar.js";
-import { readDefaultTeam, saveDefaultTeam, suggestedTeam } from "./preferences.js";
+import { readDefaultTeam, saveDefaultTeam } from "./preferences.js";
 import { roleOptions, statusLabels, type ConfigOption, type DirectoryListing, type OverrideInput,
   type RoleInput, type RolePreset, type RoomDetail, type RoomSummary, type Workspace } from "./types.js";
 import "./navigation.css";
@@ -340,58 +340,6 @@ function speedTier(value: string | boolean): SpeedTier | undefined {
   if (value === false || value === "standard" || value === "normal" || value === "default" || value === "off") return "standard";
 }
 
-function SettingSelect({ name, label, choices, value, placeholder, unavailable }: {
-  name: string; label: string; choices: { value: string; name: string }[]; value?: string; placeholder: string; unavailable?: boolean;
-}) {
-  return (
-    <label className="harness-field">
-      {label}
-      <select name={name} aria-label={label} defaultValue={value ?? ""} disabled={unavailable && !value}
-        data-dialog-focus={name === "model" || undefined}>
-        <option value="">{unavailable ? "适配器未公开" : placeholder}</option>
-        {value && !choices.some((choice) => choice.value === value) && <option value={value}>{value}（已保存）</option>}
-        {choices.map((choice) => <option key={choice.value} value={choice.value}>{choice.name}</option>)}
-      </select>
-    </label>
-  );
-}
-
-function SettingFields({ values, options, inherit }: { values?: OverrideInput; options: ConfigOption[]; inherit?: RoleProfile }) {
-  const modelLabel = inherit?.model ? `沿用全局（${inherit.model}）` : "使用默认模型";
-  const effortLabel = inherit?.effort ? `沿用全局（${inherit.effort}）` : "使用默认档位";
-  const speedDefault = inherit?.speedTier ? `沿用全局（${speedLabel[inherit.speedTier]}）` : "使用默认速度";
-  const speedOptions = optionsFor(options, "speed").map(({ value }) => speedTier(value));
-  const availableSpeeds: SpeedTier[] = ["standard", "fast"];
-  return (
-    <>
-      <div className="harness-dialog-grid">
-        {(["model", "effort"] as const).map((name) => {
-          const label = name === "model" ? "模型" : "思考深度（effort）";
-          const placeholder = name === "model" ? modelLabel : effortLabel;
-          const choices = optionsFor(options, name).filter((option): option is { value: string; name: string } => typeof option.value === "string");
-          return options.length ? (
-            <SettingSelect key={name} name={name} label={label} choices={choices} placeholder={placeholder} value={values?.[name]} unavailable={!choices.length} />
-          ) : (
-            <label className="harness-field" key={name}>
-              {label}
-              <input name={name} defaultValue={values?.[name]} placeholder={placeholder} className="harness-mono"
-                data-dialog-focus={name === "model" || undefined} />
-            </label>
-          );
-        })}
-      </div>
-      <SettingSelect
-        name="speedTier"
-        label="速度"
-        choices={availableSpeeds.filter((tier) => !options.length || speedOptions.includes(tier)).map((value) => ({ value, name: speedLabel[value] }))}
-        placeholder={speedDefault}
-        value={values?.speedTier}
-        unavailable={!!options.length && !speedOptions.some(Boolean)}
-      />
-    </>
-  );
-}
-
 function availableHandle(name: string, preset: RolePreset | undefined, roles: RoleProfile[]): string {
   const handles = new Set(roles.map(({ handle }) => handle));
   const slug = name.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^a-z0-9\p{Script=Han}]+/gu, "-").replace(/^-|-$/gu, "");
@@ -406,31 +354,109 @@ function textChoices(options: ConfigOption[], key: "model" | "effort") {
   return [...new Map(values.map((option) => [option.value, option])).values()];
 }
 
-function RoleChoice({ label, choices, value, placeholder, disabled, onChange }: {
-  label: string; choices: Array<{ value: string; name: string }>; value?: string; placeholder: string;
-  disabled: boolean; onChange(value: string): void;
+function matchingPreset(role: RoleProfile, presets: RolePreset[]) {
+  return presets.find(item => item.acpCommand === role.acpCommand &&
+    item.acpArgs.length === role.acpArgs.length && item.acpArgs.every((arg, i) => arg === role.acpArgs[i]));
+}
+
+function ModelFields({ preset, initial, inherit, fallback = [], onLoading }: {
+  preset?: RolePreset; initial?: OverrideInput; inherit?: RoleProfile; fallback?: ConfigOption[]; onLoading(busy: boolean): void;
 }) {
-  return (
-    <label className="harness-field">
-      {label}
-      <select aria-label={label} value={value ?? ""} disabled={disabled} onChange={(event) => onChange(event.currentTarget.value)}>
-        <option value="">{placeholder}</option>
-        {value && !choices.some((choice) => choice.value === value) && <option value={value}>{value}（当前值）</option>}
-        {choices.map((choice) => <option key={choice.value} value={choice.value}>{choice.name}</option>)}
-      </select>
-    </label>
-  );
-}
+  const [selection, setSelection] = useState<{ model: string; source: "initial" | "change" | "refresh" }>({
+    model: initial?.model ?? "", source: "initial",
+  });
+  const { model } = selection;
+  const [effort, setEffort] = useState(initial?.effort ?? "");
+  const [speed, setSpeed] = useState<string>(initial?.speedTier ?? "");
+  const [manual, setManual] = useState(!preset && !fallback.length);
+  const [notice, setNotice] = useState("");
+  const [result, setResult] = useState<{ options: ConfigOption[]; error?: string }>();
+  const id = preset?.id;
+  const selected = model || inherit?.model;
+  const options = result?.options ?? fallback;
+  const [loading, setLoading] = useState(!!id);
+  useEffect(() => {
+    if (!id || manual) {
+      onLoading(false);
+      setLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    const request = (name?: string) => {
+      const query = new URLSearchParams();
+      if (name) query.set("model", name);
+      if (selection.source === "refresh") query.set("refresh", "1");
+      // Cold ACP initialization can take up to 45 seconds.
+      return api<{ configOptions: ConfigOption[] }>("/roles/presets/" + id + "/options?" + query,
+        { signal: controller.signal, timeoutMs: 50_000 });
+    };
+    onLoading(true);
+    setLoading(true);
+    void request(selected).then(({ configOptions }) => {
+      if (controller.signal.aborted) return;
+      setResult({ options: configOptions });
+      if (selection.source !== "change") return;
+      const resetEffort = effort && !optionsFor(configOptions, "effort").some(item => item.value === effort);
+      const resetSpeed = speed && !optionsFor(configOptions, "speed").some(item => speedTier(item.value) === speed);
+      if (resetEffort) setEffort("");
+      if (resetSpeed) setSpeed("");
+      const reset = [resetEffort && "思考档位", resetSpeed && "速度"].filter(Boolean).join("、");
+      setNotice(reset ? reset + "已恢复为默认设置。" : "");
+    }).catch(async (cause: unknown) => {
+      if (controller.signal.aborted) return;
+      // A removed model must not lock its owner out of the current catalog.
+      const latest = selected && cause instanceof ApiError && cause.status === 422
+        ? await request().catch(() => undefined) : undefined;
+      if (!controller.signal.aborted) setResult(previous => ({
+        options: latest?.configOptions ?? previous?.options ?? [], error: errorText(cause),
+      }));
+    }).finally(() => {
+      if (!controller.signal.aborted) {
+        setLoading(false);
+        onLoading(false);
+      }
+    });
+    return () => controller.abort();
+  }, [id, selected, selection, manual, onLoading]);
 
-function initialSettings(role?: RoleProfile): OverrideInput {
-  return { model: role?.model, effort: role?.effort, speedTier: role?.speedTier };
-}
-
-interface RoleChoicesResult {
-  preset: string;
-  requestId: string;
-  options: ConfigOption[];
-  error?: string;
+  const models = textChoices(options, "model");
+  const efforts = textChoices(options, "effort");
+  const speeds = optionsFor(options, "speed").map(item => speedTier(item.value));
+  const choice = (label: string, name: string, value: string, update: (next: string) => void,
+    choices: Array<{ value: string; name: string }>, inherited?: string) => {
+    const compatible = name === "model" || manual || choices.some(option => option.value === inherited);
+    const placeholder = inherited && compatible ? "沿用全局（" + (name === "speedTier" ? speedLabel[inherited as SpeedTier] : inherited) + "）" : "使用默认设置";
+    const field = manual && name !== "speedTier";
+    return <label className="harness-field">{label}
+      {field ? <input name={name} className="harness-mono" aria-label={label} value={value} placeholder={placeholder}
+        onChange={event => update(event.currentTarget.value)} /> :
+        <select name={name} aria-label={label} value={value} disabled={loading || !choices.length && !value}
+          onChange={event => { setNotice(""); update(event.currentTarget.value); }}>
+          <option value="">{loading ? "读取中…" : placeholder}</option>
+          {value && !choices.some(item => item.value === value) && <option value={value}>{value}（已保存）</option>}
+          {choices.map(item => <option key={item.value} value={item.value}>{item.name}</option>)}
+        </select>}
+    </label>;
+  };
+  const available = (Object.keys(speedLabel) as SpeedTier[]).filter(tier => manual || speeds.includes(tier));
+  return <>
+    <div className="harness-dialog-grid">
+      {choice("模型", "model", model, value => setSelection({ model: value, source: "change" }), models, inherit?.model)}
+      {choice("思考深度（effort）", "effort", effort, setEffort, efforts, inherit?.effort)}
+      {(available.length > 0 || speed) && choice("速度", "speedTier", speed, setSpeed,
+        available.map(value => ({ value, name: speedLabel[value] })), inherit?.speedTier)}
+    </div>
+    {id && <div className="harness-probe-actions">
+      <button type="button" className="button secondary" disabled={loading} onClick={() => {
+        setManual(false);
+        setSelection({ model, source: "refresh" });
+      }}>{loading ? "正在读取模型…" : "刷新模型"}</button>
+      {result?.error && <button type="button" className="button secondary" aria-pressed={manual}
+        onClick={() => setManual(!manual)}>手动输入</button>}
+    </div>}
+    {!loading && result?.error && <p role="alert" className="harness-dialog-error">{result.error}</p>}
+    {notice && <p role="status" className="harness-dialog-hint">{notice}</p>}
+  </>;
 }
 
 function AvatarSelector({ value, displayName, handle, onChange }: {
@@ -538,14 +564,8 @@ function RoleEditor({ role, roles, presets, workspace, actions, onSave, onReques
   const [capabilityLabel, setCapabilityLabel] = useState(role?.routing?.capabilityLabel ?? "");
   const [routingCost, setRoutingCost] = useState<RoleRouting["cost"]>(role?.routing?.cost);
   const [isolateHostPlugins, setIsolateHostPlugins] = useState(!!role?.isolateHostPlugins);
-  const [manual, setManual] = useState(false);
-  const [choicesResult, setChoicesResult] = useState<RoleChoicesResult>();
-  const [values, setValues] = useState(() => ({ ...initialSettings(role), resetNotice: "" }));
-  const [probe, setProbe] = useState({ model: role?.model ?? "", version: 0, resetIncompatible: false });
-
-  const defaultPreset = role
-    ? presets.find((item) => item.acpCommand === role.acpCommand && item.acpArgs.join("\n") === savedArgs)
-    : presets.find(({ id }) => id === "codex-acp") ?? presets[0];
+  const [loading, setLoading] = useState(false);
+  const defaultPreset = role ? matchingPreset(role, presets) : presets.find(({ id }) => id === "codex-acp") ?? presets[0];
   const selectedId = presetId ?? defaultPreset?.id ?? "";
   const preset = presets.find(({ id }) => id === selectedId);
   const command = customCommand ?? preset?.acpCommand ?? role?.acpCommand ?? "";
@@ -553,46 +573,9 @@ function RoleEditor({ role, roles, presets, workspace, actions, onSave, onReques
   const args = customArgs ?? preset?.acpArgs.join("\n") ?? savedArgs;
   const displayName = nameOverride ?? preset?.label ?? "";
   const handle = role?.handle ?? availableHandle(displayName.trim(), preset, roles);
-  const probeKey = preset?.id;
-  const requestId = `${probeKey ?? ""}:${probe.version}:${probe.model}`;
-  const options = choicesResult?.preset === probeKey ? choicesResult?.options ?? [] : [];
-  const loading = !!probeKey && requestId !== choicesResult?.requestId;
-  const probeError = !loading && probeKey ? choicesResult?.error : undefined;
-  const editingManually = !preset || !!probeError && manual;
-  const models = textChoices(options, "model");
-  const efforts = textChoices(options, "effort");
-  const showFast = !loading && !probeError && optionsFor(options, "speed").some(({ value }) => speedTier(value) === "fast");
-  const activeSpeed = options.find(({ key }) => key === "speed")?.currentValue;
-  const fast = (values.speedTier ?? (activeSpeed === undefined ? undefined : speedTier(activeSpeed))) === "fast";
-
-  useEffect(() => {
-    if (!probeKey) return;
-    const abort = new AbortController();
-    const query = probe.model ? `?${new URLSearchParams({ model: probe.model })}` : "";
-    void api<{ configOptions: ConfigOption[] }>(`/roles/presets/${encodeURIComponent(probeKey)}/options${query}`, { signal: abort.signal })
-      .then(({ configOptions }) => {
-        if (abort.signal.aborted) return;
-        setChoicesResult({ requestId, preset: probeKey, options: configOptions });
-        if (!probe.resetIncompatible) return;
-        setValues((current) => {
-          if ((current.model ?? "") !== probe.model) return current;
-          const resetEffort = !!current.effort && !textChoices(configOptions, "effort").some(({ value }) => value === current.effort);
-          const resetSpeed = !!current.speedTier && !optionsFor(configOptions, "speed").some(({ value }) => speedTier(value) === current.speedTier);
-          const reset = [resetEffort && "思考档位", resetSpeed && "Fast 模式"].filter(Boolean).join("、");
-          return reset ? { ...current, effort: resetEffort ? undefined : current.effort, speedTier: resetSpeed ? undefined : current.speedTier,
-            resetNotice: `${reset}已恢复为所选模型的默认设置。` } : current;
-        });
-      }).catch((cause: unknown) => {
-        if (abort.signal.aborted) return;
-        setChoicesResult((previous) => ({ requestId, preset: probeKey,
-          options: previous?.preset === probeKey ? previous.options : [], error: errorText(cause) }));
-      });
-    return () => abort.abort();
-  }, [probe, probeKey, requestId]);
 
   function selectPreset(id: string) {
     setPresetId(id);
-    setManual(false);
     actions.clearError();
     if (!id) {
       setCommand(command);
@@ -602,18 +585,10 @@ function RoleEditor({ role, roles, presets, workspace, actions, onSave, onReques
     }
     setCommand(undefined);
     setArgs(undefined);
-    const defaults = initialSettings(id === defaultPreset?.id ? role : undefined);
-    setValues({ ...defaults, resetNotice: "" });
-    setProbe((current) => ({ model: defaults.model ?? "", version: current.version + 1, resetIncompatible: false }));
-  }
-
-  function requestModel(model: string) {
-    setValues((current) => ({ ...current, model: model || undefined, resetNotice: "" }));
-    setProbe((current) => ({ model, version: current.version + 1, resetIncompatible: current.resetIncompatible || model !== current.model }));
   }
 
   return (
-    <form className="harness-dialog-body" onSubmit={actions.submit(() => onSave({
+    <form className="harness-dialog-body" onSubmit={actions.submit(data => onSave({
       handle,
       displayName: displayName.trim(),
       ...(avatar !== role?.avatar && { avatar: avatar ?? null }),
@@ -622,9 +597,7 @@ function RoleEditor({ role, roles, presets, workspace, actions, onSave, onReques
       rolePrompt: prompt,
       routing: capabilityLabel.trim() || routingCost ? { capabilityLabel: capabilityLabel.trim() || undefined, cost: routingCost } : null,
       ...(isAgy || role?.isolateHostPlugins ? { isolateHostPlugins: isAgy && isolateHostPlugins } : {}),
-      model: values.model?.trim() || undefined,
-      effort: values.effort?.trim() || undefined,
-      speedTier: values.speedTier,
+      ...settings(data),
     }, role?.id))}>
       <Section title="角色身份">
         <div className="harness-dialog-grid">
@@ -644,53 +617,19 @@ function RoleEditor({ role, roles, presets, workspace, actions, onSave, onReques
         <AvatarSelector value={avatar} displayName={displayName} handle={handle} onChange={setAvatar} />
       </Section>
       <Section title="模型与行为">
-        <div className="harness-dialog-grid">
-          {editingManually ? (
-            <>
-              <label className="harness-field">模型<input className="harness-mono" value={values.model ?? ""} placeholder="使用默认模型"
-                onChange={(event) => { const model = event.currentTarget.value; setValues((current) => ({ ...current, model })); }} /></label>
-              <label className="harness-field">思考深度（effort）<input className="harness-mono" value={values.effort ?? ""} placeholder="使用默认档位"
-                onChange={(event) => { const effort = event.currentTarget.value; setValues((current) => ({ ...current, effort })); }} /></label>
-            </>
-          ) : (
-            <>
-              <RoleChoice label="模型" choices={models} value={values.model} onChange={requestModel}
-                placeholder={models.length ? "使用默认模型" : loading ? "读取中…" : "使用适配器默认模型"}
-                disabled={!models.length && (!probeError || !values.model)} />
-              <RoleChoice label="思考深度（effort）" choices={efforts} value={values.effort}
-                placeholder={efforts.length ? "使用默认档位" : loading ? "读取中…" : "使用适配器默认档位"}
-                disabled={loading || !!probeError || !efforts.length}
-                onChange={(effort) => setValues((current) => ({ ...current, effort: effort || undefined, resetNotice: "" }))} />
-            </>
-          )}
-        </div>
-        {loading && <p role="status" className="harness-dialog-hint">正在读取 Agent 选项…</p>}
-        {probeError && <div className="harness-probe-error">
-          <p role="alert" className="harness-dialog-error">无法读取 Agent 选项。{probeError}</p>
-          <div className="harness-probe-actions">
-            <button className="button secondary" type="button" onClick={() => requestModel(values.model?.trim() ?? "")}>重试</button>
-            <button className="button secondary" type="button" aria-pressed={manual} onClick={() => setManual(!manual)}>手动输入</button>
-          </div>
-        </div>}
-        {showFast && <label className="harness-fast-switch">
-          <input type="checkbox" role="switch" checked={fast} onChange={(event) => {
-            const speedTier = event.currentTarget.checked ? "fast" : "standard";
-            setValues((current) => ({ ...current, speedTier, resetNotice: "" }));
-          }} />
-          Fast 模式
-        </label>}
+        <ModelFields key={selectedId} preset={preset} initial={preset === defaultPreset || !preset ? role : undefined} onLoading={setLoading} />
         {isAgy && <label className="harness-fast-switch" title="AGY 启动时不加载宿主的默认插件和自定义项">
           <input type="checkbox" checked={isolateHostPlugins} onChange={(event) => setIsolateHostPlugins(event.currentTarget.checked)} />
           隔离 AGY 宿主插件
         </label>}
-        {values.resetNotice && <p role="status" className="harness-dialog-hint">{values.resetNotice}</p>}
         <label className="harness-field">
           角色 Prompt
           <textarea name="rolePrompt" rows={4} value={prompt} onChange={(event) => setPrompt(event.currentTarget.value)}
             placeholder="可选，填写角色的工作方式或表达偏好。" />
         </label>
       </Section>
-      <Section title="Astra 派单名片">
+      <details className="harness-command-panel">
+        <summary>Astra 派单偏好（可选）</summary>
         <div className="harness-dialog-grid">
           <label className="harness-field">能力标签
             <input name="capabilityLabel" maxLength={routingCapabilityLimit} value={capabilityLabel}
@@ -704,7 +643,7 @@ function RoleEditor({ role, roles, presets, workspace, actions, onSave, onReques
             </select>
           </label>
         </div>
-      </Section>
+      </details>
       {role && workspace && <WorkerExperienceEditor key={workspace.id} roleId={role.id} workspace={workspace} actions={actions} />}
       {!preset && <details className="harness-command-panel" open={advancedOpen} onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}>
         <summary>高级设置</summary>
@@ -1005,14 +944,14 @@ function DeliveryForm({ roomId, actions, onConfirm }: {
   }}>
     {preview ? <>
       <dl className="p2-merge-summary">
-        <div><dt>默认分支</dt><dd><code>{preview.defaultBranch} · {preview.defaultHead.slice(0, 12)}</code></dd></div>
+        <div><dt>目标分支</dt><dd><code>{preview.defaultBranch} · {preview.defaultHead.slice(0, 12)}</code></dd></div>
         <div><dt>已终审的提交</dt><dd><code>{preview.taskBranch} · {preview.taskHead.slice(0, 12)}</code></dd></div>
         <div><dt>预检结果</dt><dd>{mergeLabels[preview.mode]}</dd></div>
       </dl>
       {preview.conflicts.length > 0 && <ul className="p2-conflict-list" aria-label="冲突文件">
         {preview.conflicts.map((path) => <li key={path}><code>{path}</code></li>)}
       </ul>}
-      <p className="harness-dialog-hint">确认时会重新检查提交和默认分支工作区，只执行本地合并。</p>
+      <p className="harness-dialog-hint">确认时会重新检查提交和目标工作树，只执行本地合并。</p>
     </> : error ? <p className="harness-dialog-error" role="alert">{error}</p> : <p role="status">正在预检合并…</p>}
     {(actions.error || error || preview?.mode === "conflict") && <button type="button" className="button secondary" disabled={actions.pending} onClick={() => {
       setPreview(undefined); setError(""); actions.clearError(); setRevision((value) => value + 1);
@@ -1024,6 +963,7 @@ function DeliveryForm({ roomId, actions, onConfirm }: {
 function DialogView({ dialog, roles, presets, workspaces, workspace, room, onClose, onRegisterWorkspace, onCreateRoom, onRenameRoom, onDeleteRoom, onDetachProcesses, onSaveTeam,
   onSaveWorkspace, onOpenDirectory, onWorktreeRemoved, onManageWorktrees, onConfirmDelivery,
   onSaveRole, onDeleteRole, onRequestDeleteRole, onOverrideRole, onResetRoleSession }: DialogsProps) {
+  const [modelLoading, setModelLoading] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
 
@@ -1088,7 +1028,7 @@ function DialogView({ dialog, roles, presets, workspaces, workspace, room, onClo
     </form>
   </Modal>;
 
-  if (dialog.kind === "delivery") return <Modal title="合入默认分支" context={dialog.room.title} actions={actions}>
+  if (dialog.kind === "delivery") return <Modal title="本地合入预检" context={dialog.room.title} actions={actions}>
     <DeliveryForm roomId={dialog.room.id} actions={actions} onConfirm={onConfirmDelivery} />
   </Modal>;
 
@@ -1147,14 +1087,15 @@ function DialogView({ dialog, roles, presets, workspaces, workspace, room, onClo
         actions={actions}>
         {role && room ? (
           <form className="harness-dialog-body" onSubmit={actions.submit((data) => onOverrideRole(role.id, settings(data)))}>
-            <SettingFields values={override} options={roleOptions(room, role.id)} inherit={role} />
+            <ModelFields key={role.id} preset={matchingPreset(role, presets)} initial={override} inherit={role}
+              fallback={roleOptions(room, role.id)} onLoading={setModelLoading} />
             <details className="harness-command-panel">
               <summary>重置角色会话</summary>
               <p className="harness-dialog-hint">此角色下次使用持久会话时会新建会话。房间聊天记录、模型设置和任务都会保留。</p>
               <button type="button" className="button secondary" disabled={actions.pending || room.hasActiveJob || room.status === "needs_check" || room.status === "stopping"}
                 onClick={() => actions.execute(() => onResetRoleSession(role.id))}><RotateCcw size={14} aria-hidden="true" />确认重置会话</button>
             </details>
-            <Footer actions={actions} label="保存覆盖" reset={override ? () => onOverrideRole(role.id, {}) : undefined} />
+            <Footer actions={actions} label="保存覆盖" disabled={modelLoading} reset={override ? () => onOverrideRole(role.id, {}) : undefined} />
           </form>
         ) : <p className="harness-dialog-body harness-dialog-hint">当前房间或角色不可用。</p>}
       </Modal>

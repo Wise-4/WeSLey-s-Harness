@@ -146,6 +146,11 @@ async function verifyCapacity(cwd: string) {
     const client = occupied[0]!.client;
     const { sessionId } = await client.createOrLoadSession({ cwd, rolePrompt: "Fixture",
       mcpServers: [{ type: "http", name: "myharness-mcp", url: "http://127.0.0.1:1/fixture", headers: [] }] });
+    const options = await client.configure(sessionId, { model: "fixture-large", effort: "high", speedTier: "fast",
+      inherited: { effort: true, speed: true } });
+    assert.equal(options.find(item => item.key === "model")?.currentValue, "fixture-large");
+    await assert.rejects(client.configure(sessionId, { effort: "high" }), /did not apply effort/u);
+    await assert.rejects(client.configure(sessionId, { speedTier: "fast" }), /did not apply speed/u);
     await assert.rejects(client.prompt({ sessionId, text: "Fixture", images: [{ mimeType: "image/png", data: "aW1hZ2U=" }],
       onEvent: () => assert.fail("The adapter cannot receive an image prompt"), onPermissionRequest: async () => "deny",
     }), /did not advertise image prompts/);

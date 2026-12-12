@@ -1,7 +1,5 @@
 import assert from "node:assert/strict";
-import { findRoleMentions, resolveMessageRoutePreview } from "../../packages/shared/src/index.js";
-import { diffAnchor, diffAnchorKey, formatDiffReview } from "../../packages/web/src/diff-review.js";
-import { parsePatch } from "../../packages/web/src/patch.js";
+import { diffAnchor, diffAnchorKey, findRoleMentions, formatDiffReview, parsePatch, resolveMessageRoutePreview } from "../../packages/shared/src/index.js";
 
 const patch = `diff --git a/src/old.ts b/src/new.ts
 similarity index 75%

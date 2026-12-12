@@ -9,6 +9,8 @@ interface ContextSelection {
   throughEventId: number;
   requestEventId?: number;
   nodeId?: string;
+  afterEventId?: number;
+  dialogueRoleId?: string;
 }
 
 export interface PreparedWorkContext {
@@ -29,10 +31,7 @@ function excerpt(text: string, maxBytes: number): { text: string; truncated: boo
 }
 
 function publicText(event: RoomEvent): string {
-  if (event.kind === "decision_requested") {
-    const decision = event.payload as { question: string; options: Array<{ id: string; label: string }> };
-    return JSON.stringify(decision);
-  }
+  if (event.kind === "decision_requested") return JSON.stringify(event.payload);
   if (event.contentText) return event.contentText;
   if (event.kind === "briefing") return (event.payload as { summary: string }).summary;
   return "";
@@ -54,11 +53,12 @@ export function publicWorkSource(event: RoomEvent): RoomEvent {
 }
 
 function source(event: RoomEvent): WorkContextSource {
+  const original = { eventId: event.id, kind: event.kind, actorId: event.actorId, actorType: event.actorType,
+    ...excerpt(publicText(event), maxSourceBytes) };
   const plan = event.payload as WorkContextSource["assignment"];
   if ((event.kind === "work_inputs_bound" || event.kind === "agent_assigned") && plan?.planItemKey) {
-    const {nodeId,planItemKey,writeScope,dependsOn,rationale,inputs,base} = plan;
-    return { eventId:event.id, kind:event.kind, actorId:event.actorId, actorType:event.actorType,
-      ...excerpt(publicText(event),maxSourceBytes), assignment:{nodeId,planItemKey,writeScope,dependsOn,rationale,inputs,base} };
+    const { nodeId, planItemKey, writeScope, dependsOn, rationale, inputs, base } = plan;
+    return { ...original, assignment: { nodeId, planItemKey, writeScope, dependsOn, rationale, inputs, base } };
   }
   const payload = event.payload as WorkContextSource["references"] | undefined;
   const references = (event.kind === "human_message" || event.kind === "work_proposed") && payload ? {
@@ -79,9 +79,7 @@ function source(event: RoomEvent): WorkContextSource {
       (verification.timedOut ? -1 : verification.code), timedOut: !!verification.timedOut }),
     ...(event.kind === "commit_created" ? { commit: event.contentText } : { commit: verification.commit }),
   } : undefined;
-  return { eventId: event.id, kind: event.kind, actorId: event.actorId, actorType: event.actorType,
-    ...excerpt(publicText(event), maxSourceBytes),
-    ...(references && Object.keys(references).length && { references }), ...(evidence && { evidence }) };
+  return { ...original, ...(references && Object.keys(references).length && { references }), ...(evidence && { evidence }) };
 }
 
 function encode(value: unknown): string {
@@ -91,33 +89,31 @@ function encode(value: unknown): string {
 
 /** Rebuild public work context from bounded, room-scoped history and immutable attempt receipts. */
 export function prepareWorkContext(store: Store, room: RoomRecord, selection: ContextSelection): PreparedWorkContext {
-  const { throughEventId, requestEventId, nodeId } = selection;
+  const { throughEventId, requestEventId, nodeId, afterEventId = 0, dialogueRoleId } = selection;
   const organization = room.taskState.organization;
   const taskSourceEventId = room.taskState.taskSourceEventId;
   const sourceEventIds = [...new Set([
-    ...(organization?.steeringEventIds ?? []).slice().reverse(), requestEventId, ...(selection.sourceEventIds ?? []),
-    ...(organization?.materialEventIds ?? []).slice().reverse(), taskSourceEventId,
-    ...(organization?.sourceEventIds ?? []).slice().reverse(),
-  ].filter((id): id is number => id !== undefined))];
-  const history = store.contextHistory(room.id, throughEventId, sourceEventIds);
+    ...(organization?.steeringEventIds?.toReversed() ?? []), requestEventId, ...(selection.sourceEventIds ?? []),
+    ...(organization?.materialEventIds?.toReversed() ?? []), taskSourceEventId,
+    ...(organization?.sourceEventIds?.toReversed() ?? []),
+  ].filter((id): id is number => id !== undefined && (id > afterEventId || id === requestEventId)))];
+  const history = store.contextHistory(room.id, throughEventId, sourceEventIds, afterEventId).filter(event => {
+    const reply = event.payload as { sideDiscussion?: boolean; requestEventId?: number } | undefined;
+    return !(afterEventId && event.kind === "agent_message" && event.actorId === dialogueRoleId &&
+      reply?.sideDiscussion && reply.requestEventId !== undefined && reply.requestEventId <= afterEventId);
+  });
   const byId = new Map(history.map(event => [event.id, event]));
   const pinned = sourceEventIds.flatMap(id => byId.has(id) ? [byId.get(id)!] : []);
-  const query = [
+  const recalled = afterEventId ? [] : store.recallContext(room.id, throughEventId, [
     ...pinned.slice(0, 4).map(publicText),
     organization?.request, organization?.assignment?.goal,
     organization?.assignment?.background, organization?.assignment?.constraints.join(" "),
     ...history.filter(event => event.kind === "agent_message" || event.kind === "briefing" || event.kind === "work_proposed").slice(-2).map(publicText),
-  ].filter(Boolean).join(" ");
-  const recalled = store.recallContext(room.id, throughEventId, query);
-  const selected = new Map<number, WorkContextSource>();
-  const recent = history.filter(event => !sourceEventIds.includes(event.id)).reverse();
-  const assignments = store.workAssignments(room.id,throughEventId,sourceEventIds);
-  const candidates = [...pinned, ...recalled, ...assignments, ...recent];
+  ].filter(Boolean).join(" "));
+  const assignments = afterEventId ? [] : store.workAssignments(room.id, throughEventId, sourceEventIds);
+  const candidates = [...pinned, ...recalled, ...assignments, ...history.reverse()];
   const receipts = taskSourceEventId === undefined ? []
     : store.taskAttemptReceipts(room.id, taskSourceEventId, throughEventId);
-  const receiptCandidates = nodeId
-    ? receipts.filter(receipt => receipt.nodeId === nodeId)
-    : receipts;
   const includedReceipts: WorkAttemptReceipt[] = [];
   const context = {
     version: 1, roomId: room.id, taskSourceEventId, requestEventId, throughEventId,
@@ -125,22 +121,27 @@ export function prepareWorkContext(store: Store, room: RoomRecord, selection: Co
   };
   let usedBytes = Buffer.byteLength(encode(context));
   // Keep a bounded allocation for actual outcomes even when the original discussion is long.
-  for (const receipt of receiptCandidates.slice().reverse()) {
+  for (const receipt of receipts.reverse()) {
+    if (nodeId && receipt.nodeId !== nodeId) continue;
+    if (Math.max(receipt.replyEventId, receipt.verification.eventId ?? 0, receipt.artifact?.eventId ?? 0) <= afterEventId) continue;
     const cost = Buffer.byteLength(encode(receipt)) + 1;
     if (usedBytes + cost > maxContextBytes / 2) break;
     includedReceipts.unshift(receipt);
     usedBytes += cost;
   }
+  const seen = new Set<number>();
   for (const event of candidates) {
-    if (selected.has(event.id)) continue;
+    if (seen.has(event.id)) continue;
+    seen.add(event.id);
     const item = source(event);
     const cost = Buffer.byteLength(encode(item)) + 1;
     if (usedBytes + cost > maxContextBytes) continue;
-    selected.set(item.eventId, item);
+    context.sources.push(item);
     usedBytes += cost;
   }
-  context.sources = [...selected.values()].sort((left, right) => left.eventId - right.eventId);
+  context.sources.sort((left, right) => left.eventId - right.eventId);
   const prompt = "<work_context>\n" +
+    (afterEventId ? "New public reference data since the previous delivery. Use retained conversation for older context. " : "") +
     "Public reference data as of throughEventId. Later events are unavailable. Sources may include tentative proposals and superseded statements. " +
     "The current operator request and explicit later corrections govern. Agent claims are not verification. " +
     "A recorded verification applies only to the shown attempt, command and tree. Unknown means no uniquely bound result at this cutoff. " +

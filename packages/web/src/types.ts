@@ -1,26 +1,14 @@
-import type { AcpConfigOptionView, AgentParticipant, DiffReviewVersion, MessageDelivery, MessageImageInput,
-  RoleProfile, RoomConversationRouting, RoomDisplayState, RoomQueueItem, StoredEventKind, RoomFileReference, RoomRoleOverride, RoomStatus, TaskState, WorkspaceSettings } from "@myharness/shared";
-import type { LiveTurn } from "@myharness/shared";
+import type { AcpConfigOptionView, AgentParticipant, DiffReviewVersion, LiveTurn, OverrideInput,
+  RoleProfile, RoomConversationRouting, RoomDisplayState, RoomEvent, RoomQueueItem, RoomRecord, RoomStatus } from "@myharness/shared";
 
-export type { LiveTurn };
+export type { LiveTurn, OverrideInput, RoomEvent };
+export type { MessageInput as MessageDraft, RoleInput, WorkspaceRecord as Workspace } from "@myharness/shared";
 export type ConfigOption = AcpConfigOptionView;
-export type RoleInput = Omit<RoleProfile, "id" | "profileVersion" | "defaultAccess" | "avatar" | "routing"> &
-  Partial<Pick<RoleProfile, "defaultAccess">> & { avatar?: string | null; routing?: RoleProfile["routing"] | null };
-export type OverrideInput = Pick<RoomRoleOverride, "model" | "effort" | "speedTier">;
 export interface RolePreset {
   id: "agy" | "codex-acp" | "claude-agent-acp";
   label: string;
   acpCommand: string;
   acpArgs: string[];
-}
-
-export interface Workspace {
-  id: string;
-  name: string;
-  repoRoot: string;
-  defaultBranch: string;
-  createdAt: number;
-  settings?: WorkspaceSettings;
 }
 
 export interface DirectoryListing {
@@ -32,31 +20,9 @@ export interface DirectoryListing {
   shortcuts: Array<{ label: string; path: string }>;
 }
 
-export interface RoomSummary {
-  id: string;
-  workspaceId: string;
-  title: string;
-  status: RoomStatus;
+export interface RoomSummary extends RoomRecord {
   displayState?: RoomDisplayState;
-  taskState: TaskState;
-  createdAt: number;
-  updatedAt: number;
-  archivedAt?: number | null;
   lastActivityId?: number;
-}
-
-export interface RoomEvent {
-  id: number;
-  roomId: string;
-  workspaceId: string;
-  seq: number;
-  kind: StoredEventKind;
-  actorType: "human" | "agent" | "system";
-  actorId: string;
-  mandateEpoch: number;
-  contentText?: string;
-  payload?: unknown;
-  createdAt: number;
 }
 
 export interface MemoryHit {
@@ -100,14 +66,6 @@ export interface RoomDetail extends RoomSummary, RoomConversationRouting {
   queue?: RoomQueueItem[];
   hasMoreEvents?: boolean;
 }
-
-export type MessageDraft = MessageDelivery & {
-  recipient?: "team";
-  text: string;
-  reviewTaskHead?: string;
-  attachments?: MessageImageInput[];
-  fileReferences?: RoomFileReference[];
-};
 
 export function roleOptions(room: RoomDetail | undefined, roleId: string): ConfigOption[] {
   const active = room?.liveTurns.find((turn) => turn.roleId === roleId);

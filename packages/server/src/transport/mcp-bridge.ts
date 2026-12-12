@@ -45,6 +45,7 @@ const actionSchemas = {
   }).strict(),
   propose_work: z.object({
     summary: textField, sourceEventIds: z.array(z.number().int().positive()).max(100).optional(),
+    worktree: textField.optional(),
   }).strict(),
   report: z.object({
     summary: textField, test: testCommand.optional(),
@@ -74,7 +75,7 @@ const actionDescriptions = {
   assign_small: "Assign one small implementation task and its local regression command to an execution pool role.",
   assign_astra: "Delegate engineering ownership with background, goal, constraints and a summary of applicable engineering preferences.",
   begin_engineering: "Begin authorized implementation in the isolated task worktree. Freeze its acceptance criteria and choose a configured independent review role.",
-  propose_work: "Record a concrete proposal and its source events for the operator to authorize later.",
+  propose_work: "Record a concrete proposal and its source events for the operator to authorize later. When a linked Git worktree is the proposed target, include its exact path or branch in worktree.",
   report: "Report a result. Engineering changes require a local verification command (program and argv). A V9 diagnosis or POC includes public event evidence and explicit limitations.",
   escalate_functional: "Escalate a functional decision. Give the concrete question and distinct options with stable IDs.",
   review: "Approve the reviewed tree or request non-functional revision. Give a concise evidence-based summary.",

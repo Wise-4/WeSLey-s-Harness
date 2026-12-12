@@ -1,4 +1,31 @@
+import { accessSync, constants, statSync } from "node:fs";
+import { delimiter, isAbsolute, join } from "node:path";
 import type { RoleProfile } from "@myharness/shared";
+
+// Use the same host for preset discovery and real sessions, including previously saved presets.
+export function acpEnvironment(command: string, args: string[], overrides?: NodeJS.ProcessEnv) {
+  const env = { ...process.env, ...overrides };
+  const codex = /(?:^|[\\/])codex-acp(?:\.exe)?$/iu.test(command) ||
+    /[\\/]@agentclientprotocol[\\/]codex-acp[\\/]dist[\\/]index\.js$/iu.test(args[0] ?? "");
+  if (!codex || env.CODEX_PATH) return env;
+  if (env.MYHARNESS_CODEX_EXECUTABLE) {
+    env.CODEX_PATH = env.MYHARNESS_CODEX_EXECUTABLE;
+    return env;
+  }
+  // On Windows codex-acp resolves npm shims through cross-spawn. Our own child is the Node adapter.
+  const names = process.platform === "win32" ? ["codex.exe", "codex.cmd"] : ["codex"];
+  for (const dir of (env.PATH ?? env.Path ?? "").split(delimiter)) {
+    if (!isAbsolute(dir)) continue;
+    for (const name of names) {
+      const binary = join(dir, name);
+      try {
+        accessSync(binary, constants.X_OK);
+        if (statSync(binary).isFile()) return { ...env, CODEX_PATH: binary };
+      } catch { /* Skip missing and inaccessible entries. */ }
+    }
+  }
+  return env;
+}
 
 export function roleLaunchArgs(
   role: Pick<RoleProfile, "acpCommand" | "acpArgs" | "isolateHostPlugins">,

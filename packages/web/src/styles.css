@@ -284,10 +284,27 @@ a { color: var(--accent-ink); text-underline-offset: 3px; }
   .mh-toast-region { right: 10px; bottom: 10px; width: calc(100vw - 20px); }
 }
 @media (max-width: 540px) {
+  .workspace-shell { --header-height: 78px; }
+  .room-header {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: 38px 35px;
+    gap: 0 8px;
+  }
+  .header-controls {
+    grid-column: 1 / -1;
+    justify-content: space-between;
+    min-width: 0;
+  }
+  .header-controls .mh-display-switch button { padding-inline: clamp(4px, 1.8vw, 9px); }
   .room-path, .room-path + svg, .header-controls .status-badge { display: none; }
   .header-controls .icon-button, .nav-toggle.icon-button { width: 27px; }
   .button.stop-button { width: 26px; padding: 0; }
   .button.stop-button > span { display: none; }
+}
+@media (max-width: 365px) {
+  .header-controls .icon-button, .header-controls .mh-collapse-all { width: 23px; padding-inline: 2px; }
+  .header-controls .mh-display-switch button { padding-inline: 3px; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0s !important; scroll-behavior: auto !important; transition-duration: 0s !important; }

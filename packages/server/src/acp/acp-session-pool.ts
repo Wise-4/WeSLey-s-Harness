@@ -59,8 +59,10 @@ export class AcpSessionPool {
     },
   ) {}
 
-  async acquire(key: AcpPoolKey, launch: () => AcpClient, signal: AbortSignal, roomCapacity = 0): Promise<AcpLease> {
+  async acquire(key: AcpPoolKey, launch: () => AcpClient, signal: AbortSignal, roomCapacity = 0, foreground = false): Promise<AcpLease> {
     const id = poolId(key);
+    const maximum = process.env.MYHARNESS_ACP_POOL_MAX ? this.limits.maximum :
+      Math.max(this.limits.maximum, roomCapacity) + Number(foreground);
     for (;;) {
       signal.throwIfAborted();
       if (this.closing) throw new Error("ACP session pool is closing");
@@ -68,7 +70,7 @@ export class AcpSessionPool {
       const existing = entries.find((entry) => entry.id === id);
       if (existing) {
         if (existing.usable && !existing.busy) return this.lease(existing, true);
-      } else if (entries.length < (process.env.MYHARNESS_ACP_POOL_MAX ? this.limits.maximum : Math.max(this.limits.maximum, roomCapacity))) {
+      } else if (entries.length < maximum) {
         const client = launch();
         const ready = client.start();
         const entry: Entry = { key, id, client, ready, busy: true, usable: true };

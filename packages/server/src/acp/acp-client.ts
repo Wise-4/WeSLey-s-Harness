@@ -1,4 +1,5 @@
 import { extname } from "node:path";
+import { acpEnvironment } from "./launch-args.js";
 import { Readable, Writable } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -336,7 +337,7 @@ export class AcpClient implements AcpAdapter {
     }
     try {
       const supervisor = new ProcessSupervisor(command, args, {
-        cwd, env: { ...process.env, ...env }, watchParent: true,
+        cwd, env: acpEnvironment(command, args, env), watchParent: true,
         onProcessStart: (pid, watched) => {
           this.supervisor = watched;
           onProcessStart?.(pid);
@@ -428,7 +429,11 @@ export class AcpClient implements AcpAdapter {
         const views = configViews(state.options, state.modes);
         const option = views.find((view) => view.key === key);
         const value = option && configValue(option, key, desired);
-        if (value === undefined || !option) throw new AcpConfigurationError(key, desired, views);
+        if (value === undefined || !option) {
+          // A room may switch to a model without a setting inherited from the role.
+          if ((key === "effort" || key === "speed") && settings.inherited?.[key]) continue;
+          throw new AcpConfigurationError(key, desired, views);
+        }
         if (value === option.currentValue) continue;
 
         const raw = state.options.find((entry) => configKey(entry) === key && entry.id === option.id);

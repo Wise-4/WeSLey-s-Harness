@@ -6,7 +6,7 @@ import { basename, delimiter, dirname, isAbsolute, join, relative, sep } from "n
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import type { DeliveryPreview, DeliveryResult, ManagedWorktree, WorkspaceSettings } from "@myharness/shared";
-import { checkNoGitOperation, checkProtectedCleanupIndex, checkRetainedWorkspaceFiles, createTaskWorktree, currentHead, git, GitConflictError, gitProcess,
+import { checkNoGitOperation, checkProtectedCleanupIndex, checkRetainedWorkspaceFiles, createTaskWorktree, currentHead, git, gitDirectory, GitConflictError, gitProcess,
   managedTaskOwner, registeredWorktrees, removeProtectedWorkspaceFiles, roomTaskFileRoot, temporaryDirectory, updateRefs, withLockedIndex,
   worktreeHasUnprotectedChanges } from "./git-guard.js";
 
@@ -80,7 +80,7 @@ export async function registeredDefaultHead(workspace: DeliveryRepository): Prom
 }
 
 export async function prepareRoomTaskWorktree(workspace: DeliveryRepository, dataDir: string, roomId: string, epoch: number,
-  protectedPaths: readonly string[], checkTurn: () => void) {
+  protectedPaths: readonly string[], checkTurn: () => void, expectedHead?: string) {
   const { repoRoot } = workspace;
   await checkedRoot(repoRoot);
   const parent = join(await realpath(dataDir), "worktrees");
@@ -97,6 +97,7 @@ export async function prepareRoomTaskWorktree(workspace: DeliveryRepository, dat
       if (code(error) !== "ENOENT") throw error;
     }),
   ]);
+  if (expectedHead && baseCommitSha !== expectedHead) throw new GitConflictError("目标分支的基线已变化，请重新核对。");
   const entry = entries.find((candidate) => candidate.path === path);
   if (entry && managedTaskOwner(roomId, entry.ref)?.roomId !== roomId) {
     throw new GitConflictError("Cannot verify ownership of the retained task worktree");
@@ -216,19 +217,22 @@ export async function deliveryPreflight(workspace: DeliveryRepository, task: Ver
 }
 
 async function checkoutIsDefault(root: string, ref: string): Promise<void> {
-  const [headRef, sparse, gitDirectory] = await Promise.all([
+  const [headRef, sparse, entries] = await Promise.all([
     git(root, ["symbolic-ref", "--quiet", "HEAD"], { isolated: true }).catch(() => ""),
     git(root, ["config", "--bool", "--default", "false", "--get", "core.sparseCheckout"], { isolated: true }),
-    lstat(join(root, ".git")).catch(() => undefined),
+    registeredWorktrees(root),
   ]);
-  if (headRef.trim() !== ref || sparse.trim() === "true" || !gitDirectory?.isDirectory()) {
-    throw new GitConflictError("Registered checkout must be on its default branch with a full primary worktree");
+  if (headRef.trim() !== ref || sparse.trim() === "true" ||
+      !entries.some(entry => entry.path === root && entry.ref === ref && !entry.blocked)) {
+    throw new GitConflictError("目标工作树须完整检出指定分支并处于可用状态");
   }
   await checkNoGitOperation(root);
 }
 
 async function checkMainChanges(root: string, indexFile: string, before: string, after: string): Promise<void> {
   const options = { indexFile, isolated: true };
+  // Refresh file metadata in the scratch index after a user undoes a local edit.
+  await git(root, ["update-index", "-q", "--refresh"], options);
   const [staged, unstaged, flags, others, changed] = await Promise.all([
     git(root, ["diff-index", "--cached", "--name-only", "--ignore-submodules=none", "-z", before, "--"], options),
     git(root, ["diff-files", "--name-only", "--ignore-submodules=none", "-z", "--"], options),
@@ -309,7 +313,8 @@ export async function mergeDelivery(workspace: DeliveryRepository, task: Verifie
     const checkout = join(directory, "checkout");
     await mkdir(checkout);
     await writeFile(join(checkout, "HEAD"), defaultHead + "\n");
-    await writeFile(join(checkout, "commondir"), join(root, ".git") + "\n");
+    // Linked checkouts have a private index and a .git file pointing into the repository.
+    await writeFile(join(checkout, "commondir"), await gitDirectory(root, "--git-common-dir") + "\n");
     const options = { hooksPath: directory, isolated: true, indexFile };
     const author = async (key: string) => (await git(root, ["config", "--get", key]).catch((error: unknown) => {
       if (code(error) === 1) return "";

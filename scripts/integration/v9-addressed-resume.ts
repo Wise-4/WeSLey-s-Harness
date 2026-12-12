@@ -14,7 +14,7 @@ import { promisify } from "node:util";
 import { agent, methods, ndJsonStream } from "@agentclientprotocol/sdk/unstable";
 import { startDaemon } from "../../packages/server/src/index.js";
 import { Store, type RoomEvent, type RoomRecord, type RoomRoleSessionRecord } from "../../packages/server/src/storage/store.js";
-import type { RoomConversationRouting, RoomDisplayState } from "../../packages/shared/src/index.js";
+import { conversationApproval, dialogueText, explicitWorktree, type RoomConversationRouting, type RoomDisplayState } from "../../packages/shared/src/index.js";
 
 type Step = { name: string; outcome: "ok" | "cancel" | "hold" };
 type Attempt = Step & { handle: string; mode: string; prompt: string; cwd: string; sessionId: string };
@@ -79,7 +79,7 @@ async function peer(handle: string, control: string) {
       }
       if (step.outcome === "hold") {
         const until = Date.now() + 15000;
-        while (!await readFile(join(control, step.name === "write-held" ? "release-write" : "release"), "utf8").catch(() => "")) {
+        while (!await readFile(join(control, "release-" + step.name), "utf8").catch(() => "")) {
           assert(Date.now() < until, "Hold fixture timed out"); await delay(25);
         }
       }
@@ -108,6 +108,18 @@ async function subscribe(base: string, query: Record<string,string>) {
 }
 
 async function verify() {
+  for (const [text, handle, target] of [
+    ["@Astra:go,目标分支:feat/example", "astra", "feat/example"],
+    ["@阿星：按这个方案派人继续，目标工作树：示例", "阿星", "示例"],
+    ["@astra\n好，直接按上轮方案推进吧；在工作树 `D:\\Demo Repo`", "astra", "D:\\Demo Repo"],
+  ] as const) {
+    assert(conversationApproval(dialogueText(text, handle)), text);
+    assert.equal(explicitWorktree(text), target);
+  }
+  for (const text of ["go，目标工作树：feat/foo\n先等我确认", "go，目标分支：", "执行，目标分支：main？", "go，目标分支 main，别改代码"]) {
+    assert.equal(conversationApproval(text), false, text);
+    assert.equal(explicitWorktree(text), undefined, text);
+  }
   const root = await realpath(await mkdtemp(join(tmpdir(), "mh-v9-addressed-resume-")));
   const repo = join(root, "repo"), data = join(root, "data");
   const git = async (...args: string[]) => (await promisify(execFile)("git", args, { cwd: repo, windowsHide: true })).stdout.trim();
@@ -158,6 +170,17 @@ async function verify() {
     assert.equal(headerDone.conversationRoleId, ids.astra);
     assert.equal((await roleAttempt("header", "astra")).mode, "edit");
 
+    await step("read-only", "hold");
+    await send(header.id, "@astra：只读调查 checks.md");
+    await until(attempts, turns => turns.some(t => t.name === "read-only"), "Read-only consultation did not start");
+    assert.equal((await roleAttempt("read-only", "astra")).mode, "readonly");
+    const queuedRead = await api<{queued: boolean}>("/rooms/" + header.id + "/messages", "POST", {text:"@astra:不要改代码，继续检查"}, 202);
+    assert(queuedRead.queued);
+    await step("queued-read", "ok");
+    await writeFile(join(root, "release-read-only"), "continue");
+    await until(() => read(header.id), r => !r.hasActiveJob && r.events.some(e => e.contentText === "queued-read reply"), "Queued read did not finish");
+    assert.equal((await roleAttempt("queued-read", "astra")).mode, "readonly");
+
     // One actual primary session and a separate operator-directed writer in the same room.
     const personal = await createRoom("Personal workspace actions");
     await step("prime-main","ok"); await send(personal.id, "@astra 根据本地材料说明现状", {mode:"work"});
@@ -196,7 +219,7 @@ async function verify() {
     const fresh = await sub({roomId:personal.id});
     await until(async()=>fresh.frames,f=>f.length>0,"No initial room WS packet");
     assert.deepEqual(fresh.frames[0]!.payload.displayState,display("discussing","running"));
-    await writeFile(join(root,"release-write"),"done"); await settle(personal.id);
+    await writeFile(join(root,"release-write-held"),"done"); await settle(personal.id);
     await check(display("idle","idle"),[roomFeed,workspaceFeed]);
     assert.equal((await read(personal.id)).sessions.find(s=>s.roleId===ids.astra)?.acpSessionId,primary);
 
@@ -294,7 +317,10 @@ async function verify() {
     const plain = await send(room.id, "还有哪条证据没有核实？");
     const interruptedAgain = await settle(room.id);
     assert.deepEqual(interruptedAgain.resumeTarget, {kind:"conversation", roleId:ids.astra, requestEventId:plain.id});
-    assert((await roleAttempt("plain","astra")).prompt.includes(anchor));
+    const plainAttempt = await roleAttempt("plain","astra");
+    assert.equal(plainAttempt.sessionId, (await roleAttempt("default","astra")).sessionId);
+    assert(!plainAttempt.prompt.includes(anchor));
+    assert(plainAttempt.prompt.includes("还有哪条证据没有核实？"));
     await step("resume-team", "ok");
     await resume(room.id, {target:"organization"});
     const finish = await settle(room.id);
@@ -307,6 +333,12 @@ async function verify() {
     const formalSource = await send(formal.id, "@astra 检查现有方案", {mode:"work"});
     const formalPaused = await settle(formal.id);
     assert.deepEqual(formalPaused.resumeTarget, {kind:"organization",roleId:ids.astra});
+    await step("multiline", "ok");
+    await send(formal.id, "@astra：go，目标工作树：feat/foo\n先等我确认");
+    const discussed = await settle(formal.id);
+    assert.equal(discussed.taskState.mandateEpoch, formalPaused.taskState.mandateEpoch);
+    assert.deepEqual(discussed.taskState.organization, formalPaused.taskState.organization);
+    assert((await roleAttempt("multiline", "astra")).prompt.includes("先等我确认"));
     await step("resume-formal", "cancel");
     await resume(formal.id, {});
     const formalResumed = await settle(formal.id);
@@ -325,7 +357,7 @@ async function verify() {
     await until(() => read(busy.id), r => r.events.some(e => e.contentText === "switch reply"), "Neon did not answer independently");
     await roleAttempt("switch","neon");
     await step("dequeued", "ok");
-    await writeFile(join(root, "release"), "continue");
+    await writeFile(join(root, "release-held"), "continue");
     await until(() => read(busy.id), r => !r.hasActiveJob && r.events.some(e => e.contentText === "dequeued reply"), "Queued turn did not finish");
     const deliveredTurn = await roleAttempt("dequeued","astra");
     assert.equal(deliveredTurn.mode,"edit");

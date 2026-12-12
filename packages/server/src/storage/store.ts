@@ -6,52 +6,20 @@ import { summarizeWorkerCombinations, type AttributedWorkerFeedback, type Record
 import type { MemoryProfileEvidence } from "../../../shared/src/memory-evidence.js";
 import { workerFeedbackSampleSize, type RoomMilestone, type AgentHistoryDetail, type AgentHistoryEntry, type AgentHistoryPage,
   type AgentParticipant, type DiffReviewNote, type TurnActivity, type KnowledgeDoc, type KnowledgeDocIndex, type MemoryContext, type MemoryScopeFilter, type MemorySectionResult, type MemorySectionSelector,
-  type MessageImage, type RoleProfile, type RoomEventKind, type RoomQueueItem, type RoomRoleOverride, type RoomSearchPage, type RoomStatus,
-  type ScopedMemoryHit, type StoredEventKind, type TaskState, type TeamConfig, type WorkerAttempt, type WorkerExperience,
-  type WorkerOutcome, type WorkerTestEvidence, type WorkspaceSettings } from "@myharness/shared";
+  type MessageImage, type RoleProfile, type RoomEvent, type RoomEventKind, type RoomQueueItem, type RoomRecord, type RoomRoleOverride, type RoomSearchPage,
+  type ScopedMemoryHit, type TaskState, type TeamConfig, type WorkerAttempt, type WorkerExperience,
+  type WorkerOutcome, type WorkerTestEvidence, type WorkspaceRecord, type WorkspaceSettings } from "@myharness/shared";
 import { decodeKnowledgeDoc, decodeKnowledgeIndex, decodeKnowledgeSource, decodeScopedMemory, globalMemoryWorkspace, indexResult,
   memoryOwner, memoryProfileDocPrefix, sectionResult, visibleMemory, type KnowledgeDocInput, type KnowledgeDocRow, type KnowledgeDocSource,
   type ScopedMemoryRow, type SectionIndexItem } from "./knowledge.js";
 import { buildSearchMatch, indexSearchText } from "./memory-tokenizer.js";
-import { roomActivityKinds, roomMilestoneLabels } from "@myharness/shared";
+import { roomActivityKinds, roomMilestoneLabels, suggestedTeam } from "@myharness/shared";
 import { backfillRoomSearch, knowledgeIndexes, memoryItemColumns, roomSearchSchema, schema } from "./schema.js";
 import type { WorkAttemptReceipt } from "../../../shared/src/work-context.js";
 
 export type { KnowledgeDocInput, KnowledgeDocSource } from "./knowledge.js";
 
-export interface WorkspaceRecord {
-  id: string;
-  name: string;
-  repoRoot: string;
-  defaultBranch: string;
-  createdAt: number;
-  settings?: WorkspaceSettings;
-}
-
-export interface RoomRecord {
-  id: string;
-  workspaceId: string;
-  title: string;
-  status: RoomStatus;
-  taskState: TaskState;
-  createdAt: number;
-  updatedAt: number;
-  archivedAt?: number | null;
-}
-
-export interface RoomEvent {
-  id: number;
-  roomId: string;
-  workspaceId: string;
-  seq: number;
-  kind: StoredEventKind;
-  actorType: "human" | "agent" | "system";
-  actorId: string;
-  mandateEpoch: number;
-  contentText?: string;
-  payload?: unknown;
-  createdAt: number;
-}
+export type { RoomEvent, RoomRecord, WorkspaceRecord };
 
 export type RoomEventInput = Pick<RoomEvent, "actorType" | "actorId" | "contentText" | "payload"> & {
   kind: RoomEventKind;
@@ -67,6 +35,7 @@ export interface RoomRoleSessionRecord {
   override?: Pick<RoomRoleOverride, "model" | "effort" | "speedTier">;
   lastSeenEventId?: number;
   routingContext?: string;
+  memoryDigest?: string;
   sessionStatus: string;
   updatedAt: number;
 }
@@ -75,21 +44,13 @@ export interface MemoryItemInput {
   workspaceId: string;
   roomId?: string;
   sourceEventId?: number;
-  sourceKind: "plan" | "experiment" | "audit" | "conclusion" | "imported";
+  sourceKind: ScopedMemoryHit["sourceKind"];
   title: string;
   rawText: string;
   fileRefs?: string[];
 }
 
-export interface MemoryHit {
-  id: number;
-  roomId?: string;
-  sourceEventId?: number;
-  sourceKind: MemoryItemInput["sourceKind"];
-  title: string;
-  snippet: string;
-  createdAt: number;
-}
+export type MemoryHit = Omit<ScopedMemoryHit, "scope" | "docId" | "sectionId" | "sectionPath">;
 
 const workspaceColumns = "id, name, repo_root AS repoRoot, default_branch AS defaultBranch, created_at AS createdAt, settings_json AS settingsJson";
 type WorkspaceRow = Omit<WorkspaceRecord, "settings"> & { settingsJson: string | null };
@@ -100,9 +61,9 @@ const roleColumns = `id, handle, display_name AS displayName, avatar, acp_comman
   default_access AS defaultAccess, isolate_host_plugins AS isolateHostPlugins, routing_json AS routingJson`;
 const roomColumns = `id, workspace_id AS workspaceId, title, status, task_state_json AS taskStateJson,
   created_at AS createdAt, updated_at AS updatedAt, archived_at AS archivedAt`;
-const eventColumns = `id, room_id AS roomId, workspace_id AS workspaceId, seq, kind, actor_type AS actorType,
-  actor_id AS actorId, mandate_epoch AS mandateEpoch, content_text AS contentText, payload_json AS payloadJson,
-  created_at AS createdAt`;
+const eventFields = `id, room_id AS roomId, workspace_id AS workspaceId, seq, kind, actor_type AS actorType,
+  actor_id AS actorId, mandate_epoch AS mandateEpoch, content_text AS contentText, created_at AS createdAt`;
+const eventColumns = `${eventFields}, payload_json AS payloadJson`;
 const diffReviewColumns = `id, version, head, task_branch AS taskBranch, anchor_json AS anchorJson, body, revision,
   dispatch_event_id AS dispatchEventId, remediation_head AS remediationHead, unchanged, resolved_head AS resolvedHead`;
 type DiffReviewRow = Pick<DiffReviewNote, "id" | "version" | "head" | "taskBranch" | "body" | "revision"> & {
@@ -192,7 +153,6 @@ export class Store {
       this.db.function("search_text", { deterministic: true }, (text) => indexSearchText(text as string));
       this.transaction(() => {
         this.db.exec(schema);
-        this.db.exec("CREATE TABLE IF NOT EXISTS room_requests (room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE, request_id TEXT NOT NULL, digest TEXT NOT NULL, response_json TEXT NOT NULL, PRIMARY KEY(room_id,request_id)) WITHOUT ROWID");
         if (!this.db.prepare("PRAGMA table_info(workspaces)").all().some(({ name }) => name === "settings_json")) {
           this.db.exec("ALTER TABLE workspaces ADD COLUMN settings_json TEXT");
         }
@@ -308,11 +268,8 @@ export class Store {
   }
 
   defaultTeam(): TeamConfig | undefined {
-    const roles = this.listRoles();
-    const neon = roles.find(({ handle }) => handle === "neon");
-    const astra = roles.find(({ handle }) => handle === "astra");
-    if (!neon || !astra) return;
-    return { neonRoleId: neon.id, astraRoleId: astra.id, subagentRoleIds: [], maxConcurrency: 10 };
+    const team = suggestedTeam(this.listRoles());
+    if (team.neonRoleId && team.astraRoleId) return team;
   }
 
   getRole(id: string): RoleProfile | undefined {
@@ -685,7 +642,8 @@ export class Store {
   }
 
   promptEvents(roomId: string, afterId: number, throughEpoch: number): RoomEvent[] {
-    return this.all<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND id > ? AND mandate_epoch <= ?
+    return this.all<EventRow>(`SELECT ${eventFields}, CASE WHEN kind = 'human_message' THEN payload_json END AS payloadJson
+      FROM events WHERE room_id = ? AND id > ? AND mandate_epoch <= ?
       AND kind NOT IN ('agent_assigned', 'agent_artifact') AND content_text <> '' ORDER BY id DESC LIMIT 20`,
       roomId, afterId, throughEpoch).reverse().map(decodeEvent);
   }
@@ -758,11 +716,42 @@ export class Store {
         AND json_extract(reply.payload_json,'$.stopReason') <> 'provider_error') ORDER BY p.id`,roomId,afterId,source);
   }
 
+  intakeMayHaveWritten(roomId: string, taskSourceEventId: number): boolean {
+    return !!this.get(`SELECT 1 FROM events p WHERE p.room_id=? AND p.kind='context_prepared'
+      AND json_extract(p.payload_json,'$.taskSourceEventId')=? AND json_extract(p.payload_json,'$.tier')='neon'
+      AND json_extract(p.payload_json,'$.access')='edit' AND NOT EXISTS (
+        SELECT 1 FROM events r WHERE r.room_id=p.room_id AND r.id>p.id AND r.kind='agent_message'
+          AND json_extract(r.payload_json,'$.turnId')=json_extract(p.payload_json,'$.turnId')
+          AND json_extract(r.payload_json,'$.mayHaveWritten')=0
+      ) LIMIT 1`, roomId, taskSourceEventId);
+  }
+
   workProposal(room: RoomRecord): RoomEvent | undefined {
     if (room.taskState.organization?.phase !== "done" || !room.taskState.taskSourceEventId) return;
     const row = this.get<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND kind = 'work_proposed'
       AND json_extract(payload_json, '$.taskSourceEventId') = ? ORDER BY id DESC LIMIT 1`, room.id, room.taskState.taskSourceEventId);
     return row && decodeEvent(row);
+  }
+
+  dialogueProposal(room: RoomRecord, roleId: string): RoomEvent | undefined {
+    const after = Math.max(room.taskState.taskSourceEventId ?? 0, room.taskState.organization?.conversationPlanEventId ?? 0,
+      room.taskState.proposalsClearedThrough ?? 0);
+    const row = this.get<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id=? AND actor_id IN (?,?) AND kind='work_proposed'
+      AND json_extract(payload_json,'$.scope')='dialogue' AND id>?
+      ORDER BY id DESC LIMIT 1`, room.id, roleId, room.taskState.team?.neonRoleId ?? null, after);
+    if (row) return decodeEvent(row);
+    // Before proposal actions were available, a successful answer to an explicit request for a plan was the only record.
+    const replies = this.all<{id: number; request: string}>(`SELECT r.id, h.content_text AS request
+      FROM events r JOIN events h ON h.room_id=r.room_id AND h.id=json_extract(r.payload_json,'$.requestEventId')
+      WHERE r.room_id=? AND r.actor_id=? AND r.kind='agent_message' AND h.kind='human_message'
+      AND json_extract(r.payload_json,'$.sideDiscussion')=1 AND json_extract(r.payload_json,'$.stopReason')='end_turn'
+      AND r.id>? AND r.content_text<>'' ORDER BY r.id DESC LIMIT 16`,
+      room.id, roleId, after);
+    for (const { id, request } of replies) {
+      if (/(?:后续.{0,12}(?:怎么做|如何推进)|(?:给|说|谈|讲|写|出|提供).{0,16}(?:方案|计划|思路)|怎么改|how (?:should|would) (?:we|you) proceed)/iu.test(request)) {
+        return this.getEvent(room.workspaceId, id);
+      }
+    }
   }
 
   requestReceipt(roomId: string, id: string) {
@@ -775,26 +764,28 @@ export class Store {
   }
 
   /** Public context candidates. The event cutoff is applied before every bounded selection. */
-  contextHistory(roomId: string, throughEventId: number, sourceEventIds: number[] = []): RoomEvent[] {
-    const selected = new Map<number, RoomEvent>();
-    const collect = (rows: EventRow[]) => {
-      for (const row of rows) selected.set(row.id, decodeEvent(row));
-    };
-    collect(this.all<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND id <= ?
-      AND kind = 'human_message' AND content_text <> '' ORDER BY id DESC LIMIT 16`, roomId, throughEventId));
-    collect(this.all<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND id <= ?
-      AND (kind IN ('decision_requested', 'briefing', 'test_result', 'commit_created', 'work_proposed', 'work_audit', 'technical_result') OR
-        (kind = 'agent_message' AND actor_id IN (
-          SELECT json_extract(task_state_json, '$.team.neonRoleId') FROM rooms WHERE id = ?
-          UNION SELECT json_extract(task_state_json, '$.team.astraRoleId') FROM rooms WHERE id = ?
-        ))) ORDER BY id DESC LIMIT 12`, roomId, throughEventId, roomId, roomId));
-    if (sourceEventIds.length) {
-      collect(this.all<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND id <= ?
-        AND id IN (${sourceEventIds.map(() => "?").join(",")}) AND kind IN
-        ('human_message', 'agent_message', 'briefing', 'decision_requested', 'test_result', 'commit_created', 'agent_assigned','work_inputs_bound','work_proposed','work_audit','technical_result')`,
-      roomId, throughEventId, ...sourceEventIds));
-    }
-    return [...selected.values()].sort((left, right) => left.id - right.id);
+  contextHistory(roomId: string, throughEventId: number, sourceEventIds: number[] = [], afterEventId = 0): RoomEvent[] {
+    const rows = this.statement(`WITH messages AS (
+      SELECT id FROM events WHERE room_id = $room AND id > $after AND id <= $through
+        AND kind = 'human_message' AND content_text <> '' ORDER BY id DESC LIMIT 16
+    ), updates AS (
+      SELECT id FROM events WHERE room_id = $room AND id > $after AND id <= $through
+        AND (kind IN ('decision_requested', 'briefing', 'test_result', 'commit_created', 'work_proposed', 'work_audit', 'technical_result') OR
+          (kind = 'agent_message' AND actor_id IN (
+            SELECT json_extract(task_state_json, '$.team.neonRoleId') FROM rooms WHERE id = $room
+            UNION ALL SELECT json_extract(task_state_json, '$.team.astraRoleId') FROM rooms WHERE id = $room
+          ))) ORDER BY id DESC LIMIT 12
+    ), pinned AS (
+      SELECT id FROM events WHERE room_id = $room AND id <= $through AND id IN (SELECT value FROM json_each($sources)) AND kind IN
+        ('human_message', 'agent_message', 'briefing', 'decision_requested', 'test_result', 'commit_created', 'agent_assigned',
+         'work_inputs_bound', 'work_proposed', 'work_audit', 'technical_result')
+    )
+    SELECT ${eventFields}, CASE WHEN kind <> 'agent_message' OR $after > 0 THEN payload_json END AS payloadJson
+    FROM events WHERE id IN (
+      SELECT id FROM messages UNION ALL SELECT id FROM updates UNION ALL SELECT id FROM pinned
+    ) ORDER BY id`).all({ $room: roomId, $after: afterEventId, $through: throughEventId,
+      $sources: JSON.stringify(sourceEventIds) }) as EventRow[];
+    return rows.map(decodeEvent);
   }
 
   workAssignments(roomId: string, throughEventId: number, sourceEventIds: number[]) {
@@ -899,12 +890,6 @@ export class Store {
     });
   }
 
-  latestRestart(roomId: string): RoomEvent | undefined {
-    const row = this.get<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND kind = 'restart_detected'
-      ORDER BY id DESC LIMIT 1`, roomId);
-    return row && decodeEvent(row);
-  }
-
   getEvent(workspaceId: string, eventId: number): RoomEvent | undefined {
     const row = this.get<EventRow>(`SELECT ${eventColumns} FROM events WHERE workspace_id = ? AND id = ?`, workspaceId, eventId);
     return row && decodeEvent(row);
@@ -941,6 +926,22 @@ export class Store {
   listRoomRoleSessions(roomId: string): RoomRoleSessionRecord[] {
     return this.all<SessionRow>(`SELECT ${sessionColumns} FROM room_role_sessions WHERE room_id = ? ORDER BY role_id`, roomId)
       .map(decodeSession);
+  }
+
+  getDialogueSession(roomId: string, roleId: string): RoomRoleSessionRecord | undefined {
+    const row = this.get<{ checkpoint: string }>(
+      "SELECT checkpoint_json AS checkpoint FROM room_dialogue_sessions WHERE room_id=? AND role_id=?", roomId, roleId);
+    return row && JSON.parse(row.checkpoint) as RoomRoleSessionRecord;
+  }
+
+  putDialogueSession(session: RoomRoleSessionRecord): void {
+    this.statement(`INSERT INTO room_dialogue_sessions VALUES (?,?,?)
+      ON CONFLICT (room_id, role_id) DO UPDATE SET checkpoint_json=excluded.checkpoint_json`)
+      .run(session.roomId, session.roleId, JSON.stringify(session));
+  }
+
+  resetDialogueSession(roomId: string, roleId: string): void {
+    this.statement("DELETE FROM room_dialogue_sessions WHERE room_id=? AND role_id=?").run(roomId, roleId);
   }
 
   putRoomRoleSession(session: RoomRoleSessionRecord): void {

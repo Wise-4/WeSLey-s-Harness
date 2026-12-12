@@ -134,7 +134,7 @@ export function useRoom(id: string | undefined, watchDiff: boolean) {
       request?.abort();
       const controller = new AbortController();
       request = controller;
-      void api<RoomDetail>(roomPath(id!), { signal: controller.signal }).then((snapshot) => {
+      void api<RoomDetail>(roomPath(id!) + "?includeDiff=false", { signal: controller.signal }).then((snapshot) => {
         if (disposed || request !== controller) return;
         current = frames.reduce(roomUpdate, retainHistory(current, snapshot));
         frames = [];

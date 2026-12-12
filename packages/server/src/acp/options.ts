@@ -1,21 +1,15 @@
 import type { SessionConfigOption, SessionModeState } from "@agentclientprotocol/sdk/unstable";
+import type { AcpConfigOptionView } from "@myharness/shared";
+export type { AcpConfigOptionView } from "@myharness/shared";
 
-export type AcpConfigKey = "model" | "effort" | "speed" | "mode";
-
-export interface AcpConfigOptionView {
-  id: string;
-  key?: AcpConfigKey;
-  name: string;
-  category?: string;
-  currentValue: string | boolean;
-  options: Array<{ value: string | boolean; name: string }>;
-}
+export type AcpConfigKey = NonNullable<AcpConfigOptionView["key"]>;
 
 export interface AcpSessionSettings {
   model?: string;
   effort?: string;
   speedTier?: "standard" | "fast";
   mode?: "readonly" | "edit";
+  inherited?: { effort: boolean; speed: boolean };
 }
 
 export class AcpConfigurationError extends Error {

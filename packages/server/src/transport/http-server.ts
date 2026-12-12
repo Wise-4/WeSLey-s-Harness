@@ -285,19 +285,19 @@ async function handleApi(
         return respond(response, 200, runtime.updateWorkspace(id, workspaceSettingsInput(await readJsonBody(request))));
       }
       if (post && action === "open" && parts.length === 4) {
-        return respond(response, 200, await runtime.openWorkspace(id, workspaceOpenInput(await readJsonBody(request)).worktreeId));
+        return respond(response, 200, await runtime.delivery.openWorkspace(id, workspaceOpenInput(await readJsonBody(request)).worktreeId));
       }
       if (action === "worktrees") {
-        if (get && parts.length === 4) return respond(response, 200, await runtime.managedWorktrees(id));
+        if (get && parts.length === 4) return respond(response, 200, await runtime.delivery.managedWorktrees(id));
         if (post && key === "prune" && parts.length === 5) {
           return respond(response, 200, await runtime.delivery.pruneWorktrees(id));
         }
         if (request.method === "DELETE" && key && parts.length === 5) {
           const { expectedHead, confirmDirty } = worktreeRemovalInput(await readJsonBody(request));
-          return respond(response, 200, await runtime.removeManagedWorktree(id, key, expectedHead, confirmDirty));
+          return respond(response, 200, await runtime.delivery.removeManagedWorktree(id, key, expectedHead, confirmDirty));
         }
       }
-      if (get && action === "branches" && parts.length === 4) return respond(response, 200, await runtime.listBranches(id));
+      if (get && action === "branches" && parts.length === 4) return respond(response, 200, await runtime.delivery.listBranches(id));
       if (action === "rooms" && parts.length === 4) {
         if (get) {
           if (!runtime.store.getWorkspace(id)) throw new HttpError(404, "Workspace not found");
@@ -350,9 +350,12 @@ async function handleApi(
   }
 
   if (resource === "rooms" && id) {
+    if (get && action === "proposal" && parts.length === 4) {
+      return respond(response, 200, { proposal: await runtime.pendingProposal(id) });
+    }
     if (action === "delivery" && parts.length === 5) {
-      if (get && key === "preflight") return respond(response, 200, await runtime.deliveryPreflight(id));
-      if (post && key === "merge") return respond(response, 200, await runtime.deliver(id, deliveryHeadsInput(await readJsonBody(request))));
+      if (get && key === "preflight") return respond(response, 200, await runtime.delivery.deliveryPreflight(id));
+      if (post && key === "merge") return respond(response, 200, await runtime.delivery.deliver(id, deliveryHeadsInput(await readJsonBody(request))));
     }
     if (get && action === "nodes" && key && subAction === "diff" && parts.length === 6) {
       return respond(response, 200, await runtime.childDiff(id, key));
@@ -362,7 +365,7 @@ async function handleApi(
       if (source !== "task" && source !== "working_tree" && source !== "branch") throw new HttpError(400, "Invalid diff source");
       const ref = url.searchParams.get("ref");
       if (source !== "branch" && ref !== null) throw new HttpError(400, "ref is only supported for branch diffs");
-      return respond(response, 200, await runtime.inspectDiff(id, source, ref ?? undefined));
+      return respond(response, 200, await runtime.delivery.inspectDiff(id, source, ref ?? undefined));
     }
     if (action === "diff-review") {
       if (parts.length === 4) {
@@ -393,7 +396,7 @@ async function handleApi(
       const cancel = () => { if (!response.writableEnded) controller.abort(); };
       response.once("close", cancel);
       try {
-        const root = await runtime.fileRoot(id, source);
+        const root = await runtime.delivery.fileRoot(id, source);
         if (expected !== null && expected !== root) throw new HttpError(409, "Room file root changed; refresh the file browser");
         const result = query !== null ? await searchRoomFiles(root, source, query, controller.signal)
           : key === "content" ? await readRoomFile(root, source, path, controller.signal)
@@ -450,7 +453,7 @@ async function handleApi(
         return respond(response, 200, await runtime.delivery.restoreCheckpoint(id, memoryNumber(key, "checkpointId", 1)));
       }
     }
-    if (get && parts.length === 3) return respond(response, 200, await runtime.readRoom(id));
+    if (get && parts.length === 3) return respond(response, 200, await runtime.readRoom(id, url.searchParams.get("includeDiff") !== "false"));
     if (get && action === "attachments" && key && parts.length === 5) {
       const { mimeType, bytes } = await runtime.readAttachment(id, key);
       response.writeHead(200, {
@@ -478,11 +481,11 @@ async function handleApi(
       }
       if (action === "stop") return respond(response, 200, await runtime.stop(id));
       if (action === "revert-turn") {
-        return respond(response, 200, await runtime.revertTurn(id, revertInput(await readJsonBody(request)).expected));
+        return respond(response, 200, await runtime.delivery.revertTurn(id, revertInput(await readJsonBody(request)).expected));
       }
     }
     if (post && action === "task" && key === "reset" && parts.length === 5) {
-      return respond(response, 200, await runtime.resetTask(id));
+      return respond(response, 200, await runtime.delivery.resetTask(id));
     }
     if (post && action === "resume" && parts.length === 4) return respond(response, 202, await runtime.resume(id, roomResumeInput(await readJsonBody(request, 4096, true))));
     if (post && action === "dismiss-notice" && parts.length === 4) {

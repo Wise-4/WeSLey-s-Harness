@@ -1,41 +1,37 @@
 import { BookOpen, ChevronRight, FileCode2, Files, GitBranch, GitCompareArrows, ListTree, PanelRightClose, RefreshCw, Search, Undo2 } from "lucide-react";
 import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
   type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
-import { type DiffSourceKind, type DiffSourceResult, type ExecutionNode, type GitSnapshot, type LocalBranches, type RoleProfile, type TaskCheckpoint } from "@myharness/shared";
+import { parsePatch, type PatchFile, type DiffSourceKind, type DiffSourceResult, type ExecutionNode, type GitSnapshot, type LocalBranches, type RoleProfile, type TaskCheckpoint } from "@myharness/shared";
 import { api, errorText, roomPath, workspacePath } from "./api.js";
-import { DiffReviewActions, PatchView, PersistentDiffReview, readDiffView, saveDiffView, useDiffComments, usePersistentDiffReview, type DiffView } from "./DiffReview.js";
+import { DiffReviewActions, PatchView, PersistentDiffReview, useDiffComments, usePersistentDiffReview, type DiffView } from "./DiffReview.js";
 import { AgentHistory, ExecutionTree, NodeDetails, ParticipantDetails, roomParticipants, Verification } from "./LiveStage.js";
 import { MemorySourceBadges, memorySources } from "./MemorySourceBadges.js";
-import { parsePatch, type PatchFile } from "./patch.js";
-import { type MemoryHit, type RoomDetail } from "./types.js";
+import { readPreference, savePreference } from "./preferences.js";
+import { type MemoryHit, type MessageDraft, type RoomDetail } from "./types.js";
+import { RoomProgress } from "./RoomProgress.js";
+import type { ProposalView } from "./use-proposal.js";
 import "./inspector.css";
 
 const FileBrowser = lazy(() => import("./FileBrowser.js").then(({ FileBrowser }) => ({ default: FileBrowser })));
 
 const MemoryProfiles = lazy(() => import("./Memory.js").then(({ MemoryProfiles }) => ({ default: MemoryProfiles })));
 
-export interface StageRequest { roomId: string; source?: DiffSourceKind; nodeId?: string }
+export interface StageRequest { roomId: string; source?: DiffSourceKind; nodeId?: string; progress?: boolean }
 
 const widthStorageKey = "myharness.inspector.width";
+const viewStorageKey = "myharness.diff.view";
 const minimumWidth = 340;
-const tabs = [
+const classicTabs = [
   { id: "diff", label: "Diff & 交付", Icon: GitCompareArrows },
   { id: "files", label: "文件", Icon: Files },
   { id: "memory", label: "记忆", Icon: BookOpen },
 ] as const;
-type Tab = typeof tabs[number]["id"];
+const progressTabs = [{ id: "progress", label: "进展", Icon: ListTree }, ...classicTabs] as const;
+type Tab = typeof progressTabs[number]["id"];
 
 function savedWidth(): number | undefined {
-  try {
-    const width = Number(localStorage.getItem(widthStorageKey));
-    return Number.isFinite(width) && width > 0 ? width : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function persistWidth(width: number) {
-  try { localStorage.setItem(widthStorageKey, String(width)); } catch { /* Browser storage can be disabled. */ }
+  const width = Number(readPreference(widthStorageKey));
+  return Number.isFinite(width) && width > 0 ? width : undefined;
 }
 
 function FileCounts({ file }: { file: PatchFile }) {
@@ -110,7 +106,7 @@ function DiffPanel({ files, error, loading, empty, meta, scroller, actions, revi
   children?: ReactNode;
 }) {
   const id = useId();
-  const [view, setView] = useState<DiffView>(readDiffView);
+  const [view, setView] = useState<DiffView>(() => readPreference(viewStorageKey) === "split" ? "split" : "unified");
   const [open, setOpen] = useState<Set<string>>();
   const [jumpOpen, setJumpOpen] = useState(false);
   const [focusFile, setFocusFile] = useState<{ path: string }>();
@@ -123,7 +119,7 @@ function DiffPanel({ files, error, loading, empty, meta, scroller, actions, revi
 
   function changeView(next: DiffView) {
     setView(next);
-    saveDiffView(next);
+    savePreference(viewStorageKey, next);
   }
 
   function showFile(path: string, opened: boolean) {
@@ -343,6 +339,10 @@ function TaskCheckpoints({ room, roles, busy, onRestored }: {
 }
 
 interface StageProps {
+  plan: ProposalView;
+  onSend(draft: MessageDraft): Promise<void>;
+  onResume(): void;
+  onDiffVisible(visible: boolean): void;
   archived?: boolean;
   deliveryActions?: ReactNode;
   room: RoomDetail;
@@ -360,11 +360,14 @@ interface StageProps {
 
 const noNodes: ExecutionNode[] = [];
 
-function InspectorTabs({ room, archived = room.archivedAt != null, onLocateEvent, onOpenSource, onOpenMemory, onModel, onClose, roles, onComposeReview, deliveryActions, stageRequest, busy, onRestored }: StageProps) {
+function InspectorTabs({ room, archived = room.archivedAt != null, onLocateEvent, onOpenSource, onOpenMemory, onModel, onClose, roles, onComposeReview,
+  deliveryActions, stageRequest, busy, onRestored, onSend, onResume, onDiffVisible, plan }: StageProps) {
   const id = useId();
   const scroller = useRef<HTMLDivElement>(null);
   const tabButtons = useRef<Array<HTMLButtonElement | null>>([]);
-  const [view, setView] = useState<Tab | { nodeId: string; roleId?: string } | { roleId: string }>("diff");
+  const v9 = room.messageFlowVersion === 9;
+  const tabs = v9 ? progressTabs : classicTabs;
+  const [view, setView] = useState<Tab | { nodeId: string; roleId?: string } | { roleId: string }>(tabs[0].id);
   const { taskState: task } = room;
   const organization = task.organization;
   const nodes = organization?.nodes ?? noNodes;
@@ -373,7 +376,11 @@ function InspectorTabs({ room, archived = room.archivedAt != null, onLocateEvent
   const selectedNode = typeof view === "string" ? undefined : "nodeId" in view ? nodes.find((node) => node.id === view.nodeId) : undefined;
   const selectedParticipant = typeof view === "string" || selectedNode
     ? undefined : participants.find((participant) => participant.roleId === view.roleId);
-  const tab = typeof view === "string" ? view : selectedNode || selectedParticipant ? undefined : "diff";
+  const tab = typeof view === "string" ? view : selectedNode || selectedParticipant ? undefined : tabs[0].id;
+  useEffect(() => {
+    onDiffVisible(tab === "diff");
+    return () => onDiffVisible(false);
+  }, [tab, onDiffVisible]);
   const hasTask = !!(task.worktreePath && task.baseCommitSha);
   const [preferredSource, setSource] = useState<DiffSourceKind>();
   const source = preferredSource && (preferredSource !== "task" || hasTask) ? preferredSource : hasTask ? "task" : "working_tree";
@@ -396,15 +403,15 @@ function InspectorTabs({ room, archived = room.archivedAt != null, onLocateEvent
   const version = source === "task" && !activeError ? activeDiff?.review : undefined;
   const reviewRefresh = [task.mandateEpoch, task.finalCommitSha, room.status, remoteAttempt].join(":");
   const persistentReview = usePersistentDiffReview(room.id, version, tab === "diff", reviewRefresh);
-  const files = useMemo(() => activeDiff ? parsePatch(activeDiff.patch, activeDiff.files) : [], [activeDiff]);
+  const files = useMemo(() => tab === "diff" && activeDiff ? parsePatch(activeDiff.patch, activeDiff.files) : [], [tab, activeDiff]);
   const sources = useMemo(() => room.events.flatMap(memorySources), [room.events]);
   const memoryActivity = room.events.findLast(({ kind }) => kind === "memory.updated" || kind === "memory.undone")?.id;
 
   useEffect(() => {
     if (stageRequest?.roomId !== room.id) return;
-    setView(stageRequest.nodeId ? { nodeId: stageRequest.nodeId } : "diff");
+    setView(stageRequest.nodeId ? { nodeId: stageRequest.nodeId } : stageRequest.progress && v9 ? "progress" : "diff");
     if (stageRequest.source) setSource(stageRequest.source);
-  }, [stageRequest, room.id]);
+  }, [stageRequest, room.id, v9]);
 
   useEffect(() => {
     if (tab !== "diff" || source !== "branch" || branches) return;
@@ -474,28 +481,45 @@ function InspectorTabs({ room, archived = room.archivedAt != null, onLocateEvent
     : source === "working_tree" ? "主仓库没有未提交改动"
     : branch ? "所选分支没有可显示的差异" : "选择一个本地分支进行对比";
   return <>
-    <div className="mh-inspector-bar">
+    <div className="mh-inspector-bar" data-progress={v9 || undefined}>
       <div className="mh-inspector-tabs" role="tablist" aria-label="工作舞台">
         {tabs.map(({ id: value, label, Icon }, index) => <button key={value} type="button" role="tab"
           id={`${id}-tab-${value}`} aria-controls={`${id}-panel-${value}`} aria-selected={tab === value}
-          tabIndex={(tab ?? "diff") === value ? 0 : -1}
+          tabIndex={(tab ?? tabs[0].id) === value ? 0 : -1}
           onClick={() => setView(value)} onKeyDown={(event) => navigateTabs(event, index)}
           ref={(node) => { tabButtons.current[index] = node; }}>
-          <Icon size={15} aria-hidden="true" />{label}
+          <Icon size={15} aria-hidden="true" />{v9 && value === "diff" ? "变更" : label}
         </button>)}
       </div>
       <button type="button" className="icon-button mh-inspector-close" aria-label="收起工作舞台" title="收起工作舞台" onClick={onClose}>
         <PanelRightClose size={17} aria-hidden="true" />
       </button>
     </div>
-    {(tab === "diff" || selectedNode || selectedParticipant) && <ExecutionTree nodes={nodes} roles={roles} updatedAt={room.updatedAt} selectedId={selectedNode?.id}
+    {(tab === "diff" && !v9 || selectedNode || selectedParticipant) && <ExecutionTree nodes={nodes} roles={roles} updatedAt={room.updatedAt} selectedId={selectedNode?.id}
       onSelect={(nodeId) => setView({ nodeId, roleId: nodes.find(({ id }) => id === nodeId)?.roleId })}
       participants={participants.filter(({ roleId }) => !taskRoles.has(roleId) || roleId === selectedParticipant?.roleId)}
       selectedParticipantId={selectedParticipant?.roleId} onSelectParticipant={(roleId) => setView({ roleId })} />}
     <div className="mh-inspector-scroll" data-tab={tab} ref={scroller}>
       {tabs.map(({ id: value }) => <div key={value} hidden={tab !== value} role="tabpanel"
         className="mh-inspector-content" data-panel={value} id={`${id}-panel-${value}`} aria-labelledby={`${id}-tab-${value}`}>
-        {value === "diff" && <DiffPanel key={source === "branch" ? "branch:" + (branch ?? "") : source}
+        {tab === "progress" && value === "progress" && <>
+          <RoomProgress room={room} plan={plan} roles={roles} busy={busy} onSend={onSend} onResume={onResume}
+            onLocateEvent={onLocateEvent} onDiff={() => setView("diff")}
+            onNode={node => setView({ nodeId: node.id, roleId: node.roleId })}
+            onParticipant={roleId => {
+              const node = nodes.find(item => item.roleId === roleId && item.tier !== "subagent");
+              if (participants.some(item => item.roleId === roleId)) setView({ roleId });
+              else if (node) setView({ nodeId: node.id, roleId });
+              else onModel(roleId);
+            }} />
+          {!!(nodes.length || participants.length) && <details className="mh-progress-history">
+            <summary>执行树与历史</summary>
+            <ExecutionTree nodes={nodes} roles={roles} updatedAt={room.updatedAt}
+              participants={participants.filter(p => !taskRoles.has(p.roleId))}
+              onSelect={nodeId => setView({ nodeId })} onSelectParticipant={roleId => setView({ roleId })} />
+          </details>}
+        </>}
+        {tab === "diff" && value === "diff" && <DiffPanel key={source === "branch" ? "branch:" + (branch ?? "") : source}
           files={files} error={activeError} loading={remoteLoading && !activeDiff}
           empty={empty} meta={sourceMeta} scroller={scroller}
           actions={<>
@@ -570,7 +594,7 @@ export function Inspector({ onRevert, collapsedSidebar, ...props }: StageProps &
   const remaining = viewport - (collapsedSidebar ? 0 : 236) - 340;
   const maximumWidth = Math.max(minimumWidth, Math.min(remaining, Math.floor(viewport * 0.66)));
   const clamp = (value: number) => Math.max(minimumWidth, Math.min(maximumWidth, Math.round(value)));
-  const width = clamp(requestedWidth ?? Math.min(720, viewport * 0.39));
+  const width = clamp(requestedWidth ?? (room.messageFlowVersion === 9 ? Math.min(448, viewport * 0.29) : Math.min(720, viewport * 0.39)));
   const stopped = !room.hasActiveJob && (room.status === "paused" || room.status === "idle")
     ? room.taskState.stoppedSnapshot : undefined;
 
@@ -601,7 +625,7 @@ export function Inspector({ onRevert, collapsedSidebar, ...props }: StageProps &
     if (active?.pointerId !== event.pointerId) return;
     drag.current = undefined;
     setResizing(false);
-    persistWidth(active.current);
+    savePreference(widthStorageKey, active.current);
   }
 
   function resizeWithKeys(event: KeyboardEvent<HTMLDivElement>) {
@@ -612,7 +636,7 @@ export function Inspector({ onRevert, collapsedSidebar, ...props }: StageProps &
     event.preventDefault();
     const value = clamp(next);
     setRequestedWidth(value);
-    persistWidth(value);
+    savePreference(widthStorageKey, value);
   }
 
   return <aside className="mh-inspector" aria-label="活体工作舞台" data-resizing={resizing}

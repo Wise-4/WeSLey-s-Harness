@@ -76,8 +76,7 @@ function parse(markdown: string) {
   return { lines, sections, entries, fence, malformed, cr: markdown.includes("\r\n") ? "\r" : "" };
 }
 
-function changeEntry(markdown: string, key: string, replacement?: Entry): string {
-  let parsed = parse(markdown);
+function changeEntry(parsed: ReturnType<typeof parse>, key: string, replacement?: Entry): string {
   if (parsed.malformed) throw new HttpError(409, "Repair malformed or duplicate keyed entries before changing this memory");
   const previous = parsed.entries.get(key);
   const row = replacement ? `- **[${key}]** ${replacement.content}` : "";
@@ -86,12 +85,9 @@ function changeEntry(markdown: string, key: string, replacement?: Entry): string
     parsed.lines[previous.line] = row + ending;
     return parsed.lines.join("\n");
   }
-  if (previous) {
-    parsed.lines.splice(previous.line, 1);
-    if (!replacement) return parsed.lines.join("\n");
-    parsed = parse(parsed.lines.join("\n"));
-  }
-  if (!replacement) return markdown;
+  if (previous) parsed.lines.splice(previous.line, 1);
+  if (!replacement) return parsed.lines.join("\n");
+  if (previous) parsed = parse(parsed.lines.join("\n"));
 
   const heading = parsed.sections.get(replacement.section);
   const eol = parsed.cr + "\n";
@@ -178,17 +174,15 @@ export class MemoryProfiles {
     const provenance = action === "upsert" ? this.validateProvenance(room, input) : undefined;
     const current = this.disk(location);
     const parsed = parse(current.markdown);
-    if (parsed.malformed) throw new HttpError(409, "Repair malformed or duplicate keyed entries before changing this memory");
     const before = entryValue(parsed.entries.get(key));
     const retained = provenance?.kind === "inferred" && !content!.startsWith("[待验证推断] ") ? "[待验证推断] " + content : content;
     const after = action === "upsert" ? { section, content: retained! } : undefined;
-    const oldEvidence = this.store.memoryProfileEvidence(location.docId).find(entry => entry.key === key &&
-      entry.content === before?.content && entry.section === before?.section)?.provenance;
-    if (equalEntry(before, after) && JSON.stringify(oldEvidence) === JSON.stringify(provenance)) {
-      this.syncIndex(location, current);
-      return { changed: false };
+    if (!parsed.malformed && equalEntry(before, after)) {
+      const profile = this.syncIndex(location, current);
+      const oldEvidence = profile.evidence?.find(entry => entry.key === key)?.provenance;
+      if (JSON.stringify(oldEvidence) === JSON.stringify(provenance)) return { changed: false };
     }
-    const markdown = changeEntry(current.markdown, key, after);
+    const markdown = changeEntry(parsed, key, after);
     if (target === "preference" && action === "upsert" && Buffer.byteLength(markdown) > preferenceAgentBytes) {
       throw new HttpError(413, "Agent-maintained preferences are limited to 2 KiB; remove an existing entry or use the profile editor");
     }
@@ -205,9 +199,8 @@ export class MemoryProfiles {
 
   private validateProvenance(room: RoomRecord, input: MemoryEntryInput & { provenance?: MemoryEntryProvenance }): MemoryEntryProvenance | undefined {
     const provenance = input.provenance;
-    const v9 = (room.taskState.organization as { flowVersion?: number } | undefined)?.flowVersion === 9;
     if (!provenance) {
-      if (v9) throw new HttpError(400, "Memory writes require a public source event and its evidence kind");
+      if (room.taskState.organization?.flowVersion === 9) throw new HttpError(400, "Memory writes require a public source event and its evidence kind");
       return;
     }
     if (!["explicit", "observed", "inferred"].includes(provenance.kind) ||
@@ -261,11 +254,12 @@ export class MemoryProfiles {
     }
     const location = this.location(target, workspaceId);
     const current = this.disk(location);
-    const actual = parse(current.markdown).entries.get(key);
+    const parsed = parse(current.markdown);
+    const actual = parsed.entries.get(key);
     if (!equalEntry(actual, after)) throw new HttpError(409, "This memory entry changed after the update and cannot be undone");
     const exact = current.exists && inverse?.afterRevision === current.revision ? inverse : undefined;
     const markdown = exact ? current.markdown.slice(0, exact.start) + exact.previousText + current.markdown.slice(exact.end)
-      : changeEntry(current.markdown, key, before);
+      : changeEntry(parsed, key, before);
     const payload: MemoryUndonePayload = { eventId, target, workspaceId, entryId };
     return this.commit(location, current, markdown, () =>
       this.store.appendEvent(room, { kind: "memory.undone", actorType: "human", actorId: "operator", payload }),
@@ -330,19 +324,22 @@ export class MemoryProfiles {
   private syncIndex(location: ProfileLocation, { markdown, revision }: DiskProfile): MemoryProfile {
     const { target, workspaceId, docId, scope, title } = location;
     const prior = this.store.memoryProfileRevision(docId);
-    const haveText = !!markdown.trim();
-    if (haveText && prior !== revision) {
+    if (!markdown.trim()) {
+      if (prior) this.store.putMemoryProfile(docId);
+      return { target, workspaceId, markdown, revision };
+    }
+    if (prior !== revision) {
       this.store.putMemoryProfile(docId, {
         scope, workspaceId, title, summary: knowledgeSummary(markdown, true), tags: [], contentHash: revision,
         sections: chunkKnowledge(markdown, true).sections,
       });
-    } else if (!haveText && prior) this.store.putMemoryProfile(docId);
+    }
     const entries = parse(markdown).entries;
     const evidence = this.store.memoryProfileEvidence(docId).filter(entry => {
       const current = entries.get(entry.key);
       return current?.content === entry.content && current.section === entry.section;
     });
-    return { target, workspaceId, markdown, revision, ...(haveText && { docId }), ...(evidence.length && { evidence }) };
+    return { target, workspaceId, markdown, revision, docId, ...(evidence.length && { evidence }) };
   }
 
   private replace(path: string, markdown: string): void {

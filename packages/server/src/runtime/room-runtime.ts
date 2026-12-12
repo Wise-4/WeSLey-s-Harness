@@ -1,10 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
-import { findDiffAnchor, formatDiffReview, parsePatch, resolveMessageRoutePreview, type DecisionInput, type RoomConversation, type RoomDisplayState, type RoomResumeInput, type RoomConversationRouting, type DeleteResult, type DiffReviewNote, type DiffSourceKind, type GitSnapshot, type MessageMedia,
-  type PreviousProcessAcknowledgement, type RoleProfile, type RoomStatus, type RoomUpdateInput, type RoomFileReference, type RoomFileSource,
+import { conversationApproval, dialogueText, explicitWorktree, requestsReadOnly, findDiffAnchor, formatDiffReview, parsePatch, resolveMessageRoutePreview,
+  type DecisionCard, type DecisionInput, type RoomProposal, type RoomConversation, type RoomDisplayState, type RoomResumeInput,
+  type RoomConversationRouting, type DeleteResult, type DiffReviewNote, type MessageMedia, type OrganizationState,
+  type PreviousProcessAcknowledgement, type RoleProfile, type RoomStatus, type RoomUpdateInput, type RoomFileReference,
   type RoomQueueItem, type StopTurnResult, type TaskState, type RoomStateChanged, type WorkspaceSettingsUpdate, type WsEnvelope } from "@myharness/shared";
 import { AcpConfigurationError, AcpProviderError } from "../acp/acp-client.js";
 import { diff, GitConflictError, inspectRepository } from "../git/git-guard.js";
-import { isGitAncestor, type DeliveryHeads } from "../git/delivery.js";
+import { isGitAncestor } from "../git/delivery.js";
 import { processIdMayBeActive, ProcessExitUnconfirmedError } from "../process/process-supervisor.js";
 import { AttachmentStore, attachmentIdPattern } from "../storage/attachments.js";
 import { MemoryProfiles } from "../storage/memory-profiles.js";
@@ -23,7 +25,7 @@ export { composeRolePrompt } from "./turn-runner.js";
 
 type MessageResult = RoomEvent | { queued: true; item: RoomQueueItem };
 type MessageRoute = Extract<ReturnType<typeof resolveMessageRoutePreview>, { roleId: string }>;
-type QueuedConversation = { selected: RoomConversation | null; access?: "edit" };
+type QueuedConversation = { selected: RoomConversation | null; access?: "edit" | "readonly" };
 type QueueDrain = { rerun: boolean; roleId?: string; finished: Promise<void> };
 const maximumQueueSize = 16;
 const maximumQueuedImageBytes = 24 * 1024 * 1024;
@@ -105,7 +107,7 @@ export class RoomRuntime {
     });
     this.organization = new Organization(this.turns, this.delivery, state, (id) => this.role(id), store, dataDir);
     this.terminal = new TerminalService({
-      ...state, fileRoot: this.fileRoot.bind(this),
+      ...state, fileRoot: this.delivery.fileRoot.bind(this.delivery),
     }, this.maintenance, dataDir);
   }
 
@@ -287,25 +289,13 @@ export class RoomRuntime {
     return { id: roleId, deleted: true };
   }
 
-  deliveryPreflight(roomId: string) { return this.delivery.deliveryPreflight(roomId); }
-  deliver(roomId: string, heads: DeliveryHeads) { return this.delivery.deliver(roomId, heads); }
-  managedWorktrees(workspaceId: string) { return this.delivery.managedWorktrees(workspaceId); }
-  removeManagedWorktree(workspaceId: string, id: string, expectedHead: string, confirmDirty: boolean) {
-    return this.delivery.removeManagedWorktree(workspaceId, id, expectedHead, confirmDirty);
-  }
-  openWorkspace(workspaceId: string, worktreeId?: string) { return this.delivery.openWorkspace(workspaceId, worktreeId); }
-  fileRoot(roomId: string, source: RoomFileSource) { return this.delivery.fileRoot(roomId, source); }
-  listBranches(workspaceId: string) { return this.delivery.listBranches(workspaceId); }
-  inspectDiff(roomId: string, source: DiffSourceKind, ref?: string) { return this.delivery.inspectDiff(roomId, source, ref); }
   childDiff(roomId: string, nodeId: string) { return this.organization.childDiff(roomId, nodeId, this.dataDir); }
 
-  resetTask(roomId: string) { return this.delivery.resetTask(roomId); }
-  revertTurn(roomId: string, expected: GitSnapshot) { return this.delivery.revertTurn(roomId, expected); }
   retryTurn(roomId: string, turnId: string) { return this.turns.retryTurn(roomId, turnId); }
 
   async validateFileReference(roomId: string, reference: RoomFileReference, signal?: AbortSignal): Promise<void> {
     try {
-      const root = await this.fileRoot(roomId, reference.source);
+      const root = await this.delivery.fileRoot(roomId, reference.source);
       await validateRoomFileReference(root, reference.path, signal);
       signal?.throwIfAborted();
     } catch (error) {
@@ -454,7 +444,7 @@ export class RoomRuntime {
         const next = this.updatedRoom(current, "coding", {
           ...state, mandateEpoch: state.mandateEpoch + 1, taskSourceEventId: event.id, conversation:null,
           pauseReason: undefined, stoppedSnapshot: undefined,
-          organization: { request, phase: "astra", nodes: [], revisionCount: 0,
+          organization: { request, phase: "astra", nodes: [], revisionCount: 0, target: state.organization?.target,
             ...(this.newFlow === 9 && { flowVersion: 9, sourceEventIds: [event.id], engineering: {
               stage: "understand", acceptance: [], acceptanceRevision: 0 } }),
             diffReview: { eventId: event.id, opening: { head: review.head, indexTree: review.tree, worktreeTree: review.tree } },
@@ -723,7 +713,8 @@ export class RoomRuntime {
       // The chosen request owns the headline. An unrelated worker or an old suspended job does not.
       const live = jobs.some(job => job.side && job.sourceEventId === focus.requestEventId && job.roleIds.has(focus.roleId));
       const status = live ? "discussing" : this.store.conversationStopReason(room.id, focus) === "end_turn" ? "idle" : "paused";
-      const needsDecision = !!room.taskState.organization?.decision || room.status === "awaiting_approval";
+      const needsDecision = !!room.taskState.organization?.decision || room.status === "awaiting_approval" ||
+        suspended && room.taskState.organization?.phase !== "neon";
       const inboxGroup = needsDecision ? "decision" : live ? "running" : status === "paused" ? "decision" :
         jobs.length ? "running" : room.taskState.inboxGroup === "merge" ? "merge" : "idle";
       routing.displayState = { status, inboxGroup, conversationRoleId: focus.roleId };
@@ -733,7 +724,9 @@ export class RoomRuntime {
         return routing;
       }
     }
-    if (includeResume && !jobs.length && orgRole) routing.resumeTarget = { kind: "organization", roleId: orgRole };
+    if (includeResume && !jobs.length && suspended && room.taskState.team) {
+      routing.resumeTarget = { kind: "organization", roleId: orgRole ?? room.taskState.team.astraRoleId };
+    }
     return routing;
   }
 
@@ -748,14 +741,28 @@ export class RoomRuntime {
     return route.kind === "direct" && input.mode !== "work" && (input.mode === "consult" || this.messageFlowVersion(room) === 9);
   }
 
-  private runConversation(room: RoomRecord, focus: RoomConversation, prompt: string, previous?: RoomConversation, access: "edit" | "readonly" = "edit") {
+  private asksAstraToContinue(room: RoomRecord, route: MessageRoute, input: MessageInput): boolean {
+    const team = room.taskState.team;
+    if (!team || input.reviewTaskHead || this.messageFlowVersion(room) !== 9) return false;
+    if (input.proposal) return true;
+    if (input.mode !== undefined || (route.roleId !== team.astraRoleId && route.roleId !== team.neonRoleId)) return false;
+    const text = dialogueText(input.text, this.role(route.roleId).handle);
+    const phase = room.taskState.organization?.phase;
+    if (/^继续[。.!！]?$/u.test(text)) {
+      return (phase === "astra" || phase === "review") && this.conversationRouting(room).resumeTarget?.kind === "organization";
+    }
+    return conversationApproval(text);
+  }
+
+  private runConversation(room: RoomRecord, focus: RoomConversation, prompt: string, previous?: RoomConversation,
+    access: "edit" | "readonly" = "edit", allowActions = true) {
     const role = this.role(focus.roleId);
     const history = this.store.conversationReplies(room.id,focus);
     const sources = [...new Set([focus.anchorEventId, ...(previous ? [previous.requestEventId] : []),
       ...history.flatMap(reply => [reply.requestEventId,reply.id])])];
     this.begin(room, async job => {
       job.conversationEventIds = sources;
-      await this.organization.direct(job, role, prompt, { access, flowVersion: 9 });
+      await this.organization.direct(job, role, prompt, { access, flowVersion: 9, allowActions });
     }, [role.id], focus.requestEventId,true);
   }
 
@@ -766,6 +773,7 @@ export class RoomRuntime {
 
   private busy(room: RoomRecord, route: MessageRoute, input: MessageInput) {
     const jobs = this.roomJobs(room.id);
+    if (this.asksAstraToContinue(room, route, input) && !this.jobs.has(room.id)) return jobs.length > 0;
     if (this.consult(room, route, input) || this.planningWithNeon(room, route, input)) return jobs.some(j => j.side && j.roleIds.has(route.roleId));
     if (input.mode === "work") return jobs.length > 0;
     return jobs.length > 0 && (route.kind === "neon" || this.activeRoles(room).includes(route.roleId));
@@ -796,7 +804,8 @@ export class RoomRuntime {
 
   private requestDigest(input: MessageInput) {
     return createHash("sha256").update(JSON.stringify([input.text, input.mode, input.expectedEpoch, input.test,
-      input.reviewTaskHead, input.attachments, input.fileReferences, input.sourceEventIds, ...(input.recipient ? [input.recipient] : [])])).digest("hex");
+      input.reviewTaskHead, input.attachments, input.fileReferences, input.sourceEventIds, ...(input.recipient ? [input.recipient] : []),
+      ...(input.proposal ? [input.proposal] : [])])).digest("hex");
   }
 
   private replay(roomId: string, input: MessageInput): MessageResult | undefined {
@@ -826,7 +835,7 @@ export class RoomRuntime {
     const target = plan || this.consult(room,route,input) ? {taskSourceEventId:room.taskState.taskSourceEventId, plan, ...(plan && {revision:room.taskState.organization?.engineering?.acceptanceRevision})} : undefined;
     const v9 = this.messageFlowVersion(room) === 9;
     const queuedConversation: QueuedConversation | undefined = v9 && this.consult(room,route,input)
-      ? { selected: this.conversation(room) ?? null, access: "edit" } : undefined;
+      ? { selected: this.conversation(room) ?? null, access: requestsReadOnly(input.text) ? "readonly" : "edit" } : undefined;
     this.store.transaction(() => {
       this.store.enqueueMessage(roomId, item, JSON.stringify({...input, ...(target && {queuedTarget:target}),
         ...(v9 && {queuedRoute:route}), queuedConversation}), imageBytes);
@@ -1002,9 +1011,13 @@ export class RoomRuntime {
     }
     if (route.kind === "invalid") throw new HttpError(route.status, route.message);
     if (input.mode === "consult" && route.kind !== "direct") throw new HttpError(400, "点名要咨询的角色，例如 @astra");
+    if (input.proposal && (this.messageFlowVersion(room) !== 9 || this.roomJobs(room.id).length ||
+      this.store.hasQueuedMessage(room.id))) {
+      conflict("当前房间或接收人已变化，请重新查看方案。");
+    }
     if (input.mode === "work") {
       if (this.newFlow !== 9 && !this.planningWithNeon(room, route, input)) conflict("New V9 work is disabled");
-      if (route.kind === "direct" && route.roleId === room.taskState.team?.neonRoleId && room.taskState.organization?.flowVersion === 9 &&
+      if (!input.proposal && route.kind === "direct" && route.roleId === room.taskState.team?.neonRoleId && room.taskState.organization?.flowVersion === 9 &&
         hasUnfinishedTask(room.taskState) && !this.planningWithNeon(room,route,input)) conflict("当前委托不在可登记子任务的实现阶段。");
       if (!room.taskState.team || (route.kind === "direct" && ![room.taskState.team.astraRoleId, room.taskState.team.neonRoleId].includes(route.roleId))) {
         throw new HttpError(400, "工程委托只能交给房间的 Astra 或 Neon");
@@ -1031,7 +1044,7 @@ export class RoomRuntime {
       return this.dispatchMessage(opening, input, route, {}, queuedId, undefined, queuedConversation);
     }
     if (reviewTaskHead) {
-      const root = await this.fileRoot(roomId, "task").catch(roomFileError);
+      const root = await this.delivery.fileRoot(roomId, "task").catch(roomFileError);
       const actual = await this.delivery.taskSnapshot(root);
       if (actual?.head !== reviewTaskHead || actual.worktreeTree !== opening.taskState.lastAuditedTreeSha ||
         actual.indexTree !== actual.worktreeTree) conflict("The task branch, worktree or index changed after review");
@@ -1057,81 +1070,225 @@ export class RoomRuntime {
         this.available(current);
       } else if (!this.canDrain(current, route.kind === "direct" && input.mode !== "queue" && input.mode !== "work")) return;
       const media = { ...(saved.length && { attachments: saved }), ...(fileReferences?.length && { fileReferences }) };
-      return this.dispatchMessage(current, input, route, media, queuedId, () => { recorded = true; }, queuedConversation);
+      return await this.dispatchMessage(current, input, route, media, queuedId, () => { recorded = true; }, queuedConversation);
     } finally {
       if (!recorded) await this.attachments.discard(roomId, saved);
     }
   }
 
-  private dispatchMessage(room: RoomRecord, input: MessageInput, route: MessageRoute, media: MessageMedia,
-    queuedId?: string, onRecord?: () => void, queuedConversation?: QueuedConversation): MessageResult | undefined {
+  // Queue ownership, the human event and its resumable state must move together.
+  private recordMessage(room: RoomRecord, input: MessageInput, payload: object, nextState: (id: number) => RoomRecord,
+    queuedId?: string, onRecord?: () => void, decision?: DecisionCard) {
+    const accepted = this.store.transaction(() => {
+      if (queuedId !== undefined && !this.store.deleteQueuedMessages(room.id, queuedId)) return;
+      const event = this.store.appendEvent(room, {
+        kind: "human_message", actorType: "human", actorId: "operator", contentText: input.text, payload,
+      });
+      const next = nextState(event.id);
+      if (next !== room) this.store.updateRoom(next);
+      const card = decision && this.store.appendEvent(next, system("decision_requested", decision.question,
+        { ...decision, taskSourceEventId: next.taskState.taskSourceEventId }));
+      this.receipt(room.id, input, event);
+      return { event, next, card };
+    });
+    if (!accepted) return;
+    onRecord?.();
+    if (queuedId !== undefined) this.publishQueue(room.id);
+    this.emit(room.id, "event.appended", accepted.event);
+    if (accepted.card) this.emit(room.id, "event.appended", accepted.card);
+    return accepted;
+  }
+
+  private async dispatchMessage(room: RoomRecord, input: MessageInput, route: MessageRoute, media: MessageMedia,
+    queuedId?: string, onRecord?: () => void, queuedConversation?: QueuedConversation): Promise<MessageResult | undefined> {
     if (input.mode === "supplement") {
       const org = room.taskState.organization;
       if (input.test || input.reviewTaskHead || route.kind === "direct" && ![room.taskState.team?.neonRoleId,room.taskState.team?.astraRoleId].includes(route.roleId)) throw new HttpError(400, "补充材料不能更改验收命令或执行角色");
       if (org?.flowVersion !== 9 || org.phase === "done" || org.engineering?.result || org.engineering?.publishing || room.taskState.mandateEpoch !== input.expectedEpoch) conflict("The work or epoch no longer accepts material");
-      const event = this.store.transaction(() => {
-        const event = this.store.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: input.text,
-          payload: { ...media, mode: "supplement", taskSourceEventId: room.taskState.taskSourceEventId, sourceEventIds: input.sourceEventIds } });
-        this.store.updateRoom(this.updatedRoom(room, room.status, { ...room.taskState, organization: { ...org,
-          materialEventIds: [...(org.materialEventIds ?? []), event.id], sourceEventIds: [...new Set([...(org.sourceEventIds ?? []), ...(input.sourceEventIds ?? [])])] } }));
-        this.receipt(room.id,input,event);
-        return event;
-      });
-      onRecord?.(); this.emit(room.id, "event.appended", event); this.publishState(this.getRoom(room.id)); return event;
+      const accepted = this.recordMessage(room, input,
+        { ...media, mode: "supplement", taskSourceEventId: room.taskState.taskSourceEventId, sourceEventIds: input.sourceEventIds },
+        id => this.updatedRoom(room, room.status, {
+          ...room.taskState,
+          organization: { ...org, materialEventIds: [...(org.materialEventIds ?? []), id],
+            sourceEventIds: [...new Set([...(org.sourceEventIds ?? []), ...(input.sourceEventIds ?? [])])] },
+        }), queuedId, onRecord);
+      if (accepted) this.publishState(accepted.next);
+      return accepted?.event;
     }
     if (input.mode === "steer") return this.steer(room, input, route, media, onRecord);
     if (queuedId !== undefined) {
       if (this.queueBlockedByTurn(room, route, input)) return;
     } else if (this.shouldQueue(room, route, input)) return this.enqueue(room.id, input, route.roleId);
+    if (this.asksAstraToContinue(room, route, input) && !this.jobs.has(room.id) &&
+      (queuedId === undefined || queuedConversation?.access === "edit")) {
+      const proposal = this.currentProposal(room);
+      const resume = hasUnfinishedTask(room.taskState) && !this.canReplaceReception(room);
+      if (input.proposal || proposal || resume) {
+        return this.acceptDialogueWork(room, input, media, proposal, resume, queuedId, onRecord);
+      }
+    }
     const planning = this.planningWithNeon(room, route, input);
-    const formal = route.kind === "neon" || input.mode === "work" && !planning;
-    if (formal && hasUnfinishedTask(room.taskState) && (room.taskState.organization?.flowVersion === 9 || this.newFlow === 9)) conflict("当前委托尚未结束，可点名咨询、补充材料或恢复任务。");
-    if (formal && room.taskState.organization?.decision) conflict("Respond on the open decision card");
     const role = this.role(route.roleId);
-    // The queue row owns the input until the event and its resumable task state commit.
-    const v9Conversation = !formal && !planning && this.messageFlowVersion(room) === 9 && this.consult(room,route,input);
+    if (route.kind === "neon" || input.mode === "work" && !planning) {
+      if (hasUnfinishedTask(room.taskState) && (room.taskState.organization?.flowVersion === 9 || this.newFlow === 9)) conflict("当前委托尚未结束，可点名咨询、补充材料或恢复任务。");
+      if (room.taskState.organization?.decision) conflict("Respond on the open decision card");
+      return this.startWork(room, input, media, queuedId, onRecord);
+    }
+    const v9Conversation = !planning && this.messageFlowVersion(room) === 9 && this.consult(room, route, input);
     // Older queue items were accepted for a read-only direct turn. Upgrading must not broaden that request.
-    const directAccess = queuedId === undefined || queuedConversation?.access === "edit" ? "edit" : "readonly";
+    const directAccess = queuedId === undefined ? requestsReadOnly(input.text) ? "readonly" : "edit" :
+      queuedConversation?.access ?? "readonly";
     const selected = v9Conversation ? this.conversation(room) : undefined;
     const before = queuedConversation ? queuedConversation.selected : selected;
     const previous = before?.roleId === role.id ? before : undefined;
     // A queued answer belongs to its original addressee; dequeue must not reclaim focus after a later role switch.
     const selectRecipient = !queuedConversation || selected?.roleId === role.id || selected?.requestEventId === before?.requestEventId;
-    const accepted = this.store.transaction(() => {
-      if (queuedId !== undefined && !this.store.deleteQueuedMessages(room.id, queuedId)) return;
-      const proposal = formal && this.newFlow === 9 && /^(?:go|开始实施|开工|执行)[。.!！]?$/iu.test(input.text.trim()) ? this.store.workProposal(room) : undefined;
-      const refs = [...new Set([...(input.sourceEventIds ?? []), ...(proposal ? [room.taskState.taskSourceEventId!, ...((proposal.payload as {sourceEventIds?: number[]}).sourceEventIds ?? []), proposal.id] : [])])];
-      const event = this.store.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: input.text,
-        payload: { ...media, ...(input.mode && {mode:input.mode}), ...(v9Conversation && {recipientRoleId:role.id, directAccess}), ...(refs.length && {sourceEventIds:refs}), ...(!formal && {taskSourceEventId:room.taskState.taskSourceEventId}) } });
-      const focus = v9Conversation ? {roleId:role.id,requestEventId:event.id,anchorEventId:previous?.anchorEventId ?? event.id} : undefined;
-      const showDiscussion = room.status === "idle" || !hasUnfinishedTask(room.taskState) && ["interrupted_on_restart","paused"].includes(room.status);
-      const next = formal ? this.updatedRoom(room, "discussing", {
-        ...room.taskState, mandateEpoch: room.taskState.mandateEpoch + 1,
-        conversation: null, organization: { request: proposal ? [input.text, proposal.contentText].join("\n\n") : input.text,
-          phase: this.newFlow === 9 && (proposal || input.mode === "work") ? "astra" : "neon", revisionCount: 0, nodes: [],
-          ...(this.newFlow === 9 && { flowVersion: 9, sourceEventIds: [...refs,event.id], engineering: { stage: "understand", acceptance: [], acceptanceRevision: 0 } }) }, test: input.test,
-        taskSourceEventId: event.id, pauseReason: undefined, stoppedSnapshot: undefined,
-      }) : showDiscussion || focus ? this.updatedRoom(room, showDiscussion ? "discussing" : room.status, {
-        ...room.taskState, ...(showDiscussion && {pauseReason:undefined}), ...(focus && selectRecipient && {conversation:focus}) }) : room;
-      if (next !== room) this.store.updateRoom(next);
-      this.receipt(room.id,input,event);
-      return { event, next, focus };
-    });
+    const payload = { ...media, mode: input.mode, taskSourceEventId: room.taskState.taskSourceEventId,
+      sourceEventIds: input.sourceEventIds, ...(v9Conversation && { recipientRoleId: role.id, directAccess }) };
+    let focus: RoomConversation | undefined;
+    const accepted = this.recordMessage(room, input, payload, id => {
+      if (v9Conversation) focus = { roleId: role.id, requestEventId: id, anchorEventId: previous?.anchorEventId ?? id };
+      const showDiscussion = room.status === "idle" ||
+        !hasUnfinishedTask(room.taskState) && ["interrupted_on_restart", "paused"].includes(room.status);
+      if (!showDiscussion && !focus) return room;
+      return this.updatedRoom(room, showDiscussion ? "discussing" : room.status, {
+        ...room.taskState, ...(showDiscussion && { pauseReason: undefined }),
+        ...(focus && selectRecipient && { conversation: focus }),
+      });
+    }, queuedId, onRecord);
     if (!accepted) return;
-    const { event, next, focus } = accepted;
-    onRecord?.();
-    if (queuedId !== undefined) this.publishQueue(room.id);
-    this.emit(room.id, "event.appended", event);
-    // begin() publishes the accepted state after installing its live job.
+    const { event, next } = accepted;
     if (focus) {
       this.runConversation(next, focus, input.text, previous, directAccess);
-    } else if (!formal) {
-      this.begin(next, async (job) => {
-        if (planning) await this.organization.planWithNeon(job, input.text);
-        else await this.organization.direct(job, role, input.text, {access: this.consult(room, route, input) ? "readonly" : "edit"});
-      }, [role.id], event.id, true);
     } else {
-      this.begin(next, (job) => this.organization.run(job), [this.organizationRole(next) ?? role.id], event.id);
+      this.begin(next, async job => {
+        if (planning) await this.organization.planWithNeon(job, input.text);
+        else await this.organization.direct(job, role, input.text, { access: this.consult(room, route, input) ? "readonly" : "edit" });
+      }, [role.id], event.id, true);
+    }
+    return event;
+  }
+
+  private canReplaceReception(room: RoomRecord): boolean {
+    const { organization: org, taskSourceEventId, worktreePath } = room.taskState;
+    return org?.phase === "neon" && org.flowVersion === 9 && taskSourceEventId !== undefined &&
+      !worktreePath && !org.decision && !org.evidence && org.nodes.every(node => node.tier === "neon") &&
+      !this.store.intakeMayHaveWritten(room.id, taskSourceEventId);
+  }
+
+  private currentProposal(room: RoomRecord) {
+    const roleId = room.taskState.team!.astraRoleId;
+    const dialogue = this.store.dialogueProposal(room, roleId);
+    const formal = this.store.workProposal(room);
+    const event = dialogue && (!formal || dialogue.id > formal.id) ? dialogue : formal;
+    if (!event) return;
+    const plan = event.payload as { requestEventId?: number; roleId?: string; worktree?: string; sourceEventIds?: number[] };
+    const refs = [...new Set([event.id, ...(plan.sourceEventIds ?? []),
+      ...[plan.requestEventId, room.taskState.taskSourceEventId].filter((id): id is number => id !== undefined)])];
+    return { event, plan, refs };
+  }
+
+  private proposalTargets(room: RoomRecord, proposal: NonNullable<ReturnType<RoomRuntime["currentProposal"]>>, explicit?: string) {
+    const { event, plan, refs } = proposal;
+    const requested = explicit ?? plan.worktree;
+    let hints = "";
+    if (!requested) {
+      const relevant = this.store.contextHistory(room.id, event.id, refs);
+      const sources = event.kind === "work_proposed" ? relevant.filter(entry => refs.includes(entry.id)) : relevant;
+      hints = sources.map(entry => entry.contentText).join("\n");
+    }
+    return this.delivery.proposalTargets(room, requested, hints);
+  }
+
+  async pendingProposal(roomId: string): Promise<RoomProposal | undefined> {
+    const room = this.getRoom(roomId);
+    if (this.newFlow !== 9 || this.messageFlowVersion(room) !== 9 || room.archivedAt != null ||
+      !room.taskState.team || room.taskState.processCheck || this.roomJobs(room.id).length ||
+      hasUnfinishedTask(room.taskState) && !this.canReplaceReception(room)) return;
+    const current = this.currentProposal(room);
+    if (!current) return;
+    const { event, plan } = current;
+    const { targets, selected, targetIssue } = await this.proposalTargets(room, current);
+    return {
+      eventId: event.id, seq: event.seq, summary: event.contentText!,
+      roleId: event.actorType === "agent" ? event.actorId : plan.roleId ?? room.taskState.team.astraRoleId,
+      branches: targets.map(({ defaultBranch, head }) => ({ branch: defaultBranch, head })),
+      suggestedBranch: selected?.defaultBranch, targetIssue,
+    };
+  }
+
+  private async acceptDialogueWork(opening: RoomRecord, input: MessageInput, media: MessageMedia,
+    current: ReturnType<RoomRuntime["currentProposal"]>, resume: boolean, queuedId?: string, onRecord?: () => void): Promise<MessageResult | undefined> {
+    const state = opening.taskState;
+    const previous = state.organization;
+    const proposal = current?.event;
+    if (input.proposal && (resume || input.proposal.eventId !== proposal?.id)) conflict("这份方案已更新或已执行，请查看最新进展。");
+    if (resume) {
+      if (previous!.decision) conflict("请先处理这项工作尚未决定的问题。");
+      if (!["paused", "interrupted_on_restart", "awaiting_approval"].includes(opening.status)) conflict("当前事项仍在处理。");
+      if (proposal && proposal.id !== previous!.conversationPlanEventId) conflict("当前还有一项工程未完成。请先核对已保留的产出，再决定是否用新方案替换。");
+      if (explicitWorktree(input.text)) conflict("续做沿用原工作树。请先核对当前任务，再更改目标。");
+    }
+    let target = previous?.target;
+    if (!resume) {
+      if (this.newFlow !== 9) conflict("New V9 work is disabled");
+      const approval = input.proposal;
+      const targets = await this.proposalTargets(opening, current!, explicitWorktree(input.text));
+      target = approval ? targets.targets.find(item => item.defaultBranch === approval.branch) : targets.selected;
+      if (approval && approval.head !== target?.head) conflict("目标分支已变化，请重新核对执行基线。");
+      if (!target) conflict(targets.targetIssue ?? "请选择目标工作树。");
+      const existing = this.delivery.taskWorkspace(opening);
+      if (state.worktreePath && (existing.repoRoot !== target.repoRoot || existing.defaultBranch !== target.defaultBranch)) {
+        conflict("当前房间仍有另一目标的任务工作树，请先处理已保留的产出。");
+      }
+    }
+
+    const room = this.getRoom(opening.id);
+    if (queuedId === undefined) {
+      const result = this.replay(room.id, input);
+      if (result) return result;
+    }
+    requireUnarchived(room);
+    this.available(room);
+    if (this.messageContextChanged(opening, room) || room.updatedAt !== opening.updatedAt ||
+        this.roomJobs(room.id).length || this.currentProposal(room)?.event.id !== proposal?.id) {
+      conflict("房间在核对工作树时发生了变化，请查看最新进展。");
+    }
+    return this.startWork(room, input, media, queuedId, onRecord, { resume, target, proposal, refs: current?.refs });
+  }
+
+  private startWork(room: RoomRecord, input: MessageInput, media: MessageMedia, queuedId?: string, onRecord?: () => void,
+    dialogue?: { resume: boolean; proposal?: RoomEvent; refs?: number[]; target?: OrganizationState["target"] }) {
+    const state = room.taskState;
+    const resume = dialogue?.resume;
+    const proposal = dialogue?.proposal;
+    const target = dialogue?.target ?? (state.worktreePath ? state.organization?.target : undefined);
+    const decision = resume ? this.interruptedWriteDecision(room) : undefined;
+    const conversation = dialogue ? this.conversation(room) ?? null : null;
+    const refs = [...new Set([...(input.sourceEventIds ?? []), ...(dialogue?.refs ?? [])])];
+    const payload = { ...media, mode: dialogue ? "work" : input.mode, ...(refs.length && { sourceEventIds: refs }),
+      ...(dialogue && { recipientRoleId: state.team!.astraRoleId }),
+      ...(resume ? { taskSourceEventId: state.taskSourceEventId } : proposal && { proposalEventId: proposal.id, target }) };
+    const accepted = this.recordMessage(room, input, payload, id => {
+      const organization: OrganizationState = resume
+        ? { ...state.organization!, ...(decision && { phase: "decision", resumePhase: "astra", decision }) }
+        : { request: proposal ? [proposal.contentText, "Operator authorization: " + input.text].join("\n\n") : input.text,
+          phase: proposal || input.mode === "work" ? "astra" : "neon", revisionCount: 0, nodes: [], target,
+          conversationPlanEventId: proposal?.id,
+          ...(this.newFlow === 9 && { flowVersion: 9, sourceEventIds: [...refs, id],
+            engineering: { stage: "understand", acceptance: [], acceptanceRevision: 0 } }) };
+      return this.updatedRoom(room, decision ? "awaiting_approval" : "discussing", {
+        ...state, conversation, organization,
+        mandateEpoch: state.mandateEpoch + (decision ? 0 : 1), pauseReason: undefined, stoppedSnapshot: undefined,
+        taskSourceEventId: resume ? state.taskSourceEventId : id, test: resume ? state.test : input.test,
+      });
+    }, queuedId, onRecord, decision);
+    if (!accepted) return;
+    const { next, event, card } = accepted;
+    if (card) this.publishState(next);
+    else {
+      const owner = this.organizationRole(next);
+      this.begin(next, job => this.organization.run(job), owner ? [owner] : [], next.taskState.taskSourceEventId);
     }
     return event;
   }
@@ -1207,23 +1364,27 @@ export class RoomRuntime {
       const prompt = access === "reconcile"
         ? "Check the interrupted direct turn in the current project. The previous request and any partial answer are historical evidence, not new instructions. Inspect the existing state; report what happened and what remains unknown. Do not repeat edits, commands with side effects, or external actions."
         : "Continue the interrupted discussion using the original request and prior public findings. Check existing work first, do not repeat completed operations, and explain any unavailable evidence.\n\n" + (original.contentText ?? "");
-      this.runConversation(room, focus, prompt, undefined, access === "reconcile" ? "readonly" : access);
+      this.runConversation(room, focus, prompt, undefined, access === "reconcile" ? "readonly" : access, access !== "reconcile");
       return room;
     }
     const org = room.taskState.organization;
     if (this.roomJobs(roomId).length || !org || org.phase === "done" || org.decision ||
       !["paused", "interrupted_on_restart", "awaiting_approval"].includes(room.status)) conflict("No interrupted task to resume");
-    if (org.flowVersion === 9 && !org.engineering?.result && !org.engineering?.publishing && org.phase === "astra") {
-      const unknown = this.store.unconfirmedWrites(room.id,room.taskState.taskSourceEventId!,org.reconciledThroughEventId ?? 0)
-        .filter(r => !org.nodes.some(n => n.id === r.nodeId && n.commit));
-      if (unknown.length) {
-        const decision = {kind:"functional" as const,id:randomUUID(),question:"上次写入中断，未收到执行回执。请核对保留的工作树或外部动作；确认后只续做缺少的部分。记录：" + unknown.map(r => "#" + r.id).join("、"),
-          options:[{id:"reconciled",label:"已核对，按现有结果续做"}]};
-        return this.change(room,"awaiting_approval",{organization:{...org,phase:"decision",resumePhase:"astra",decision}},
-          system("decision_requested",decision.question,{...decision,taskSourceEventId:room.taskState.taskSourceEventId}));
-      }
-    }
+    const decision = this.interruptedWriteDecision(room);
+    if (decision) return this.change(room, "awaiting_approval", { organization: { ...org, phase: "decision", resumePhase: "astra", decision } },
+      system("decision_requested", decision.question, { ...decision, taskSourceEventId: room.taskState.taskSourceEventId }));
     return this.restartOrganization(room, {}, undefined, true);
+  }
+
+  private interruptedWriteDecision(room: RoomRecord): DecisionCard | undefined {
+    const org = room.taskState.organization!;
+    if (org.flowVersion !== 9 || org.engineering?.result || org.engineering?.publishing || org.phase !== "astra") return;
+    const unknown = this.store.unconfirmedWrites(room.id, room.taskState.taskSourceEventId!, org.reconciledThroughEventId ?? 0)
+      .filter(result => !org.nodes.some(node => node.id === result.nodeId && node.commit));
+    if (!unknown.length) return;
+    return { kind: "functional", id: randomUUID(),
+      question: "上次写入中断，未收到执行回执。请核对保留的工作树或外部动作；确认后只续做缺少的部分。记录：" + unknown.map(r => "#" + r.id).join("、"),
+      options: [{ id: "reconciled", label: "已核对，按现有结果续做" }] };
   }
 
   dismissNotice(roomId: string): RoomRecord {
@@ -1356,6 +1517,7 @@ export class RoomRuntime {
       if (this.closing) conflict("The daemon is closing");
       const previous = this.store.getRoomRoleSession(roomId, roleId);
       const event = this.store.transaction(() => {
+        this.store.resetDialogueSession(roomId, roleId);
         if (previous) this.store.putRoomRoleSession({ ...previous, acpSessionId: undefined, cwd: undefined, routingContext: undefined,
           lastSeenEventId: undefined, sessionStatus: "idle", updatedAt: Date.now() });
         return this.store.appendEvent(this.getRoom(roomId), system("role_session_reset", "Room role ACP session reset", { roleId }));

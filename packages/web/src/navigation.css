@@ -526,7 +526,6 @@
   background: color-mix(in srgb, var(--role-color, var(--accent)) 13%, var(--surface));
 }
 
-.harness-probe-error { display: grid; gap: 7px; }
 .harness-probe-actions { display: flex; flex-wrap: wrap; gap: 7px; }
 .harness-probe-actions .button { min-height: 29px; }
 .harness-probe-actions [aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-ink); }

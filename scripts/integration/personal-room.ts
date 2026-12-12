@@ -15,6 +15,7 @@ import { RoomRuntime } from "../../packages/server/src/runtime/room-runtime.js";
 import { McpBridge } from "../../packages/server/src/transport/mcp-bridge.js";
 import { Store } from "../../packages/server/src/storage/store.js";
 import { rolePresets } from "../../packages/server/src/transport/role-presets.js";
+import { acpEnvironment } from "../../packages/server/src/acp/launch-args.js";
 
 const flag = "--personal-room-acp";
 const run = promisify(execFile);
@@ -101,9 +102,16 @@ async function verify() {
     const diagnosis = crash.events.findLast(({ kind }) => kind === "paused")?.contentText;
     assert.match(diagnosis ?? "", /ACP_FIXTURE_FATAL: provider config failed/u);
     assert(!diagnosis!.includes("discard-me"));
-    for (const { id, acpArgs } of rolePresets().filter(({ id }) => id !== "agy")) {
+    const binary = join(root, process.platform === "win32" ? "codex.exe" : "codex");
+    await writeFile(binary, "", { mode: 0o700 });
+    const env = { PATH: root, CODEX_PATH: undefined, MYHARNESS_CODEX_EXECUTABLE: undefined };
+    for (const { id, acpCommand, acpArgs } of rolePresets().filter(({ id }) => id !== "agy")) {
       assert(acpArgs[0]?.includes(join("node_modules", "@agentclientprotocol", id) + sep));
       assert(existsSync(acpArgs[0]!));
+      const launch = (options: NodeJS.ProcessEnv) => acpEnvironment(acpCommand, acpArgs, { ...env, ...options });
+      assert.equal(launch({}).CODEX_PATH, id === "codex-acp" ? binary : undefined);
+      assert.equal(launch({ PATH: repo }).CODEX_PATH, undefined);
+      assert.equal(launch({ CODEX_PATH: "explicit" }).CODEX_PATH, "explicit");
     }
     console.log("Real ACP stdio: transcript order, 39 streamed and 505 counted tools, bounded stderr, stable presets");
   } finally {

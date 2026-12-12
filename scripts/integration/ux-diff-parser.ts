@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { parsePatch } from "../../packages/web/src/patch.js";
+import { parsePatch } from "../../packages/shared/src/index.js";
 
 const run = promisify(execFile);
 const root = await mkdtemp(join(tmpdir(), "myharness-diff-parser-"));
