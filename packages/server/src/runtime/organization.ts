@@ -598,7 +598,8 @@ export class Organization {
       ].filter(Boolean).join("\n\n");
       const reviewed = org.diffReview?.opening;
       // A formal follow-up can still target an unmerged task. Let it inspect that scene without editing the retained candidate.
-      const inspectTask = understanding && (reviewed !== undefined || !!this.rooms.current(job).taskState.worktreePath);
+      const inspectTask = understanding && (org.conversationPlanEventId !== undefined || reviewed !== undefined ||
+        !!this.rooms.current(job).taskState.worktreePath);
       const response = understanding
         ? await this.turn(job, astra, prompt, ["explore", "begin_engineering", "report", "propose_work", "escalate_functional"],
           inspectTask ? undefined : this.repoRoot(job), inspectTask ? { candidate: reviewed } : { dialogue: true })
@@ -834,7 +835,9 @@ export class Organization {
     const result: EngineeringResult = { kind: "change", summary: intent.summary,
       evidenceEventIds: [intent.verificationEventId,intent.auditEventId], limitations, acceptedAt: Date.now(), snapshot: intent.snapshot, commit: sha };
     const dispatched = org.diffReview?.eventId;
-    this.accepted(job, result, { lastAuditedTreeSha: intent.snapshot.worktreeTree, finalCommitSha: sha }, dispatched === undefined ? undefined :
+    const { repoRoot, defaultBranch } = this.delivery.taskWorkspace(this.rooms.current(job));
+    this.accepted(job, result, { lastAuditedTreeSha: intent.snapshot.worktreeTree, finalCommitSha: sha,
+      deliveryTarget: { repoRoot, defaultBranch } }, dispatched === undefined ? undefined :
       () => this.store.recordDiffRemediation(job.roomId, dispatched, intent.snapshot.worktreeTree, sha));
     job.publishingCommit = false;
   }
@@ -858,7 +861,7 @@ export class Organization {
     const before = await snapshot(cwd);
     if (opening && !equalSnapshot(opening, before)) throw new GitConflictError("任务工作树在批注交办后发生变化");
     this.update(job, opening ? { diffReview: { eventId: review.eventId } } : {}, "coding",
-      { lastAuditedTreeSha: undefined, finalCommitSha: undefined, turnSnapshot: before });
+      { lastAuditedTreeSha: undefined, finalCommitSha: undefined, deliveryTarget: undefined, turnSnapshot: before });
     const result = await this.turn(job, id, prompt, actions, cwd);
     const after = await snapshot(cwd);
     await this.delivery.recordCheckpoint(job, this.org(job).nodes.find((node) => node.id === id)!.roleId, result.text, before, after);

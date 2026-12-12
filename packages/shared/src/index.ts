@@ -627,6 +627,8 @@ export interface TaskState {
   lastTestExitCode?: number;
   lastAuditedTreeSha?: string;
   finalCommitSha?: string;
+  /** Retained until this audited commit is replaced, even if its checkout is removed. */
+  deliveryTarget?: Pick<WorkspaceRecord, "repoRoot" | "defaultBranch">;
   deliveredTaskSha?: string;
   pauseReason?: string;
   taskSourceEventId?: number;

@@ -55,6 +55,8 @@ node --import tsx scripts/integration/ux-chat-timeline-browser.ts "<Chrome 或 C
 
 ## V9 专项
 
+方案授权回归覆盖活动时的重复批准和排队、错误或否定目标、工作树前缀歧义、已批准方案的首个隔离回合，以及移除检出目录后原验收提交的交付目标。
+
 模型设置相关回归覆盖 `personal-room` 中 Codex 宿主优先级、`p1-acp-pool` 中可选继承与显式参数拒绝，以及 `v9-conversation-browser` 中的模型刷新和档位切换。`v9-addressed-resume` 覆盖带冒号的只读指令及多行限制。`v9-work-plan` 核对直聊调查实际读到未提交的项目修改。
 
 可单独运行 `node --import tsx scripts/integration/<名称>.ts`。常规集成使用真实 ACP 协议测试子进程、临时 Git/SQLite，不消耗商业模型配额。

@@ -773,7 +773,6 @@ export class RoomRuntime {
 
   private busy(room: RoomRecord, route: MessageRoute, input: MessageInput) {
     const jobs = this.roomJobs(room.id);
-    if (this.asksAstraToContinue(room, route, input) && !this.jobs.has(room.id)) return jobs.length > 0;
     if (this.consult(room, route, input) || this.planningWithNeon(room, route, input)) return jobs.some(j => j.side && j.roleIds.has(route.roleId));
     if (input.mode === "work") return jobs.length > 0;
     return jobs.length > 0 && (route.kind === "neon" || this.activeRoles(room).includes(route.roleId));
@@ -1011,9 +1010,10 @@ export class RoomRuntime {
     }
     if (route.kind === "invalid") throw new HttpError(route.status, route.message);
     if (input.mode === "consult" && route.kind !== "direct") throw new HttpError(400, "点名要咨询的角色，例如 @astra");
-    if (input.proposal && (this.messageFlowVersion(room) !== 9 || this.roomJobs(room.id).length ||
-      this.store.hasQueuedMessage(room.id))) {
-      conflict("当前房间或接收人已变化，请重新查看方案。");
+    const approval = this.asksAstraToContinue(room, route, input.mode === "queue" ? { ...input, mode: undefined } : input);
+    if (input.proposal && !approval) conflict("当前房间或接收人已变化，请重新查看方案。");
+    if (approval && (queuedRoute || this.roomJobs(room.id).length || this.store.hasQueuedMessage(room.id))) {
+      conflict("执行指令不能排队套用到后续方案。请等当前回合完成后核对方案。");
     }
     if (input.mode === "work") {
       if (this.newFlow !== 9 && !this.planningWithNeon(room, route, input)) conflict("New V9 work is disabled");
@@ -1119,8 +1119,7 @@ export class RoomRuntime {
     if (queuedId !== undefined) {
       if (this.queueBlockedByTurn(room, route, input)) return;
     } else if (this.shouldQueue(room, route, input)) return this.enqueue(room.id, input, route.roleId);
-    if (this.asksAstraToContinue(room, route, input) && !this.jobs.has(room.id) &&
-      (queuedId === undefined || queuedConversation?.access === "edit")) {
+    if (this.asksAstraToContinue(room, route, input)) {
       const proposal = this.currentProposal(room);
       const resume = hasUnfinishedTask(room.taskState) && !this.canReplaceReception(room);
       if (input.proposal || proposal || resume) {
@@ -1263,6 +1262,11 @@ export class RoomRuntime {
     const resume = dialogue?.resume;
     const proposal = dialogue?.proposal;
     const target = dialogue?.target ?? (state.worktreePath ? state.organization?.target : undefined);
+    let deliveryTarget = state.deliveryTarget;
+    if (state.finalCommitSha && !deliveryTarget) {
+      const { repoRoot, defaultBranch } = this.delivery.taskWorkspace(room);
+      deliveryTarget = { repoRoot, defaultBranch };
+    }
     const decision = resume ? this.interruptedWriteDecision(room) : undefined;
     const conversation = dialogue ? this.conversation(room) ?? null : null;
     const refs = [...new Set([...(input.sourceEventIds ?? []), ...(dialogue?.refs ?? [])])];
@@ -1278,7 +1282,7 @@ export class RoomRuntime {
           ...(this.newFlow === 9 && { flowVersion: 9, sourceEventIds: [...refs, id],
             engineering: { stage: "understand", acceptance: [], acceptanceRevision: 0 } }) };
       return this.updatedRoom(room, decision ? "awaiting_approval" : "discussing", {
-        ...state, conversation, organization,
+        ...state, conversation, organization, deliveryTarget,
         mandateEpoch: state.mandateEpoch + (decision ? 0 : 1), pauseReason: undefined, stoppedSnapshot: undefined,
         taskSourceEventId: resume ? state.taskSourceEventId : id, test: resume ? state.test : input.test,
       });

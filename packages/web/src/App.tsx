@@ -878,7 +878,7 @@ export function App() {
           deliveryActions={workspace && <div className="mh-stage-toolbar-actions">
             {room.taskState.inboxGroup === "merge" && <button type="button" className="button primary mh-stage-merge-btn" disabled={busy || room.hasActiveJob}
               onClick={() => setDialog({ kind: "delivery", room })}><GitMerge size={14} aria-hidden="true" />
-              {room.taskState.organization?.target ? "预检合入目标分支" : "合入默认分支"}</button>}
+              {room.taskState.deliveryTarget || room.taskState.organization?.target ? "预检合入目标分支" : "合入默认分支"}</button>}
             <button type="button" className="mh-stage-ghost-btn" title="在本地打开目录" onClick={() => {
               const id = room.taskState.worktreePath && room.taskState.taskBranch?.slice("feat/myharness-".length);
               void openDirectory(workspace.id, id).catch((error: unknown) => setAlert({ tone: "error", text: errorText(error) }));

@@ -76,7 +76,9 @@ async function fixture(handle: string, root: string) {
       const tools = (await rpc("tools/list", {})).result!.tools!.map(tool => tool.name);
       const prompt = params.prompt.map(block => block.type === "text" ? block.text : "").join("\n");
       let answer = "Completed " + handle;
-      if (handle === "neon" && tools.includes("assign_astra") && prompt.includes("LEGACY_INTAKE")) {
+      if (handle === "neon" && tools.includes("assign_astra") && prompt.includes("FOLLOW_AFTER_REMOVAL")) {
+        answer = "The previous delivery is still available.";
+      } else if (handle === "neon" && tools.includes("assign_astra") && prompt.includes("LEGACY_INTAKE")) {
         await readFile(join(cwd, "main.txt"), "utf8");
         await client.notify(methods.client.session.update, {
           sessionId, update: { sessionUpdate: "tool_call", toolCallId: "intake-read", kind: "read", title: "Read initial file", status: "completed" },
@@ -124,7 +126,11 @@ async function fixture(handle: string, root: string) {
       } else if (tools.includes("begin_engineering")) {
         assert.equal(handle, "astra");
         assert.equal(mode, "edit");
-        assert.equal(cwd, join(root, "feature-checkout"));
+        const target = join(root, "feature-checkout");
+        assert.notEqual(cwd, target);
+        assert.notEqual(cwd, join(root, "repo"));
+        const head = async (cwd: string) => (await run("git", ["rev-parse", "HEAD"], { cwd, windowsHide: true })).stdout.trim();
+        assert.equal(await head(cwd), await head(target));
         if (prompt.includes("LEGACY_DIAGNOSIS:")) return { stopReason: "cancelled" };
         assert(prompt.includes("Build three dependency outputs"));
         await call("begin_engineering", { acceptance: ["a and b are independently verified; c consumes both exactly once"], reviewerRoleId: scene.reviewer });
@@ -347,6 +353,15 @@ async function verify() {
     assert.equal(await readFile(join(repo, "main.txt"), "utf8"), "local edit to preserve");
     await api(path + "/messages", 202, "POST", { text: "@astra 按这个方案继续" });
     assert.equal((await settled("Completed-plan answer did not settle")).taskState.taskSourceEventId, source);
+    const worktrees = "/workspaces/" + ws.id + "/worktrees";
+    const checkout = (await api<{ id: string; path: string }[]>(worktrees, 200))
+      .find(entry => entry.path === done.taskState.worktreePath)!;
+    await api(worktrees + "/" + checkout.id, 200, "DELETE", { expectedHead: delivery.taskHead });
+    await api(path + "/messages", 202, "POST", { text: "FOLLOW_AFTER_REMOVAL", recipient: "team" });
+    const afterRemoval = await settled("Follow-up after cleaning the checkout");
+    assert.equal(afterRemoval.taskState.worktreePath, undefined);
+    assert.equal(afterRemoval.taskState.deliveryTarget?.defaultBranch, "feat/existing");
+    assert.deepEqual(await api(path + "/delivery/preflight", 200), delivery);
     const heads = { expectedDefaultHead: delivery.defaultHead, expectedTaskHead: delivery.taskHead };
     const originalCheck = await readFile(join(target, "check.mjs"), "utf8");
     await writeFile(join(target, "check.mjs"), originalCheck + "\n// local edit");
@@ -375,6 +390,31 @@ async function verify() {
     store.updateRoom(subsequent);
     const later = prepareWorkContext(store,store.getRoom(room.id)!,{requestEventId:nextRequest.id,throughEventId:nextRequest.id});
     assert(later.delivery.eventIds.includes(cBinding!.id) && boundInputs.every(input=>later.prompt.includes(input.commit)));
+    const selection = await api<Room>("/workspaces/" + ws.id + "/rooms", 201, "POST", { title: "Target selection" });
+    const selectionPath = "/rooms/" + selection.id;
+    for (const [summary, expected] of [
+      ["目标分支：feat/missing", undefined],
+      ["目标分支：feat/existing/sub", undefined],
+      ["不要改 feat/existing", undefined],
+      ["feat/existing，不能修改", undefined],
+      ["只修改 main，保留 feat/existing 分支不动", undefined],
+      ["在 main 和 feat/existing 之间选择", undefined],
+      ["目标分支：feat/missing，参考 feat/existing", undefined],
+      ["核对 " + join(target, "check.mjs"), undefined],
+      ["再次核实当前配置", "main"],
+      ["目标分支：`feat/existing`", "feat/existing"],
+      ["待核实 feat/old、fix/unrelated 是否已合入。\n已定位到 `feat/existing` 工作树。\n" +
+        join(target, "check.mjs") + "\n" + join(repo, "main.txt"), "feat/existing"],
+    ] as const) {
+      store.appendEvent(selection, { kind: "work_proposed", actorType: "agent", actorId: roles.astra!,
+        contentText: summary, payload: { scope: "dialogue" } });
+      const { proposal } = await api<{ proposal: RoomProposal }>(selectionPath + "/proposal", 200);
+      assert.equal(proposal.suggestedBranch, expected, summary);
+      if (!expected) {
+        assert(proposal.targetIssue && proposal.branches.length >= 2);
+        await api(selectionPath + "/messages", 409, "POST", { text: "@astra go" });
+      }
+    }
     store.close();
     assert(childResults.some(e => (e.payload as { code?: number }).code !== 0));
     assert(childResults.some(e => (e.payload as { code?: number }).code === 0));
@@ -415,6 +455,7 @@ async function verify() {
       assert.equal(resumed.taskState.organization?.target?.defaultBranch, "feat/existing");
       assert.equal(resumed.taskState.organization?.phase, "astra");
       assert.equal(resumed.status, "paused");
+      assert.match(resumed.taskState.pauseReason!, /adapter cancelled/iu);
     }
     console.log("PASS V9 dialogue proposals, cold ACP reuse, linked targets and ambiguity, concurrent Neon status, request replay, and work recovery with A once, B twice, C once");
   } finally {

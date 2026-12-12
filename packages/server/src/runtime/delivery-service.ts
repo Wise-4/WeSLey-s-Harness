@@ -86,37 +86,45 @@ export class DeliveryService {
       head && !blocked && ref?.startsWith("refs/heads/") && !ref.startsWith("refs/heads/feat/myharness-")
         ? [{ repoRoot: path, defaultBranch: ref.slice("refs/heads/".length), head }] : []);
     const main = targets.find(entry => entry.repoRoot === workspace.repoRoot);
-    const normalized = hints.replaceAll("\\", "/");
-    const mentioned = (name: string) => {
-      const escaped = name.replaceAll("\\", "/").replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-      return new RegExp("(?<![a-zA-Z0-9_./-])" + escaped + "(?![a-zA-Z0-9_.-])", "u").test(normalized);
-    };
     const exact = requested?.replaceAll("\\", "/");
-    const matches = targets.filter(({ repoRoot, defaultBranch }) => {
-      const name = basename(repoRoot);
-      if (exact) return [repoRoot.replaceAll("\\", "/"), defaultBranch, name].includes(exact);
-      if (repoRoot === workspace.repoRoot) return false;
-      return mentioned(repoRoot) || mentioned(defaultBranch) || name !== basename(workspace.repoRoot) && mentioned(name);
+    const normalized = hints.replaceAll("\\", "/");
+    const clauses = normalized.split(/[\r\n。；;！!？?]/u);
+    const escape = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+    const aliases = ({ repoRoot, defaultBranch }: (typeof targets)[number]) =>
+      [repoRoot.replaceAll("\\", "/"), defaultBranch, basename(repoRoot)];
+    const negation = /(?:不|禁止|避免|排除|别|勿|保留|\b(?:not|avoid|except|exclude|never)\b)/iu;
+    let uncertain = false;
+    const matches = targets.filter(target => {
+      const names = aliases(target);
+      if (exact) return names.includes(exact);
+      if (basename(target.repoRoot) === basename(workspace.repoRoot)) names.pop();
+      // File links may cite evidence in a different checkout. Only whole checkout names identify a target.
+      const pattern = new RegExp("(?<![a-zA-Z0-9_./-])(?:" + names.map(escape).join("|") + ")(?![a-zA-Z0-9_./-])", "u");
+      const mentions = clauses.filter(clause => pattern.test(clause));
+      if (mentions.some(clause => negation.test(clause))) uncertain = true;
+      return mentions.length > 0;
     });
-    let selected = matches[0];
-    let targetIssue: string | undefined;
-    if (matches.length > 1) {
-      targetIssue = "这份方案指向多个工作树，请选择目标分支。";
-    } else if (!selected) {
-      if (requested || /(?:目标|原|对应的)\s*工作树|linked worktree/iu.test(hints)) {
-        targetIssue = "未找到方案指定的工作树，请选择目标分支。";
-      } else if (main?.defaultBranch !== workspace.defaultBranch) {
-        targetIssue = "工作区分支已变化，请确认执行目标。";
-      } else {
-        selected = main;
-      }
+    const declared = /(?:目标\s*(?:工作树|分支)|(?:原|对应的)\s*工作树|linked worktree|target branch)\s*(?:[:：为是]\s*)?(?:`([^`]+)`|([^\s，,。；;！!？?、]+))?/giu;
+    for (const [, quoted, plain] of normalized.matchAll(declared)) {
+      const name = quoted ?? plain;
+      if (!name || !matches.some(target => aliases(target).includes(name))) uncertain = true;
     }
-    if (!targets.length) targetIssue = "当前仓库没有可用的本地分支工作树。";
-    return { targets, selected: targetIssue ? undefined : selected, targetIssue };
+    const [selected] = matches;
+    const linkedFile = !selected && targets.some(target => target !== main && normalized.includes(target.repoRoot.replaceAll("\\", "/") + "/"));
+    let targetIssue: string | undefined;
+    if (!targets.length) {
+      targetIssue = "当前仓库没有可用的本地分支工作树。";
+    } else if (matches.length > 1) {
+      targetIssue = "这份方案指向多个工作树，请选择目标分支。";
+    } else if (uncertain || linkedFile || exact && !selected) {
+      targetIssue = "无法确认方案指定的工作树，请选择目标分支。";
+    } else if (!selected && main?.defaultBranch !== workspace.defaultBranch) {
+      targetIssue = "工作区分支已变化，请确认执行目标。";
+    }
+    return { targets, selected: targetIssue ? undefined : selected ?? main, targetIssue };
   }
 
-  async validateTaskTarget(room: RoomRecord): Promise<void> {
-    const target = room.taskState.organization?.target;
+  async validateTaskTarget(room: RoomRecord, target = room.taskState.organization?.target): Promise<void> {
     if (!target) return;
     const { repoRoot } = this.room.workspace(room.workspaceId);
     const entries = await registeredWorktrees(repoRoot);
@@ -184,12 +192,21 @@ export class DeliveryService {
   async deliveryPreflight(roomId: string) {
     const room = this.room.getRoom(roomId);
     try {
-      await this.validateTaskTarget(room);
-      return await deliveryPreflight(this.taskWorkspace(room), this.deliveryTask(room));
+      const workspace = await this.deliveryWorkspace(room);
+      return await deliveryPreflight(workspace, this.deliveryTask(room));
     } catch (error) {
       if (error instanceof GitConflictError) conflict(error.message);
       throw error;
     }
+  }
+
+  private async deliveryWorkspace(room: RoomRecord) {
+    const workspace = this.room.workspace(room.workspaceId);
+    const target = room.taskState.deliveryTarget ?? room.taskState.organization?.target;
+    if (!target) return workspace;
+    const { repoRoot, defaultBranch } = target;
+    await this.validateTaskTarget(room, { repoRoot, defaultBranch });
+    return { ...workspace, repoRoot, defaultBranch };
   }
 
   async deliver(roomId: string, heads: DeliveryHeads) {
@@ -203,8 +220,7 @@ export class DeliveryService {
       const task = this.deliveryTask(room);
       await this.turns.retirePool((key) => key.roomId === roomId);
       if (this.room.getRoom(roomId).taskState.ownedProcessIds?.some(processTreeIsAlive)) conflict("Room processes still need verification");
-      await this.validateTaskTarget(room);
-      const result = await mergeDelivery(workspace, task, heads);
+      const result = await mergeDelivery(await this.deliveryWorkspace(room), task, heads);
       this.room.change(this.room.getRoom(roomId), "idle", { deliveredTaskSha: task.finalCommitSha });
       return result;
     } catch (error) {
@@ -668,6 +684,6 @@ export class DeliveryService {
     const current = await this.taskSnapshot(worktreePath);
     if (current) return { repoRoot, head: current.head, tree: current.worktreeTree };
     if (worktreePath) this.reportMissingWorktree(room, worktreePath);
-    return { repoRoot, head: await currentHead(repoRoot) };
+    return { repoRoot, head: room.taskState.organization?.target?.head ?? await currentHead(repoRoot) };
   }
 }

@@ -66,6 +66,8 @@ Organization 在返回派单回执前，把冻结的 Git 基线、整批节点�
 
 ## V9：同一工作区内的工程生命周期
 
+提案的分析目录、任务的写入目录与最终交付目标分别由隔离快照、受管工作树和已验收提交的目标记录确定。主任务或直聊在途时，批准短句不能排队去批准未来的提案。
+
 RoomRuntime 在接收原话的 SQLite 事务里创建带版本的委托并绑定提案、证据引用与消息回执。旁聊、补材与正式写任务的路由在进入 ACP 之前确定；前台对话拥有独立生命周期。Organization 保管验收问题、修订号、独立审查、提交意图和技术结果。进度由 WS 投影，是否需要人处理由消息受众和房间状态决定。
 
 [work-plan.ts](../packages/server/src/runtime/work-plan.ts) 只做计划校验与就绪选择。两位主脑使用同一入口登记任务；Git 快照由唯一主回合冻结，worker 在隔离目录执行，合入时记录每个使用者具体消费的提交。[work-context.ts](../packages/server/src/runtime/work-context.ts) 以事件截止点查询原话和逐次回执，供 TurnRunner 构造不同用途的输入。提供过材料、模型自报、daemon 测试、独立审查和 Astra 接受分别保存。

@@ -214,6 +214,8 @@ async function verify() {
     await step("write-held","hold"); await send(personal.id,"@astra 请在当前项目写入 "+markerFile);
     const marker = await until(() => readFile(join(repo,markerFile),"utf8").catch(()=>""),Boolean,"No write in the registered checkout");
     const writer = await roleAttempt("write-held","astra");
+    await api("/rooms/" + personal.id + "/messages", "POST", { text: "@astra go" }, 409);
+    await api("/rooms/" + personal.id + "/messages", "POST", { text: "go", mode: "queue" }, 409);
     assert.equal(writer.mode,"edit"); assert.equal(await realpath(writer.cwd),repo); assert.notEqual(writer.sessionId,primary);
     await check(display("discussing","running"),[roomFeed,workspaceFeed]);
     const fresh = await sub({roomId:personal.id});

@@ -80,6 +80,8 @@ async function verify() {
     const request={text:"go",requestId:"go-1"};const [a,b]=await Promise.all([send(request),send(request)]);
     assert.equal(a.id,b.id); await send({...request,text:"edit instead"},409);
     const main=await until(()=>readFile(join(root,"main"),"utf8").catch(()=>""),Boolean);
+    await send({text:"@astra go"},409);
+    await send({text:"go",mode:"queue"},409);
     const active=await api<View>(p);const epoch=active.taskState.mandateEpoch;
     assert(active.taskState.organization?.sourceEventIds?.includes(source.id));
     const supplement={mode:"supplement",text:"Material delta 47",expectedEpoch:epoch,requestId:"material-47"};
@@ -90,7 +92,15 @@ async function verify() {
     assert.notEqual(main,side);
     const during=await api<View>(p);assert.equal(during.taskState.mandateEpoch,epoch);assert.equal(during.taskState.taskSourceEventId,a.id);
     assert.deepEqual(during.taskState.organization?.materialEventIds,[note.id]);
-    const store=new Store(join(data,"data.sqlite"));try{assert.equal(store.getRoomRoleSession(r.id,roles.astra!)?.acpSessionId,main);}finally{store.close();}
+    const store=new Store(join(data,"data.sqlite"));
+    try {
+      assert.equal(store.getDialogueSession(r.id,roles.astra!)?.acpSessionId,side);
+      assert.equal(store.getRoomRoleSession(r.id,roles.astra!)?.acpSessionId,undefined,
+        "An isolated plan inspection cannot become the persistent task writer");
+      const inspection = store.listRoomEventsByKind(r.id,"context_prepared").find(event =>
+        (event.payload as {requestEventId:number}).requestEventId === a.id);
+      assert.equal((inspection?.payload as {checkout:string}).checkout,"private");
+    } finally {store.close();}
     await writeFile(join(root,"release"),"go");
     const settled=await done();assert.equal(settled.status,"idle",settled.taskState.pauseReason);
     assert.equal(settled.taskState.organization?.engineering?.result?.kind,"diagnosis");assert.equal(settled.taskState.worktreePath,undefined);
