@@ -41,7 +41,7 @@ try {
   const briefing = { summary: "已修复空表导出", verification: "node --test exit=0", files: ["src/export.ts"] };
   const feed = renderToStaticMarkup(createElement(ChatTimeline, {
     room: { ...room, events: [{ id: 1, kind: "briefing", actorId: "daemon", createdAt: 0, payload: briefing }] },
-    roles: [role], onOpenSource: () => {}, onStopTurn: () => {}, onRetry: () => {}, retryBusy: false,
+    roles: [role], onOpenSource: () => {}, onStopTurn: () => {}, busy: false,
   }));
   for (const value of [briefing.summary, briefing.verification, briefing.files[0]]) assert(feed.includes(value));
   const { roomUpdate, retainHistory } = await server.ssrLoadModule("/src/use-room.ts");

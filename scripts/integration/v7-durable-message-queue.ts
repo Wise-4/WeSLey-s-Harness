@@ -41,7 +41,7 @@ async function peer(control: string) {
     .onRequest(methods.agent.session.setMode, () => ({}))
     .onNotification(methods.agent.session.cancel, () => { active?.abort(); })
     .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
-      const text = params.prompt.flatMap((part) => part.type === "text" ? part.text : []).join("\n").split("</room_delta>").at(-1)!;
+      const text = params.prompt.flatMap((part) => part.type === "text" ? part.text : []).join("\n").split("</work_context>").at(-1)!;
       const hold = /\bHOLD_[A-Z]+\b/u.exec(text)?.[0];
       const controller = new AbortController();
       active = controller;
@@ -191,7 +191,8 @@ async function verify() {
     await until("preview-only WS removal", () => changes.some(({ type, payload }) => type === "room.queue_changed" &&
       JSON.stringify(payload) === JSON.stringify({ queue: saved.queue })));
     assert.deepEqual(JSON.parse(String(sqlite((db) => db.prepare("SELECT input_json FROM room_message_queue WHERE id = ?").get(media.id)?.input_json))),
-      { text: media.text, attachments: [image], fileReferences: [file] });
+      { text: media.text, attachments: [image], fileReferences: [file], queuedTarget: { plan: false },
+        queuedRoute: { kind: "direct", roleId: side.id }, queuedConversation: { selected: saved.taskState.conversation, access: "edit" } });
 
     await post(organization, "HOLD_ORG");
     const before = await sending(organization, "HOLD_ORG");

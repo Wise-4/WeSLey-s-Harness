@@ -193,7 +193,6 @@ async function verify() {
   const root = await realpath(await mkdtemp(join(tmpdir(), "myharness-v9-ownership-")));
   const repo = join(root, "repo");
   const data = join(root, "state");
-  const previousFlow = process.env.MYHARNESS_FLOW_VERSION;
   let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
   const git = (...args: string[]) => run("git", args, { cwd: repo, windowsHide: true });
   async function api<T>(path: string, status: number, method = "GET", body?: unknown) {
@@ -214,7 +213,6 @@ async function verify() {
     }
   }
   try {
-    process.env.MYHARNESS_FLOW_VERSION = "9";
     await mkdir(repo);
     await git("init", "--initial-branch=main", "--template=");
     await git("config", "user.name", "Harness");
@@ -252,7 +250,7 @@ async function verify() {
         const store = new Store(join(data, "data.sqlite"));
         source = store.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: "Handle " + scenario }).id;
         store.updateRoom({ ...room, status: "paused", taskState: {
-          ...room.taskState, taskSourceEventId: source,
+          ...room.taskState, team: { ...room.taskState.team!, neonRoleId: roles.neon! }, taskSourceEventId: source,
           organization: { flowVersion: 9, phase: "astra", request: "Handle " + scenario, revisionCount: 0, nodes: [], sourceEventIds: [source] },
         } });
         store.close();
@@ -381,7 +379,6 @@ async function verify() {
     console.log("PASS V9 diagnosis/POC/proposal, source ownership, independent review, same-tree acceptance changes, concurrent edits, revision fuse, and result recovery after Neon failure and daemon restart");
   } finally {
     await daemon?.close();
-    if (previousFlow === undefined) delete process.env.MYHARNESS_FLOW_VERSION; else process.env.MYHARNESS_FLOW_VERSION = previousFlow;
     await rm(root, { recursive: true, force: true });
   }
 }

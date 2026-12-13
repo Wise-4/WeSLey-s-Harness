@@ -4,7 +4,7 @@ import { basename, join } from "node:path";
 import { type DiffReviewVersion, type DiffSourceKind, type DiffSourceResult, type GitSnapshot,
   type LocalBranches, type ManagedWorktree, type RoomFileSource, type TaskCheckpoint, type TaskState,
   type WorktreePruneResult, type WorktreeSetup } from "@myharness/shared";
-import { checkNoGitOperation, checkProtectedCommitRange, copyProtectedWorkspaceFiles, createExperimentWorktree, createTaskWorktree, currentHead, diff, equalSnapshot, GitConflictError,
+import { checkNoGitOperation, checkProtectedCommitRange, copyProtectedWorkspaceFiles, createTaskWorktree, currentHead, diff, equalSnapshot, GitConflictError,
   inspectRepository, protectWorkspacePaths, registeredWorktrees, removeRoomWorktrees, restore, roomTaskFileRoot, snapshot, updateCheckpointRefs, worktreeHasUnprotectedChanges } from "../git/git-guard.js";
 import { DiffSourceError, inspectDiffSource, listLocalBranches } from "../git/diff-sources.js";
 import { WorktreeProtectionError } from "../git/worktree-environment.js";
@@ -21,13 +21,6 @@ export interface ExperimentScene {
   repoRoot: string;
   head: string;
   tree?: string;
-}
-
-interface ReadonlyCopy {
-  scene: ExperimentScene;
-  ready: ReturnType<typeof createExperimentWorktree>;
-  users: number;
-  retired: boolean;
 }
 
 interface RecordedCheckpoint {
@@ -67,7 +60,6 @@ interface DeliveryContext extends RoomStateOperations {
 
 export class DeliveryService {
   private readonly delivering = new Set<string>();
-  private readonly readonlyCopies = new Map<string, ReadonlyCopy>();
 
   constructor(private readonly store: Store, private readonly dataDir: string,
     private readonly turns: Pick<TurnRunner, "retirePool" | "execute">,
@@ -171,14 +163,8 @@ export class DeliveryService {
 
   async removeWorktrees(room: RoomRecord) {
     const workspace = this.room.workspace(room.workspaceId);
-    await this.disposeReadonlyCopy(room.id);
     await removeRoomWorktrees(workspace.repoRoot, this.dataDir, room.id);
     await removeRoomRefs(workspace, room.id);
-  }
-
-  async close(): Promise<void> {
-    await Promise.all([...this.readonlyCopies].filter(([, copy]) => copy.users === 0)
-      .map(([roomId]) => this.disposeReadonlyCopy(roomId)));
   }
 
   private deliveryTask(room: RoomRecord) {
@@ -556,56 +542,6 @@ export class DeliveryService {
     } finally {
       this.room.releaseMaintenance(roomId);
     }
-  }
-
-  private async disposeReadonlyCopy(roomId: string): Promise<void> {
-    const copy = this.readonlyCopies.get(roomId);
-    if (!copy) return;
-    if (copy.users) conflict("The readonly worktree is still in use");
-    await this.retireReadonlyCopy(roomId, await copy.ready);
-    this.readonlyCopies.delete(roomId);
-  }
-
-  private async retireReadonlyCopy(roomId: string, worktree: Awaited<ReadonlyCopy["ready"]>): Promise<void> {
-    await this.turns.retirePool((key) => key.roomId === roomId && key.cwd === worktree.path);
-    await worktree.cleanup();
-  }
-
-  async acquireReadonlyCopy(roomId: string, scene: ExperimentScene) {
-    let copy = this.readonlyCopies.get(roomId);
-    if (!copy || copy.scene.repoRoot !== scene.repoRoot || copy.scene.head !== scene.head || copy.scene.tree !== scene.tree) {
-      const previous = copy;
-      if (previous) previous.retired = true;
-      const ready = (async () => {
-        if (previous && previous.users === 0) await this.retireReadonlyCopy(roomId, await previous.ready);
-        const worktree = await createExperimentWorktree(scene.repoRoot, scene.head, scene.tree);
-        try {
-          return { ...worktree, path: await realpath(worktree.path) };
-        } catch (error) {
-          await worktree.cleanup();
-          throw error;
-        }
-      })();
-      copy = { scene, ready, users: 0, retired: false };
-      this.readonlyCopies.set(roomId, copy);
-    }
-    const entry = copy;
-    entry.users++;
-    let worktree: Awaited<ReadonlyCopy["ready"]>;
-    try {
-      worktree = await entry.ready;
-    } catch (error) {
-      entry.users--;
-      if (this.readonlyCopies.get(roomId) === entry) this.readonlyCopies.delete(roomId);
-      throw error;
-    }
-    return {
-      path: worktree.path,
-      release: async () => {
-        entry.users--;
-        if (entry.retired && entry.users === 0) await this.retireReadonlyCopy(roomId, worktree);
-      },
-    };
   }
 
   private async initializeTaskWorktree(job: Job, workspace: WorkspaceRecord,

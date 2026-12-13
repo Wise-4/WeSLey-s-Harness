@@ -1,3 +1,4 @@
+import { auditResult, turnTools } from "./fixtures/engineering.js";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -50,39 +51,34 @@ async function peer(role: string, control: string) {
       const scene = JSON.parse(await readFile(join(control, "scene"), "utf8")) as Scene;
       const { name } = scene;
       const log = join(control, name + "-calls");
-      const prompt = params.prompt.flatMap(part => part.type === "text" ? [part.text] : []).join("").split("</room_delta>").at(-1)!;
-      const rpc = async (method: string, params: unknown) => {
-        const response = await fetch(endpoint, {
-          method: "POST", signal: AbortSignal.timeout(10_000),
-          headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
-          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-        });
-        const body = await response.json() as { error?: object; result?: { isError?: boolean; tools?: { name: string }[]; content?: { text: string }[] } };
-        assert.equal(response.status, 200);
-        assert(body.result && !body.error && !body.result.isError, JSON.stringify(body));
-        return body.result;
-      };
-      const call = async (name: string, args: object) => {
-        const result = await rpc("tools/call", { name, arguments: args });
-        assert.equal(JSON.parse(result.content![0]!.text).queued, true);
-      };
-      const tools = (await rpc("tools/list", {})).tools!.map(({ name }) => name);
+      const prompt = params.prompt.flatMap(part => part.type === "text" ? [part.text] : []).join("").split("</work_context>").at(-1)!;
+      const { tools, call } = await turnTools(endpoint);
+      const test = { command: process.execPath, args: ["check.mjs", name] };
       if (tools.includes("assign_astra")) {
         await call("assign_astra", { background: "Worker recovery fixture", goal: name, constraints: [], preferences: "" });
-      } else if (tools.includes("review")) {
-        await call("review", { verdict: "approve", summary: "Fixture passed" });
+      } else if (tools.includes("begin_engineering")) {
+        await call("begin_engineering", { acceptance: [name], reviewerRoleId: scene.worker });
+      } else if (tools.includes("submit_audit")) {
+        await call("submit_audit", auditResult(prompt, "Fixture passed"));
+      } else if (tools.includes("accept_result")) {
+        await call("accept_result", { summary: "Fixture passed" });
       } else if (tools.includes("assign_workers")) {
         if (!(await lines(log)).includes("assigned")) {
           await writeFile(join(cwd, "frozen.txt"), name);
           const files = name === "mixed" ? mixed : [name + ".txt"];
-          await call("assign_workers", { tasks: files.map(file => ({ roleId: scene.worker, task: `Write ${file}` })) });
+          const receipt = await call("assign_workers", { tasks: files.map(file => ({
+            roleId: scene.worker, task: `Write ${file}`, planItemKey: file, writeScope: [file], rationale: "One task per file",
+          })) });
+          const ack = JSON.parse(receipt.content![0]!.text);
+          assert.equal(ack.queued, true);
+          await writeFile(join(control, name + "-accepted"), JSON.stringify(ack.items));
           if (name === "mixed") await writeFile(join(control, "old-mcp-url"), endpoint);
           await appendFile(log, "assigned\n");
           if (name === "mixed") await new Promise(() => setInterval(() => undefined, 1000));
-        } else {
+        } else if (!(await lines(join(control, name + "-feedback"))).length && name !== "applied") {
           // Inspect Astra's fresh prompt, independently of the stage values in HTTP.
           await writeFile(join(control, name + "-feedback"), prompt);
-          if (name !== "applied") assert(prompt.includes("Resolve child ") && prompt.includes("git diff "));
+          assert(prompt.includes("Resolve child ") && prompt.includes("git diff "));
           if (name === "mixed") {
             assert.equal(await readFile(join(cwd, "shared.txt"), "utf8"), "one.txt");
             await assert.rejects(readFile(join(cwd, "conflict.txt")), { code: "ENOENT" });
@@ -94,11 +90,12 @@ async function peer(role: string, control: string) {
             await assert.rejects(readFile(join(cwd, "proof.txt")), { code: "ENOENT" });
             await writeFile(join(cwd, "proof.txt"), "proof.txt");
           }
-          await call("report", { summary: "Reviewed worker output", test: { command: process.execPath, args: ["check.mjs", name] } });
+          await call("resolve_worker", { planItemKey: name === "mixed" ? "conflict.txt" : "proof.txt", test });
+        } else {
+          await call("report", { kind: "change", summary: "Reviewed worker output", test });
         }
-      } else {
-        assert.equal(role, "worker");
-        const file = /Write ([a-z]+\.txt)\s*$/u.exec(prompt)?.[1];
+      } else if (role === "worker") {
+        const file = /Write ([a-z]+\.txt)\n\n\{"planItemKey":/u.exec(prompt)?.[1];
         assert(file, prompt);
         assert.equal(await readFile(join(cwd, "frozen.txt"), "utf8"), name);
         const callNumber = (await lines(log)).filter(line => line === file).length + 1;
@@ -145,7 +142,7 @@ async function verify() {
   let stderr = "";
   let url = "";
   const org = (room: View) => room.taskState.organization!;
-  const workers = (state: OrganizationState) => state.nodes.filter(node => node.tier === "subagent");
+  const workers = (state: OrganizationState) => state.nodes.filter(node => node.planItemKey);
   const stages = (state: OrganizationState) => workers(state).map(node => node.workerStage);
   const git = async (cwd: string, ...args: string[]) => (await run("git", args, { cwd, windowsHide: true })).stdout.trim();
   function sqlite<T>(action: (db: DatabaseSync) => T): T {
@@ -196,6 +193,12 @@ async function verify() {
   }
   const get = (room: View) => api<View>(`/rooms/${room.id}?diff=0`);
   const resume = (room: View, status = 202) => api<View>(`/rooms/${room.id}/resume`, status, "POST");
+  async function reconcile(room: View) {
+    const pending = await resume(room);
+    const card = pending.taskState.organization?.decision;
+    assert.deepEqual(card?.options.map(option => option.id), ["reconciled"], JSON.stringify(pending.taskState));
+    await api(`/rooms/${room.id}/decision`, 202, "POST", { cardId: card!.id, optionId: "reconciled" });
+  }
   async function restart(room: View) {
     const previous = url;
     await stop(true);
@@ -260,7 +263,7 @@ async function verify() {
     async function open(name: Scene["name"]) {
       await writeFile(join(root, "scene"), JSON.stringify({ name, worker: roles.get("worker")! } satisfies Scene));
       const room = await api<View>(`/workspaces/${workspace.id}/rooms`, 201, "POST", { title: name });
-      await api(`/rooms/${room.id}`, 200, "PATCH", { team: { ...room.taskState.team, maxConcurrency: 1 } });
+      await api(`/rooms/${room.id}`, 200, "PATCH", { team: { ...room.taskState.team, neonRoleId: roles.get("neon"), maxConcurrency: 1 } });
       await api(`/rooms/${room.id}/messages`, 202, "POST", { text: `Handle worker recovery ${name}` });
       return room;
     }
@@ -269,9 +272,11 @@ async function verify() {
     const queued = stored(first.id);
     const ids = workers(queued).map(({ id }) => id);
     assert.deepEqual(stages(queued), ["queued", "queued", "queued", "queued"]);
-    assert.deepEqual(queued.workerBatch?.nodeIds, ids);
+    // Dispatch acknowledges the durable plan. The live engineering loop freezes the Git batch afterwards.
+    assert.equal(queued.workerBatch, undefined);
+    assert.deepEqual(JSON.parse(await readFile(join(root, "mixed-accepted"), "utf8")),
+      workers(queued).map(node => ({ planItemKey: node.planItemKey, nodeId: node.id })));
     assert.deepEqual(workers(queued).map(({ goal }) => goal), mixed.map(file => `Write ${file}`));
-    assert.equal(await git(repo, "show", queued.workerBatch!.base + ":frozen.txt"), "mixed");
     assert.deepEqual(await lines(join(root, "mixed-calls")), ["assigned"]);
     let reopened = await restart(first);
     assert.equal(reopened.status, "interrupted_on_restart");
@@ -279,7 +284,7 @@ async function verify() {
     const oldEndpoint = new URL(await readFile(join(root, "old-mcp-url"), "utf8"));
     assert.equal((await fetch(url + oldEndpoint.pathname, { method: "POST", signal: AbortSignal.timeout(4000) })).status, 404);
     await api(`/roles/${roles.get("worker")}`, 409, "DELETE");
-    await resume(reopened);
+    await reconcile(reopened);
     await resume(reopened, 409);
 
     const partial = await until("mixed worker stages and public progress", async () => {
@@ -287,6 +292,8 @@ async function verify() {
       return workers(org(current))[1]?.progress?.includes("Edited partial.txt") && current;
     });
     assert.deepEqual(stages(org(partial)), ["committed", "running", "queued", "queued"]);
+    assert.deepEqual(org(partial).workerBatch?.nodeIds, ids);
+    assert.equal(await git(repo, "show", org(partial).workerBatch!.base + ":frozen.txt"), "mixed");
     assert(!JSON.stringify(stored(first.id)).includes("hidden-probe"));
     const partialDir = workers(org(partial))[1]!.worktree!;
     reopened = await restart(first);
@@ -295,9 +302,10 @@ async function verify() {
     assert.deepEqual(await lines(join(root, "mixed-calls")), ["assigned", "one.txt", "partial.txt"]);
     assert.equal(await readFile(join(partialDir, "partial.txt"), "utf8"), "partial before crash");
     assert.equal((await api<{ files: string[] }>(`/rooms/${first.id}/nodes/${ids[1]}/diff`)).files[0], "partial.txt");
-    await resume(reopened);
+    await reconcile(reopened);
     const completed = await finished(first);
-    assert.deepEqual(stages(org(completed)), ["merged", "merged", "merged", "conflict"]);
+    assert.deepEqual(stages(org(completed)), ["merged", "merged", "merged", "merged"]);
+    assert(workers(org(completed))[3]!.resolution?.commit);
     assert.deepEqual(workers(org(completed)).map(({ id }) => id), ids);
     assert.equal(await readFile(join(workers(org(completed))[3]!.worktree!, "shared.txt"), "utf8"), "conflict.txt");
     assert.deepEqual(await lines(join(root, "mixed-calls")), ["assigned", "one.txt", "partial.txt", "partial.txt", "waiting.txt", "conflict.txt"]);
@@ -335,7 +343,8 @@ async function verify() {
       assert.equal(recovered!.workerStage, stage);
       await resume(reopened);
       const result = await finished(opening);
-      assert.deepEqual(stages(org(result)), [name === "proof" ? "conflict" : "merged"]);
+      assert.deepEqual(stages(org(result)), ["merged"]);
+      assert.equal(!!workers(org(result))[0]!.resolution, name === "proof");
       assert.deepEqual(await lines(join(root, name + "-calls")), ["assigned", `${name}.txt`]);
       assert.equal((await api<{ target: string }>(`/rooms/${opening.id}/nodes/${child!.id}/diff`)).target, output);
     }

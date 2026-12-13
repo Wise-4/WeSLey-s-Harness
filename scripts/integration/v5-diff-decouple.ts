@@ -1,4 +1,4 @@
-import { configureTestRoom, installShortTaskTeam } from "./short-task-peer.js";
+import { configureTestRoom, installShortTaskTeam, runTaskPeer } from "./short-task-peer.js";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -18,27 +18,24 @@ const run = promisify(execFile);
 const fixture = "--v5-diff-agent";
 
 async function peer(role: string) {
+  if (role === "writer") return runTaskPeer(async cwd => {
+    const target = join(cwd, "answer.ts");
+    await writeFile(target, await readFile(target, "utf8") + `// v5 ${randomUUID()}\n`);
+    return "Applied the requested change";
+  });
   const sessionId = randomUUID();
-  let cwd = "";
-  let mode = role === "writer" ? "edit" : "readonly";
+  let mode = "readonly";
   await agent()
     .onRequest(methods.agent.initialize, ({ params }) => ({ protocolVersion: params.protocolVersion }))
-    .onRequest(methods.agent.session.new, ({ params }) => {
-      cwd = params.cwd;
+    .onRequest(methods.agent.session.new, () => {
       return { sessionId, modes: { currentModeId: mode,
         availableModes: [{ id: "edit", name: "Edit" }, { id: "readonly", name: "Read only" }] } };
     })
     .onRequest(methods.agent.session.setMode, ({ params }) => { mode = params.modeId; return {}; })
     .onRequest(methods.agent.session.prompt, async ({ client }) => {
-      if (role === "writer") {
-        assert.equal(mode, "edit");
-        const target = join(cwd, "answer.ts");
-        await writeFile(target, await readFile(target, "utf8") + `// v5 ${randomUUID()}\n`);
-      } else {
-        assert.equal(mode, "edit");
-      }
+      assert.equal(mode, "edit");
       await client.notify(methods.client.session.update, { sessionId,
-        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: role === "writer" ? "Applied the requested change" : "AUDIT_PASS" } } });
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "AUDIT_PASS" } } });
       return { stopReason: "end_turn" };
     })
     .connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>)).closed;

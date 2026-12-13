@@ -81,14 +81,14 @@ try {
   }
 
   const composer = renderToStaticMarkup(createElement(Composer, {
-    room: { ...room, sessions: [], events: [], liveTurns: [], streamSeq: 0 },
+    room: { ...room, taskState: { ...room.taskState, team: { ...team, neonRoleId: undefined } }, sessions: [], events: [], liveTurns: [], streamSeq: 0 },
     roles: [role], sending: false, onSend: async () => {},
   }));
   assert(!composer.includes("mh-composer-highlight"));
   assert(!composer.includes("本聊天模型"));
   assert(!composer.includes("测试命令"));
   assert(!composer.includes("mh-room-role"));
-  assert(composer.includes("mh-composer-route") && composer.includes("neon"));
+  assert(composer.includes("mh-composer-route") && composer.includes("@astra"));
   assert(composer.includes("mh-composer-input"));
   assert(composer.includes("mh-composer-bar"));
   assert(composer.includes('aria-label="Markdown 源码"'));
@@ -101,7 +101,7 @@ try {
     dialog: { kind: "team", room: configuredRoom }, roles,
     room: configuredRoom, onClose: () => {},
   }));
-  assert(settings.includes("交互主脑 neon") && settings.includes("工程主脑 astra") && settings.includes("执行池"));
+  assert(settings.includes("接待与说明 Neon（可选）") && settings.includes("负责人 Astra") && settings.includes("执行池"));
   assert(settings.includes('value="20"') && settings.includes("保存团队") && settings.includes("新房间默认"));
   assert(settings.includes("留空 = 由 astra 从全部角色中自主选择"));
   const renderDefaults = () => renderToStaticMarkup(createElement(Dialogs, { dialog: { kind: "team" }, roles, onClose: () => {} }));
@@ -144,7 +144,7 @@ try {
         { ...agentEvent, id: 3, seq: 3, actorId: "worker", contentText: "子任务内部输出", payload: { instanceId: "child-a" } }, decisionEvent],
       sessions: [], streamSeq: 4, liveTurns: [] },
     roles, operator: { name: "小林", avatar: "prism" },
-    onOpenSource: () => {}, onStopTurn: () => {}, onRetry: () => {}, retryBusy: false, onDecide: async () => {},
+    onOpenSource: () => {}, onStopTurn: () => {}, busy: false, onDecide: async () => {},
   };
   const timeline = renderToStaticMarkup(createElement(ChatTimeline, timelineProps));
   const longHistory = Array.from({ length: 10_000 }, (_, index) => ({
@@ -262,7 +262,7 @@ try {
   assert(composeRolePrompt("Custom", "astra", "edit").startsWith("Custom\n\nYou are @astra"));
   assert(composeRolePrompt("Custom", "astra", "edit").includes("authorized to edit"));
 
-  console.log("V8 Stage 2 UI (SSR): themes, inbox, optional team pool, composer, briefing, decisions, execution tree, Markdown and file panel passed.");
+  console.log("Workbench UI (SSR): themes, inbox, optional team pool, composer, briefing, decisions, execution tree, Markdown and file panel passed.");
 
   data = await mkdtemp(join(tmpdir(), "myharness-v4-prism-"));
   daemon = await startDaemon(data, 0);

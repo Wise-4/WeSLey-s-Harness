@@ -35,7 +35,7 @@ interface SidebarProps {
   onToggleArchives(): void;
   onSearchResult(hit: RoomSearchHit): void;
   onOpenProfile(): void;
-  onInstructions?(): void;
+  onInstructions(): void;
   onThemeChange(theme: Theme): void;
   onCollapseSidebar?(): void;
 }
@@ -257,9 +257,9 @@ export function Sidebar({
       </section>
 
       <div className="harness-sidebar-footer">
-        {onInstructions && <button className="harness-role-button" type="button" aria-label="个人指令" onClick={onInstructions}>
+        <button className="harness-role-button" type="button" aria-label="个人指令" onClick={onInstructions}>
           <SquarePen size={15} aria-hidden="true" /> 个人指令
-        </button>}
+        </button>
         <div className="harness-footer-actions">
           <button className="harness-role-button" type="button" onClick={onConfigureTeam}>
             <Network size={15} aria-hidden="true" /> 团队配置

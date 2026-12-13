@@ -59,7 +59,6 @@ export interface RoomDetail extends RoomSummary, RoomConversationRouting {
   sessions: RoleSession[];
   diff?: GitDiff | { error: string };
   hasActiveJob?: boolean;
-  retryableTurnIds?: string[];
   streamSeq: number;
   liveTurns: LiveTurn[];
   agentParticipants?: AgentParticipant[];

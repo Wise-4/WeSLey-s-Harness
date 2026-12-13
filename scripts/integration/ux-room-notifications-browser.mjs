@@ -38,7 +38,6 @@ try {
   const back = summary("b", "primary", "Background B", 25);
   const other = summary("c", "other", "Cross-workspace C");
   const responses = new Map([
-    ["/api/runtime", { newFlow: 8 }],
     ["/api/workspaces", [
       { id: "primary", name: "Primary", defaultBranch: "main", repoRoot: "/primary" },
       { id: "other", name: "Other", defaultBranch: "main", repoRoot: "/other" },

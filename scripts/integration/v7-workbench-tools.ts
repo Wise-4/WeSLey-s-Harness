@@ -4,15 +4,13 @@ import { randomUUID } from "node:crypto";
 import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { agent, methods, ndJsonStream } from "@agentclientprotocol/sdk/unstable";
 import type { ManagedWorktree, TaskCheckpoint, TerminalState, WorktreePruneResult, WsEnvelope } from "../../packages/shared/src/index.js";
 import { createTaskWorktree } from "../../packages/server/src/git/git-guard.js";
 import { startDaemon } from "../../packages/server/src/index.js";
-import { configureTestRoom, installShortTaskTeam } from "./short-task-peer.js";
+import { configureTestRoom, installShortTaskTeam, runTaskPeer } from "./short-task-peer.js";
 import type { RoomRecord } from "../../packages/server/src/storage/store.js";
 
 const run = promisify(execFile);
@@ -20,49 +18,31 @@ const git = async (cwd: string, ...args: string[]) => (await run("git", args, { 
 const fixture = "--v7-workbench-agent";
 
 async function peer(gate: string) {
-  const sessionId = randomUUID();
-  let cwd = "";
-  let mode = "edit";
-  await agent()
-    .onRequest(methods.agent.initialize, ({ params }) => ({ protocolVersion: params.protocolVersion }))
-    .onRequest(methods.agent.session.new, ({ params }) => {
-      cwd = params.cwd;
-      return { sessionId, modes: { currentModeId: mode, availableModes: [
-        { id: "edit", name: "Edit" }, { id: "readonly", name: "Read only" },
-      ] } };
-    })
-    .onRequest(methods.agent.session.setMode, ({ params }) => { mode = params.modeId; return {}; })
-    .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
-      const sample = join(cwd, "sample.txt");
-      assert.equal(mode, "edit");
-      const cancelled = params.prompt.some((block) => block.type === "text" && block.text.includes("cancelled-checkpoint"));
-      if (cancelled) {
-        await writeFile(sample, "cancelled staged\n");
-        await git(cwd, "add", "--", "sample.txt");
-        await writeFile(sample, "cancelled unstaged\n");
-        // Keep the edit turn open while the real Stop path seals the worktree.
-        await new Promise(() => setInterval(() => undefined, 1000));
-      }
-      const second = params.prompt.some((block) => block.type === "text" && block.text.includes("second-revision"));
-      await writeFile(sample, second ? "staged two\n" : "staged one\n");
+  await runTaskPeer(async (cwd, request) => {
+    const sample = join(cwd, "sample.txt");
+    const cancelled = request.includes("cancelled-checkpoint");
+    if (cancelled) {
+      await writeFile(sample, "cancelled staged\n");
       await git(cwd, "add", "--", "sample.txt");
-      await writeFile(sample, second ? "unstaged two\n" : "unstaged one\n");
-      if (second) {
-        await rm(join(cwd, "only-in-first.txt"));
-        await writeFile(gate + ".ready", "");
-        const deadline = Date.now() + 12_000;
-        while (!(await access(gate).then(() => true, () => false))) {
-          assert(Date.now() < deadline, "Operator never released the second writer turn");
-          await delay(20);
-        }
-      } else await writeFile(join(cwd, "only-in-first.txt"), "untracked one\n");
-      const text = second ? "Completed the second revision" : "Completed the first revision";
-      await client.notify(methods.client.session.update, {
-        sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
-      });
-      return { stopReason: "end_turn" };
-    })
-    .connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>)).closed;
+      await writeFile(sample, "cancelled unstaged\n");
+      // Keep the edit turn open while the real Stop path seals the worktree.
+      await new Promise(() => setInterval(() => undefined, 1000));
+    }
+    const second = request.includes("second-revision");
+    await writeFile(sample, second ? "staged two\n" : "staged one\n");
+    await git(cwd, "add", "--", "sample.txt");
+    await writeFile(sample, second ? "unstaged two\n" : "unstaged one\n");
+    if (second) {
+      await rm(join(cwd, "only-in-first.txt"));
+      await writeFile(gate + ".ready", "");
+      const deadline = Date.now() + 12_000;
+      while (!(await access(gate).then(() => true, () => false))) {
+        assert(Date.now() < deadline, "Operator never released the second writer turn");
+        await delay(20);
+      }
+    } else await writeFile(join(cwd, "only-in-first.txt"), "untracked one\n");
+    return second ? "Completed the second revision" : "Completed the first revision";
+  });
 }
 
 function shellArg(value: string): string {

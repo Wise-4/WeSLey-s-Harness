@@ -64,7 +64,7 @@ async function verifyWorkerHistory(page: Page, roomId: string, roleId: string) {
   assert(await history.isHidden());
 }
 
-async function verify(page: Page, flow: 8 | 9, repoRoot: string, url: string, origin: string) {
+async function verify(page: Page, repoRoot: string, url: string, origin: string) {
   async function register(path: string, body: object): Promise<string> {
     const response = await fetch(url + "/api/" + path, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
@@ -76,6 +76,7 @@ async function verify(page: Page, flow: 8 | 9, repoRoot: string, url: string, or
   const role = (handle: string) => register("roles", { handle, displayName: handle, acpCommand: process.execPath, acpArgs: [], rolePrompt: "" });
   const workspaceId = await register("workspaces", { name: "Team fixture", repoRoot });
   const astraRoleId = await role("astra");
+  const neonRoleId = await role("neon");
   const solo = { astraRoleId, maxConcurrency: 7, subagentRoleIds: [] };
   const errors: string[] = [];
   page.setDefaultTimeout(10_000);
@@ -83,7 +84,6 @@ async function verify(page: Page, flow: 8 | 9, repoRoot: string, url: string, or
   page.on("response", response => {
     if (response.status() >= 400 && response.url().includes("/api/")) errors.push(response.url() + " " + response.status());
   });
-  if (flow === 8) await page.addInitScript(team => localStorage.setItem("myharness.team.default", JSON.stringify(team)), solo);
   await page.goto(origin + "?workspace=" + workspaceId);
   const button = (name: string) => page.getByRole("button", { name, exact: true });
   const team = page.getByRole("dialog", { name: "团队配置" });
@@ -94,13 +94,11 @@ async function verify(page: Page, flow: 8 | 9, repoRoot: string, url: string, or
   await button("团队配置").click();
   assert.equal(await owner.inputValue(), astraRoleId);
   assert.equal(await reception.inputValue(), "");
-  assert.equal(await reception.evaluate(element => (element as HTMLSelectElement).required), flow === 8);
-  assert.equal(await button("保存默认团队").isDisabled(), flow === 8);
-  if (flow === 9) {
-    await team.getByRole("spinbutton").fill("7");
-    await button("保存默认团队").click();
-    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("myharness.team.default")!)), solo);
-  } else await button("取消").click();
+  assert.equal(await reception.evaluate(element => (element as HTMLSelectElement).required), false);
+  assert.equal(await button("保存默认团队").isDisabled(), false);
+  await team.getByRole("spinbutton").fill("7");
+  await button("保存默认团队").click();
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("myharness.team.default")!)), solo);
 
   await page.getByTitle("新建房间").click();
   await page.getByRole("textbox", { name: "房间名称" }).fill("Team test");
@@ -113,45 +111,41 @@ async function verify(page: Page, flow: 8 | 9, repoRoot: string, url: string, or
     assert.equal(snapshot.status, 200);
     return (await snapshot.json()).taskState.team;
   };
-  assert.deepEqual(await saved(), flow === 9 ? solo : undefined);
-  if (flow === 9) {
-    const neonRoleId = await role("neon");
-    await page.reload();
-    await editor.waitFor();
-    await button("团队配置").click();
-    assert.equal(await reception.inputValue(), "");
-    assert(await reception.locator(`option[value="${astraRoleId}"]`).evaluate(option => (option as HTMLOptionElement).disabled));
-    await reception.selectOption(neonRoleId);
-    await button("保存团队").click();
-    await team.waitFor({ state: "hidden" });
-    assert.deepEqual(await saved(), { ...solo, neonRoleId });
-    await page.reload();
-    await editor.waitFor();
-    await button("团队配置").click();
-    assert.equal(await reception.inputValue(), neonRoleId);
-    await reception.selectOption("");
-    await button("保存团队").click();
-    await team.waitFor({ state: "hidden" });
-    assert.deepEqual(await saved(), solo);
+  assert.deepEqual(await saved(), solo);
+  await page.reload();
+  await editor.waitFor();
+  await button("团队配置").click();
+  assert.equal(await reception.inputValue(), "");
+  assert(await reception.locator(`option[value="${astraRoleId}"]`).evaluate(option => (option as HTMLOptionElement).disabled));
+  await reception.selectOption(neonRoleId);
+  await button("保存团队").click();
+  await team.waitFor({ state: "hidden" });
+  assert.deepEqual(await saved(), { ...solo, neonRoleId });
+  await page.reload();
+  await editor.waitFor();
+  await button("团队配置").click();
+  assert.equal(await reception.inputValue(), neonRoleId);
+  await reception.selectOption("");
+  await button("保存团队").click();
+  await team.waitFor({ state: "hidden" });
+  assert.deepEqual(await saved(), solo);
 
-    const name = "A".repeat(31) + "😀";
-    const input = page.getByRole("textbox", { name: "我的显示名称" });
-    await button("个人资料").click();
-    await input.fill(name + "x");
-    assert.equal(await input.inputValue(), name);
-    await button("保存资料").click();
-    await page.reload();
-    await button("个人资料").click();
-    assert.equal(await input.inputValue(), name);
-    await button("取消").click();
-    await verifyWorkerHistory(page, roomId!, astraRoleId);
-  }
+  const name = "A".repeat(31) + "😀";
+  const input = page.getByRole("textbox", { name: "我的显示名称" });
+  await button("个人资料").click();
+  await input.fill(name + "x");
+  assert.equal(await input.inputValue(), name);
+  await button("保存资料").click();
+  await page.reload();
+  await button("个人资料").click();
+  assert.equal(await input.inputValue(), name);
+  await button("取消").click();
+  await verifyWorkerHistory(page, roomId!, astraRoleId);
   assert.deepEqual(errors, []);
 }
 
 const root = await realpath(await mkdtemp(join(tmpdir(), "myharness-team-editor-")));
 const repo = join(root, "project");
-const previous = process.env.MYHARNESS_FLOW_VERSION;
 let browser: Awaited<ReturnType<typeof launchTestBrowser>> | undefined;
 try {
   browser = await launchTestBrowser();
@@ -159,24 +153,19 @@ try {
   await run("git", ["init", "--initial-branch=main", "--template=", repo]);
   await run("git", ["-C", repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
     "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "initial"]);
-  for (const flow of [9, 8] as const) {
-    process.env.MYHARNESS_FLOW_VERSION = String(flow);
-    const daemon = await startDaemon(join(root, "v" + flow), 0);
+  const daemon = await startDaemon(join(root, "v9"), 0);
+  try {
+    const proxy = { target: daemon.url, changeOrigin: true, headers: { origin: daemon.url } };
+    const server = await preview({ root: fileURLToPath(web), configFile: false,
+      preview: { host: "127.0.0.1", port: 0, proxy: { "/api": proxy, "/ws": { ...proxy, ws: true } } } });
     try {
-      const proxy = { target: daemon.url, changeOrigin: true, headers: { origin: daemon.url } };
-      const server = await preview({ root: fileURLToPath(web), configFile: false,
-        preview: { host: "127.0.0.1", port: 0, proxy: { "/api": proxy, "/ws": { ...proxy, ws: true } } } });
-      try {
-        const page = await browser.newPage();
-        await verify(page, flow, repo, daemon.url, server.resolvedUrls.local[0]);
-        await page.close();
-      } finally { await server.close(); }
-    } finally { await daemon.close(); }
-  }
-  console.log("PASS V9 Astra-only defaults, dual leads and back, Unicode name, versioned worker history, V8 Neon requirement");
+      const page = await browser.newPage();
+      await verify(page, repo, daemon.url, server.resolvedUrls.local[0]);
+      await page.close();
+    } finally { await server.close(); }
+  } finally { await daemon.close(); }
+  console.log("PASS V9 Astra-only defaults, dual leads and back, Unicode name, versioned worker history");
 } finally {
   await browser?.close();
-  if (previous === undefined) delete process.env.MYHARNESS_FLOW_VERSION;
-  else process.env.MYHARNESS_FLOW_VERSION = previous;
   await rm(root, { recursive: true, force: true });
 }

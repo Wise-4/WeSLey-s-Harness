@@ -30,11 +30,11 @@ try {
   for (const workspaceId of ["primary", "other"]) {
     store.putWorkspace({ id: workspaceId, name: workspaceId, repoRoot: join(root, workspaceId), defaultBranch: "main", createdAt: 1 });
   }
-  function create(roomId: string, workspaceId = "primary", v9 = true): RoomRecord {
+  function create(roomId: string, workspaceId = "primary"): RoomRecord {
     const room: RoomRecord = {
       id: roomId, workspaceId, title: roomId, status: "idle", createdAt: 1, updatedAt: 1,
       taskState: { roomId, mandateEpoch: 1, inboxGroup: "idle",
-        organization: { phase: "neon", nodes: [], request: "Memory fixture", revisionCount: 0, ...(v9 && { flowVersion: 9 }) } },
+        organization: { phase: "neon", nodes: [], request: "Memory fixture", revisionCount: 0, flowVersion: 9 } },
     };
     store.createRoom(room);
     return room;
@@ -42,7 +42,6 @@ try {
   const room = create("room");
   const sibling = create("sibling");
   const foreign = create("foreign", "other");
-  const legacy = create("legacy", "primary", false);
   const statement = "Ferry 由公司免费提供。慢任务可以排队，先保证验证。";
   const human = store.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: statement });
   const source = human.id;
@@ -119,8 +118,7 @@ try {
   const beforeEdit = profiles.read("facts", "primary");
   profiles.save("facts", "primary", beforeEdit.markdown.replace("Verified build command", "Operator corrected the command"), beforeEdit.revision);
   assert.equal(profiles.read("facts", "primary").evidence, undefined);
-  profiles.upsert(legacy, role.id, write("facts", "legacy", "Legacy notes remain supported"));
-  assert.match(profiles.read("facts", "primary").markdown, /Legacy notes remain supported/);
+  assert.throws(() => profiles.upsert(room, role.id, write("facts", "unverified", "Unsourced fact")), /source event/);
 
   const attempt = (nodeId: string, turnId: string, startedAt: number, snapshot?: WorkerExecutionSnapshot) => {
     store.startWorkerAttempt(room, role.id, { nodeId, turnId, startedAt });

@@ -33,7 +33,7 @@ async function verify() {
     const room = { id:"room",title:"Slow adapter",workspaceId:"ws",status:"idle",createdAt:1,updatedAt:2,
       taskState:{ roomId:"room",mandateEpoch:0,inboxGroup:"idle",team:{astraRoleId:"astra",subagentRoleIds:[],maxConcurrency:2} },
       events:[history("astra", 1,options("remembered",["remembered"],["low"],[true])),history("astra", 2),history("other", 3)],
-      liveTurns:[],queue:[],streamSeq:0,sessions:[],messageFlowVersion:9 };
+      liveTurns:[],queue:[],streamSeq:0,sessions:[] };
 
     // Deliberately hold the discovery requests. Interacting before they resolve is the performance contract.
     const pending: Route[] = [];
@@ -45,7 +45,7 @@ async function verify() {
       const path = new URL(request.url()).pathname;
       if (path.endsWith("/options")) { pending.push(route); return; }
       if (request.method() !== "GET") writes.push(request.postDataJSON());
-      const json = path === "/api/runtime" ? {newFlow:9} : path === "/api/roles" ? roles
+      const json = path === "/api/roles" ? roles
         : path === "/api/roles/presets" ? [{...codex,recent:[
           {roleId:"astra",profileVersion:1,...options("a",["a","recovered"],["high","low"],[false])},
         ]},claude]

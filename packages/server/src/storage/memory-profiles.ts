@@ -198,14 +198,9 @@ export class MemoryProfiles {
     }));
   }
 
-  private validateProvenance(room: RoomRecord, input: MemoryEntryInput & { provenance?: MemoryEntryProvenance }): MemoryEntryProvenance | undefined {
+  private validateProvenance(room: RoomRecord, input: MemoryEntryInput & { provenance?: MemoryEntryProvenance }): MemoryEntryProvenance {
     const provenance = input.provenance;
-    if (!provenance) {
-      if (room.taskState.organization?.flowVersion === 9 || room.taskState.conversation) {
-        throw new HttpError(400, "Memory writes require a public source event and its evidence kind");
-      }
-      return;
-    }
+    if (!provenance) throw new HttpError(400, "Memory writes require a public source event and its evidence kind");
     if (!["explicit", "observed", "inferred"].includes(provenance.kind) ||
       !Number.isSafeInteger(provenance.sourceEventId) || provenance.sourceEventId <= 0) {
       throw new HttpError(400, "Provide a valid memory evidence kind and source event");

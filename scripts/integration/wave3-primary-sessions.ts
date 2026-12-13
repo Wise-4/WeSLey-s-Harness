@@ -1,3 +1,4 @@
+import { auditResult, roster, turnTools } from "./fixtures/engineering.js";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -13,7 +14,7 @@ import { agent, methods, ndJsonStream, type NewSessionRequest } from "@agentclie
 import type { DeliveryPreview, DiffSourceResult, ManagedWorktree, RoleProfile } from "../../packages/shared/src/index.js";
 import type { RoomEvent, RoomRecord } from "../../packages/server/src/storage/store.js";
 
-type Scope = "neon" | "astra" | "review" | "direct" | "subagent";
+type Scope = "neon" | "begin" | "astra" | "review" | "accept" | "explain" | "direct" | "subagent";
 type View = RoomRecord & { hasActiveJob: boolean; events: RoomEvent[] };
 interface Scene { wave: number; astraId: string; hold?: boolean; task?: boolean }
 interface Trace { wave: number; role: string; scope: Scope; method: "new" | "load"; id: string; cwd: string; token: string; pid: number }
@@ -50,11 +51,6 @@ async function fixture(root: string, role: string) {
     url = server.url;
     return { modes: { currentModeId: mode, availableModes: [{ id: "readonly", name: "Read only" }, { id: "edit", name: "Edit" }] } };
   };
-  async function call(name: string, args: unknown) {
-    const response = await rpc(url, "tools/call", { name, arguments: args });
-    const body = await response.json() as { result?: { isError?: boolean }; error?: unknown };
-    assert(response.ok && body.result && !body.result.isError && !body.error, JSON.stringify(body));
-  }
   await agent().onRequest(methods.agent.initialize, ({ params }) => ({
     protocolVersion: params.protocolVersion, agentCapabilities: { loadSession: true, mcpCapabilities: { http: true } },
   })).onRequest(methods.agent.session.new, ({ params }) => {
@@ -75,7 +71,9 @@ async function fixture(root: string, role: string) {
     assert.equal(params.sessionId, sessionId);
     const prompt = params.prompt.flatMap(block => block.type === "text" ? [block.text] : []).join("\n");
     const { tier } = JSON.parse(/<pinned_task_state>\n(.+)\n/u.exec(prompt)![1]!) as { tier: Scope };
-    const scope = tier === "neon" && mode === "readonly" ? "review" : tier;
+    const { tools, call } = await turnTools(url);
+    const scope: Scope = tools.includes("begin_engineering") ? "begin" : tools.includes("submit_audit") ? "review"
+      : tools.includes("accept_result") ? "accept" : tier === "neon" && mode === "readonly" ? "explain" : tier;
     const { wave, astraId, hold, task } = JSON.parse(await readFile(join(root, "scene.json"), "utf8")) as Scene;
     const trace: Trace = { wave, role, scope, method, id: sessionId, cwd, token: url, pid: process.pid };
     await appendFile(tracePath(root), JSON.stringify(trace) + "\n");
@@ -84,10 +82,16 @@ async function fixture(root: string, role: string) {
     }
     if (scope === "neon" && task) {
       await call("assign_astra", { background: foreignPrompt, goal: `Deliver wave ${wave}`, constraints: [], preferences: "" });
+    } else if (scope === "begin") {
+      await call("begin_engineering", { acceptance: [`Deliver wave ${wave}`], reviewerRoleId: roster(prompt).neonRoleId });
+    } else if (scope === "accept") {
+      await call("accept_result", { summary: `Wave ${wave} accepted` });
     } else if (scope === "astra") {
       assert(!prompt.includes(foreignPrompt), "Astra must keep its restricted routing context");
       if (wave === 1 && !prompt.includes("Worker batch ")) {
-        await call("assign_workers", { tasks: ["left", "right"].map(task => ({ roleId: astraId, task: `Prepare ${task} worker file` })) });
+        await call("assign_workers", { tasks: ["left", "right"].map(task => ({
+          roleId: astraId, task: `Prepare ${task} worker file`, planItemKey: task, writeScope: [task + ".txt"], rationale: "Own " + task,
+        })) });
       } else {
         const name = `wave${wave}.txt`;
         await writeFile(join(cwd, name), `wave ${wave}`);
@@ -96,15 +100,17 @@ async function fixture(root: string, role: string) {
             `import { existsSync } from "node:fs"; if (!existsSync(${JSON.stringify(name)})) process.exit(1);`] } });
       }
     } else if (scope === "subagent") {
-      const side = /Prepare (left|right) worker file$/u.exec(prompt.trimEnd())![1]!;
+      const side = /Prepare (left|right) worker file\n\n\{"planItemKey":/u.exec(prompt)![1]!;
       await writeFile(join(cwd, `${side}.txt`), `${side} worker`);
     } else if (scope === "review") {
       assert((await readFile(join(cwd, `wave${wave}.txt`), "utf8")).includes(`wave ${wave}`));
+      assert(!tools.includes("assign_workers") && !tools.includes("accept_result"));
+      await call("submit_audit", auditResult(prompt, `Wave ${wave} verified`));
+    } else if (scope === "explain") {
       const { outcome } = await client.request(methods.client.session.requestPermission, { sessionId, toolCall: {
-        toolCallId: "review-write", title: "Edit verified file", kind: "edit", locations: [{ path: join(cwd, `wave${wave}.txt`) }],
+        toolCallId: "explain-write", title: "Edit verified file", kind: "edit", locations: [{ path: join(cwd, `wave${wave}.txt`) }],
       }, options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] });
       assert.deepEqual(outcome, { outcome: "selected", optionId: "deny" });
-      await call("review", { verdict: "approve", summary: `Wave ${wave} verified` });
     }
     await client.notify(methods.client.session.update, { sessionId,
       update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `${role} ${scope} wave ${wave}` } },
@@ -196,7 +202,7 @@ async function verify() {
       try { return db.getRoomRoleSession(room.id, roleId); }
       finally { db.close(); }
     };
-    const send = (text: string) => api<RoomEvent>(path + "/messages", 202, "POST", { text });
+    const send = (text: string) => api<RoomEvent>(path + "/messages", 202, "POST", { text, recipient: "team" });
     const view = () => api<View>(path + "?diff=0");
     const settle = () => until("room did not settle", async () => {
       const room = await view();
@@ -326,7 +332,9 @@ async function verify() {
     assert.equal(currentTree?.path, cwd);
     assert.equal(currentTree?.id, second.taskState.taskBranch!.slice("feat/myharness-".length));
 
-    const secondTraces = (await traces()).filter(trace => trace.wave === 2);
+    const secondWave = (await traces()).filter(trace => trace.wave === 2);
+    assert.deepEqual(secondWave.map(trace => trace.scope), ["neon", "begin", "astra", "review", "accept", "explain"]);
+    const secondTraces = secondWave.filter(({ scope }) => ["neon", "astra", "review"].includes(scope));
     assert.deepEqual(secondTraces.map(({ scope, method, id }) => [scope, method, id]), [
       ["neon", "load", firstNeon.id], ["astra", "load", firstAstra.id], ["review", "new", secondTraces[2]!.id],
     ]);
@@ -353,7 +361,9 @@ async function verify() {
     const third = await settle();
     assert.equal(third.taskState.organization?.phase, "done", JSON.stringify(third.events.slice(-5)));
     const thirdTraces = (await traces()).filter(trace => trace.wave === 3);
-    assert.deepEqual(thirdTraces.map(trace => trace.method), ["new", "new", "new"]);
+    assert.deepEqual(thirdTraces.map(trace => [trace.scope, trace.method]), [
+      ["neon", "new"], ["begin", "new"], ["astra", "new"], ["review", "new"], ["accept", "new"], ["explain", "load"],
+    ]);
     assert.notEqual(sessions(neon.id)?.acpSessionId, firstNeon.id);
     assert.notEqual(sessions(astra.id)?.acpSessionId, firstAstra.id);
     assert.equal(third.taskState.worktreePath, cwd);
@@ -371,6 +381,7 @@ async function verify() {
 
     const legacyRoom = await api<RoomRecord>(workspacePath + "/rooms", 201, "POST", { title: "Legacy epoch worktree" });
     const legacyRoomPath = `/rooms/${legacyRoom.id}`;
+    legacyRoom.taskState.team = { ...legacyRoom.taskState.team!, neonRoleId: neon.id };
     const legacyId = `${legacyRoom.id}-1`;
     const legacyCwd = join(data, "worktrees", legacyId);
     const legacyBranch = `feat/myharness-${legacyId}`;

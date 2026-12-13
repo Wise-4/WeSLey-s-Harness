@@ -101,8 +101,6 @@ async function fixture(handle: string, root: string) {
 }
 
 async function verify() {
-  const previous = process.env.MYHARNESS_FLOW_VERSION;
-  process.env.MYHARNESS_FLOW_VERSION = "9";
   const root = await realpath(await mkdtemp(join(tmpdir(), "myharness-v9-publication-")));
   const repo = join(root, "repo"), data = join(root, "state");
   let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
@@ -239,7 +237,6 @@ async function verify() {
     console.log("PASS V9 publication/SQLite gap, dirty recovery refusal, unknown ACP write reconciliation, and late material invalidating acceptance without rerunning implementation");
   } finally {
     await daemon?.close();
-    if (previous === undefined) delete process.env.MYHARNESS_FLOW_VERSION; else process.env.MYHARNESS_FLOW_VERSION = previous;
     await rm(root, { recursive: true, force: true });
   }
 }

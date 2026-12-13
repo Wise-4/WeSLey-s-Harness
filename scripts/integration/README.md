@@ -12,7 +12,6 @@ pnpm p2:accept
 
 | 入口 | 验证内容 |
 | --- | --- |
-| `pnpm v8:accept` | 真实 ACP stdio 测试适配器、主对话和直聊写入、推送权限回调、全量花名册与限选执行池、短路交付、同角色多实例、子树合入与冲突、终审返工、用户拍板 |
 | `node --import tsx scripts/integration/ux-command-policy.ts` | 明确指令与否定/条件句、推送和发布授权作用域、Git 元数据与只读门禁。测试仅请求权限 |
 | `pnpm exec tsx scripts/integration/ux-v4-prism.ts` | 主题迁移、状态收件箱、空执行池可保存、简报与历史拍板、执行树与历史/直聊参与角色、Markdown 折叠、文件页的 SSR，以及角色创建、重启恢复与忽略提示的 HTTP 回归 |
 | `node --import tsx scripts/integration/ux-v3-files.ts` | 真实 Git 目录、文件搜索与预览接口，覆盖主仓库和任务工作区、过期根目录、路径隔离和搜索限额 |
@@ -29,7 +28,7 @@ pnpm p2:accept
 | `wave2-worker-recovery.ts` | 独立 daemon 在派单、子提交、父树应用窗口异常退出，换端口对账，核验调用次数、人工暂存和冲突工作树 |
 | `wave2-worker-feedback.ts` | 真实 ACP 名册、按节点归因的测试、经验版本冲突、跨工作区隔离和浏览器编辑清空 |
 | `wave2-composer-browser.ts` | Chromium 真实键盘、剪贴板和中文合成，验证列表、文件角色补全、附件、切房和 Diff 草稿 |
-| `wave3-steering.ts` | Chromium 两种发送方式、纠偏正文与附件的实际 ACP prompt、已完成节点保留、验证与旧终审中断、FIFO、并发纪元门禁及重启 |
+| `wave3-steering.ts` | Chromium 两种发送方式、纠偏正文与附件的实际 ACP prompt、已完成节点保留、验证与独立审查中断、FIFO、并发纪元门禁及重启 |
 | `wave3-decision.ts` | HTTP / SQLite 单次消费、预设附补充与自定义答复，返工上限只读复审中纠偏和更新验证命令，Chromium 提交与刷新回显 |
 | `wave3-diff-review.ts` | Git 行锚点和版本核验、生产包交办、归档访问和恢复、整改中纠偏与中间提交归因、人工核销、旧草稿、验收树无变化或改写提交历史的拒绝路径、受保护路径历史核验、换端口重启 |
 | `wave3-worker-setup.ts` | 两个并行 worker 的真实 pnpm 离线安装和局部测试、主仓配置在派单期间变化时的副本一致性、失败重试、Stop 恢复与人工暂存保护 |
@@ -53,7 +52,31 @@ node --import tsx scripts/integration/ux-chat-timeline-browser.ts "<Chrome 或 C
 
 分别覆盖热切首帧与草稿、通知交互与权限、长时间线阅读锚点与流更新。以相同的 Playwright 配置运行 `node --import tsx scripts/integration/p1-acp-pool.ts --browser`，可经由真实 daemon 和 Vite 代理验证人工解绑的 PID 展示、取消、二次确认及时间线记录。系统桌面横幅及商业模型单独实机验收。
 
-## V9 专项
+### 跨房间历史定位基准
+
+从生产构建加载完整服务，使用独立的 Git 仓库、SQLite 和 Chrome。将每版完整检出放在不同目录，分别安装和构建，再运行相同的驱动。历史对照环境变量只供旧版进程选用 Astra。
+
+```bash
+node --import tsx scripts/integration/history-jump-benchmark.ts --sizes 200,1000,10000 --samples 5 --warmup 1 .
+node --import tsx scripts/integration/history-jump-benchmark.ts --engineering --sizes 10000 --samples 5 --warmup 1 .
+node --import tsx scripts/integration/history-jump-benchmark.ts --primary --sizes 100000 --samples 30 --warmup 1 .
+```
+
+压力档在改动前锁定为 10 万条中性消息，点击此前未打开房间里的第 9 条命中。默认动效，校验目标原文和相邻正文，连续四帧位置与高度变化不超过 0.5 px 时取首帧。独立启动三组，排除预热，合并 90 个样本取升序第 86 个值。输入到搜索结果、点击到首帧、稳定可读、总时间和数据量分开报告。不要把这个压力档当作所有房间的体验。
+
+## 按行为核对旧流程退出
+
+| 需要保留的行为 | 测试入口 |
+| --- | --- |
+| 数据隔离，旧库不能进入恢复与队列 | `v1-storage-git` |
+| 主脑点名、执行池与独立验收 | `v9-single-lead`、`v9-team-editor-browser`、`v9-work-plan` |
+| 派单恢复、冲突与重复授权 | `wave2-worker-recovery`、`v9-conflict-recovery`、`v9-operator-messages` |
+| 自由答复、纠偏与归档只读 | `wave3-decision`、`wave3-steering`、`wave3-diff-review` |
+| 角色提示隔离与跨轮写者会话 | `wave2-worker-feedback`、`wave3-primary-sessions` |
+
+旧版特有的短任务派单、Neon 终审和版本切换随旧流程退出。通用用例改用实际工程动作，不能用旧套件数量代替行为核对。
+
+## 对话与工程专项
 
 方案授权回归覆盖活动时的重复批准和排队、错误或否定目标、工作树前缀歧义、已批准方案的首个隔离回合，以及移除检出目录后原验收提交的交付目标。
 
@@ -68,16 +91,16 @@ node --import tsx scripts/integration/ux-chat-timeline-browser.ts "<Chrome 或 C
 | v9-addressed-resume | 真实项目目录写入、换端读回、直聊续接增量材料、原主任务保持暂停、两个 WS 与列表投影一致，以及断连后的核对不重写。 |
 | v9-conversation-browser | 收件人与状态、延迟加载输入框不遮挡末行、后台暂停折叠、恢复、实时帧竞态、方案原文跳转、按分支授权、草稿保存、任务依赖、冲突、补充、按需加载 Diff、窄屏验收和预检入口。 |
 | v9-tool-continuation | 真实 ACP 失败/拒绝后的有限补答、部分输出、Stop、鉴权、断连、已派工或写入不重放。 |
-| v9-operator-messages | 普通消息→提案→go，重复提交、并发点名追问、补材和开关回退后的旧回执。 |
+| v9-operator-messages | 普通消息→提案→go，重复提交、并发点名追问、补材和重启后的请求回执。 |
 | v9-work-context / v9-cutoff-replay | 有界召回、过期和未来证据、旧尝试未知、冷启动与 Mine 截止点对照。 |
 | v9-engineering-ownership | 三类结案、独立审查、审查恢复状态、修订撤销、相同树复验、Neon 冷恢复只补简报。 |
 | v9-publication-recovery | Git 引用已发布、SQLite 事务未完成时只补结算；未确认写入先核对；晚到补材刷新审查与接受。 |
 | v9-work-plan | 旧接待转单主脑、保护未出场的审查者、调查消息不重复通知、鉴权错误归因。挂起的旧接待 → Astra 直聊调查和提案 → 普通消息批准 → 同仓 linked worktree 派工。验证冷启动续接、Neon 并行问进度、目标基线、重复批准、失败后对话恢复、A/B/C 的执行次数和输入提交。实测旧方案与移动基线拒绝、脏树拦截、还原后实际合入目标工作树。 |
 | v9-conflict-recovery | 四个真实 Git 文本冲突由 Astra 修复；依赖只能消费验证后的父树提交，核对工作区通知数量。 |
 | v9-memory-feedback | 偏好来源、删除与撤销、旧库迁移、跨房同名节点、配置归因、独立测试和重试成本。 |
-| v9-single-lead | 单主脑普通首句、个人偏好、授权、同角色独立派工与审计、验收后简报事务中断、目标变化时补回结论、版本切回。 |
-| v9-team-editor-browser | 真实 V8 和 V9 服务、当前及新房间默认团队、Unicode 昵称，含按配置查看派工档案、未知配置和键盘操作。 |
-| v9-operator-instructions | 全局个人指令作用域、双窗口并发编辑、旧版本冲突、清空、冷启动、会话隔离、只读约束及 V8 兼容。 |
+| v9-single-lead | 单主脑普通首句、个人偏好、授权、同角色独立派工与审计、验收后简报事务中断、目标变化时补回结论。 |
+| v9-team-editor-browser | 真实 Astra 服务、当前及新房间默认团队、Unicode 昵称，含按配置查看派工档案、未知配置和键盘操作。 |
+| v9-operator-instructions | 全局个人指令作用域、双窗口并发编辑、旧版本冲突、清空、冷启动、会话隔离、只读约束与默认团队。 |
 | v9-acp-recovery | ACP 临时握手错误、加载原 ID、缺方法、错 ID、旧 MCP 令牌、总时限、Stop 与提示后不重放。 |
 
 离线示例：`python3 scripts/analysis/worker-feedback.py --database <SQLite路径> --workspace-id <工作区ID>`；额外传 `--duckdb <独立分析文件>` 时才需本机 Python 安装 DuckDB。对账测试：`uv run --no-project --isolated --with duckdb==2.0.1 python scripts/analysis/test-worker-feedback.py`。

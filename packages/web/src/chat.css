@@ -579,6 +579,8 @@
   font-size: var(--fs-control);
 }
 .mh-composer-route {
+  flex: none;
+  max-width: 52%;
   gap: 4px;
   color: var(--accent-ink);
   font-weight: 560;
@@ -589,7 +591,6 @@
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-.mh-composer-address > .mh-composer-route { flex: none; max-width: 52%; }
 .mh-composer-address > small { color: var(--muted); font-size: var(--fs-meta); }
 .mh-composer-recipients { gap: 2px; overflow-x: auto; scrollbar-width: none; }
 .mh-recipient-model, .mh-composer-recipients select {
@@ -634,7 +635,6 @@
   padding: 4px 9px 9px;
 }
 
-.mh-composer-bar > .mh-composer-route { margin-inline-start: auto; font-size: var(--fs-meta); }
 .mh-composer-bar .icon-button { width: 28px; height: 28px; }
 .mh-composer-actions { display: flex; align-items: center; margin-inline-start: auto; gap: 5px; }
 .mh-composer-actions .button:not(.primary) {
@@ -652,7 +652,7 @@
   .mh-composer-address { gap: 5px; font-size: 12px; flex-wrap: wrap; }
   .mh-recipient-model { display: none; }
   .mh-composer-recipients button { padding: 4px; }
-  .mh-composer-address > .mh-composer-route { max-width: 100%; }
+  .mh-composer-route { max-width: 100%; }
   .mh-composer-recipients select { width: 6em; }
   .mh-composer-actions small { display: none; }
 }
@@ -671,7 +671,6 @@
 .mh-failed-reply > strong { display: flex; align-items: center; gap: 5px; color: var(--warning); }
 .mh-failed-reply ul { display: grid; gap: 4px; list-style: none; margin: 0; padding: 0; }
 .mh-failed-reply li { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 8px; overflow-wrap: anywhere; }
-.mh-failed-reply .button { min-height: 26px; padding: 3px 7px; }
 .mh-mentions {
   position: absolute;
   box-sizing: border-box;

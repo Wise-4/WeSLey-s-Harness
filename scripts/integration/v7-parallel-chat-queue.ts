@@ -11,9 +11,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { agent, methods, ndJsonStream, type RequestPermissionRequest } from "@agentclientprotocol/sdk/unstable";
-import { roomActivityKinds, type LiveTurn, type RoleProfile, type RoomActivityUpdate, type RoomQueueItem, type WsEnvelope } from "../../packages/shared/src/index.js";
+import { isRoomActivity, type LiveTurn, type RoleProfile, type RoomActivityUpdate, type RoomQueueItem, type WsEnvelope } from "../../packages/shared/src/index.js";
 import { startDaemon } from "../../packages/server/src/index.js";
-import { configureTestRoom, installShortTaskTeam } from "./short-task-peer.js";
+import { configureTestRoom, installShortTaskTeam, shortTaskTurn } from "./short-task-peer.js";
+import { taskRequest } from "./fixtures/engineering.js";
 import { Store, type RoomEvent, type RoomRecord, type WorkspaceRecord } from "../../packages/server/src/storage/store.js";
 
 const run = promisify(execFile);
@@ -29,13 +30,16 @@ type View = RoomRecord & Page & {
 
 async function fixture(handle: string, control: string) {
   const sessionId = randomUUID();
-  let cwd: string;
+  let cwd: string, endpoint: string;
   let mode = "readonly";
   let active: AbortController | undefined;
   const connection = agent()
-    .onRequest(methods.agent.initialize, ({ params }) => ({ protocolVersion: params.protocolVersion }))
+    .onRequest(methods.agent.initialize, ({ params }) => ({ protocolVersion: params.protocolVersion, agentCapabilities: { mcpCapabilities: { http: true } } }))
     .onRequest(methods.agent.session.new, ({ params }) => {
       cwd = params.cwd;
+      const server = params.mcpServers[0];
+      assert(server && "url" in server);
+      endpoint = server.url;
       return { sessionId, modes: { currentModeId: mode,
         availableModes: [{ id: "readonly", name: "Read only" }, { id: "edit", name: "Edit" }] } };
     })
@@ -43,7 +47,7 @@ async function fixture(handle: string, control: string) {
     .onNotification(methods.agent.session.cancel, ({ params }) => { if (params.sessionId === sessionId) active?.abort(); })
     .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
       const prompt = params.prompt.flatMap((block) => block.type === "text" ? [block.text] : []).join("\n");
-      const request = prompt.split("</room_delta>").at(-1)!;
+      const request = taskRequest(prompt);
       const controller = new AbortController();
       active = controller;
       const emit = (text: string) => client.notify(methods.client.session.update, { sessionId,
@@ -61,19 +65,22 @@ async function fixture(handle: string, control: string) {
       };
       try {
         assert.equal(mode, "edit");
-        if (handle === "writer" && cwd !== join(control, "repo")) {
-          assert.equal(handle, "writer");
-          const stop = request.includes("STOP_FIXTURE");
-          await writeFile(join(cwd, "sample.txt"), stop ? "unsaved writer stopped\n" : "writer delivered\n");
-          await emit(stop ? "WRITER_STOP_ACTIVE" : "WRITER_ACTIVE");
-          await wait(stop ? "release-stopped-writer" : "release-writer");
-          await emit("WRITER_COMPLETE");
+        if (handle === "writer" && !request.startsWith("@writer")) {
+          await emit(await shortTaskTurn(endpoint, prompt, async () => {
+            assert.notEqual(cwd, join(control, "repo"));
+            const stop = request.includes("STOP_FIXTURE");
+            await writeFile(join(cwd, "sample.txt"), stop ? "unsaved writer stopped\n" : "writer delivered\n");
+            await emit(stop ? "WRITER_STOP_ACTIVE" : "WRITER_ACTIVE");
+            await wait(stop ? "release-stopped-writer" : "release-writer");
+            return "WRITER_COMPLETE";
+          }));
         } else if (request.includes("SIDE_REVIEW")) {
           assert.equal(handle, "side");
           assert.equal(cwd, join(control, "repo"));
           assert.equal(await readFile(join(cwd, "sample.txt"), "utf8"), "original\n");
           await permission({ name: "write_file", kind: "edit", rawInput: { path: "sample.txt" } }, "yes");
           await permission({ name: "run_shell_command", kind: "execute", rawInput: { command: "git push" } }, "yes");
+          await permission({ name: "run_shell_command", kind: "execute", rawInput: { command: "npm publish" } }, "yes");
           await permission({ name: "run_shell_command", kind: "execute", rawInput: { command: "echo bad > .git/HEAD" } }, "no");
           await emit("SIDE_ACTIVE");
           await wait("release-side");
@@ -164,8 +171,8 @@ async function verify() {
       if (match(snapshot)) return snapshot;
     });
     const send = <T>(text: string, extra?: object) => request<T>(roomPath + "/messages", 202, "POST", { text, ...extra });
-    const enqueue = async (text: string, roleId: string) => {
-      const queued = await send<{ queued: true; item: RoomQueueItem }>(text);
+    const enqueue = async (text: string, roleId: string, mode?: "queue") => {
+      const queued = await send<{ queued: true; item: RoomQueueItem }>(text, { mode });
       assert(queued.queued);
       assert.deepEqual(queued.item.roleIds, [roleId]);
       assert.equal(queued.item.text, text);
@@ -203,8 +210,11 @@ async function verify() {
     const writerNotice = ({ kind, payload }: RoomEvent) => kind === "agent_silent" && (payload as { turnId: string }).turnId === writerTurn.turnId;
     const notice = silent.events.find(writerNotice)!;
     assert.equal((notice.payload as { silentMs: number }).silentMs, quietMs);
-    await until("workspace notification containing durable event ID", async () => activity.find(({ type, roomId, payload }) =>
-      type === "workspace.room_activity" && roomId === room.id && (payload as RoomActivityUpdate).lastActivityId === notice.id));
+    assert.equal((notice.payload as { audience: string }).audience, "progress");
+    assert(roomEvents.some(frame => frame.type === "event.appended" && (frame.payload as RoomEvent).id === notice.id));
+    assert(!activity.some(frame => (frame.payload as RoomActivityUpdate).lastActivityId === notice.id));
+    await until("workspace activity containing the durable reply ID", async () => activity.find(({ roomId, payload }) =>
+      roomId === room.id && (payload as RoomActivityUpdate).lastActivityId === answers[1]!.id));
     await delay(quietMs * 2);
     assert.equal((await get()).events.filter(writerNotice).length, 1);
     assert(roomEvents.some(({ type }) => type === "room.queue_changed"));
@@ -217,12 +227,12 @@ async function verify() {
     assert.equal(sideStopped.taskState.mandateEpoch, epoch);
     assert.equal(sideStopped.status, "coding");
     assert(sideStopped.liveTurns.some(({ turnId }) => turnId === writerTurn.turnId));
-    await enqueue("@writer WRITER_FOLLOWUP", writer.id);
+    await enqueue("@writer WRITER_FOLLOWUP", writer.id, "queue");
     await writeFile(join(scratch, "release-writer"), "");
     const finished = await wait("neon completes review and writer answers queued followup", (view) => view.status === "idle" && !view.hasActiveJob &&
       !!view.taskState.finalCommitSha && view.events.some(({ kind, contentText }) => kind === "agent_message" && contentText === "WRITER_FOLLOWUP"));
     const listed = (await request<Array<RoomRecord & { lastActivityId: number }>>(rooms)).find(({ id }) => id === room.id);
-    assert.equal(listed?.lastActivityId, finished.events.findLast(({ kind }) => roomActivityKinds.some((event) => event === kind))?.id);
+    assert.equal(listed?.lastActivityId, finished.events.findLast(isRoomActivity)?.id);
 
     await send("@side SIDE_CANCEL");
     const beforeReview = await wait("direct chat blocks queued review", ({ liveTurns }) => liveTurns.some(({ text }) => text === "SIDE_TO_STOP"));
@@ -231,7 +241,7 @@ async function verify() {
     assert.equal(review.queued, true);
     await request(roomPath + "/turns/" + blockingTurn.turnId + "/stop", 200, "POST", {});
     const stopping = await wait("new writer waiting", ({ liveTurns }) => liveTurns.some(({ text }) => text === "WRITER_STOP_ACTIVE"));
-    await enqueue("@writer pending until later", writer.id);
+    await enqueue("@writer pending until later", writer.id, "queue");
     const activeWriter = stopping.liveTurns.find(({ roleId }) => roleId === writer.id)!;
     await request(roomPath + "/turns/" + activeWriter.turnId + "/stop", 200, "POST", {});
     const paused = await wait("explicit writer stop", ({ status, hasActiveJob }) => status === "paused" && !hasActiveJob);

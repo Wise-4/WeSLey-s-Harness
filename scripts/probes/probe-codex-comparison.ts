@@ -143,7 +143,6 @@ async function throughHarness(root: string, cwd: string, config: string, role: R
     store.putRole(profile); store.putRole({ ...profile, id: neonId, handle: "neon", displayName: "Neon" });
     store.createRoom(room);
   } finally { store.close(); }
-  const previous = process.env.MYHARNESS_FLOW_VERSION; process.env.MYHARNESS_FLOW_VERSION = "9";
   const daemon = await startDaemon(data, 0);
   const start = performance.now();
   try {
@@ -171,7 +170,6 @@ async function throughHarness(root: string, cwd: string, config: string, role: R
       tools: result.activity?.toolCount ?? 0, contextBytes: result.contextDelivery?.inputBytes };
   } finally {
     await daemon.close();
-    if (previous === undefined) delete process.env.MYHARNESS_FLOW_VERSION; else process.env.MYHARNESS_FLOW_VERSION = previous;
   }
 }
 

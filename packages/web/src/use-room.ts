@@ -33,12 +33,11 @@ export function roomUpdate(view: RoomDetail, envelope: WsEnvelope): RoomDetail {
   switch (envelope.type) {
     case "room.state_changed": {
       const { status, taskState, displayState, archivedAt, hasActiveJob, activeRoleIds, activeTurnIds,
-        messageFlowVersion, conversationRoleId, resumeTarget, organizationResumeRoleId } = envelope.payload as RoomStateChanged;
+        conversationRoleId, resumeTarget, organizationResumeRoleId } = envelope.payload as RoomStateChanged;
       const clear = taskState.mandateEpoch !== view.taskState.mandateEpoch;
-      const routing = hasActiveJob === undefined ? {} : { hasActiveJob };
       const liveTurns = activeTurnIds ? view.liveTurns.filter(({ turnId }) => activeTurnIds.includes(turnId)) : clear ? [] : view.liveTurns;
       return { ...next, status, taskState, displayState, updatedAt: Math.max(view.updatedAt, envelope.ts),
-        ...routing, ...(messageFlowVersion !== undefined && { messageFlowVersion, conversationRoleId, resumeTarget, organizationResumeRoleId }),
+        conversationRoleId, resumeTarget, organizationResumeRoleId, ...(hasActiveJob !== undefined && { hasActiveJob }),
         ...(archivedAt !== undefined && { archivedAt }),
         ...(archivedAt !== undefined && archivedAt !== (view.archivedAt ?? null) && { diff: undefined }), ...(activeRoleIds && { activeRoleIds }), liveTurns };
     }
@@ -80,10 +79,6 @@ export function roomUpdate(view: RoomDetail, envelope: WsEnvelope): RoomDetail {
       return { ...next, queue: (envelope.payload as { queue: RoomQueueItem[] }).queue };
     case "diff.updated":
       return { ...next, diff: envelope.payload as GitDiff };
-    case "turn.retries_changed": {
-      const { retryableTurnIds } = envelope.payload as { retryableTurnIds: string[] };
-      return { ...next, retryableTurnIds };
-    }
     default: return next;
   }
 }

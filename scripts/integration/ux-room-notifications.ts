@@ -13,32 +13,33 @@ import { agent, methods, ndJsonStream } from "@agentclientprotocol/sdk/unstable"
 import type { RoleProfile, RoomActivityUpdate, WsEnvelope } from "../../packages/shared/src/index.js";
 import { startDaemon } from "../../packages/server/src/index.js";
 import type { RoomEvent, RoomRecord, WorkspaceRecord } from "../../packages/server/src/storage/store.js";
-import { configureTestRoom, installShortTaskTeam } from "./short-task-peer.js";
+import { taskRequest } from "./fixtures/engineering.js";
+import { configureTestRoom, installShortTaskTeam, runTaskPeer } from "./short-task-peer.js";
 
 const fixtureFlag = "--room-notifications-acp";
 const git = promisify(execFile);
 type Activity = WsEnvelope<RoomActivityUpdate>;
 
 async function fixture(handle: string) {
+  if (handle === "writer") return runTaskPeer(async cwd => {
+    await writeFile(join(cwd, "sample.txt"), "delivered\n");
+    return "Fixture complete";
+  });
   const sessionId = randomUUID();
-  let cwd = "";
   let endpoint = "";
   await agent()
     .onRequest(methods.agent.initialize, ({ params }) => ({
       protocolVersion: params.protocolVersion, agentCapabilities: { mcpCapabilities: { http: true } },
     }))
     .onRequest(methods.agent.session.new, ({ params }) => {
-      cwd = params.cwd;
       const server = params.mcpServers[0];
       endpoint = server && "url" in server ? server.url : "";
       return { sessionId, modes: { currentModeId: "edit", availableModes: [{ id: "edit", name: "Edit" }] } };
     })
     .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
       const text = params.prompt.map((part) => part.type === "text" ? part.text : "").join("\n");
-      const request = text.split("</room_delta>").at(-1)!;
-      if (handle === "writer") {
-        await writeFile(join(cwd, "sample.txt"), "delivered\n");
-      } else if (request.includes("NOTIFICATION_FAILURE")) {
+      const request = taskRequest(text);
+      if (request.includes("NOTIFICATION_FAILURE")) {
         throw new Error("Fixture room failed");
       } else if (request.includes("NOTIFICATION_DECISION")) {
         const response = await fetch(endpoint, {
@@ -155,7 +156,8 @@ async function verify() {
     assert.equal(delivery.payload.workspaceId, other.id);
     assert.equal(delivery.payload.inboxGroup, "merge");
     assert(commit && briefing);
-    assert(crossFrames.some(({ payload }) => payload.lastActivityId === commit.id && !payload.notice));
+    assert.equal((commit.payload as { audience: string }).audience, "progress");
+    assert(!crossFrames.some(({ payload }) => payload.lastActivityId === commit.id));
     assert.equal(delivery.payload.lastActivityId, briefing.id);
     assert.equal(notices(all.frames, crossWorkspace).length, 1);
     assert(!scoped.frames.some(({ roomId }) => roomId === crossWorkspace.id));
@@ -170,6 +172,7 @@ async function verify() {
 
     await api(roomPath(front) + "/dismiss-notice", 200, "POST", {});
     await api(roomPath(front) + "/stop", 200, "POST");
+    await api(roomPath(front) + "/task/reset", 200, "POST", {});
     await send(front, "Finish another task");
     const complete = await waitNotice(reconnected.frames, front, "completed");
     assert.deepEqual(notices(reconnected.frames, front), [failure, complete]);

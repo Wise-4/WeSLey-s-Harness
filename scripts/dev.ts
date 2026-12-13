@@ -1,19 +1,11 @@
 import { once } from "node:events";
 import { createRequire } from "node:module";
-import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { startDaemon } from "../packages/server/src/index.js";
+import { startDaemon, serverOptions } from "../packages/server/src/index.js";
 import { ProcessSupervisor } from "../packages/server/src/process/process-supervisor.js";
 
-const preview = process.argv.includes("--v9");
-if (preview) {
-  process.env.MYHARNESS_FLOW_VERSION = "9";
-  process.env.MYHARNESS_WEB_PORT ??= "5189";
-}
-const dataDir = resolve(process.env.MYHARNESS_DATA_DIR ?? join(homedir(), preview ? ".myharness-v9-dev" : ".myharness"));
-const port = Number(process.env.MYHARNESS_PORT ?? (preview ? 3219 : 3210));
-if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("Invalid MYHARNESS_PORT");
+const { dataDir, port } = serverOptions();
 
 const webManifest = new URL("../packages/web/package.json", import.meta.url);
 const require = createRequire(webManifest);

@@ -67,7 +67,7 @@ export function OperatorInstructionsEditor({ onClose }: { onClose(): void }) {
           <h2 id="instructions-title">个人指令</h2>
           {saved && <small>版本 {saved.revision}</small>}
         </div>
-        <p id="instructions-intro">所有工作区共用，从下一个 V9 回合生效。</p>
+        <p id="instructions-intro">所有工作区共用，从下一回合生效。</p>
       </div>
       <button type="button" className="icon-button" aria-label="关闭个人指令" disabled={saving} onClick={onClose}>
         <X size={18} aria-hidden="true" />

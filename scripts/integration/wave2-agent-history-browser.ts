@@ -42,6 +42,8 @@ export async function checkAgentHistoryBrowser(fixture: BrowserFixture, phase: "
       const open = page.getByRole("button", { name: "打开工作舞台" });
       await panel.or(open).waitFor();
       if (await open.isVisible()) await open.click();
+      const showTree = () => panel.locator("summary").filter({ hasText: "执行树与历史" }).click();
+      await showTree();
       const tree = panel.getByRole("region", { name: "活体执行树" });
       await tree.waitFor();
       const history = panel.getByRole("region", { name: "Agent 历史" });
@@ -118,6 +120,7 @@ export async function checkAgentHistoryBrowser(fixture: BrowserFixture, phase: "
         await history.getByRole("button", { name: "当前任务", exact: true }).click();
         await history.getByText("此范围暂无历史。", { exact: true }).waitFor();
         await page.getByRole("button", { name: /^Small history，/ }).click();
+        await showTree();
         await node(fixture.smallWorkerId).click();
         await row("small worker response").click();
         await history.getByRole("button", { name: "定位到对话" }).click();

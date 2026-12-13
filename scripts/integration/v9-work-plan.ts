@@ -96,6 +96,11 @@ async function fixture(handle: string, root: string) {
       } else if (prompt.endsWith("read-only inquiry") && handle === "worker") {
         assert.equal(mode, "readonly");
         assert.notEqual(cwd, join(root, "repo"));
+        const { outcome } = await client.request(methods.client.session.requestPermission, { sessionId,
+          toolCall: { toolCallId: "edit-inquiry", kind: "edit", title: "Edit main.txt", locations: [{ path: join(cwd, "main.txt") }] },
+          options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }],
+        });
+        assert.deepEqual(outcome, { outcome: "selected", optionId: "deny" });
         assert.equal(await readFile(join(cwd, "main.txt"), "utf8"), "local edit to preserve");
         answer = "Isolated inquiry result";
       } else if (handle === "astra" && prompt.includes("Complete the operator's original request using these investigation results.")) {
@@ -205,8 +210,6 @@ async function fixture(handle: string, root: string) {
 }
 
 async function verify() {
-  const previousFlow = process.env.MYHARNESS_FLOW_VERSION;
-  process.env.MYHARNESS_FLOW_VERSION = "9";
   const root = await realpath(await mkdtemp(join(tmpdir(), "myharness-v9-work-plan-")));
   const repo = join(root, "repo"), target = join(root, "feature-checkout"), data = join(root, "state");
   let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
@@ -250,7 +253,7 @@ async function verify() {
     await writeFile(join(root, "scene.json"), JSON.stringify({ worker: roles.worker!, reviewer: roles.reviewer! } satisfies Scene));
     const room = await api<Room>("/workspaces/" + ws.id + "/rooms", 201, "POST", { title: "A and B before C" });
     const path = "/rooms/" + room.id, view = () => api<Room>(path, 200);
-    await api(path, 200, "PATCH", { team: { ...room.taskState.team, maxConcurrency: 2 } });
+    await api(path, 200, "PATCH", { team: { ...room.taskState.team, neonRoleId: roles.neon, maxConcurrency: 2 } });
     const settled = (message: string) => until(async () => {
       const current = await view();
       return !current.hasActiveJob ? current : undefined;
@@ -444,6 +447,7 @@ async function verify() {
         return current.hasActiveJob ? undefined : current;
       }, "Legacy dialogue did not settle");
       if (variant === "COMPAT") {
+        await api(legacyPath, 200, "PATCH", { team: { ...legacy.taskState.team, neonRoleId: roles.neon } });
         await api(legacyPath + "/messages", 202, "POST", { text: "LEGACY_INTAKE" });
         assert.equal((await settledLegacy()).status, "paused");
       }
@@ -497,7 +501,6 @@ async function verify() {
     console.log("PASS V9 dialogue proposals, cold ACP reuse, linked targets and ambiguity, concurrent Neon status, request replay, and work recovery with A once, B twice, C once");
   } finally {
     await daemon?.close();
-    if (previousFlow === undefined) delete process.env.MYHARNESS_FLOW_VERSION; else process.env.MYHARNESS_FLOW_VERSION = previousFlow;
     await rm(root, { recursive: true, force: true });
   }
 }

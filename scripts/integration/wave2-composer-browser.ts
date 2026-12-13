@@ -56,9 +56,7 @@ try {
       const { pathname, searchParams } = new URL(request.url());
       let json: unknown = [];
       let status = 200;
-      if (pathname === "/api/runtime") {
-        json = { newFlow: 8 };
-      } else if (pathname === "/api/workspaces") {
+      if (pathname === "/api/workspaces") {
         json = [{ id: workspaceId, name: "Fixture", defaultBranch: "main", repoRoot: server.config.root, createdAt: 1 }];
       } else if (pathname === `/api/workspaces/${workspaceId}/rooms`) {
         json = [alpha, beta];
@@ -192,7 +190,7 @@ try {
     assert(await send.isDisabled());
     assert.equal(await page.getByRole("listbox", { name: "角色与文件" }).count(), 0);
     await cdp.send("Input.insertText", { text: "测试" });
-    await page.getByRole("option", { name: /@测试角色/ }).waitFor();
+    await page.getByRole("listbox", { name: "角色与文件" }).getByRole("option", { name: /@测试角色/ }).waitFor();
     await editor.press("Tab");
     await textIs("- @测试角色 ");
     await type("@README");
@@ -220,6 +218,7 @@ try {
 
     const openStage = page.getByRole("button", { name: "打开工作舞台" });
     if (await openStage.isVisible()) await openStage.click();
+    await page.getByRole("tab", { name: "变更" }).click();
     await page.getByRole("button", { name: "添加批注 README.md 变更后第 1 行" }).click();
     await page.getByRole("textbox", { name: /行内批注/ }).fill("请保留 **原文**");
     await page.getByRole("button", { name: "保存批注" }).click();

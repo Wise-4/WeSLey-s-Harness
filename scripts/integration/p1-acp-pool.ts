@@ -127,7 +127,7 @@ async function fixture() {
     assert.match(memory, /fixture memory/);
     await client.notify(methods.client.session.update, { sessionId, update: { sessionUpdate: "agent_message_chunk",
       content: { type: "text", text: JSON.stringify({ pid: process.pid, sessionId, loaded, model, url, serverName, priorTokenStatus,
-        sawHistory: text.split("</room_delta>")[0]!.includes("reset-history-seed") }) },
+        sawHistory: text.split("</work_context>")[0]!.includes("reset-history-seed") }) },
     } });
     return { stopReason: "end_turn" };
   }).connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>));
@@ -353,7 +353,7 @@ async function verifyRuntime(root: string) {
     assert.equal(processTreeIsAlive(second.wrapper), false);
     const override = await prompt();
     assert.equal(override.model, "fixture-large");
-    assert.equal(override.sessionId, second.sessionId, "Applying an explicit setting can keep the saved history");
+    assert.notEqual(override.sessionId, second.sessionId, "A non-Codex dialogue cannot reconfigure another model in place");
     await request(`${room}/roles/${roleId}/override`, {});
     assert.equal(processTreeIsAlive(override.wrapper), false);
     const reset = await prompt();
@@ -362,7 +362,7 @@ async function verifyRuntime(root: string) {
     await request(`/api/roles/${roleId}`, { ...role, model: "fixture-large" }, 200, "PUT");
     const globalModel = await prompt();
     assert.equal(globalModel.model, "fixture-large");
-    assert.equal(globalModel.sessionId, reset.sessionId);
+    assert.notEqual(globalModel.sessionId, reset.sessionId);
     await request(`/api/roles/${roleId}`, role, 200, "PUT");
     const globalReset = await prompt();
     assert.equal(globalReset.model, "fixture-small");
@@ -464,7 +464,14 @@ async function verifyRecovery(root: string) {
     await request(`/rooms/${sessionRoom}/roles/${roleId}/override`, { model: "fixture-large" });
     await request(`/rooms/${sessionRoom}/messages`, { text: "@fixture reset-history-seed" }, 202);
     const warm = await settled(sessionRoom);
-    const originalSession = warm.sessions.find((session) => session.roleId === roleId)!;
+    const dialogue = (role: string) => {
+      const db = new DatabaseSync(join(dataDir, "data.sqlite"), { readOnly: true });
+      try {
+        const row = db.prepare("SELECT checkpoint_json FROM room_dialogue_sessions WHERE room_id=? AND role_id=?").get(sessionRoom, role);
+        return row && JSON.parse(String(row.checkpoint_json)) as View["sessions"][number];
+      } finally { db.close(); }
+    };
+    const originalSession = dialogue(roleId)!;
     const [deadPid] = warm.taskState.ownedProcessIds!;
     assert(originalSession.acpSessionId && originalSession.lastSeenEventId && deadPid);
     await daemon.close();
@@ -485,9 +492,9 @@ async function verifyRecovery(root: string) {
       seed(deadRoom, "needs_check", { pauseReason: "Could not verify ACP process tree exited", ownedProcessIds: [deadPid] });
       const team = { neonRoleId: roleId, astraRoleId: otherRoleId, subagentRoleIds: [], maxConcurrency: 2 };
       seed(taskRoom, "coding", { team, ownedProcessIds: [previousPid],
-        organization: { request: "resume fixture", phase: "neon", revisionCount: 0, nodes: [] } });
+        organization: { flowVersion: 9, request: "resume fixture", phase: "neon", revisionCount: 0, nodes: [] } });
       seed(decisionRoom, "awaiting_approval", { team, ownedProcessIds: [previousPid, foreignPid],
-        organization: { request: "decide fixture", phase: "decision", decision: card, resumePhase: "neon", revisionCount: 0, nodes: [] } });
+        organization: { flowVersion: 9, request: "decide fixture", phase: "decision", decision: card, resumePhase: "neon", revisionCount: 0, nodes: [] } });
     } finally {
       store.close();
     }
@@ -578,10 +585,10 @@ async function verifyRecovery(root: string) {
     assert.equal(failed.events.filter(({ kind }) => kind === "agent_message").length, 1);
     assert(failed.events.some(({ kind, contentText }) => kind === "paused" && contentText?.includes("Fixture refused")),
       JSON.stringify(failed.events.slice(-3)));
-    assert.deepEqual(failed.sessions.find((session) => session.roleId === roleId), originalSession);
+    assert.deepEqual(dialogue(roleId), originalSession);
     await request(`/rooms/${sessionRoom}/messages`, { text: "@other other session" }, 202);
     const other = await settled(sessionRoom);
-    const otherSession = other.sessions.find((session) => session.roleId === otherRoleId);
+    const otherSession = dialogue(otherRoleId);
     const [otherPid] = other.taskState.ownedProcessIds!;
     assert(otherSession?.acpSessionId && otherPid);
 
@@ -591,8 +598,9 @@ async function verifyRecovery(root: string) {
     assert.equal(resetSession.acpSessionId, undefined);
     assert.equal(resetSession.cwd, undefined);
     assert.equal(resetSession.lastSeenEventId, undefined);
-    assert.deepEqual(resetSession.override, originalSession.override);
-    assert.deepEqual(reset.sessions.find((session) => session.roleId === otherRoleId), otherSession);
+    assert.equal(dialogue(roleId), undefined);
+    assert.deepEqual(resetSession.override, { model: "fixture-large" });
+    assert.deepEqual(dialogue(otherRoleId), otherSession);
     assert.deepEqual(reset.taskState.ownedProcessIds, [otherPid]);
     assert.equal(reset.taskState.taskBranch, branch);
     assert.equal(reset.taskState.worktreePath, location.worktreePath);
@@ -632,7 +640,7 @@ async function verifyRecovery(root: string) {
     assert.equal(stillBlocked.taskState.processCheck?.recoveryId, undefined);
     await acknowledge(sessionRoom, decisionCheck, [blockedPid], 409);
     assert(stillBlocked.taskState.ownedProcessIds?.includes(blockedPid) && processTreeIsAlive(blockedPid));
-    assert.equal((await view(sessionRoom)).sessions.find((session) => session.roleId === roleId)?.acpSessionId, recoveredReply.sessionId);
+    assert.equal(dialogue(roleId)?.acpSessionId, recoveredReply.sessionId);
     try {
       await post(sessionRoom, "dismiss-notice", 409);
     } finally {

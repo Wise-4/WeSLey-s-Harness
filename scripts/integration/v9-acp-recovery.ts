@@ -84,7 +84,6 @@ async function verify() {
   const root = await mkdtemp(join(tmpdir(), "myharness-acp-recovery-"));
   const repo = join(root, "repo");
   let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
-  process.env.MYHARNESS_FLOW_VERSION = "9";
   process.env.MYHARNESS_ACP_TURN_TIMEOUT_MS = String(budget);
   process.env.MYHARNESS_ACP_TURN_IDLE_TIMEOUT_MS = String(budget * 2);
   async function api<T>(path: string, body?: object): Promise<T> {

@@ -1,3 +1,4 @@
+import { auditResult, turnTools } from "./fixtures/engineering.js";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -85,35 +86,30 @@ async function peer(root: string) {
     .onRequest(methods.agent.session.setMode, () => ({}))
     .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
       const { scene, worker } = await controlAt(root);
-      const rpc = async (method: string, params: unknown) => {
-        const response = await fetch(endpoint, { method: "POST", signal: AbortSignal.timeout(8_000),
-          headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
-          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
-        const { result } = await response.json() as { result?: { isError?: boolean; tools?: { name: string }[] } };
-        assert.equal(response.status, 200);
-        assert(result && !result.isError);
-        return result;
-      };
-      const call = (name: string, args: object) => rpc("tools/call", { name, arguments: args });
-      const tools = (await rpc("tools/list", {})).tools!.map(tool => tool.name);
+      const { tools, call } = await turnTools(endpoint);
+      const prompt = params.prompt.flatMap(part => part.type === "text" ? [part.text] : []).join("");
       const test = (arg: string) => ({ command: process.execPath, args: ["check.cjs", arg] });
       if (tools.includes("assign_astra")) {
         await call("assign_astra", { background: "Workspace setup", goal: scene, constraints: [], preferences: "" });
-      } else if (tools.includes("review")) {
+      } else if (tools.includes("begin_engineering")) {
+        await call("begin_engineering", { acceptance: [scene], reviewerRoleId: worker });
+      } else if (tools.includes("submit_audit")) {
         for (const path of envFiles) await assert.rejects(read(join(cwd, path)), { code: "ENOENT" });
-        await call("review", { verdict: "approve", summary: "Workspace setup verified" });
+        await call("submit_audit", auditResult(prompt, "Workspace setup verified"));
+      } else if (tools.includes("accept_result")) {
+        await call("accept_result", { summary: "Workspace setup verified" });
       } else if (tools.includes("assign_workers")) {
         if (!(await lineLog(cwd, "worker-base.txt")).length) {
           await writeFile(join(cwd, "worker-base.txt"), "Frozen worker baseline\n");
           if (scene === "parallel") await until("operator updating the source", async () => (await lineLog(root, "source-updated")).length > 0);
           const targets = scene === "parallel" ? files : files.slice(0, 1);
-          await call("assign_workers", { tasks: targets.map(file => ({ roleId: worker, task: `Write ${file}`, test: test(file) })) });
+          await call("assign_workers", { tasks: targets.map(file => ({ roleId: worker, task: `Write ${file}`, test: test(file),
+            planItemKey: file, writeScope: [file], rationale: "Verify isolated installation for " + file })) });
         } else {
           await call("report", { summary: "All workers ready", test: test(scene === "parallel" ? "pair" : "single") });
         }
-      } else {
-        const prompt = params.prompt.flatMap(part => part.type === "text" ? [part.text] : []).join("");
-        const file = /Write ((?:one|two)\.txt)\s*$/u.exec(prompt)?.[1];
+      } else if (!prompt.includes("communicating an accepted result")) {
+        const file = /Write ((?:one|two)\.txt)\n\n\{"planItemKey":/u.exec(prompt)?.[1];
         assert(file);
         const config = await controlAt(root);
         assert(!config.holdSetup && !config.failSetup);

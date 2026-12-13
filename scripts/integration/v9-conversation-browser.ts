@@ -18,7 +18,7 @@ const background = "这是 agy 对话 id：abc-123 @astra\n1、核对现状\n2�
 const astra = { kind: "direct", roleId: "engineer" };
 const neon = { kind: "neon", roleId: "interpreter" };
 const preview = (text: string, roleId?: string, team?: "team") => resolveMessageRoutePreview(
-  { text, recipient: team }, roles, { taskState }, { flowVersion: 9, conversationRoleId: roleId });
+  { text, recipient: team }, roles, { taskState }, { conversationRoleId: roleId });
 assert.deepEqual(preview(background), astra);
 assert.deepEqual(preview("背景已经写清楚了。\n@astra\n请核对。"), astra);
 assert.deepEqual(preview("没有点名的追问", "engineer"), astra);
@@ -32,12 +32,12 @@ for (const text of ["引用旧消息里的 @astra 来举例", "只是提到了 @
 for (const text of ["@astra @neon 请接手", "背景 @astra @neon\n后续问题", "@astra 请核对\n@neon", "资料如下\n@astra @neon @未知", "@missing 请核对"]) {
   assert.equal(preview(text).kind, "invalid", text);
 }
-assert.deepEqual(resolveMessageRoutePreview({ text: background }, roles, { taskState }), neon);
+assert.deepEqual(resolveMessageRoutePreview({ text: background }, roles, { taskState }), astra);
 assert.deepEqual(resolveMessageRoutePreview({ text: "@astra 原路由" }, roles, { taskState }), astra);
 
 const room: RoomDetail = {
   id: roomId, workspaceId, title: "实际问题复现", status: "paused", taskState, createdAt: 1, updatedAt: 1, archivedAt: null,
-  events: [], sessions: [], liveTurns: [], streamSeq: 1, messageFlowVersion: 9, conversationRoleId: "engineer",
+  events: [], sessions: [], liveTurns: [], streamSeq: 1, conversationRoleId: "engineer",
   displayState: {status:"paused",inboxGroup:"decision",conversationRoleId:"engineer"},
   resumeTarget: { kind: "conversation", roleId: "engineer", requestEventId: 18 }, organizationResumeRoleId: "interpreter",
 };
@@ -79,8 +79,7 @@ try {
       const request = route.request();
       const { pathname } = new URL(request.url());
       let json: unknown = [], status = 200;
-      if (pathname === "/api/runtime") json = { newFlow: 9 };
-      else if (pathname === "/api/workspaces") json = [{id: workspaceId, name: "Fixture", defaultBranch: "main", repoRoot: server.config.root, createdAt: 1}];
+      if (pathname === "/api/workspaces") json = [{id: workspaceId, name: "Fixture", defaultBranch: "main", repoRoot: server.config.root, createdAt: 1}];
       else if (pathname === `/api/workspaces/${workspaceId}/rooms`) {
         json = [room,other];
         if (nextList) {
@@ -176,7 +175,7 @@ try {
     Object.assign(room,{displayState:undefined,conversationRoleId:undefined,resumeTarget:undefined,organizationResumeRoleId:undefined,status:"idle",streamSeq:2});
     room.taskState = {...taskState,organization:undefined,pauseReason:undefined,inboxGroup:"idle"};
     socket.send(JSON.stringify({roomId,seq:2,type:"room.state_changed",ts:2,payload:{
-      status:room.status,taskState:room.taskState,hasActiveJob:false,messageFlowVersion:9,
+      status:room.status,taskState:room.taskState,hasActiveJob:false,
     }}));
     await address.filter({hasText:"团队 · @neon"}).waitFor();
     assert.equal(await page.getByRole("button",{name:"继续与 @astra 对话",exact:true}).count(),0);
@@ -194,12 +193,12 @@ try {
     Object.assign(room,{streamSeq:3, conversationRoleId:"engineer", resumeTarget:{kind:"conversation",roleId:"engineer",requestEventId:24,reconcile:true},
       displayState:{status:"paused",inboxGroup:"decision",conversationRoleId:"engineer"}});
     socket.send(JSON.stringify({roomId,seq:3,type:"room.state_changed",ts:3,payload:{status:"idle",taskState:room.taskState,
-      messageFlowVersion:9,conversationRoleId:"engineer",resumeTarget:room.resumeTarget,displayState:room.displayState}}));
+      conversationRoleId:"engineer",resumeTarget:room.resumeTarget,displayState:room.displayState}}));
     await action("/resume",()=>page.getByRole("button",{name:"核对 @astra 的中断现场"}).click(),{target:"conversation",requestEventId:24});
     assert.equal(await page.getByRole("button",{name:"恢复主任务"}).count(),0);
     Object.assign(room,{streamSeq:4,displayState:undefined,conversationRoleId:undefined,resumeTarget:undefined});
     socket.send(JSON.stringify({roomId,seq:4,type:"room.state_changed",ts:4,payload:{status:"idle",taskState:room.taskState,
-      messageFlowVersion:9,conversationRoleId:null,resumeTarget:null}}));
+      conversationRoleId:null,resumeTarget:null}}));
     await address.filter({hasText:"团队 · @neon"}).waitFor();
     assert.equal(await page.getByRole("button",{name:"继续与 @astra 对话",exact:true}).count(),0);
     // The durable Neon task stays paused in every frame; all primary surfaces follow Astra.
@@ -208,7 +207,7 @@ try {
       Object.assign(room,{...patch,displayState,streamSeq:seq});
       socket!.send(JSON.stringify({roomId,seq,type:"room.state_changed",ts:seq,payload:{
         status:room.status, taskState:room.taskState, displayState, hasActiveJob:room.hasActiveJob,
-        messageFlowVersion:9,conversationRoleId:room.conversationRoleId,resumeTarget:room.resumeTarget,organizationResumeRoleId:room.organizationResumeRoleId,
+        conversationRoleId:room.conversationRoleId,resumeTarget:room.resumeTarget,organizationResumeRoleId:room.organizationResumeRoleId,
       }}));
     }
     function otherFrame(seq:number, displayState?:RoomDetail["displayState"], updatedAt = seq) {

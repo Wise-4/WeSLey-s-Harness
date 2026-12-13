@@ -136,8 +136,6 @@ async function fixture(handle: string, root: string) {
 }
 
 async function verify() {
-  const previous = process.env.MYHARNESS_FLOW_VERSION;
-  process.env.MYHARNESS_FLOW_VERSION = "9";
   const root = await realpath(await mkdtemp(join(tmpdir(), "myharness-v9-conflicts-")));
   const repo = join(root, "repo"), data = join(root, "state");
   let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
@@ -248,7 +246,6 @@ async function verify() {
   } finally {
     socket?.close();
     await daemon?.close();
-    if (previous === undefined) delete process.env.MYHARNESS_FLOW_VERSION; else process.env.MYHARNESS_FLOW_VERSION = previous;
     await rm(root, { recursive: true, force: true });
   }
 }

@@ -14,7 +14,7 @@ import { Store, type RoomEvent, type RoomRecord } from "../../packages/server/sr
 
 const run = promisify(execFile);
 const timeoutMs = Number(process.env.MYHARNESS_LIVE_TIMEOUT_MS ?? 300_000);
-const sourceDb = process.env.MYHARNESS_LIVE_ROLES_DB ?? join(homedir(), ".myharness", "data.sqlite");
+const sourceDb = process.env.MYHARNESS_LIVE_ROLES_DB ?? join(process.env.MYHARNESS_DATA_DIR ?? join(homedir(), ".myharness-v9-dev"), "data.sqlite");
 
 export type RegisteredRole = {
   handle: string; command: string; args: string[];
@@ -103,7 +103,6 @@ async function main() {
   const repository = join(root, "repository"), state = join(root, "state");
   const codexConfig = join(root, "codex"), geminiConfig = join(root, "gemini");
   let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
-  const oldVersion = process.env.MYHARNESS_FLOW_VERSION;
   const started = Date.now();
   let retained = false;
   try {
@@ -184,7 +183,6 @@ async function main() {
       store.updateRoom(room);
     } finally { store.close(); }
 
-    process.env.MYHARNESS_FLOW_VERSION = "9";
     daemon = await startDaemon(state, 0);
     const url = daemon.url;
     const api = async <T>(path: string, body?: unknown): Promise<T> => {
@@ -267,8 +265,6 @@ async function main() {
     try {
       if (daemon) await daemon.close();
     } finally {
-      if (oldVersion === undefined) delete process.env.MYHARNESS_FLOW_VERSION;
-      else process.env.MYHARNESS_FLOW_VERSION = oldVersion;
       await rm(codexConfig, { recursive: true, force: true });
       await rm(geminiConfig, { recursive: true, force: true });
       if (!retained) await rm(root, { recursive: true, force: true });

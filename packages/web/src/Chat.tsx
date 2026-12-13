@@ -294,9 +294,7 @@ const stopLabels: Record<string, string> = {
   adapter_cancelled: "适配器已中断回复", cancelled: "回复已中断", max_tokens: "达到输出上限", max_turn_requests: "达到请求上限", refusal: "角色拒绝回复",
 };
 
-type RetryTurn = (turnId: string) => void;
-
-function FailedReply({ failure, turnId, onRetry, busy, recovered }: { failure: EmptyFailure; turnId?: string; onRetry?: RetryTurn; busy?: boolean; recovered?: boolean }) {
+function FailedReply({ failure, recovered }: { failure: EmptyFailure; recovered: boolean }) {
   return <div className="mh-failed-reply">
     <strong><CircleAlert size={14} aria-hidden="true" />{failure.reason === "tool_denied" ? "工具被拒绝，角色未给出回复" : "工具运行失败，角色未给出回复"}</strong>
     {recovered && <p>已请角色用现有资料补答，仍未收到完整回复。</p>}
@@ -305,13 +303,10 @@ function FailedReply({ failure, turnId, onRetry, busy, recovered }: { failure: E
         <code>{label}</code>
       </li>)}
     </ul>}
-    {turnId && onRetry && <button type="button" className="button secondary" disabled={busy} onClick={() => onRetry(turnId)}>
-      <RotateCcw size={13} aria-hidden="true" />重试
-    </button>}
   </div>;
 }
 
-function ChatMessage({ event, role, recipient, rolesByHandle, display, operator, focused, onOpenSource, retryableTurnIds, onRetry, retryBusy, folds, collapseAllSignal }: {
+function ChatMessage({ event, role, recipient, rolesByHandle, display, operator, focused, onOpenSource, folds, collapseAllSignal }: {
   event: RoomEvent;
   role?: RoleProfile;
   recipient?: RoleProfile;
@@ -320,9 +315,6 @@ function ChatMessage({ event, role, recipient, rolesByHandle, display, operator,
   operator: OperatorProfile;
   focused: boolean;
   onOpenSource: (hit: MemoryHit) => void;
-  retryableTurnIds?: string[];
-  onRetry: RetryTurn;
-  retryBusy: boolean;
   folds: MessageFolds;
   collapseAllSignal?: CollapseAllSignal;
 }) {
@@ -331,7 +323,7 @@ function ChatMessage({ event, role, recipient, rolesByHandle, display, operator,
   const payload = event.payload as (MessageMedia & {
     mode?: string;
     timing?: TurnTiming;
-    configOptions?: ConfigOption[]; stopReason?: string; activity?: TurnActivity; emptyFailure?: EmptyFailure; turnId?: string; durationMs?: number; toolRecovery?: unknown;
+    configOptions?: ConfigOption[]; stopReason?: string; activity?: TurnActivity; emptyFailure?: EmptyFailure; durationMs?: number; toolRecovery?: unknown;
   }) | undefined;
   const body = event.contentText;
   const sources = memorySources(event);
@@ -341,7 +333,6 @@ function ChatMessage({ event, role, recipient, rolesByHandle, display, operator,
   if (!body && !hasMedia && !payload?.emptyFailure && !payload?.activity?.thought && !payload?.activity?.tool?.length && !payload?.activity?.toolActivity?.length && !sources.length && !focused && !incomplete) return null;
   const author = human ? undefined : role ?? { handle: event.actorId, displayName: "角色" };
   const operatorRole = { handle: "operator", displayName: operator.name, avatar: operator.avatar };
-  const turnId = payload?.turnId;
   const folded = collapsed && !focused;
   return <article id={`event-${event.id}`} tabIndex={-1} data-memory-target={focused || undefined} data-kind={event.kind}
     data-role-tone={author ? roleTone(author) : undefined} data-operator={human || undefined} data-collapsed={folded || undefined}
@@ -361,8 +352,7 @@ function ChatMessage({ event, role, recipient, rolesByHandle, display, operator,
         {human ? (body && <div className="mh-human-text"><MentionText text={body} roles={rolesByHandle} /></div>)
           : <AgentBody text={body} activity={payload?.activity} display={display} roles={rolesByHandle} durationMs={payload?.durationMs} />}
         {hasMedia && <StoredMessageMedia roomId={event.roomId} attachments={payload?.attachments ?? []} references={payload?.fileReferences ?? []} />}
-        {payload?.emptyFailure && <FailedReply failure={payload.emptyFailure} turnId={turnId} busy={retryBusy} recovered={!!payload.toolRecovery}
-          onRetry={turnId && retryableTurnIds?.includes(turnId) ? onRetry : undefined} />}
+        {payload?.emptyFailure && <FailedReply failure={payload.emptyFailure} recovered={!!payload.toolRecovery} />}
         <MemorySourceBadges hits={sources} onOpen={onOpenSource} />
         {display !== "briefing" && payload?.timing && <ResponseTiming timing={payload.timing} />}
         {!human && !payload?.emptyFailure && incomplete && <div className="mh-message-actions">
@@ -481,7 +471,7 @@ function DecisionNotice({ card, event, focused, active, answer, disabled, onDeci
           {answer?.optionId === id && <Check size={14} aria-hidden="true" />}{label}
         </button>)}
         {editable && <button type="submit" className="button secondary" disabled={disabled || !hasText}>
-          {card.kind === "revision_limit" ? "提交自定义答复给 Neon 复审" : "提交自定义答复"}
+          {card.kind === "revision_limit" ? "提交自定义答复并继续复审" : "提交自定义答复"}
         </button>}
       </div>
     </form>
@@ -511,7 +501,7 @@ function ProcessCapsule({ label, live, nodeId, onOpenStage, expanded, onToggle, 
   </div>;
 }
 
-const TimelineEvent = memo(function TimelineEvent({ event, roles, rolesByHandle, display, operator, currentBranch, focused, onOpenSource, retryableTurnIds, onRetry, retryBusy, undoneMemory, decision, omitBriefingSummary, folds, collapseAllSignal }: {
+const TimelineEvent = memo(function TimelineEvent({ event, roles, rolesByHandle, display, operator, currentBranch, focused, onOpenSource, undoneMemory, decision, omitBriefingSummary, folds, collapseAllSignal }: {
   event: RoomEvent;
   roles: Map<string, RoleProfile>;
   rolesByHandle: ReadonlyMap<string, RoleProfile>;
@@ -520,9 +510,6 @@ const TimelineEvent = memo(function TimelineEvent({ event, roles, rolesByHandle,
   currentBranch?: string;
   focused: boolean;
   onOpenSource: (hit: MemoryHit) => void;
-  retryableTurnIds?: string[];
-  onRetry: RetryTurn;
-  retryBusy: boolean;
   undoneMemory: boolean;
   decision?: Pick<Parameters<typeof DecisionNotice>[0], "active" | "answer" | "disabled" | "onDecide">;
   omitBriefingSummary?: boolean;
@@ -538,8 +525,7 @@ const TimelineEvent = memo(function TimelineEvent({ event, roles, rolesByHandle,
     case "agent_message":
       return <ChatMessage event={event} role={role} rolesByHandle={rolesByHandle} display={display} operator={operator} focused={focused}
         recipient={event.kind === "human_message" ? roles.get((event.payload as { recipientRoleId?: string })?.recipientRoleId ?? "") : undefined}
-        onOpenSource={onOpenSource} retryableTurnIds={retryableTurnIds} onRetry={onRetry} retryBusy={retryBusy}
-        folds={folds} collapseAllSignal={collapseAllSignal} />;
+        onOpenSource={onOpenSource} folds={folds} collapseAllSignal={collapseAllSignal} />;
     case "test_result":
       return <CommandEvidence event={event} focused={focused} />;
     case "commit_created": {
@@ -645,8 +631,7 @@ interface ChatTimelineProps {
   onOpenSource: (hit: MemoryHit) => void;
   onStopTurn: (turnId: string) => void;
   stoppingTurnIds?: ReadonlySet<string>;
-  onRetry: RetryTurn;
-  retryBusy: boolean;
+  busy: boolean;
   onLoadHistory?(until?: number, signal?: AbortSignal): Promise<boolean>;
   onDecide?: Decide;
   onOpenStage?: OpenStage;
@@ -663,7 +648,7 @@ type ProcessPayload = {
 };
 
 function RoomTimeline({ room, roles, proposalId, onShowPlan, display = "briefing", operator = defaultOperatorProfile, focusedSource, historyTarget,
-  onOpenSource, onStopTurn, stoppingTurnIds, onRetry, retryBusy, onLoadHistory, onDecide, onOpenStage, collapseAllSignal }: ChatTimelineProps) {
+  onOpenSource, onStopTurn, stoppingTurnIds, busy, onLoadHistory, onDecide, onOpenStage, collapseAllSignal }: ChatTimelineProps) {
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [historyError, setHistoryError] = useState<{ message: string; until?: number }>();
   const [expandedProcesses, setExpandedProcesses] = useState<ReadonlySet<number>>(() => new Set());
@@ -859,7 +844,7 @@ function RoomTimeline({ room, roles, proposalId, onShowPlan, display = "briefing
     if (timeline.trackScroll(currentTarget) && currentTarget.scrollTop < 72 && !historyError && until === undefined) void readMore();
   }
 
-  const disabled = submitting || retryBusy || !!room.hasActiveJob || !onDecide;
+  const disabled = submitting || busy || !!room.hasActiveJob || !onDecide;
   const decisionProps = useCallback((cardId: string) => {
     return {
       active: activeCard?.id === cardId,
@@ -869,7 +854,6 @@ function RoomTimeline({ room, roles, proposalId, onShowPlan, display = "briefing
     };
   }, [activeCard?.id, accepted, answers, disabled, choose]);
   const { start, end } = timeline.range;
-  const { retryableTurnIds } = room;
   const toggleProcess = useCallback((id: number) => setExpandedProcesses((previous) => {
     const next = new Set(previous);
     if (!next.delete(id)) next.add(id);
@@ -881,8 +865,7 @@ function RoomTimeline({ room, roles, proposalId, onShowPlan, display = "briefing
       <TimelineEvent key={event.id} event={event} roles={roleById} rolesByHandle={roleByHandle} display={mode}
         operator={operator} focused={event.id === target?.id}
         currentBranch={event.kind === "commit_created" && event.contentText === finalCommitSha ? taskBranch : undefined}
-        onOpenSource={onOpenSource} retryableTurnIds={retryableTurnIds} onRetry={onRetry} retryBusy={retryBusy}
-        undoneMemory={undoneMemory.has(event.id)}
+        onOpenSource={onOpenSource} undoneMemory={undoneMemory.has(event.id)}
         decision={event.kind === "decision_requested" ? decisionProps((event.payload as DecisionCard).id) : undefined}
         omitBriefingSummary={omitBriefingIds.has(event.id)} folds={folds} collapseAllSignal={collapseAllSignal} />;
     if (Array.isArray(entry)) {
@@ -909,7 +892,7 @@ function RoomTimeline({ room, roles, proposalId, onShowPlan, display = "briefing
       </button>}
     </div>;
   }), [entries, start, end, roleById, roleByHandle, organization, mandateEpoch, taskSourceEventId, onOpenStage,
-    display, operator, target?.id, finalCommitSha, taskBranch, onOpenSource, retryableTurnIds, onRetry, retryBusy,
+    display, operator, target?.id, finalCommitSha, taskBranch, onOpenSource,
     undoneMemory, decisionProps, omitBriefingIds, folds, collapseAllSignal, expandedProcesses, toggleProcess, proposalId, onShowPlan]);
   const historyBusy = loadingHistory || until !== undefined && autoHistory.current !== until;
   return <section className="mh-timeline" aria-label="房间消息" data-display={display}>
@@ -992,7 +975,6 @@ export interface ComposerHandle {
 }
 
 interface ComposerProps {
-  newWork?: boolean;
   onModel?(roleId: string): void;
   plan?: ProposalView;
   onShowPlan?(): void;
@@ -1009,7 +991,7 @@ export function Composer(props: ComposerProps) {
   return <RoomComposer key={props.room.id} {...props} />;
 }
 
-function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref, plan, showPlanLink, onShowPlan, onModel, newWork = true }: ComposerProps) {
+function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref, plan, showPlanLink, onShowPlan, onModel }: ComposerProps) {
   const [draftStore] = useState(() => roomDraft(room.id));
   const { content: { text, reviewTaskHead, recipient: draftRecipient, recipientRoleId }, images, references, phase, error } =
     useSyncExternalStore(draftStore.subscribe, draftStore.read, draftStore.read);
@@ -1037,37 +1019,33 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref, plan,
   const activeOptionId = expanded && optionCount ? `${listId}-${highlight}` : undefined;
   const hasContent = !!text.trim() || images.length > 0;
   const { team, organization: org } = room.taskState;
-  const flowVersion = room.messageFlowVersion ?? org?.flowVersion ?? 8;
-  const v9 = flowVersion === 9;
-  const address = !v9 ? {} : reviewTaskHead || draftRecipient === "team" ? { recipient: "team" as const } : { recipientRoleId };
-  const route = v9 || (!composing && hasContent)
-    ? resolveMessageRoutePreview({ text: composing ? "" : text, ...address }, roles, room,
-      { flowVersion, conversationRoleId: room.conversationRoleId }) : undefined;
-  const explicitRecipient = v9 && !composing && hasExplicitRecipient(text);
+  const address = reviewTaskHead || draftRecipient === "team" ? { recipient: "team" as const } : { recipientRoleId };
+  const route = resolveMessageRoutePreview({ text: composing ? "" : text, ...address }, roles, room,
+    { conversationRoleId: room.conversationRoleId });
+  const explicitRecipient = !composing && hasExplicitRecipient(text);
   const leads = useMemo(() => [team?.astraRoleId, team?.neonRoleId]
     .map(id => roles.find(role => role.id === id)).filter(role => role !== undefined), [roles, team]);
   const others = useMemo(() => roles.filter(role => !leads.includes(role)), [roles, leads]);
   const staleReview = !!reviewTaskHead && reviewTaskHead !== room.taskState.finalCommitSha;
-  const soloReview = v9 && !!reviewTaskHead && !!team && !team.neonRoleId && !explicitRecipient;
-  const directReview = !!reviewTaskHead && route?.kind === "direct" && !soloReview;
-  const invalidRoute = staleReview || directReview || soloReview && !newWork || route?.kind === "invalid";
-  const astraRole = v9 ? roles.find(({ id }) => id === team?.astraRoleId) : undefined;
-  const workTarget = newWork && astraRole && !reviewTaskHead && route?.kind !== "invalid" &&
-    (!(explicitRecipient || recipientRoleId) || route?.roleId === astraRole.id);
+  const soloReview = !!reviewTaskHead && !!team && !team.neonRoleId && !explicitRecipient;
+  const directReview = !!reviewTaskHead && route.kind === "direct" && !soloReview;
+  const invalidRoute = staleReview || directReview || route.kind === "invalid";
+  const astraRole = leads.find(({ id }) => id === team?.astraRoleId);
+  const workTarget = astraRole && !reviewTaskHead && route.kind !== "invalid" &&
+    (!(explicitRecipient || recipientRoleId) || route.roleId === astraRole.id);
   const canStartWork = !!workTarget && (!org || org.phase === "done") &&
     !room.taskState.processCheck && !room.hasActiveJob && room.status === "idle";
-  const queueSend = room.hasActiveJob && route?.kind === "neon" && !org?.decision;
-  const activeWork = org?.flowVersion === 9 && room.hasActiveJob && org.phase !== "done" && !org.decision &&
-    !org.engineering?.publishing && !org.engineering?.result && !reviewTaskHead && hasContent &&
+  const queueSend = room.hasActiveJob && route.kind === "neon" && !org?.decision;
+  const activeWork = org && room.hasActiveJob && org.phase !== "done" && !org.decision &&
+    !org.engineering?.publishing && !org.engineering?.result && !reviewTaskHead &&
     ["discussing", "coding", "auditing"].includes(room.status);
-  const canSupplement = activeWork && (route?.kind === "neon" || route?.kind === "direct" &&
+  const canSupplement = activeWork && hasContent && (route.kind === "neon" || route.kind === "direct" &&
     [team?.neonRoleId, team?.astraRoleId].includes(route.roleId));
-  const canSteer = (queueSend || activeWork && route?.kind === "direct" && route.roleId === astraRole?.id) && org && org.phase !== "done" && !reviewTaskHead &&
-    !org.engineering?.publishing && !org.engineering?.result &&
-    !org.nodes.some(node => node.workerSetup?.status === "running") && room.taskState.setup?.status !== "running" && ["discussing", "coding", "auditing"].includes(room.status);
+  const canSteer = activeWork && (queueSend || hasContent && route.kind === "direct" && route.roleId === astraRole?.id) &&
+    !org.nodes.some(node => node.workerSetup?.status === "running") && room.taskState.setup?.status !== "running";
   const sendDisabled = sending || !!phase || composing || !hasContent || invalidRoute || room.status === "stopping";
-  const recipient = route && route.kind !== "invalid" ? roles.find(({ id }) => id === route.roleId) : undefined;
-  const model = v9 && recipient && (room.sessions.find(item => item.roleId === recipient.id)?.override?.model ?? recipient.model);
+  const recipient = route.kind !== "invalid" ? roles.find(({ id }) => id === route.roleId) : undefined;
+  const model = recipient && (room.sessions.find(item => item.roleId === recipient.id)?.override?.model ?? recipient.model);
   const approving = !composing && !reviewTaskHead && recipient &&
     (recipient.id === astraRole?.id || recipient.id === team?.neonRoleId) &&
     conversationApproval(dialogueText(text, recipient.handle)) && !explicitWorktree(text);
@@ -1076,15 +1054,11 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref, plan,
   const destination = approval && plan?.selected;
   const routeLabel = approval ? "执行方案 · @" + astraRole?.handle
     : soloReview && recipient ? `修订任务 · @${recipient.handle}`
-    : route?.kind === "direct" && recipient ? `直聊 @${recipient.handle}`
-    : v9 ? (route?.kind === "neon" && recipient ? `团队 · @${recipient.handle}` : "未选择接收方") : "neon";
-  const routePreview = <span className="mh-composer-route" role="status" aria-label="消息接收方" title={routeLabel}>
-    <ArrowRight size={13} aria-hidden="true" /><span>{routeLabel}</span>
-  </span>;
+    : route.kind === "direct" && recipient ? `直聊 @${recipient.handle}`
+    : recipient ? `团队 · @${recipient.handle}` : "未选择接收方";
   const hint = staleReview ? "批注所基于的提交已变更，请核对后重新选择。"
-    : soloReview && !newWork ? "当前服务未开启 V9 新委托。可切到 V9 后继续交办这条批注。"
     : directReview ? "任务批注由团队接收。请移除收件人点名，或取消沿用原提交。"
-    : route?.kind === "invalid" ? route.message : "";
+    : route.kind === "invalid" ? route.message : "";
   const lastHumanText = useMemo(() =>
     room.events.findLast((event) => event.kind === "human_message" && !(event.payload as DecisionInput | undefined)?.cardId && !!event.contentText?.trim())?.contentText ?? "", [room.events]);
 
@@ -1288,14 +1262,16 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref, plan,
             onClick={cancelReviewBase}><X size={13} aria-hidden="true" /></button>
         </div>
       </div>}
-      {v9 && <div className="mh-composer-address">
-        {routePreview}
+      <div className="mh-composer-address">
+        <span className="mh-composer-route" role="status" aria-label="消息接收方" title={routeLabel}>
+          <ArrowRight size={13} aria-hidden="true" /><span>{routeLabel}</span>
+        </span>
         {approval ? <small>{destination ? `${destination.branch} · ${destination.head.slice(0, 8)}` : "请选择执行分支"}</small>
           : explicitRecipient ? <small>正文点名优先</small>
           : !reviewTaskHead && <div className="mh-composer-recipients" role="group" aria-label="选择下一条消息的接收方">
-            {team && route?.kind !== "neon" && (team.neonRoleId || recipient?.id !== team.astraRoleId) &&
+            {team && route.kind !== "neon" && (team.neonRoleId || recipient?.id !== team.astraRoleId) &&
               <button type="button" disabled={sending || !!phase || composing} onClick={() => selectRecipient()}>切回团队</button>}
-            {leads.map(role => route?.kind === "direct" && role.id === route.roleId ? null :
+            {leads.map(role => route.kind === "direct" && role.id === route.roleId ? null :
               <button type="button" key={role.id} disabled={sending || !!phase || composing}
                 title={`与 ${role.displayName} 直聊`} aria-label={`${role.id === room.conversationRoleId ? "切回" : "发给"} @${role.handle}`}
                 onClick={() => selectRecipient(role.id)}>@{role.handle}</button>)}
@@ -1309,7 +1285,7 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref, plan,
           aria-label={`设置 @${recipient.handle} 的房间模型`} title={`房间配置 · ${model}`} onClick={() => onModel(recipient.id)}>
           <span>{model}</span><ChevronDown size={13} />
         </button>}
-      </div>}
+      </div>
       {hint && <p className="mh-composer-error" role="status">{hint}</p>}
       <div className="mh-composer-field" data-composing={composing || undefined} onScrollCapture={positionMentions}>
         <Suspense fallback={<div className="mh-composer-input" aria-busy="true" />}>
@@ -1356,7 +1332,6 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref, plan,
           aria-label={source ? "返回 Markdown 排版" : "Markdown 源码"} title={source ? "返回 Markdown 排版" : "Markdown 源码"}>
           <Code2 size={16} aria-hidden="true" />
         </button>
-        {!v9 && routePreview}
         <div className="mh-composer-actions">
           {canSupplement && <button type="button" className="button" disabled={sendDisabled} aria-label="补充给任务"
             title="把补充信息交给当前主任务，正在运行的工作继续" onClick={() => { void submit("supplement"); }}>

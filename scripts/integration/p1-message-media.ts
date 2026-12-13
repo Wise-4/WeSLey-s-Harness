@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { agent, methods, ndJsonStream } from "@agentclientprotocol/sdk/unstable";
-import { messageMediaLimits, type MessageImage, type MessageMedia, type RoleProfile } from "../../packages/shared/src/index.js";
+import { messageMediaLimits, type MessageMedia, type RoleProfile } from "../../packages/shared/src/index.js";
 import { startDaemon } from "../../packages/server/src/index.js";
 import type { RoomEvent, RoomRecord, WorkspaceRecord } from "../../packages/server/src/storage/store.js";
 

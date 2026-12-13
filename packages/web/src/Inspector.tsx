@@ -21,13 +21,13 @@ export interface StageRequest { roomId: string; source?: DiffSourceKind; nodeId?
 const widthStorageKey = "myharness.inspector.width";
 const viewStorageKey = "myharness.diff.view";
 const minimumWidth = 340;
-const classicTabs = [
-  { id: "diff", label: "Diff & 交付", Icon: GitCompareArrows },
+const tabs = [
+  { id: "progress", label: "进展", Icon: ListTree },
+  { id: "diff", label: "变更", Icon: GitCompareArrows },
   { id: "files", label: "文件", Icon: Files },
   { id: "memory", label: "记忆", Icon: BookOpen },
 ] as const;
-const progressTabs = [{ id: "progress", label: "进展", Icon: ListTree }, ...classicTabs] as const;
-type Tab = typeof progressTabs[number]["id"];
+type Tab = typeof tabs[number]["id"];
 
 function savedWidth(): number | undefined {
   const width = Number(readPreference(widthStorageKey));
@@ -366,8 +366,6 @@ function InspectorTabs({ room, archived = room.archivedAt != null, onLocateEvent
   const id = useId();
   const scroller = useRef<HTMLDivElement>(null);
   const tabButtons = useRef<Array<HTMLButtonElement | null>>([]);
-  const v9 = room.messageFlowVersion === 9;
-  const tabs = v9 ? progressTabs : classicTabs;
   const [view, setView] = useState<Tab | { nodeId: string; roleId?: string } | { roleId: string }>(tabs[0].id);
   const { taskState: task } = room;
   const organization = task.organization;
@@ -410,10 +408,10 @@ function InspectorTabs({ room, archived = room.archivedAt != null, onLocateEvent
 
   useEffect(() => {
     if (stageRequest?.roomId !== room.id) return;
-    setView(stageRequest.nodeId ? { nodeId: stageRequest.nodeId } : stageRequest.progress && v9 ? "progress" : "diff");
+    setView(stageRequest.nodeId ? { nodeId: stageRequest.nodeId } : stageRequest.progress ? "progress" : "diff");
     if (stageRequest.progress && scroller.current) scroller.current.scrollTop = 0;
     if (stageRequest.source) setSource(stageRequest.source);
-  }, [stageRequest, room.id, v9]);
+  }, [stageRequest, room.id]);
 
   useEffect(() => {
     if (tab !== "diff" || source !== "branch" || branches) return;
@@ -483,21 +481,21 @@ function InspectorTabs({ room, archived = room.archivedAt != null, onLocateEvent
     : source === "working_tree" ? "主仓库没有未提交改动"
     : branch ? "所选分支没有可显示的差异" : "选择一个本地分支进行对比";
   return <>
-    <div className="mh-inspector-bar" data-progress={v9 || undefined}>
+    <div className="mh-inspector-bar">
       <div className="mh-inspector-tabs" role="tablist" aria-label="工作舞台">
         {tabs.map(({ id: value, label, Icon }, index) => <button key={value} type="button" role="tab"
           id={`${id}-tab-${value}`} aria-controls={`${id}-panel-${value}`} aria-selected={tab === value}
           tabIndex={(tab ?? tabs[0].id) === value ? 0 : -1}
           onClick={() => setView(value)} onKeyDown={(event) => navigateTabs(event, index)}
           ref={(node) => { tabButtons.current[index] = node; }}>
-          <Icon size={15} aria-hidden="true" />{v9 && value === "diff" ? "变更" : label}
+          <Icon size={15} aria-hidden="true" />{label}
         </button>)}
       </div>
       <button type="button" className="icon-button mh-inspector-close" aria-label="收起工作舞台" title="收起工作舞台" onClick={onClose}>
         <PanelRightClose size={17} aria-hidden="true" />
       </button>
     </div>
-    {(tab === "diff" && !v9 || selectedNode || selectedParticipant) && <ExecutionTree nodes={nodes} roles={roles} updatedAt={room.updatedAt} selectedId={selectedNode?.id}
+    {(selectedNode || selectedParticipant) && <ExecutionTree nodes={nodes} roles={roles} updatedAt={room.updatedAt} selectedId={selectedNode?.id}
       onSelect={(nodeId) => setView({ nodeId, roleId: nodes.find(({ id }) => id === nodeId)?.roleId })}
       participants={participants.filter(({ roleId }) => !taskRoles.has(roleId) || roleId === selectedParticipant?.roleId)}
       selectedParticipantId={selectedParticipant?.roleId} onSelectParticipant={(roleId) => setView({ roleId })} />}
@@ -596,7 +594,7 @@ export function Inspector({ onRevert, collapsedSidebar, ...props }: StageProps &
   const remaining = viewport - (collapsedSidebar ? 0 : 236) - 340;
   const maximumWidth = Math.max(minimumWidth, Math.min(remaining, Math.floor(viewport * 0.66)));
   const clamp = (value: number) => Math.max(minimumWidth, Math.min(maximumWidth, Math.round(value)));
-  const width = clamp(requestedWidth ?? (room.messageFlowVersion === 9 ? Math.min(448, viewport * 0.29) : Math.min(720, viewport * 0.39)));
+  const width = clamp(requestedWidth ?? Math.min(448, viewport * 0.29));
   const stopped = !room.hasActiveJob && (room.status === "paused" || room.status === "idle")
     ? room.taskState.stoppedSnapshot : undefined;
 

@@ -35,7 +35,6 @@ const actionSchemas = {
   explore: taskBatch,
   assign_workers: z.object({ tasks: z.array(workerAssignment).min(1).max(100) }).strict(),
   resolve_worker: z.object({ planItemKey: textField, test: testCommand }).strict(),
-  assign_small: z.object({ roleId: textField, task: textField, test: testCommand }).strict(),
   assign_astra: z.object({
     background: textField, goal: textField, constraints: z.array(textField), preferences: z.string().max(4096),
     sourceEventIds: z.array(z.number().int().positive()).max(100).optional(),
@@ -56,7 +55,6 @@ const actionSchemas = {
   }).strict(),
   escalate_functional: z.object({ question: textField, options: z.array(z.object({ id: textField, label: textField }).strict()).min(2)
     .refine(opts => new Set(opts.map(opt => opt.id)).size === opts.length, "Use distinct option IDs") }).strict(),
-  review: z.object({ verdict: z.enum(["approve", "revise_non_functional"]), summary: textField }).strict(),
   submit_audit: z.object({
     verdict: z.enum(["pass", "revise"]), summary: textField, findings: z.array(textField).max(50),
     coverage: z.object({
@@ -70,15 +68,13 @@ const actionSchemas = {
 const actionDescriptions = {
   explore: "Assign parallel investigations. Specify role IDs and the question each should investigate.",
   resolve_worker: "Confirm a manually integrated conflicting plan item. Supply a real regression command for the integrated parent candidate.",
-  assign_workers: "V9: every editing task requires a stable planItemKey, writeScope (relative paths or named ownership units), rationale and optional dependsOn keys. Dispatch isolated editing tasks. A role may be used more than once. An optional test command runs in that worker's worktree. " +
+  assign_workers: "Every editing task requires a stable planItemKey, writeScope (relative paths or named ownership units), rationale and optional dependsOn keys. Dispatch isolated editing tasks. A role may be used more than once. An optional test command runs in that worker's worktree. " +
     "Set reworkOf to a prior worker node ID only for a follow-up to that worker's assignment.",
-  assign_small: "Assign one small implementation task and its local regression command to an execution pool role.",
   assign_astra: "Delegate engineering ownership with background, goal, constraints and a summary of applicable engineering preferences.",
   begin_engineering: "Begin authorized implementation in the isolated task worktree. Freeze its acceptance criteria and choose a configured independent review role.",
   propose_work: "Record a concrete proposal and its source events for the operator to authorize later. When a linked Git worktree is the proposed target, include its exact path or branch in worktree.",
-  report: "Report a result. Engineering changes require a local verification command (program and argv). A V9 diagnosis or POC includes public event evidence and explicit limitations.",
+  report: "Report a result. Engineering changes require a local verification command (program and argv). A diagnosis or POC includes public event evidence and explicit limitations.",
   escalate_functional: "Escalate a functional decision. Give the concrete question and distinct options with stable IDs.",
-  review: "Approve the reviewed tree or request non-functional revision. Give a concise evidence-based summary.",
   submit_audit: "Submit independent review of this exact candidate and acceptance revision. Cover functionality, code restraint, and performance, marking anything unverified. A pass requires functional evidence and no open findings.",
   accept_result: "Accept the same verified candidate after its independent audit has passed. The daemon will recheck evidence and publish once.",
 };

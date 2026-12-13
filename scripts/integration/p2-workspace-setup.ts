@@ -1,16 +1,13 @@
-import { configureTestRoom, installShortTaskTeam } from "./short-task-peer.js";
+import { configureTestRoom, installShortTaskTeam, runTaskPeer } from "./short-task-peer.js";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { access, chmod, link, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { agent, methods, ndJsonStream } from "@agentclientprotocol/sdk/unstable";
 import { commitAudited, diff, restore, snapshot } from "../../packages/server/src/git/git-guard.js";
 import { startDaemon } from "../../packages/server/src/index.js";
 import { processTreeIsAlive } from "../../packages/server/src/process/process-supervisor.js";
@@ -24,24 +21,12 @@ const scope = "LOCAL_ONLY_P2_FIXTURE_PLACEHOLDER";
 const safe = "Workspace setup supplied configuration";
 
 async function fixture() {
-  const sessionId = randomUUID();
-  let cwd: string;
-  const peer = agent().onRequest(methods.agent.initialize, ({ params }) => ({ protocolVersion: params.protocolVersion }))
-    .onRequest(methods.agent.session.new, ({ params }) => {
-      cwd = params.cwd;
-      return { sessionId, modes: { currentModeId: "edit", availableModes: [{ id: "edit", name: "Edit" }] } };
-    }).onRequest(methods.agent.session.prompt, async ({ params, client }) => {
-    assert.equal(params.sessionId, sessionId);
+  await runTaskPeer(async cwd => {
     assert.equal(await readFile(join(cwd, ".env"), "utf8"), scope);
     assert.equal(await readFile(join(cwd, "local-config.json"), "utf8"), scope);
     await writeFile(join(cwd, "sample.txt"), "Updated by fixture writer\n");
-    const reply = safe;
-    await client.notify(methods.client.session.update, { sessionId, update: { sessionUpdate: "agent_message_chunk",
-      content: { type: "text", text: reply },
-    } });
-    return { stopReason: "end_turn" };
-  }).connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>));
-  await peer.closed;
+    return safe;
+  });
 }
 
 function migratedWorkspace(path: string) {
@@ -103,6 +88,8 @@ async function verify(root: string) {
       await configureTestRoom(daemon.url, id, team);
       return "/api/rooms/" + id;
     };
+    const enteredWriter = (event: View["events"][number]) =>
+      event.kind === "context_prepared" && (event.payload as { checkout: string }).checkout === "task";
     const start = (path: string) => request(path + "/messages", { text: "Fixture change" }, 202);
     const wait = async (path: string, ready: (state: View) => boolean): Promise<View> => {
       const until = Date.now() + 45_000;
@@ -117,6 +104,7 @@ async function verify(root: string) {
     const success = await room("Success");
     await start(success);
     const delivered = await wait(success, (view) => !view.hasActiveJob && !!view.taskState.finalCommitSha);
+    assert(delivered.events.some(enteredWriter));
     assert.deepEqual(delivered.taskState.setup, { status: "passed", exitCode: 0 });
     assert(!JSON.stringify(delivered).includes("SETUP_LOG_SECRET"));
     const cwd = delivered.taskState.worktreePath!;
@@ -211,7 +199,7 @@ async function verify(root: string) {
     await start(failure);
     const failed = await wait(failure, (state) => !state.hasActiveJob && state.status === "paused");
     assert.equal(failed.taskState.setup?.exitCode, 7);
-    assert(!failed.events.some(({ kind, actorId }) => kind === "agent_message" && actorId === writer.id));
+    assert(!failed.events.some(enteredWriter));
     assert(!JSON.stringify(failed).includes("SETUP_LOG_SECRET"));
     await request(failure + "/resume", {}, 202);
     const resumed = await wait(failure, (state) => !state.hasActiveJob && !!state.taskState.finalCommitSha);
@@ -269,7 +257,7 @@ async function verify(root: string) {
     const refused = await wait(unsafe, (state) => !state.hasActiveJob && state.status === "needs_check");
     assert.equal(refused.taskState.setup?.status, "failed");
     assert.equal(await readFile(join(refused.taskState.worktreePath!, "sample.txt"), "utf8"), "Original\n");
-    assert(!refused.events.some(({ kind, actorId }) => kind === "agent_message" && actorId === writer.id));
+    assert(!refused.events.some(enteredWriter));
 
     const outside = join(root, "outside");
     await mkdir(outside);
@@ -281,7 +269,7 @@ async function verify(root: string) {
     const hidden = await wait(linked, (state) => !state.hasActiveJob && state.status === "needs_check");
     assert.equal(hidden.taskState.setup?.status, "failed");
     await assert.rejects(access(join(hidden.taskState.worktreePath!, "linked-directory")), { code: "ENOENT" });
-    assert(!hidden.events.some(({ kind, actorId }) => kind === "agent_message" && actorId === writer.id));
+    assert(!hidden.events.some(enteredWriter));
   } finally { await daemon.close(); }
 }
 

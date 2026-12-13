@@ -37,25 +37,22 @@
   display: flex;
   flex: none;
   align-items: center;
-  gap: 6px;
-  height: 41px;
-  padding: 0 8px 0 10px;
+  gap: 4px;
+  height: 48px;
+  padding-inline: 14px 8px;
   border-block-end: 1px solid var(--line);
 }
 
 .mh-inspector-tabs {
   display: flex;
-  flex: 0 1 auto;
-  align-self: center;
+  flex: 1;
+  align-self: stretch;
   align-items: center;
+  justify-content: space-between;
   min-width: 0;
   gap: 2px;
-  padding: 3px;
   overflow-x: auto;
   overflow-y: hidden;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--canvas);
 }
 
 .mh-inspector-tabs > button {
@@ -63,14 +60,14 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  height: 27px;
+  gap: 6px;
+  height: 100%;
   min-width: 0;
-  padding: 0 10px;
+  padding: 2px 4px 0;
   white-space: nowrap;
-  flex-shrink: 0;
+  flex: 1;
   border: 0;
-  border-radius: 999px;
+  border-bottom: 2px solid transparent;
   background: transparent;
   color: var(--muted);
   font-size: var(--fs-control);
@@ -79,7 +76,7 @@
 }
 
 .mh-inspector-tabs > button:hover { color: var(--text); }
-.mh-inspector-tabs > button[aria-selected="true"] { color: var(--text); background: var(--elevated); box-shadow: var(--shadow-sm); }
+.mh-inspector-tabs > button[aria-selected="true"] { color: var(--accent-ink); border-bottom-color: currentColor; }
 .mh-inspector-tabs > button:focus-visible { outline-offset: -3px; }
 
 .mh-inspector-close { margin-inline-start: auto; }

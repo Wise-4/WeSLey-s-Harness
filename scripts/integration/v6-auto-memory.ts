@@ -97,8 +97,11 @@ async function fixture(scratch: string) {
           error?: unknown; result?: { isError?: boolean; content?: Array<{ text: string }> };
         };
       }
+      const { requestEventId } = JSON.parse(prompt.split("\n").find(line => line.startsWith('{"version":1,"roomId":'))!);
       const runChange = async ({ args, changed }: ExpectedChange) => {
-        const value = await call(tool, args);
+        const value = await call(tool, args.action === "upsert" ? { ...args,
+          provenance: { kind: "explicit", quote: args.content, sourceEventId: requestEventId },
+        } : args);
         if (changed === "error") {
           assert(value.result?.isError || value.error, JSON.stringify(value));
         } else {
@@ -204,7 +207,7 @@ async function verify() {
     async function turn(room: RoomRecord, operation: string, changes: ExpectedChange[] = [], search?: SearchProbe) {
       await writeFile(join(scratch, "scenario.json"), JSON.stringify({ operation, changes, search } satisfies Scenario));
       const message = await request<RoomEvent>(roomPath(room.id) + "/messages", 202, "POST", {
-        text: "Check the current project and reply",
+        text: ["Check the current project and reply", ...changes.map(({ args }) => args.content)].filter(Boolean).join("\n"),
       });
       const view = await waitFor(operation, async () => {
         const current = await roomView(room.id);
@@ -301,8 +304,10 @@ async function verify() {
     const beforeRemove = await get("facts", repositoryA.id);
     const removed = await turn(sibling, "remove fact", [{ args: remove("parallel"), changed: true }]);
     assert(removed.loaded, "The second turn in the same repository should resume its ACP session");
-    for (const current of [preference, initialFact, parallelFact, manualFact]) assert(removed.prompt.includes(current));
-    assert(!removed.prompt.includes(replacementFact));
+    // The original quote remains in the conversation after undo, but not in active project knowledge.
+    const retained = /<retained_memory>([\s\S]*?)<\/retained_memory>/u.exec(removed.prompt)![1]!;
+    for (const current of [preference, initialFact, parallelFact, manualFact]) assert(retained.includes(current));
+    assert(!retained.includes(replacementFact));
     const deleteEvent = findChanges(removed.view).at(-1)!;
     assert.equal(keyOf(deleteEvent), "parallel");
     assert(!(await get("facts", repositoryA.id)).markdown.includes(parallelFact));
@@ -325,9 +330,9 @@ async function verify() {
     assert((await search(sibling, initialFact)).some(({ docId }) => docId === profileA.docId));
 
     const preferences = await get("preference");
-    await put(preferences, "Only neon may write preferences", 403);
+    await put(preferences, "Direct preference writes are disabled", 403);
     assert.deepEqual(await get("preference"), preferences);
-    // Existing files may predate neon's 2 KiB write budget.
+    // Existing files may predate the agent's 2 KiB write budget.
     await writeFile(join(state, "memory", "preference.md"), preferences.markdown.trimEnd() + "\n" + entry("long", "x".repeat(2600) + outsideBudget) + "\n");
     const edited = await get("preference");
     assert(edited.markdown.includes(outsideBudget));

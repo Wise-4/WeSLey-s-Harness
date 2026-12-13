@@ -1,6 +1,8 @@
-# myHarness 合入与迭代方案
+# 存档 · Astra 候选版设计与实验
 
-2026-12-12 · 适用于本地 `feat/astra-core-iterations` 的 V9 候选。现行行为见 [CONTRACTS](../CONTRACTS.md)，历史验证见 [MILESTONES](../MILESTONES.md)。此前的设计推演、固定版本源码研究和 Mine 回放样本可用 `git show 3313810:docs/ASTRA-CORE-REFACTOR.md` 查阅。
+> 以下为 2026-12-12 的设计记录。版本切换和旧启动指令只适用于当时的候选版。当前入口见 [README](../../README.md)。
+
+2026-12-12 · 适用于本地 `feat/astra-core-iterations` 的 V9 候选。现行行为见 [CONTRACTS](../../CONTRACTS.md)，历史验证见 [MILESTONES](../../MILESTONES.md)。此前的设计推演、固定版本源码研究和 Mine 回放样本可用 `git show 3313810:docs/ASTRA-CORE-REFACTOR.md` 查阅。
 
 **P0 已在本地 dev，后续工作台、单主脑和派工改动留在 Astra 分支。** 产品围绕一件事的对话展开。人只需说明背景和意图，由 Astra 收敛证据、提出方案并在授权后执行。简单问题可以用有依据的判断结束。模型、工作目录和审查实例可以变化，人的会话、已批准的方案与验收记录仍可回查。
 
@@ -64,7 +66,7 @@ Mine 第三波用一个核准指令启动了七项工作。实际执行有 20 �
 
 ### 第二轮 · 单一对话主脑与指令
 
-V9 可仅指定一个负责人。旧房间按原绑定运行，新房间可以选 Astra 作为唯一默认对话入口。旧接待被中断且有原 Astra 的可接手方案时，可在团队配置结束旧接待并保留方案。变更集中在 [团队契约](../packages/shared/src/index.ts)、[路由](../packages/shared/src/message-route.ts)、[调度](../packages/server/src/runtime/organization.ts)、[会话](../packages/server/src/runtime/turn-runner.ts) 和当前团队表单。
+V9 可仅指定一个负责人。旧房间按原绑定运行，新房间可以选 Astra 作为唯一默认对话入口。旧接待被中断且有原 Astra 的可接手方案时，可在团队配置结束旧接待并保留方案。变更集中在 [团队契约](../../packages/shared/src/index.ts)、[路由](../../packages/shared/src/message-route.ts)、[调度](../../packages/server/src/runtime/organization.ts)、[会话](../../packages/server/src/runtime/turn-runner.ts) 和当前团队表单。
 
 | 情形 | 当前行为 |
 | --- | --- |
@@ -100,4 +102,4 @@ Astra 以当前请求、成本偏好、可用工具和同类成果为依据。�
 | 换模型 | 新模型可选、可保存、可执行，保留兼容配置；旧模型的历史成绩仍归旧版本。 |
 | 人的体验 | 先统计主动时间中位数和多余打断次数。目标是同题主动时间低于当前基线，且关键结果准确性无退化。 |
 
-[同题验收与三入口实验](V9-EXPERIENCE.md) · [回归运行说明](../scripts/integration/README.md) · [源码分层](ARCHITECTURE.md)
+[同题验收与三入口实验](../V9-EXPERIENCE.md) · [回归运行说明](../../scripts/integration/README.md) · [源码分层](../ARCHITECTURE.md)

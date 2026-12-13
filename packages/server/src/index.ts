@@ -7,7 +7,8 @@ export type {
   WsEnvelope,
 } from "@myharness/shared";
 
-import { mkdir } from "node:fs/promises";
+import { mkdir, realpath } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -16,6 +17,34 @@ import { RoomRuntime } from "./runtime/room-runtime.js";
 import { Store } from "./storage/store.js";
 import { startHttpServer } from "./transport/http-server.js";
 import { McpBridge } from "./transport/mcp-bridge.js";
+
+export function serverOptions() {
+  const dataDir = resolve(process.env.MYHARNESS_DATA_DIR ?? join(homedir(), ".myharness-v9-dev"));
+  const port = Number(process.env.MYHARNESS_PORT ?? 3219);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("Invalid MYHARNESS_PORT");
+  return { dataDir, port };
+}
+
+// 在启动锁、WAL 和任何迁移之前识别旧库。只读存档不能进入任务恢复或消费队列。
+async function checkDataDirectory(dataDir: string) {
+  const legacy = join(homedir(), ".myharness");
+  const error = "旧版数据仅供独立查阅。请使用 Astra 数据目录。";
+  if (resolve(dataDir) === legacy || (existsSync(legacy) && existsSync(dataDir) &&
+      await realpath(legacy) === await realpath(dataDir))) throw new Error(error);
+  const path = join(dataDir, "data.sqlite");
+  if (!existsSync(path)) return;
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='rooms'").get()) return;
+    // 双流程时期的旧任务也可能已建直聊表，未绑定收件人的队列不能按新规则重放。
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='room_dialogue_sessions'").get() ||
+      db.prepare("SELECT 1 FROM room_message_queue WHERE json_type(input_json,'$.queuedRoute') IS NOT 'object' LIMIT 1").get() ||
+      db.prepare(`SELECT 1 FROM rooms WHERE json_type(task_state_json,'$.organization') = 'object'
+        AND json_extract(task_state_json,'$.organization.flowVersion') IS NOT 9 LIMIT 1`).get()) throw new Error(error);
+  } finally {
+    db.close();
+  }
+}
 
 async function claimDirectory(dataDir: string): Promise<() => void> {
   await mkdir(dataDir, { recursive: true });
@@ -32,6 +61,7 @@ async function claimDirectory(dataDir: string): Promise<() => void> {
 }
 
 export async function startDaemon(dataDir: string, port: number) {
+  await checkDataDirectory(dataDir);
   const release = await claimDirectory(dataDir);
   let store: Store | undefined;
   try {
@@ -65,9 +95,7 @@ export async function startDaemon(dataDir: string, port: number) {
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-  const dataDir = resolve(process.env.MYHARNESS_DATA_DIR ?? join(homedir(), ".myharness"));
-  const port = Number(process.env.MYHARNESS_PORT ?? 3210);
-  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("Invalid MYHARNESS_PORT");
+  const { dataDir, port } = serverOptions();
   const daemon = await startDaemon(dataDir, port);
   console.log("myHarness listening " + daemon.url);
   let shuttingDown = false;

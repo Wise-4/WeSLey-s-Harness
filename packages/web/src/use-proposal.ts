@@ -5,12 +5,12 @@ import type { RoomDetail } from "./types.js";
 
 export function useProposal(room?: RoomDetail) {
   const org = room?.taskState.organization;
-  const id = room?.messageFlowVersion === 9 && !room.archivedAt && !room.taskState.processCheck &&
+  const team = room?.taskState.team;
+  const id = room && team && !room.archivedAt && !room.taskState.processCheck &&
     !room.hasActiveJob && (!org || org.phase === "done" || org.phase === "neon") ? room.id : undefined;
   const [attempt, setAttempt] = useState(0);
   const [snapshot, setSnapshot] = useState<{ key: string; proposal?: RoomProposal; error?: string }>();
   const [choice, setChoice] = useState<{ eventId: number; branch: string }>();
-  const team = room?.taskState.team;
   const key = JSON.stringify([id, team?.astraRoleId, team?.neonRoleId, room?.taskState.mandateEpoch, room?.events.at(-1)?.id, attempt]);
 
   useEffect(() => {

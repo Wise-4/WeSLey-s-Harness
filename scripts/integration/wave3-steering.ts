@@ -1,3 +1,4 @@
+import { auditResult, roster } from "./fixtures/engineering.js";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -12,7 +13,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { agent, methods, ndJsonStream } from "@agentclientprotocol/sdk/unstable";
-import type { CommandSpec, RoleProfile, TaskState } from "../../packages/shared/src/index.js";
+import type { CommandSpec, ManagedWorktree, RoleProfile, TaskState } from "../../packages/shared/src/index.js";
 import { processIdMayBeActive, ProcessSupervisor } from "../../packages/server/src/process/process-supervisor.js";
 import type { RoomEvent, RoomRecord } from "../../packages/server/src/storage/store.js";
 
@@ -55,7 +56,7 @@ async function until<T>(label: string, poll: () => T | undefined | false | Promi
 async function peer(role: string, root: string) {
   let endpoint = "";
   let cwd = "";
-  let mode = "";
+  let mode = "edit";
   const sessionId = randomUUID();
   const hold = () => new Promise<never>(() => setInterval(() => undefined, 1000));
   const waitForRelease = async (name: string) => {
@@ -86,7 +87,7 @@ async function peer(role: string, root: string) {
     })
     .onRequest(methods.agent.session.setMode, ({ params }) => { mode = params.modeId; return {}; })
     .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
-      const prompt = params.prompt.flatMap((part) => part.type === "text" ? [part.text] : []).join("").split("</room_delta>").at(-1)!;
+      const prompt = params.prompt.flatMap((part) => part.type === "text" ? [part.text] : []).join("").split("</work_context>").at(-1)!;
       const tools = (await rpc("tools/list", {})).tools!.map(({ name }) => name);
       const scenario = await control(root, "scenario");
       const marker = (name: string, content: unknown) => writeFile(join(root, name), JSON.stringify(content));
@@ -114,10 +115,6 @@ async function peer(role: string, root: string) {
             await marker("discussion", { pid: process.pid, endpoint });
             return hold();
           }
-        } else if (prompt.includes("Start steering small editing")) {
-          await call("assign_small", { roleId: await control(root, "worker-id"), task: "Write the retained small change", test: check("small-editing") });
-        } else if (prompt.includes("Start steering small")) {
-          await call("assign_small", { roleId: await control(root, "worker-id"), task: "Write the small change", test: check("small-obsolete") });
         } else if (prompt.includes("Start steering")) {
           await call("assign_astra", { background: "Steering acceptance", goal: scenario, constraints: ["Only edit the worktree"], preferences: "" });
         } else {
@@ -125,20 +122,48 @@ async function peer(role: string, root: string) {
           assert(queued && !prompt.includes(workerCorrection), prompt);
           await appendFile(join(root, "queue-calls"), queued + "\n");
         }
+      } else if (tools.includes("begin_engineering")) {
+        await call("begin_engineering", { acceptance: [scenario], reviewerRoleId: roster(prompt).neonRoleId });
       } else if (tools.includes("assign_workers")) {
-        if (scenario === "workers") {
+        if (scenario === "stop") {
+          const roleId = await control(root, "worker-id");
+          await call("assign_workers", { tasks: ["left", "right", "later"].map(name => ({
+            roleId, task: "Hold " + name, planItemKey: name, writeScope: [name + ".txt"], rationale: "Verify interrupted changes",
+          })) });
+        } else if (scenario === "regression") {
+          if (prompt.includes("Regression failed")) {
+            assert(prompt.includes("exit=7") && prompt.includes("integrated marker missing"));
+            await writeFile(join(cwd, "result.txt"), "verified-regression");
+          } else {
+            await writeFile(join(cwd, "result.txt"), "needs repair");
+          }
+          await call("report", { kind: "change", summary: "Check integrated candidate", test: check("regression") });
+        } else if (scenario === "workers") {
           if (prompt.includes(workerCorrection)) {
             assert(prompt.includes("Reuse completed outputs"));
             await call("report", { summary: "Worker outputs checked", test: check("workers") });
           } else {
             const worker = await control(root, "worker-id");
-            await call("assign_workers", { tasks: ["done", "partial", "waiting"].map((name) => ({ roleId: worker, task: "Write " + name })) });
+            await call("assign_workers", { tasks: ["done", "partial", "waiting"].map((name) => ({
+              roleId: worker, task: "Write " + name, planItemKey: name, writeScope: [name + ".txt"], rationale: "Own " + name,
+            })) });
           }
-        } else if (scenario === "small") {
-          assert(prompt.includes(smallCorrection));
-          assert.equal(await readFile(join(cwd, "result.txt"), "utf8"), "small worker output");
-          await writeFile(join(cwd, "result.txt"), "verified-small");
-          await call("report", { summary: "Retained small output and applied the correction", test: check("small") });
+        } else if (scenario === "small" || scenario === "small-editing") {
+          if (!prompt.includes("Worker batch ")) {
+            await call("assign_workers", { tasks: [{
+              roleId: await control(root, "worker-id"), planItemKey: scenario, writeScope: ["result.txt"],
+              task: scenario === "small" ? "Write the small change" : "Write the retained small change", rationale: "Keep one writer",
+            }] });
+          } else if (scenario === "small" && !prompt.includes(smallCorrection)) {
+            await call("report", { summary: "First attempt", test: check("small-obsolete") });
+          } else {
+            if (scenario === "small") {
+              assert(prompt.includes(smallCorrection));
+              assert.equal(await readFile(join(cwd, "result.txt"), "utf8"), "small worker output");
+              await writeFile(join(cwd, "result.txt"), "verified-small");
+            }
+            await call("report", { summary: "Retained worker output and incorporated the correction", test: check(scenario) });
+          }
         } else {
           const first = prompt.includes(verificationCorrection);
           const latest = prompt.includes(reviewCorrection);
@@ -151,18 +176,25 @@ async function peer(role: string, root: string) {
           await writeFile(join(cwd, "result.txt"), latest ? "verified-final" : first ? "verified-first" : "obsolete");
           await call("report", { summary: "Reviewed revision", test: check(first && !latest ? "first" : "obsolete") });
         }
-      } else if (tools.includes("review")) {
-        assert.equal(mode, "readonly");
+      } else if (tools.includes("submit_audit")) {
+        assert.equal(mode, "edit");
         assert(prompt.includes("exit=0") && prompt.includes("diff --git"), prompt);
         if (scenario === "checks" && !prompt.includes(reviewCorrection)) {
           assert(prompt.includes(verificationCorrection));
-          await call("review", { verdict: "approve", summary: "Obsolete approval" });
+          await call("submit_audit", auditResult(prompt, "Obsolete approval"));
           await marker("obsolete-review", { cwd, pid: process.pid, endpoint });
           return hold();
         }
-        await call("review", { verdict: "approve", summary: "Current approval" });
-      } else {
-        assert.equal(role, "worker");
+        await call("submit_audit", auditResult(prompt, "Current approval"));
+      } else if (tools.includes("accept_result")) {
+        await call("accept_result", { summary: "Current approved change" });
+      } else if (role === "worker") {
+        if (scenario === "stop") {
+          const name = /Hold (left|right|later)\n\n\{"planItemKey":/u.exec(prompt)![1]!;
+          await writeFile(join(cwd, name + ".txt"), "pending edit");
+          await output("Editing " + name);
+          return hold();
+        }
         if (scenario === "small") {
           assert(prompt.includes("Write the small change") && !prompt.includes(smallCorrection));
           await appendFile(join(root, "small-worker-calls"), "small\n");
@@ -234,6 +266,7 @@ async function browserSends(daemonUrl: string, room: View) {
       const steer = page.getByRole("button", { name: "立即纠偏" });
       assert.equal(await steer.count(), 0);
       await editor.fill("Queue first");
+      await page.getByRole("button", { name: "切回团队" }).click();
       const queue = page.getByRole("button", { name: "排在当前轮后" });
       const [a, b] = await Promise.all([steer.boundingBox(), queue.boundingBox()]);
       assert(a && b && a.x + a.width <= b.x && b.x + b.width <= 390);
@@ -242,11 +275,12 @@ async function browserSends(daemonUrl: string, room: View) {
       await queue.click();
       const queuedResponse = await queued;
       assert.equal(queuedResponse.status(), 202, await queuedResponse.text());
-      assert.deepEqual(queuedResponse.request().postDataJSON(), { text: "Queue first", mode: "queue" });
+      assert.deepEqual(queuedResponse.request().postDataJSON(), { text: "Queue first", mode: "queue", recipient: "team" });
       await page.getByRole("region", { name: "消息队列" }).getByText("Queue first").waitFor();
       const file = page.locator("input[type=file]");
       await file.setInputFiles({ name: "correction.png", mimeType: "image/png", buffer: Buffer.from(png, "base64") });
       await editor.fill(workerCorrection);
+      await page.getByRole("button", { name: "切回团队" }).click();
       // Attach the tracked file through the same draft store used by the @ picker.
       await editor.press("End");
       await editor.press("Shift+Enter");
@@ -277,7 +311,7 @@ async function verify() {
   let stderr = "";
   const git = async (cwd: string, ...args: string[]) => (await exec("git", args, { cwd, windowsHide: true })).stdout.trim();
   const org = (room: View) => room.taskState.organization!;
-  const workers = (room: View) => org(room).nodes.filter(({ tier }) => tier === "subagent");
+  const workers = (room: View) => org(room).nodes.filter(node => node.planItemKey);
   const turn = async (name: string, room: View) => {
     const content = await until(name, async () => {
       const value = await control(root, name);
@@ -351,6 +385,8 @@ async function verify() {
       'if (name === "obsolete" || name === "small-obsolete") {',
       '  writeFileSync(join(root, name + "-pid"), String(process.pid));',
       '  setInterval(() => {}, 1000);',
+      '} else if (name === "regression" && readFileSync("result.txt", "utf8") !== "verified-regression") {',
+      '  console.error("integrated marker missing"); process.exit(7);',
       '} else if (name === "workers") {',
       '  for (const [file,value] of Object.entries({done:"keep original",partial:"corrected",waiting:"corrected"}))',
       '    assert.equal(readFileSync(file + ".txt", "utf8"), value);',
@@ -370,7 +406,12 @@ async function verify() {
       roles.set(handle, role.id);
     }
     await writeFile(join(root, "worker-id"), roles.get("worker")!);
-    const open = (title: string) => request<View>(`/workspaces/${workspace.id}/rooms`, 201, { title });
+    const open = async (title: string, maxConcurrency = 1) => {
+      const room = await request<View>(`/workspaces/${workspace.id}/rooms`, 201, { title });
+      return request<View>(path(room), 200, { team: {
+        neonRoleId: roles.get("neon"), astraRoleId: roles.get("astra"), subagentRoleIds: [], maxConcurrency,
+      } }, "PATCH");
+    };
 
     const setup = await open("Workspace setup gate");
     const setupCommand = { command: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"] };
@@ -388,7 +429,6 @@ async function verify() {
 
     await writeFile(join(root, "scenario"), "workers");
     const room = await open("Parallel steering");
-    await request(path(room), 200, { team: { ...room.taskState.team, maxConcurrency: 1 } }, "PATCH");
     await send(room, "Rejected before any execution", { mode: "steer", expectedEpoch: 1 }, 409);
     await send(room, "Missing revision", { mode: "steer" }, 400);
     const origin = await send(room, "Start steering workers");
@@ -403,7 +443,7 @@ async function verify() {
     await send(room, "@side Keep chatting while task steers");
     const direct = await turn("side", room);
     const steered = await browserSends(url, running);
-    await send(room, "Queue second", { mode: "queue" });
+    await send(room, "Queue second", { mode: "queue", recipient: "team" });
     await send(room, "@queued-side Queue direct", { mode: "queue" });
     await obsolete(partial);
     await send(room, "Duplicate stale revision", steering(running), 409);
@@ -430,12 +470,21 @@ async function verify() {
     assert(processIdMayBeActive(direct.pid), JSON.stringify(shipped.events.filter(({ actorId }) => actorId === roles.get("side"))));
     assert(shipped.liveTurns.some(({ roleId }) => roleId === roles.get("side")));
     assert.deepEqual(shipped.queue.map(({ text }) => text), ["Queue first", "Queue second", "@queued-side Queue direct"]);
+    const followUp = "@side Ask about the original work";
+    const automatic = await send<{ queued: true; item: { id: string } }>(room, followUp);
+    assert(automatic.queued);
     await writeFile(join(root, "release-side"), "release");
-    assert((await settled(room)).events.some(({ contentText }) => contentText?.endsWith("Side conversation completed.")));
+    const drained = await settled(room);
+    assert(drained.events.some(({ contentText }) => contentText?.endsWith("Side conversation completed.")));
+    // Explicit FIFO messages keep their recipients. An implicit follow-up cannot move to a different task.
+    const rejected = drained.events.filter(event => event.kind === "stopped" && (event.payload as { queueItemId?: string })?.queueItemId);
+    assert.deepEqual(rejected.map(event => (event.payload as { queueItemId: string }).queueItemId), [automatic.item.id]);
+    assert.match(rejected[0]!.contentText!, /原委托已变更/u);
+    assert(!drained.events.some(event => event.kind === "human_message" && event.contentText === followUp));
     assert.equal(await control(root, "queue-calls"), "Queue first\nQueue second\nQueue direct\n");
     console.log("PASS production Chromium queue/steer, multipart context in verified ACP prompt, frozen Git batch, side turn and FIFO");
 
-    await send(room, "Start follow-up discussion");
+    await send(room, "Start follow-up discussion", { recipient: "team" });
     const discussion = await turn("discussion", room);
     await send(room, discussionCorrection, steering(await get(room)));
     await obsolete(discussion);
@@ -473,7 +522,8 @@ async function verify() {
     await obsolete(editor);
     const edited = await settled(editing);
     assert.equal(edited.taskState.taskSourceEventId, editingOrigin.id);
-    assert.equal(edited.taskState.worktreePath, editor.cwd);
+    assert.equal(workers(edited)[0]!.worktree, editor.cwd);
+    assert.notEqual(edited.taskState.worktreePath, editor.cwd);
     assert.equal(await git(repo, "show", edited.taskState.finalCommitSha + ":result.txt"), "verified-small-editing");
     assert.deepEqual(workers(edited).map(({ id, status }) => [id, status]), [[editingWorker.id, "completed"]]);
     console.log("PASS interrupted short task resumed the original worker node and partial worktree");
@@ -527,7 +577,11 @@ async function verify() {
     await obsolete(latest);
     await send(checks, "No active turn after restart", steering(recovered), 409);
     await writeFile(join(root, "release-current"), "resume");
-    await request(path(checks) + "/resume", 202, {});
+    const pendingReview = await request<View>(path(checks) + "/resume", 202, {});
+    const confirmation = org(pendingReview).decision;
+    assert.deepEqual(confirmation?.options.map(option => option.id), ["reconciled"]);
+    assert.equal(await git(latest.cwd, "rev-parse", "HEAD"), oldHead);
+    await request(path(checks) + "/decision", 202, { cardId: confirmation!.id, optionId: "reconciled" });
     const final = await settled(checks);
     assert.equal(final.taskState.taskSourceEventId, first.id);
     assert.equal(await git(repo, "show", final.taskState.finalCommitSha + ":result.txt"), "verified-final");
@@ -536,6 +590,41 @@ async function verify() {
     assert.equal(final.events.filter(({ kind }) => kind === "test_result").length, 2);
     assert.match(org(final).evidence!.verification, /verification final/u);
     console.log("PASS verification PID, concurrent epoch gate, stale review invalidation, durable corrections and recovery with fresh evidence");
+
+    await writeFile(join(root, "scenario"), "regression");
+    const failedCheck = await open("Integrated regression");
+    await send(failedCheck, "Start steering regression");
+    const repaired = await settled(failedCheck);
+    const checksRun = repaired.events.filter(event => event.kind === "test_result")
+      .map(event => event.payload as { code: number; tree: string });
+    assert.deepEqual(checksRun.map(check => check.code), [7, 0]);
+    assert.notEqual(checksRun[0]!.tree, checksRun[1]!.tree);
+    assert.equal(checksRun[1]!.tree, org(repaired).engineering!.audit!.snapshot.worktreeTree);
+    assert.equal(await git(repo, "show", repaired.taskState.finalCommitSha + ":result.txt"), "verified-regression");
+
+    await writeFile(join(root, "scenario"), "stop");
+    const batchRoom = await open("Stop simultaneous workers", 2);
+    await send(batchRoom, "Start steering stop");
+    const writing = await until("two independent edits", async () => {
+      const current = await get(batchRoom);
+      assert(current.hasActiveJob, JSON.stringify(current.taskState));
+      return current.liveTurns.filter(turn => turn.text.startsWith("Editing ")).length === 2 && current;
+    });
+    await request(path(batchRoom) + "/turns/" + writing.liveTurns[0]!.turnId + "/stop", 200, {});
+    const stoppedBatch = await get(batchRoom);
+    assert.equal(stoppedBatch.status, "paused");
+    assert(!stoppedBatch.hasActiveJob);
+    const stoppedWorkers = workers(stoppedBatch);
+    assert.deepEqual(stoppedWorkers.map(node => node.workerStage), ["interrupted", "interrupted", "queued"]);
+    const trees = await request<ManagedWorktree[]>(`/workspaces/${workspace.id}/worktrees`);
+    for (const node of stoppedWorkers.slice(0, 2)) {
+      assert.equal(node.status, "stopped");
+      const retained = trees.find(tree => tree.path === node.worktree);
+      assert(retained?.dirty && retained.canClean && !retained.canPrune);
+      const changes = await request<{ files: string[] }>(path(batchRoom) + "/nodes/" + node.id + "/diff");
+      assert.deepEqual(changes.files, [node.planItemKey + ".txt"]);
+    }
+    console.log("PASS regression repair on a new tree, parallel Stop preserves dirty and queued worker nodes");
 
     const pending = await open("Decision gate");
     await send(pending, "Start decision");

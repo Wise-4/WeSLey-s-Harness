@@ -173,24 +173,6 @@ export class Store {
         if (!attemptFields.has("task_source_event_id")) this.db.exec("ALTER TABLE worker_attempts ADD COLUMN task_source_event_id INTEGER");
         const roomFields = new Set(this.db.prepare("PRAGMA table_info(rooms)").all().map(({ name }) => name));
         if (!roomFields.has("archived_at")) this.db.exec("ALTER TABLE rooms ADD COLUMN archived_at INTEGER");
-        if (roomFields.has("active_plan_version")) {
-          // Keep event history, FTS sources, checkpoints and delivered Git refs when retiring V7 mandates.
-          this.db.exec(`
-            DROP TABLE IF EXISTS workspace_tool_grants;
-            DROP TABLE IF EXISTS plans;
-            ALTER TABLE rooms DROP COLUMN active_plan_version;
-            UPDATE rooms SET task_state_json = json_set(
-              json_remove(task_state_json, '$.activePlanVersion', '$.activePlanSummary', '$.pendingPlan', '$.planApproval',
-                '$.leaderRoleId', '$.leaderAutoApprove', '$.toolPolicy', '$.activeWriterRoleId', '$.writerRoleId',
-                '$.auditRoleId', '$.consecutiveStallCount', '$.discussionResume', '$.experiment'),
-               '$.inboxGroup', CASE WHEN status IN ('awaiting_approval','paused','needs_check','interrupted_on_restart') THEN 'decision'
-                WHEN status <> 'idle' THEN 'running' WHEN json_extract(task_state_json, '$.finalCommitSha') IS NOT NULL THEN 'merge' ELSE 'idle' END);
-            UPDATE rooms SET status = 'paused', task_state_json = json_set(task_state_json,
-              '$.pauseReason', '历史任务已暂停，请核对团队配置后向主脑发送任务。') WHERE status = 'awaiting_approval';
-          `);
-          const team = this.defaultTeam();
-          if (team) this.db.prepare("UPDATE rooms SET task_state_json = json_set(task_state_json, '$.team', json(?))").run(JSON.stringify(team));
-        }
         const fields = new Set(this.db.prepare("PRAGMA table_info(memory_items)").all().map(({ name }) => name));
         for (const [name, definition] of Object.entries(memoryItemColumns)) {
           if (!fields.has(name)) this.db.exec(`ALTER TABLE memory_items ADD COLUMN ${name} ${definition}`);
@@ -294,9 +276,9 @@ export class Store {
     });
   }
 
-  defaultTeam(flow: 8 | 9 = 8): TeamConfig | undefined {
+  defaultTeam(): TeamConfig | undefined {
     const team = suggestedTeam(this.listRoles());
-    if (team.astraRoleId && (team.neonRoleId || flow === 9)) return team;
+    if (team.astraRoleId) return team;
   }
 
   getRole(id: string): RoleProfile | undefined {
@@ -668,13 +650,6 @@ export class Store {
 
   roomEventCursor(roomId: string): number {
     return this.get<{ id: number }>("SELECT id FROM events WHERE room_id = ? ORDER BY id DESC LIMIT 1", roomId)?.id ?? 0;
-  }
-
-  promptEvents(roomId: string, afterId: number, throughEpoch: number): RoomEvent[] {
-    return this.all<EventRow>(`SELECT ${eventFields}, CASE WHEN kind = 'human_message' THEN payload_json END AS payloadJson
-      FROM events WHERE room_id = ? AND id > ? AND mandate_epoch <= ?
-      AND kind NOT IN ('agent_assigned', 'agent_artifact') AND content_text <> '' ORDER BY id DESC LIMIT 20`,
-      roomId, afterId, throughEpoch).reverse().map(decodeEvent);
   }
 
   /** Pre-focus V9 rooms: only an observed read-only direct ACP turn is proof of the addressee. */

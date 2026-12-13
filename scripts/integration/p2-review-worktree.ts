@@ -1,15 +1,12 @@
-import { configureTestRoom, installShortTaskTeam } from "./short-task-peer.js";
+import { configureTestRoom, installShortTaskTeam, runTaskPeer } from "./short-task-peer.js";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { agent, methods, ndJsonStream } from "@agentclientprotocol/sdk/unstable";
 import type { RoomRecord } from "../../packages/server/src/storage/store.js";
 
 const run = promisify(execFile);
@@ -18,29 +15,14 @@ const base = "export const answer = 1;\n";
 const first = "export const answer = 2;\n";
 const revised = "export const answer = 3;\n";
 
-async function peer(role: string) {
-  const sessionId = randomUUID();
-  let cwd: string;
-  await agent()
-    .onRequest(methods.agent.initialize, ({ params }) => ({ protocolVersion: params.protocolVersion }))
-    .onRequest(methods.agent.session.new, ({ params }) => {
-      cwd = params.cwd;
-      return { sessionId, modes: { currentModeId: role === "writer" ? "edit" : "readonly",
-        availableModes: [{ id: "edit", name: "Edit" }, { id: "readonly", name: "Read only" }] } };
-    })
-    .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
-      const target = join(cwd, "answer.ts");
-      const actual = await readFile(target, "utf8");
-      const reviewing = params.prompt.some((block) => block.type === "text" && block.text.endsWith("REVIEW_REWRITE"));
-      if (role === "writer") {
-        assert.equal(actual, reviewing ? first : base);
-        await writeFile(target, reviewing ? revised : first);
-      } else assert(actual === first || actual === revised);
-      await client.notify(methods.client.session.update, { sessionId,
-        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: role === "writer" ? "Applied the specified change" : "AUDIT_PASS" } } });
-      return { stopReason: "end_turn" };
-    })
-    .connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>)).closed;
+async function peer() {
+  await runTaskPeer(async (cwd, request) => {
+    const target = join(cwd, "answer.ts");
+    const reviewing = request.endsWith("REVIEW_REWRITE");
+    assert.equal(await readFile(target, "utf8"), reviewing ? first : base);
+    await writeFile(target, reviewing ? revised : first);
+    return "Applied the specified change";
+  });
 }
 
 async function verify() {
@@ -79,7 +61,7 @@ async function verify() {
     const room = await api<{ id: string }>(`/api/workspaces/${workspace.id}/rooms`, { title: "Review on the existing task" }, 201);
     const writer = await api<{id:string}>("/api/roles", { handle: "writer", displayName: "Writer",
       rolePrompt: "Inline review lifecycle fixture", acpCommand: process.execPath,
-      acpArgs: ["--import", import.meta.resolve("tsx"), fileURLToPath(import.meta.url), fixture, "writer"] }, 201);
+      acpArgs: ["--import", import.meta.resolve("tsx"), fileURLToPath(import.meta.url), fixture] }, 201);
     await configureTestRoom(daemon.url, room.id, await installShortTaskTeam(daemon.url, writer.id));
     const path = `/api/rooms/${room.id}`;
     await api(path + "/messages", { text: "修复初始值" }, 202);
@@ -109,5 +91,5 @@ async function verify() {
   }
 }
 
-if (process.argv[2] === fixture) await peer(process.argv[3]!);
+if (process.argv[2] === fixture) await peer();
 else await verify();

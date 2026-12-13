@@ -1,31 +1,3 @@
-.mh-inspector-bar[data-progress] {
-  height: 48px;
-  padding-inline: 14px 8px;
-  gap: 4px;
-}
-.mh-inspector-bar[data-progress] .mh-inspector-tabs {
-  align-self: stretch;
-  flex: 1;
-  justify-content: space-between;
-  background: transparent;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-}
-.mh-inspector-bar[data-progress] .mh-inspector-tabs > button {
-  flex: 1;
-  border-radius: 0;
-  border-bottom: 2px solid transparent;
-  padding: 2px 4px 0;
-  height: 100%;
-  gap: 6px;
-}
-.mh-inspector-bar[data-progress] .mh-inspector-tabs > button[aria-selected="true"] {
-  color: var(--accent-ink);
-  border-color: currentColor;
-  background: transparent;
-  box-shadow: none;
-}
 .mh-inspector-content[data-panel="progress"] { padding: 0; }
 .mh-progress {
   padding: 22px 22px 0;

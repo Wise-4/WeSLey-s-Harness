@@ -94,9 +94,7 @@ async function configure(page: any) {
     const request = route.request();
     const url = new URL(request.url());
     const { pathname } = url;
-    if (pathname === "/api/runtime") {
-      await route.fulfill({ json: { newFlow: 8 } });
-    } else if (pathname === "/api/workspaces") {
+    if (pathname === "/api/workspaces") {
       await route.fulfill({ json: [{ id: workspaceId, name: "Fixture", defaultBranch: "main", repoRoot: server.config.root, createdAt: 1 }] });
     } else if (pathname === "/api/roles") {
       await route.fulfill({ json: ["neon", "astra"].map((id) => ({ id, handle: id, displayName: id, defaultAccess: "discuss" })) });
@@ -121,6 +119,8 @@ async function configure(page: any) {
           await route.fulfill({ json: { source: "repo", paths: ["README.md"], truncated: false } });
           return;
         }
+        if (endpoint === "proposal") return route.fulfill({ json: {} });
+        if (endpoint === "milestones") return route.fulfill({ json: { milestones: [], throughId: 0 } });
         const held = heldSnapshots.get(id);
         heldSnapshots.delete(id);
         if (held) return held(route);

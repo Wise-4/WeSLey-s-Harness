@@ -10,7 +10,7 @@ const tests = [
   "ux-room-notifications", "acp-turn-deadline", "v7-durable-message-queue",
   "p1-message-media", "p1-acp-pool", "p2-workspace-setup", "p2-git-delivery", "p2-diff-review",
   "p2-review-worktree", "ux-v4-prism", "v4-markdown-chunker", "v4-knowledge-memory", "v5-diff-decouple",
-  "v6-auto-memory", "personal-room", "v7-parallel-chat-queue", "v7-workbench-tools", "v8-organization",
+  "v6-auto-memory", "personal-room", "v7-parallel-chat-queue", "v7-workbench-tools",
   "wave2-agent-history", "wave2-navigator", "wave2-worker-recovery", "wave2-worker-feedback", "wave2-composer-browser",
   "wave3-steering", "wave3-decision", "wave3-diff-review", "wave3-worker-setup", "wave3-room-search", "wave3-primary-sessions",
   "v9-operator-messages", "v9-work-context", "v9-engineering-ownership", "v9-publication-recovery", "v9-work-plan", "v9-conflict-recovery", "v9-memory-feedback", "v9-cutoff-replay",

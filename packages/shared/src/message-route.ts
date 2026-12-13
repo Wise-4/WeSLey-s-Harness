@@ -1,5 +1,6 @@
 import type { RoleProfile, TaskState } from "./index.js";
 import { findRoleMentions } from "./mentions.js";
+import { requestsReadOnly } from "./conversation-work.js";
 
 export interface MessageRouteInput { text: string; recipient?: "team"; recipientRoleId?: string }
 
@@ -9,7 +10,6 @@ export type MessageRoutePreview =
 
 export type RoomResumeInput = { target: "conversation"; requestEventId: number } | { target: "organization" };
 export interface RoomConversationRouting {
-  messageFlowVersion?: 8 | 9;
   conversationRoleId?: string;
   resumeTarget?: { kind: "conversation"; roleId: string; requestEventId: number; reconcile?: true } | { kind: "organization"; roleId: string };
   organizationResumeRoleId?: string;
@@ -19,15 +19,14 @@ const multiple = { kind: "invalid", status: 400, message: "直聊一次只能点
 const separators = /^[\s,，、]*$/u;
 
 /** An address is a position in the message, not a guess about the meaning of its prose. */
-function addressedHandles(text: string, v9: boolean): string[] {
-  if (!text.includes("@") || !v9 && !text.trimStart().startsWith("@")) return [];
+function addressedHandles(text: string): string[] {
+  if (!text.includes("@")) return [];
   const mentions = findRoleMentions(text);
   const firstContent = text.search(/\S/u);
   const [first, second] = mentions;
   if (!first) return [];
   const prefixAddress = first.start === firstContent;
   const adjacentPrefix = prefixAddress && second && separators.test(text.slice(first.end, second.start));
-  if (!v9) return adjacentPrefix ? [first.handle, second.handle] : prefixAddress ? [first.handle] : [];
 
   const addresses = new Set<string>();
   for (let i = 0; i < mentions.length;) {
@@ -62,29 +61,28 @@ function addressedHandles(text: string, v9: boolean): string[] {
 }
 
 export function hasExplicitRecipient(text: string) {
-  return addressedHandles(text, true).length > 0;
+  return addressedHandles(text).length > 0;
 }
 
 export function resolveMessageRoutePreview(
   { text, recipient, recipientRoleId }: MessageRouteInput, roles: readonly Pick<RoleProfile, "id" | "handle">[],
-  { taskState }: { taskState: Pick<TaskState, "team"> }, options?: { flowVersion: 8 | 9; conversationRoleId?: string },
+  { taskState }: { taskState: Pick<TaskState, "team"> }, options?: { conversationRoleId?: string },
 ): MessageRoutePreview {
-  const v9 = options?.flowVersion === 9;
-  const handles = addressedHandles(text, v9);
+  const handles = addressedHandles(text);
   if (handles.length > 1) return multiple;
   if (handles.length) {
     const role = roles.find(({ handle }) => handle === handles[0]);
     return role ? { kind: "direct", roleId: role.id } : { kind: "invalid", status: 400, message: "点名的角色不存在" };
   }
   if (recipientRoleId) {
-    if (!v9) return { kind: "invalid", status: 400, message: "此房间请在正文开头点名" };
     return roles.some(role => role.id === recipientRoleId) ? { kind: "direct", roleId: recipientRoleId }
       : { kind: "invalid", status: 400, message: "收件角色已移除，请重新选择" };
   }
-  if (v9 && recipient !== "team" && options.conversationRoleId && roles.some(r => r.id === options.conversationRoleId)) {
+  if (recipient !== "team" && options?.conversationRoleId && roles.some(r => r.id === options.conversationRoleId)) {
     return { kind: "direct", roleId: options.conversationRoleId };
   }
   const roleId = taskState.team?.neonRoleId;
-  if (v9 && !roleId && taskState.team) return { kind: "direct", roleId: taskState.team.astraRoleId };
+  if (!roleId && taskState.team) return { kind: "direct", roleId: taskState.team.astraRoleId };
+  if (roleId && requestsReadOnly(text)) return { kind: "direct", roleId };
   return roleId ? { kind: "neon", roleId } : { kind: "invalid", status: 409, message: "请先配置房间团队，或用 @角色 直聊" };
 }

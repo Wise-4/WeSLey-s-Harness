@@ -1,7 +1,7 @@
 # myHarness 研发协作规范（AGENTS.md）
 
 ## 1. 渐进式阅读顺序（按需加载，不堆上下文）
-1. **动工必读**：先看 [README.md](README.md) 了解现行 V8 三层架构，改动契约/接口/状态机前读 [CONTRACTS.md](CONTRACTS.md)。
+1. **动工必读**：先看 [README.md](README.md) 了解当前 Astra 工作流，改动契约/接口/状态机前读 [CONTRACTS.md](CONTRACTS.md)。
 2. **按需查阅**：改服务端/前端模块边界读 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)；跑回归测试读 [scripts/integration/README.md](scripts/integration/README.md)。
 3. **历史归档（默认无需读取）**：[docs/history/DESIGN-v1.md](docs/history/DESIGN-v1.md) 与 [docs/history/MILESTONES-v1-v7.md](docs/history/MILESTONES-v1-v7.md) 仅作演进存档，不再代表当前实现。
 

@@ -1,3 +1,4 @@
+import { auditResult, roster, taskRequest, turnTools } from "./fixtures/engineering.js";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -34,14 +35,6 @@ async function peer(role: string) {
   let cwd: string;
   let endpoint: string;
   let mode = "readonly";
-  async function rpc(method: string, params: object) {
-    const response = await fetch(endpoint, { method: "POST", headers: {
-      "content-type": "application/json", accept: "application/json, text/event-stream",
-    }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
-    const body = await response.json() as { error?: unknown; result?: { isError?: boolean; tools?: { name: string }[] } };
-    assert(!body.error && body.result && !body.result.isError, JSON.stringify(body));
-    return body.result;
-  }
   await agent().onRequest(methods.agent.initialize, ({ params }) => ({
     protocolVersion: params.protocolVersion, agentCapabilities: { mcpCapabilities: { http: true } },
   })).onRequest(methods.agent.session.new, ({ params }) => {
@@ -54,26 +47,29 @@ async function peer(role: string) {
     mode = params.modeId;
     return {};
   }).onRequest(methods.agent.session.prompt, async ({ params, client }) => {
-    const tools = (await rpc("tools/list", {})).tools!.map(({ name }) => name);
-    const call = (name: string, args: object) => rpc("tools/call", { name, arguments: args });
+    const { tools, call } = await turnTools(endpoint);
     const target = join(cwd, filename);
     const content = await readFile(target, "utf8");
     const prompt = params.prompt.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
-    const baseline = prompt.includes(secondTask) ? fixed : original;
+    const request = taskRequest(prompt);
+    const baseline = request.includes(secondTask) ? fixed : original;
     if (tools.includes("assign_astra")) {
       assert.equal(role, "neon");
       assert.equal(content, baseline);
-      assert(!prompt.includes(fixNote));
+      assert(!request.includes(fixNote));
       await call("assign_astra", { background: "Prepare the review fixture", goal: "Write first revision", constraints: [], preferences: "" });
-    } else if (tools.includes("report")) {
+    } else if (tools.includes("begin_engineering")) {
+      const { neonRoleId } = roster(prompt);
+      await call("begin_engineering", { acceptance: [request], reviewerRoleId: neonRoleId });
+    } else if (tools.includes("assign_workers")) {
       assert.equal(role, "astra");
       assert.equal(mode, "edit");
-      if (prompt.includes(rewrittenNote)) {
+      if (request.includes(rewrittenNote)) {
         await run("git", ["-c", "commit.gpgsign=false", "commit", "--amend", "-m", "Rewrite reviewed parent"], { cwd });
-      } else if (prompt.includes(noChangeNote)) {
+      } else if (request.includes(noChangeNote)) {
         assert.equal(content, fixed);
         await run("git", ["-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Document review without changing content"], { cwd });
-      } else if (prompt.includes(fixNote)) {
+      } else if (request.includes(fixNote)) {
         assert(prompt.includes(limitNote) && prompt.includes(filename) && prompt.includes("变更后第 1 行") && prompt.includes("变更前第 2 行"));
         if (!prompt.includes(clarification)) {
           assert.equal(content, first);
@@ -87,12 +83,15 @@ async function peer(role: string) {
         await writeFile(target, first);
       }
       await call("report", { summary: "Fixture validation", test: { command: "git", args: ["diff", "--check"] } });
-    } else {
-      assert(tools.includes("review"));
+    } else if (tools.includes("submit_audit")) {
       assert.equal(role, "neon");
-      assert.equal(mode, "readonly");
       assert(content === first || content === fixed);
-      await call("review", { verdict: "approve", summary: "Verified the fixture" });
+      await call("submit_audit", auditResult(prompt, "Verified the fixture"));
+    } else if (tools.includes("accept_result")) {
+      assert.equal(role, "astra");
+      await call("accept_result", { summary: "Verified the fixture" });
+    } else {
+      assert(prompt.includes("communicating an accepted result"));
     }
     await client.notify(methods.client.session.update, { sessionId,
       update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Finished fixture stage" } } });
@@ -154,11 +153,18 @@ async function verify() {
     daemon = await startDaemon(data, 0);
     const { id: workspace } = await api<{ id: string }>("/workspaces", 201, "POST", { name: "Diff review fixture", repoRoot: repo });
     await api("/workspaces/" + workspace, 200, "PATCH", { symlinkFiles: [localName] });
+    const roles: Record<string, string> = {};
     for (const handle of ["neon", "astra"]) {
-      await api("/roles", 201, "POST", { handle, displayName: handle, rolePrompt: "", acpCommand: process.execPath,
-        acpArgs: ["--import", import.meta.resolve("tsx"), fileURLToPath(import.meta.url), flag, handle] });
+      roles[handle] = (await api<{ id: string }>("/roles", 201, "POST", { handle, displayName: handle, rolePrompt: "", acpCommand: process.execPath,
+        acpArgs: ["--import", import.meta.resolve("tsx"), fileURLToPath(import.meta.url), flag, handle] })).id;
     }
-    const makeRoom = (title: string) => api<{ id: string }>(`/workspaces/${workspace}/rooms`, 201, "POST", { title });
+    async function makeRoom(title: string) {
+      const room = await api<{ id: string }>(`/workspaces/${workspace}/rooms`, 201, "POST", { title });
+      await api("/rooms/" + room.id, 200, "PATCH", { team: {
+        neonRoleId: roles.neon, astraRoleId: roles.astra, subagentRoleIds: [], maxConcurrency: 2,
+      } });
+      return room;
+    }
     const { id: roomId } = await makeRoom("Review fixture");
     const { id: otherId } = await makeRoom("Other room");
     const path = `/rooms/${roomId}`;
@@ -256,7 +262,7 @@ async function verify() {
             throw new Error(`Room browser did not load at ${page.url()}\n${await page.locator("body").innerText()}\n${errors.map(error => error.message).join("\n")}`, { cause });
           });
           if (await open.isVisible()) await open.click();
-          await panel.getByRole("tab", { name: "Diff & 交付" }).waitFor();
+          await panel.getByRole("tab", { name: "变更" }).click();
         };
         await openRoom(roomId);
         const stage = page.getByRole("region", { name: "Diff 审查", exact: true });
@@ -303,6 +309,7 @@ async function verify() {
         archivedUrl.searchParams.set("room", roomId);
         archivedUrl.searchParams.set("archive", "1");
         await page.goto(archivedUrl.href);
+        await page.getByRole("tab", { name: "变更" }).click();
         await delegate.waitFor();
         assert(await delegate.isDisabled());
         await stage.getByText("请先点击「恢复房间」后交办整改。").waitFor();
@@ -358,6 +365,7 @@ async function verify() {
         await api(resolve, 409, "POST", { version: currentVersion.id, revision: fix.revision });
         await stage.getByText("1 条未处理", { exact: true }).waitFor();
         await page.reload();
+        await page.getByRole("tab", { name: "变更" }).click();
         await stage.getByText("1 条已核销", { exact: true }).waitFor();
         await stage.getByText("1 条未处理", { exact: true }).waitFor();
         await openRoom(otherId);

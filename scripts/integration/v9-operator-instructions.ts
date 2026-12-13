@@ -144,7 +144,6 @@ async function verify() {
   const root = await realpath(await mkdtemp(join(tmpdir(), "myharness-instructions-")));
   const repo = join(root, "project"), data = join(root, "data");
   const git = (...args: string[]) => promisify(execFile)("git", args, { cwd: repo, windowsHide: true });
-  const previous = process.env.MYHARNESS_FLOW_VERSION;
   let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
   const request = (path: string, method = "GET", input?: unknown) => fetch(daemon!.url + "/api/" + path, {
     method, headers: { "Content-Type": "application/json" }, body: input === undefined ? undefined : JSON.stringify(input),
@@ -188,7 +187,6 @@ async function verify() {
     await writeFile(join(repo, "AGENTS.md"), "native-project-rule");
     await git("add", "AGENTS.md");
     await git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "initial");
-    process.env.MYHARNESS_FLOW_VERSION = "9";
     const empty = await startDaemon(join(root, "empty"), 0);
     try { await browserCheck(empty.url); } finally { await empty.close(); }
     daemon = await startDaemon(data, 0);
@@ -227,6 +225,7 @@ async function verify() {
     const neonRole = await role("neon");
     const helperRole = await role("helper");
     const room = await createRoom("All roles");
+    await api("rooms/" + room, "PATCH", { team: { astraRoleId: astra.id, neonRoleId: neonRole.id, subagentRoleIds: [] } });
     const neon = (await send(room, "@neon hello")).first;
     assert(neon.system.includes(leads) && neon.system.includes("role-neon") && !neon.prompt.includes(leads));
     const helper = await send(room, "@helper hello");
@@ -264,19 +263,10 @@ async function verify() {
     assert(!cleared.first.loaded && cleared.first.pid !== cold.pid && cleared.first.sessionId !== cold.sessionId);
     assert(!cleared.first.prompt.includes("PRIVATE-RULE") && cleared.first.prompt.includes("role-astra"));
     assert.deepEqual(cleared.stamps, [{ revision: 4, scope: "all", applied: false }]);
-    await save(all, "all", 4);
-    await daemon.close();
-    process.env.MYHARNESS_FLOW_VERSION = "8";
-    daemon = await startDaemon(data, 0);
-    const legacy = await send(await createRoom("V8"), "@astra legacy");
-    assert(!legacy.first.prompt.includes(all) && legacy.first.prompt.includes("role-astra"));
-    assert.equal(legacy.stamps.length, 0);
     assert.equal(await readFile(join(repo, "AGENTS.md"), "utf8"), "native-project-rule");
-    console.log("PASS user instructions: empty workspace, browser draft conflict, CAS, scopes, ACP prompts, session and pool isolation, restart, clear, readonly, V8");
+    console.log("PASS user instructions: empty workspace, browser draft conflict, CAS, scopes, ACP prompts, session and pool isolation, restart, clear, readonly");
   } finally {
     try { await daemon?.close(); } finally {
-      if (previous === undefined) delete process.env.MYHARNESS_FLOW_VERSION;
-      else process.env.MYHARNESS_FLOW_VERSION = previous;
       await rm(root, { recursive: true, force: true, maxRetries: 3 });
     }
   }

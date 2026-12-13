@@ -19,10 +19,6 @@ export interface PreparedWorkContext {
   stoppedRequests: Set<number>;
 }
 
-export function usesWorkContext(room: RoomRecord): boolean {
-  return room.taskState.organization?.flowVersion === 9;
-}
-
 function excerpt(text: string, maxBytes: number): { text: string; truncated: boolean } {
   const encoded = Buffer.from(text);
   if (encoded.length <= maxBytes) return { text, truncated: false };
@@ -83,7 +79,7 @@ function source(event: RoomEvent): WorkContextSource {
   return { ...original, ...(references && Object.keys(references).length && { references }), ...(evidence && { evidence }) };
 }
 
-function encode(value: unknown): string {
+export function encodeContext(value: unknown): string {
   // Quotes and markup inside retained material remain data in a single framing block.
   return JSON.stringify(value).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e");
 }
@@ -121,12 +117,12 @@ export function prepareWorkContext(store: Store, room: RoomRecord, selection: Co
     version: 1, roomId: room.id, taskSourceEventId, requestEventId, throughEventId,
     sources: [] as WorkContextSource[], attempts: includedReceipts,
   };
-  let usedBytes = Buffer.byteLength(encode(context));
+  let usedBytes = Buffer.byteLength(encodeContext(context));
   // Keep a bounded allocation for actual outcomes even when the original discussion is long.
   for (const receipt of receipts.reverse()) {
     if (nodeId && receipt.nodeId !== nodeId) continue;
     if (Math.max(receipt.replyEventId, receipt.verification.eventId ?? 0, receipt.artifact?.eventId ?? 0) <= afterEventId) continue;
-    const cost = Buffer.byteLength(encode(receipt)) + 1;
+    const cost = Buffer.byteLength(encodeContext(receipt)) + 1;
     if (usedBytes + cost > maxContextBytes / 2) break;
     includedReceipts.unshift(receipt);
     usedBytes += cost;
@@ -137,7 +133,7 @@ export function prepareWorkContext(store: Store, room: RoomRecord, selection: Co
     seen.add(event.id);
     const item = source(event);
     if (stoppedRequests.has(event.id)) item.stoppedBeforePrompt = true;
-    const cost = Buffer.byteLength(encode(item)) + 1;
+    const cost = Buffer.byteLength(encodeContext(item)) + 1;
     if (usedBytes + cost > maxContextBytes) continue;
     context.sources.push(item);
     usedBytes += cost;
@@ -150,7 +146,7 @@ export function prepareWorkContext(store: Store, room: RoomRecord, selection: Co
     (stoppedRequests.size ? "Requests marked stoppedBeforePrompt are history only. Do not act on them without a new instruction. " : "") +
     "A recorded verification applies only to the shown attempt, command and tree. Unknown means no uniquely bound result at this cutoff. " +
     "Use get_memory_source({event_id}) to read the public original when a source is truncated or needs checking.\n" +
-    encode(context) + "\n</work_context>\n\n";
+    encodeContext(context) + "\n</work_context>\n\n";
   return {
     prompt,
     stoppedRequests,

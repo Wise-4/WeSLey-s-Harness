@@ -1,3 +1,4 @@
+import { auditResult } from "./fixtures/engineering.js";
 import { launchTestBrowser } from "./fixtures/test-browser.js";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -27,7 +28,7 @@ const editedNote = "Operator adjusted the routing note.";
 const saveNoteTool = "save_worker_experience";
 const routing = { capabilityLabel: "Portable test fixtures", cost: "included" };
 const test = (mode: string) => ({ command: process.execPath, args: ["check.mjs", mode] });
-type Scenario = "batch" | "empty" | "timeout" | "fault" | "repeat" | "isolated" | "cleared";
+type Scenario = "batch" | "failed-test" | "empty" | "timeout" | "fault" | "repeat" | "isolated" | "cleared";
 type Scene = { scenario: Scenario; roles: Record<string, string>; foreignNode?: string };
 type Snapshot = RoomRecord & { hasActiveJob: boolean; events: RoomEvent[] };
 
@@ -43,7 +44,8 @@ async function fixture(handle: string, root: string) {
   let mode = "readonly";
   const log = (name: string, text: string) => writeFile(join(root, name), text);
   const options = handle === "worker" ? [{ id: "model", name: "Model", type: "select" as const, currentValue: "fixture-engine",
-    options: [{ value: "fixture-engine", name: "Fixture" }] }] : undefined;
+    options: [{ value: "fixture-engine", name: "Fixture" }] }, { id: "effort", name: "Effort", type: "select" as const,
+      currentValue: "high", options: [{ value: "high", name: "High" }] }] : undefined;
   const setup = (params: Pick<NewSessionRequest, "cwd" | "mcpServers">) => {
     cwd = params.cwd;
     const server = params.mcpServers[0];
@@ -88,15 +90,19 @@ async function fixture(handle: string, root: string) {
       await call("assign_astra", { background: `Assignment echo ${workerPrompt}`, goal: scenario + " database",
         constraints: [JSON.stringify(workerPrompt)], preferences: operatorPreference });
       message = `History echo ${workerPrompt}`;
+    } else if (names.includes("begin_engineering")) {
+      assert(!prompt.includes("WORKER_PRIVATE") && !prompt.includes(neonPrompt));
+      await call("begin_engineering", { acceptance: [scenario], reviewerRoleId: roles.neon });
     } else if (names.includes("assign_workers")) {
       assert(names.includes(saveNoteTool));
       assert(!prompt.includes("WORKER_PRIVATE") && !prompt.includes(neonPrompt), prompt);
       assert(prompt.includes(operatorPreference));
       assert(prompt.includes("database"), "Short role prompts must preserve words inside engineering goals");
       if (scenario === "batch" && !prompt.includes("Worker batch ")) assert(prompt.includes(astraPrompt));
-      const roster = JSON.parse(prompt.split("\n").find((line) => line.startsWith('{"neonRoleId":'))!) as {
+      const roster = JSON.parse(prompt.split("\n").find((line) => line.startsWith("{") && line.includes('"workerSampleLimit":'))!) as {
         roles: Array<{ id: string; handle: string; model: string | null; routing?: typeof routing; eligibleForAssignment: boolean;
-          experience?: WorkerFeedback["experience"]; performance?: ReturnType<typeof summarizeWorkerAttempts> }>;
+          experience?: WorkerFeedback["experience"]; combinations?: Array<{ kind: string; nodes: number; reworks: number;
+            tests: { passed: number; failed: number; unknown: number }; totalDurationMs: number; conflicts: number }> }>;
       };
       const worker = roster.roles.find(({ id }) => id === roles.worker)!;
       assert.deepEqual(worker.routing, routing);
@@ -104,30 +110,35 @@ async function fixture(handle: string, root: string) {
       assert(worker.eligibleForAssignment);
       assert(!roster.roles.find(({ id }) => id === roles.other)?.eligibleForAssignment);
       assert(!("rolePrompt" in worker) && !("displayName" in worker));
-      const performance = worker.performance!;
+      const performance = worker.combinations!.find(group => group.kind === "implementation");
+      const assign = (key: string, title: string) => ({ roleId: roles.worker, task: title,
+        planItemKey: key, writeScope: [key + ".txt"], rationale: "Record independent evidence for " + key });
       const experience = worker.experience!;
       if (scenario === "batch") {
-        const outputs = prompt.split("\n").find(line => line.startsWith('[{"id":'));
-        const first = outputs && (JSON.parse(outputs) as { id: string; stage: string }[]).find(node => node.stage === "merged")?.id;
-        const conflict = /Resolve child ([a-f0-9-]{36}) manually/u.exec(prompt)?.[1];
-        if (!first) {
-          assert.equal(performance.nodes, 0);
-          await call("assign_workers", { tasks: [{ roleId: roles.other, task: "Ineligible" }] }, false);
-          await call("assign_workers", { tasks: [{ roleId: roles.worker, task: "Invalid rework", reworkOf: randomUUID() }] }, false);
+        if (!performance) {
+          assert.deepEqual(worker.combinations, []);
+          await call("assign_workers", { tasks: [{ ...assign("other", "Ineligible"), roleId: roles.other }] }, false);
+          await call("assign_workers", { tasks: [{ ...assign("unknown", "Invalid rework"), reworkOf: randomUUID() }] }, false);
+          // Different declared scopes touch one generated file. The second output must be reconciled.
           await call("assign_workers", { tasks: [
-            { roleId: roles.worker, task: "Write pass", test: test("pass") },
-            { roleId: roles.worker, task: "Write fail", test: test("fail") },
-            { roleId: roles.worker, task: "Write untested" },
+            { ...assign("pass", "Write pass"), test: test("pass") },
+            assign("conflict", "Write conflict"), assign("untested", "Write untested"),
           ] });
         } else if (performance.reworks === 0) {
-          assert.deepEqual(performance.tests, { passed: 1, failed: 1, unknown: 1 });
+          assert.deepEqual(performance.tests, { passed: 1, failed: 0, unknown: 2 });
           assert.equal(performance.conflicts, 1);
+          const conflict = /Resolve child ([a-f0-9-]{36}) manually/u.exec(prompt)?.[1];
           assert(conflict);
-          await call("assign_workers", { tasks: [{ roleId: roles.worker, task: "Write repair", reworkOf: conflict }] });
+          await call("assign_workers", { tasks: [{ ...assign("repair", "Write repair"), reworkOf: conflict }] });
+        } else if (!await readFile(join(root, "resolved"), "utf8").catch(() => "")) {
+          await call("resolve_worker", { planItemKey: "conflict", test: test("integrated") });
+          await log("resolved", "yes");
         } else {
-          assert.deepEqual(performance.tests, { passed: 1, failed: 1, unknown: 2 });
+          assert.deepEqual(performance.tests, { passed: 1, failed: 0, unknown: 3 });
           assert.equal(performance.nodes, 4);
-          assert(performance.averageDurationMs! > 0);
+          assert(performance.totalDurationMs > 0);
+          const outputs = JSON.parse(prompt.split("\n").find(line => line.startsWith('[{"id":'))!) as { id: string; stage: string }[];
+          const first = outputs.find(node => node.stage === "merged")!.id;
           await call(saveNoteTool, { nodeId: randomUUID(), note: "not a worker", expectedRevision: experience.revision }, false);
           const note = { nodeId: first, note: workerNote, expectedRevision: experience.revision };
           await call(saveNoteTool, note);
@@ -135,27 +146,31 @@ async function fixture(handle: string, root: string) {
           await log("expired-token", url);
           await call("report", { summary: "Independent evidence and integrated regression", test: test("integrated") });
         }
+      } else if (scenario === "failed-test") {
+        await call("assign_workers", { tasks: [{ ...assign("fail", "Write fail"), test: test("fail") }] });
       } else if (["empty", "fault", "timeout"].includes(scenario)) {
-        await call("assign_workers", { tasks: [{ roleId: roles.worker, task: `Trigger ${scenario}` }] });
+        await call("assign_workers", { tasks: [assign(scenario, `Trigger ${scenario}`)] });
       } else {
         if (scenario === "repeat") {
           assert.equal(experience.note, workerNote);
-          assert.equal(performance.nodes, 7);
+          assert.equal(performance?.nodes, 8);
         } else if (scenario === "isolated") {
           assert.equal(experience.note, "");
-          assert.equal(performance.nodes, 0);
+          assert.deepEqual(worker.combinations, []);
         } else {
           assert.equal(experience.note, "");
-          assert.equal(performance.nodes, 7);
+          assert.equal(performance?.nodes, 8);
         }
         await call(saveNoteTool, { nodeId: foreignNode, note: "foreign node", expectedRevision: experience.revision }, false);
         await writeFile(join(cwd, scenario + ".txt"), scenario);
         await call("report", { summary: `Verified ${scenario}`, test: test(scenario) });
       }
-    } else if (names.includes("review")) {
+    } else if (names.includes("submit_audit")) {
       assert(!names.includes(saveNoteTool));
-      await call("review", { verdict: "approve", summary: "Verified fixture delivery" });
-    } else {
+      await call("submit_audit", auditResult(prompt, "Verified fixture delivery"));
+    } else if (names.includes("accept_result")) {
+      await call("accept_result", { summary: "Verified fixture delivery" });
+    } else if (handle !== "neon") {
       assert.equal(handle, "worker");
       assert(prompt.includes(workerPrompt));
       assert(!names.includes(saveNoteTool));
@@ -163,9 +178,9 @@ async function fixture(handle: string, root: string) {
       if (scenario === "empty") return { stopReason: "end_turn" };
       if (scenario === "fault") throw new Error("Fixture provider failure");
       if (scenario === "timeout") await new Promise(() => {});
-      const assignment = /Write (pass|fail|untested|repair)/u.exec(prompt.split("</room_delta>").at(-1)!)?.[1];
+      const assignment = /Write (pass|fail|conflict|untested|repair)\n\n\{"planItemKey":/u.exec(prompt)?.[1];
       assert(assignment);
-      await writeFile(join(cwd, assignment === "pass" || assignment === "fail" ? "shared.txt" : assignment + ".txt"), assignment);
+      await writeFile(join(cwd, ["pass", "conflict", "fail"].includes(assignment) ? "shared.txt" : assignment + ".txt"), assignment);
       message = `Wrote ${assignment}`;
     }
     await client.notify(methods.client.session.update, { sessionId,
@@ -205,7 +220,7 @@ async function browserCheck(url: string, workspace: string) {
       const note = page.locator('input[name="workerExperience"]');
       await waitFor("workspace note", async () => await note.inputValue() === workerNote || undefined);
       assert.equal(await page.locator("[name=capabilityLabel]").inputValue(), routing.capabilityLabel);
-      assert.match(await page.locator("dialog").innerText(), /独立测试通过 1，失败 1，未知 5/u);
+      assert.match(await page.locator("dialog").innerText(), /独立测试通过 1，失败 1，未知 6/u);
       await note.fill(editedNote);
       await page.getByRole("button", { name: "保存经验" }).click();
       await page.getByText(/操作者更新/u).waitFor();
@@ -254,7 +269,7 @@ async function verify() {
     for (const [handle, rolePrompt] of Object.entries({ neon: neonPrompt, astra: astraPrompt, worker: workerPrompt, other: "a" })) {
       const role = await api<RoleProfile>("/roles", 201, "POST", { handle, displayName: handle, rolePrompt, acpCommand: process.execPath,
         acpArgs: ["--import", import.meta.resolve("tsx"), fileURLToPath(import.meta.url), "--fixture", handle, root],
-        ...(handle === "worker" && { model: "fixture-engine", routing }) });
+        ...(handle === "worker" && { model: "fixture-engine", effort: "high", routing }) });
       roles[handle] = role.id;
     }
     const profile = (id: string) => `/workspaces/${id}/worker-feedback/${roles.worker}`;
@@ -263,7 +278,7 @@ async function verify() {
       const id = existing ?? (await api<RoomRecord>(`/workspaces/${workspaceId}/rooms`, 201, "POST", { title: scenario })).id;
       const path = "/rooms/" + id;
       if (!existing) await api(path, 200, "PATCH", { team: { neonRoleId: roles.neon, astraRoleId: roles.astra,
-        subagentRoleIds: [roles.worker], maxConcurrency: 3 } });
+        subagentRoleIds: [roles.worker, roles.neon], maxConcurrency: 3 } });
       await api(path + "/messages", 202, "POST", { text: "Run fixture " + scenario });
       return waitFor(scenario, async () => {
         const room = await api<Snapshot>(path, 200);
@@ -284,22 +299,27 @@ async function verify() {
     assert.equal(initial.experience.source?.roomId, batch.id);
     assert.equal(initial.attempts.length, 4);
     assert.equal(new Set(initial.attempts.map(({ nodeId }) => nodeId)).size, 4);
-    const failedTest = initial.attempts.find(({ test }) => test?.exitCode === 7)!;
-    assert(failedTest.test?.tree && failedTest.conflict);
-    assert.equal(initial.attempts.find(({ reworkOf }) => reworkOf)?.reworkOf, failedTest.nodeId);
+    const conflicted = initial.attempts.find(attempt => attempt.conflict)!;
+    assert.equal(initial.attempts.find(({ reworkOf }) => reworkOf)?.reworkOf, conflicted.nodeId);
     for (const { nodeId, turnId } of initial.attempts) {
       assert(batch.events.some(({ kind, payload }) => kind === "agent_message" &&
         (payload as { instanceId?: string; turnId?: string }).instanceId === nodeId && (payload as { turnId?: string }).turnId === turnId));
     }
     assert.equal((await rpc(await readFile(join(root, "expired-token"), "utf8"), "tools/list", {})).status, 404);
+    const failed = await runScene("failed-test", primary);
+    assert.equal(failed.status, "paused");
+    assert.equal(failed.taskState.finalCommitSha, undefined);
+    assert.equal(failed.taskState.organization?.nodes.find(node => node.planItemKey === "fail")?.workerStage, "failed");
     for (const scenario of ["empty", "timeout", "fault"] as const) {
       assert.equal((await runScene(scenario, primary)).status, "paused");
     }
     const sampled = await forPrimary();
+    const failedTest = sampled.attempts.find(({ test }) => test?.exitCode === 7)!;
+    assert(failedTest.test?.tree && !failedTest.conflict && failedTest.roomId === failed.id);
     const summary = summarizeWorkerAttempts(sampled.attempts);
-    assert.deepEqual(summary.outcomes, { completed: 4, failed: 1, empty_reply: 1, timeout: 1, cancelled: 0, unfinished: 0 });
-    assert.deepEqual(summary.tests, { passed: 1, failed: 1, unknown: 5 });
-    assert.equal(summary.timedAttempts, 7);
+    assert.deepEqual(summary.outcomes, { completed: 5, failed: 1, empty_reply: 1, timeout: 1, cancelled: 0, unfinished: 0 });
+    assert.deepEqual(summary.tests, { passed: 1, failed: 1, unknown: 6 });
+    assert.equal(summary.timedAttempts, 8);
     assert(summary.averageDurationMs! > 0);
     assert.deepEqual(await api<WorkerFeedback>(profile(other), 200), { experience: { note: "", revision: 0 }, attempts: [] });
     await api(profile(primary), 409, "PUT", { note: editedNote, expectedRevision: 0 });

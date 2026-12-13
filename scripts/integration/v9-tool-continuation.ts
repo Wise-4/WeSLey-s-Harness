@@ -1,3 +1,4 @@
+import { configureTestRoom } from "./short-task-peer.js";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -133,7 +134,6 @@ async function peer(root: string, handle: string) {
 async function verify() {
   const root=await realpath(await mkdtemp(join(tmpdir(),"mh-tool-continuation-")));
   const repo=join(root,"repo");
-  const oldFlow=process.env.MYHARNESS_FLOW_VERSION;
   let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
   async function api<T>(path:string,body?:object) {
     const response=await fetch(daemon!.url+"/api"+path,{method:body?"POST":"GET",headers:{"content-type":"application/json"},body:body?JSON.stringify(body):undefined});
@@ -148,7 +148,6 @@ async function verify() {
     return log.trim().split("\n").filter(Boolean).map(line=>JSON.parse(line));
   }
   try {
-    process.env.MYHARNESS_FLOW_VERSION="9";
     await mkdir(repo);
     const git=(...args:string[])=>run("git",args,{cwd:repo,windowsHide:true});
     await git("init","--template=","--initial-branch=main");
@@ -165,6 +164,7 @@ async function verify() {
     await writeFile(join(root,"reviewer"),ids.reviewer!);
     for(const scenario of ["deny","cancel","readFailed","double","normal","unrelated","emptyNoTools","oldDenial","pending","auth","disconnect","dispatch","memory","write","neonWrite","directWrite","unpromptedCommand","partialCommand","stop","stopDuringFallback"]) {
       const room=await api<View>("/workspaces/"+workspace.id+"/rooms",{title:scenario});
+      await configureTestRoom(daemon.url,room.id,{neonRoleId:ids.neon!,astraRoleId:ids.astra!,subagentRoleIds:[],maxConcurrency:4});
       const path="/rooms/"+room.id;
       const consult=["cancel","unrelated","emptyNoTools","directWrite","unpromptedCommand","partialCommand"].includes(scenario);
       const warmup=scenario==="cancel" ? await api<{id:number}>(path+"/messages",{text:"@astra REFERENCE_FROM_ORIGINAL CASE:anchor",mode:"consult",
@@ -177,7 +177,7 @@ async function verify() {
         await api(path+"/stop",{});
       }
       const settled=await until(async()=>{const state=await api<View>(path);return state.hasActiveJob?undefined:state;},"Job hung waiting for a retry: "+scenario);
-      assert.deepEqual(settled.retryableTurnIds,[],scenario);
+      assert(!("retryableTurnIds" in settled), scenario);
       const events=settled.events.filter(e=>e.kind==="agent_message");
       const response=events.at(-1);assert(response,scenario);
       const p=response.payload as {stopReason:string;mayHaveWritten?:boolean;toolRecovery?:{reason:string;firstStopReason:string}};
@@ -220,7 +220,6 @@ async function verify() {
     console.log("PASS writable user conversations, persisted direct writes, bounded text-only recovery, Stop, and no replay after dispatch, memory or host-side writes");
   } finally {
     try {await daemon?.close();} finally {
-      if(oldFlow===undefined) delete process.env.MYHARNESS_FLOW_VERSION; else process.env.MYHARNESS_FLOW_VERSION=oldFlow;
       await rm(root,{recursive:true,force:true});
     }
   }

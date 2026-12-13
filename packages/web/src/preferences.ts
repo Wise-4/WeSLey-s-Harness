@@ -61,10 +61,10 @@ export function saveSidebarCollapsed(collapsed: boolean): void {
   savePreference(sidebarCollapsedKey, collapsed ? "1" : "0");
 }
 
-export function readDefaultTeam(v9 = false): TeamConfig | undefined {
+export function readDefaultTeam(): TeamConfig | undefined {
   const { neonRoleId, astraRoleId, subagentRoleIds, maxConcurrency } = readPreferenceObject(defaultTeamKey);
   if (neonRoleId !== undefined && (typeof neonRoleId !== "string" || !neonRoleId || neonRoleId === astraRoleId)) return;
-  if ((v9 || neonRoleId) && typeof astraRoleId === "string" && astraRoleId && Array.isArray(subagentRoleIds) &&
+  if (typeof astraRoleId === "string" && astraRoleId && Array.isArray(subagentRoleIds) &&
     subagentRoleIds.every((id) => typeof id === "string") && typeof maxConcurrency === "number" && Number.isSafeInteger(maxConcurrency) && maxConcurrency > 0) {
     return { ...(neonRoleId && { neonRoleId }), astraRoleId, subagentRoleIds, maxConcurrency };
   }

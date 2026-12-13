@@ -150,7 +150,7 @@ function Notices({ room, roles, busy, hasProposal, onResume, onAsk, onTeam, onMo
       ? roles.find(role => role.id === room.conversationRoleId)?.handle : undefined;
     const taskTitle = status === "awaiting_approval" ? "任务等待处理" : statusLabels[status];
     const separateTitle = status === "awaiting_approval" ? "主任务等待处理" : "主任务已暂停";
-    const mainLabel = room.messageFlowVersion === 9 ? (ownerHandle ? `恢复 @${ownerHandle} 的主任务` : "恢复主任务") : "继续任务";
+    const mainLabel = ownerHandle ? `恢复 @${ownerHandle} 的主任务` : "恢复主任务";
     const reason = taskState.pauseReason === "Stopped by operator" ? "你已停止任务。"
       : taskState.pauseReason === "Turn stopped by operator" ? "你已停止上一回合。" : taskState.pauseReason;
     const restartDetails = restart && <dl className="restart-summary">
@@ -162,7 +162,7 @@ function Notices({ room, roles, busy, hasProposal, onResume, onAsk, onTeam, onMo
       onClick={() => onResume({ target: "conversation", requestEventId: direct.requestEventId })}><Play size={15} />
       {direct.reconcile ? `核对 ${directHandle ? "@" + directHandle + " 的" : ""}中断现场` : directHandle ? `继续与 @${directHandle} 对话` : "继续上次直聊"}</button>;
     const resumeMain = canResume && !room.hasActiveJob && <button type="button" className="button secondary" disabled={busy}
-      onClick={() => onResume(room.messageFlowVersion === 9 ? { target: "organization" } : undefined)}><Play size={15} />{mainLabel}</button>;
+      onClick={() => onResume({ target: "organization" })}><Play size={15} />{mainLabel}</button>;
     const askAgain = partner && <button type="button" className="button secondary" disabled={busy} onClick={onAsk}>接着问 @{partner}</button>;
     const switchModel = quotaRole && <button type="button" className="button secondary" onClick={() => onModel(quotaRole)}>本聊天切模</button>;
     if (room.displayState) {
@@ -207,7 +207,6 @@ export function App() {
   const [theme, setTheme] = useState<Theme>(readTheme);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [roles, setRoles] = useState<RoleProfile[]>([]);
-  const [v9, setV9] = useState(false);
   const [presets, setPresets] = useState<RolePreset[]>([]);
   const [roomLists, setRoomLists] = useState<{ workspaceId: string; includesArchive: boolean; rooms: RoomSummary[] }>();
   const workspaceActivity = useRef(new Map<string, ObservedActivity>());
@@ -298,11 +297,9 @@ export function App() {
     void Promise.all([
       api<Workspace[]>("/workspaces", { signal: controller.signal }),
       api<RoleProfile[]>("/roles", { signal: controller.signal }),
-      api<{ newFlow: 8 | 9 }>("/runtime", { signal: controller.signal }),
-    ]).then(([spaces, profiles, runtime]) => {
+    ]).then(([spaces, profiles]) => {
       setWorkspaces(spaces);
       setRoles(profiles);
-      setV9(runtime.newFlow === 9);
       setCatalogReady(true);
     }).catch((error: unknown) => { if (!controller.signal.aborted) setCatalogError(errorText(error)); });
     void api<RolePreset[]>("/roles/presets", { signal: controller.signal }).then(setPresets).catch(() => {});
@@ -580,7 +577,7 @@ export function App() {
   async function createRoom(title: string) {
     if (!workspaceId) return;
     let created = await api<RoomSummary>(workspaceRooms(workspaceId), { body: { title } });
-    const team = readDefaultTeam(v9);
+    const team = readDefaultTeam();
     if (team) {
       try {
         created = await api<RoomSummary>(roomPath(created.id), { method: "PATCH", body: { team } });
@@ -746,7 +743,6 @@ export function App() {
   };
   const resume = (input?: RoomResumeInput) => { void roomAction("/resume", input ?? {}).catch(() => {}); };
   const dismissNotice = () => { void roomAction("/dismiss-notice", {}, "已忽略提示。").catch(() => {}); };
-  const retryTurn = useCallback((turnId: string) => { void roomAction(`/turns/${encodeURIComponent(turnId)}/retry`, {}).catch(() => {}); }, [roomAction]);
   const stop = () => { void roomAction("/stop", {}).catch(() => {}); };
   const revert = (expected: GitSnapshot) => { void roomAction("/revert-turn", { expected }, "已退回本轮修改前。").catch(() => {}); };
   const decide = useCallback((input: DecisionInput) => roomAction("/decision", input), [roomAction]);
@@ -776,7 +772,7 @@ export function App() {
         onSearchResult={openRoomSearchResult}
         onConfigureTeam={openTeam}
         onOpenProfile={() => setProfileOpen(true)}
-        onInstructions={v9 ? () => setInstructionsOpen(true) : undefined}
+        onInstructions={() => setInstructionsOpen(true)}
         onManageRoles={() => setDialog({ kind: "roles" })}
         onCollapseSidebar={toggleSidebar} />
 
@@ -797,8 +793,8 @@ export function App() {
         </div>
         <div className="header-controls">
           <span className="connection" data-connected={connecting === "online"} role="status" title={connectionText}><i /><span>{connectionText}</span></span>
-          {headline && <span className="status-badge" role="status" aria-label="房间状态" data-status={room?.retryableTurnIds?.length ? "paused" : headline.status}>
-            <i className="status-dot" />{room?.retryableTurnIds?.length ? "等待重试" : headline.label}</span>}
+          {headline && <span className="status-badge" role="status" aria-label="房间状态" data-status={headline.status}>
+            <i className="status-dot" />{headline.label}</span>}
           {workspace && <button className="icon-button mh-memory-toggle" type="button" onClick={() => setMemoryOpen(true)}
             aria-label="搜索项目记忆" title="搜索项目记忆 (⌘K 可打开命令面板)"><Search size={17} aria-hidden="true" /></button>}
           {running && <button className="button stop-button" type="button" aria-label="全部停止" title="全部停止" onClick={stop} disabled={busy || headerRoom?.status === "stopping"}>
@@ -853,7 +849,7 @@ export function App() {
             onDetach={(acknowledgement) => setDialog({ kind: "detachProcesses", roomId: room.id, title: room.title, acknowledgement })} />
           <Suspense fallback={<div className="workspace-empty" role="status"><p>正在加载房间消息…</p></div>}>
             <ChatTimeline key={"timeline-" + room.id} room={room} roles={roles} display={chatDisplay} operator={profile} focusedSource={source} historyTarget={historyTarget} onOpenSource={openMemoryBadge}
-              stoppingTurnIds={stoppingTurns} onStopTurn={stopTurn} onRetry={retryTurn} retryBusy={busy}
+              stoppingTurnIds={stoppingTurns} onStopTurn={stopTurn} busy={busy}
               onLoadHistory={loadHistory} onDecide={room.taskState.processCheck ? undefined : decide} onOpenStage={openTimelineStage} collapseAllSignal={collapseAll}
               proposalId={plan.proposal?.eventId} onShowPlan={openPlan} />
             {selectedArchived ? <div className="mh-composer-wrap">
@@ -863,7 +859,7 @@ export function App() {
                   onClick={() => { void archiveRoom(room, false); }}>恢复房间</button></div>
               </div>
             </div> : <Composer ref={composer} key={"composer-" + room.id} room={room} roles={roles} sending={busy} onSend={send}
-              plan={plan} onShowPlan={openPlan} showPlanLink={!inspector} onModel={openRoleModel} newWork={v9}
+              plan={plan} onShowPlan={openPlan} showPlanLink={!inspector} onModel={openRoleModel}
               onCancelQueued={cancelQueued} />}
           </Suspense>
         </> : (
@@ -933,7 +929,7 @@ export function App() {
         {instructionsOpen && <OperatorInstructionsEditor onClose={() => setInstructionsOpen(false)} />}
         {profileOpen && <ProfileDialog profile={profile} onClose={() => setProfileOpen(false)}
           onSave={(next) => { setProfile(saveOperatorProfile(next)); setProfileOpen(false); }} />}
-        {dialog && <Dialogs dialog={dialog} v9={v9} roles={roles} presets={presets} workspaces={workspaces} workspace={workspace} room={room} onClose={() => setDialog(undefined)}
+        {dialog && <Dialogs dialog={dialog} roles={roles} presets={presets} workspaces={workspaces} workspace={workspace} room={room} onClose={() => setDialog(undefined)}
             onRegisterWorkspace={registerWorkspace} onCreateRoom={createRoom} onSaveRole={saveRole} onOverrideRole={overrideRole} onResetRoleSession={resetRoleSession}
             onRenameRoom={renameRoom} onDeleteRoom={deleteRoom} onDeleteRole={deleteRole}
             onDetachProcesses={async (id, acknowledgement) => {

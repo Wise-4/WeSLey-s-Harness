@@ -64,12 +64,10 @@ async function verify() {
   const web=new URL("../../packages/web/",import.meta.url);
   const { preview }=await import(createRequire(new URL("package.json",web)).resolve("vite"));
   const release=(name:string)=>writeFile(join(root,name),"ok");
-  const previous=process.env.MYHARNESS_FLOW_VERSION;
   let daemon:Awaited<ReturnType<typeof startDaemon>>|undefined;
   let server:Awaited<ReturnType<typeof preview>>|undefined;
   let browser:Awaited<ReturnType<typeof launchTestBrowser>>|undefined;
   try {
-    process.env.MYHARNESS_FLOW_VERSION="9";
     await mkdir(cwd);
     const git=(...args:string[])=>promisify(execFile)("git",args,{cwd,windowsHide:true});
     await git("init","--initial-branch=main","--template=");
@@ -199,7 +197,6 @@ async function verify() {
     console.log("PASS first feedback",elapsed,"ms before releasing delayed provider; reconnect, timing, native thread reconfiguration and early Stop");
   } finally {
     await browser?.close();await server?.close();await daemon?.close();
-    if(previous===undefined)delete process.env.MYHARNESS_FLOW_VERSION;else process.env.MYHARNESS_FLOW_VERSION=previous;
     await rm(root,{recursive:true,force:true,maxRetries:3});
   }
 }

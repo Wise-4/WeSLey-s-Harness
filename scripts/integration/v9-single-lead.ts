@@ -143,7 +143,6 @@ async function verify() {
   const root = await realpath(await mkdtemp(join(tmpdir(), "myharness-single-lead-")));
   const repo = join(root, "repo"), data = join(root, "data");
   const git = async (...args: string[]) => (await promisify(execFile)("git", args, { cwd: repo, windowsHide: true })).stdout.trim();
-  const priorFlow = process.env.MYHARNESS_FLOW_VERSION;
   let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
   async function api<T>(path: string, body?: object, status = 200, method = body ? "POST" : "GET") {
     const response = await fetch(daemon!.url + "/api/" + path, { method, headers: { "Content-Type": "application/json" },
@@ -180,7 +179,6 @@ async function verify() {
     await git("add", "--all");
     await git("-c", "commit.gpgsign=false", "commit", "-m", "fixture");
     const initial = await git("rev-parse", "HEAD");
-    process.env.MYHARNESS_FLOW_VERSION = "9";
     daemon = await startDaemon(data, 0);
     const ws = await api<{ id: string }>("workspaces", { name: "Solo", repoRoot: repo }, 201);
     const role = await api<RoleProfile>("roles", { handle: "astra", displayName: "Astra", rolePrompt: "", model: "model-a",
@@ -255,19 +253,13 @@ async function verify() {
     assert.equal(result.summary, "No matching prior executions");
 
     await daemon.close();
-    process.env.MYHARNESS_FLOW_VERSION = "8";
     daemon = await startDaemon(data, 0);
-    const legacy = await create("V8");
-    assert.equal((await api<{messageFlowVersion:number}>(path)).messageFlowVersion, 9);
-    await api(path + "/messages", { text: "新工程", mode: "work" }, 409);
-    assert.equal(legacy.taskState.team, undefined);
-    await api("rooms/" + legacy.id, { team }, 400, "PATCH");
-    await api("rooms/" + legacy.id + "/messages", { text: "未配置团队" }, 409);
-    console.log("PASS single Astra, explicit preference, go, same-role worker and independent audit, technical briefing, model-specific evidence, V8 boundary");
+    const reopened = await api<Room>(path);
+    assert.deepEqual(reopened.taskState.team, team);
+    assert.equal(reopened.taskState.organization?.engineering?.result?.summary, accepted);
+    console.log("PASS single Astra, explicit preference, go, same-role worker and independent audit, technical briefing, model-specific evidence, durable acceptance");
   } finally {
     try { await daemon?.close(); } finally {
-      if (priorFlow === undefined) delete process.env.MYHARNESS_FLOW_VERSION;
-      else process.env.MYHARNESS_FLOW_VERSION = priorFlow;
       await rm(root, { recursive: true, force: true, maxRetries: 3 });
     }
   }

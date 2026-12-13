@@ -62,9 +62,7 @@ async function verify() {
     const r=await fetch(daemon!.url+"/api"+path,{method,headers:{"content-type":"application/json"},body:body===undefined?undefined:JSON.stringify(body)});
     const b=await r.text();assert.equal(r.status,status,path+": "+b);return JSON.parse(b) as T;
   }
-  const env=process.env.MYHARNESS_FLOW_VERSION;
   try {
-    process.env.MYHARNESS_FLOW_VERSION="9";
     await mkdir(repo);const git=(...args:string[])=>promisify(execFile)("git",args,{cwd:repo});
     await git("init","--initial-branch=main","--template=");await git("-c","user.name=T","-c","user.email=t@example.invalid","-c","commit.gpgsign=false","commit","--allow-empty","-m","fixture");
     daemon=await startDaemon(data,0);
@@ -73,6 +71,7 @@ async function verify() {
     for (const h of ["neon","astra"]) roles[h]=(await api<{id:string}>("/roles","POST",{handle:h,displayName:h,rolePrompt:"",
       acpCommand:process.execPath,acpArgs:["--import",import.meta.resolve("tsx"),fileURLToPath(import.meta.url),"--peer",h,root]},201)).id;
     const r=await api<View>("/workspaces/"+ws.id+"/rooms","POST",{title:"go and ask"},201),p="/rooms/"+r.id;
+    await api(p,"PATCH",{team:{neonRoleId:roles.neon,astraRoleId:roles.astra,subagentRoleIds:[],maxConcurrency:2}});
     const send=(body:unknown,status=202)=>api<RoomEvent>(p+"/messages","POST",body,status);
     const done=()=>until(()=>api<View>(p),s=>!s.hasActiveJob);
     const source=await send({text:"original baseline 91; propose a scoped diagnosis"});await writeFile(join(root,"source"),String(source.id));
@@ -107,14 +106,13 @@ async function verify() {
     assert.equal(settled.events.filter(e=>e.kind==="technical_result").length,1);
     assert.equal(settled.events.filter(e=>e.kind==="briefing"&&e.mandateEpoch===epoch).length,1);
     assert(settled.events.some(e=>(e.payload as {sideDiscussion?:boolean})?.sideDiscussion));
-    await daemon.close();process.env.MYHARNESS_FLOW_VERSION="8";daemon=await startDaemon(data,0);
+    await daemon.close();daemon=await startDaemon(data,0);
     assert.equal((await send(request)).id,a.id);
     const later=await api<View>(p);assert.equal(later.taskState.organization?.flowVersion,9);
-    await send({text:"@astra new work",mode:"work"},409);
+    assert.equal(later.events.filter(e => e.kind === "technical_result").length, 1);
     console.log("PASS versioned proposal → go, exact request receipts across restart, live same-role consult, supplement, epoch and primary session isolation");
   } finally {
     await daemon?.close();await rm(root,{recursive:true,force:true});
-    if(env===undefined) delete process.env.MYHARNESS_FLOW_VERSION;else process.env.MYHARNESS_FLOW_VERSION=env;
   }
 }
 if(process.argv[2]==="--peer") await peer(process.argv[3]!,process.argv[4]!);else await verify();

@@ -14,7 +14,7 @@ export default defineConfig(({ command }) => {
   const plugins = [react()];
   if (command === "build") return { plugins };
 
-  const target = `http://${loopback}:${port("MYHARNESS_PORT", 3210)}`;
+  const target = `http://${loopback}:${port("MYHARNESS_PORT", 3219)}`;
   const targetOrigin = new URL(target).origin;
   const bypass: ProxyOptions["bypass"] = (request) => {
     const host = request.headers.host?.toLowerCase();
@@ -38,7 +38,7 @@ export default defineConfig(({ command }) => {
     plugins,
     server: {
       host: loopback,
-      port: port("MYHARNESS_WEB_PORT", 5173),
+      port: port("MYHARNESS_WEB_PORT", 5189),
       strictPort: true,
       cors: false,
       proxy: {

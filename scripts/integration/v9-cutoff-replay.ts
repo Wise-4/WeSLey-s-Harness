@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RoleProfile, CommandSpec } from "../../packages/shared/src/index.js";
 import type { WorkAttemptReceipt, WorkContextSource } from "../../packages/shared/src/work-context.js";
-import { Store, type RoomRecord, type RoomEvent } from "../../packages/server/src/storage/store.js";
+import { Store, type RoomRecord } from "../../packages/server/src/storage/store.js";
 import { prepareWorkContext } from "../../packages/server/src/runtime/work-context.js";
 
 interface Packet { throughEventId: number; sources: WorkContextSource[]; attempts: WorkAttemptReceipt[] }
@@ -86,7 +86,7 @@ async function verify() {
     });
     const commit = system("commit_created", "delivered-commit", { summary: "归档只读已验收", tree: "post-decision-tree", testExitCode: 0 });
     const allEvents = store.listEvents(room.id);
-    function legacyAt(cutoff: number): string {
+    function fixedWindowAt(cutoff: number): string {
       return allEvents.filter(event => event.id <= cutoff &&
         event.kind !== "agent_assigned" && event.kind !== "agent_artifact" && event.contentText)
         .slice(-20).map(event => "[" + event.id + " " + event.actorType + "] " + event.contentText).join("\n").slice(-24000);
@@ -101,12 +101,12 @@ async function verify() {
       assert(ids.has(history.id), "The older history/location intent must be recoverable");
       assert(!value.prompt.includes("private-analysis-marker"));
       assert(value.delivery.inputBytes <= 25 * 1024);
-      const old = legacyAt(cutoff);
+      const old = fixedWindowAt(cutoff);
       const required = [stable.id, history.id, source.id, continuity.id, go.id];
       console.log(JSON.stringify({
-        cutoff, v8Bytes: Buffer.byteLength(old), v9Bytes: value.delivery.inputBytes,
-        v8SourceHits: required.filter(id => old.includes("[" + id + " ")).length,
-        v9SourceHits: required.filter(id => ids.has(id)).length, requiredSources: required.length,
+        cutoff, fixedWindowBytes: Buffer.byteLength(old), contextBytes: value.delivery.inputBytes,
+        fixedWindowSourceHits: required.filter(id => old.includes("[" + id + " ")).length,
+        contextSourceHits: required.filter(id => ids.has(id)).length, requiredSources: required.length,
         replyEvents: packet.attempts.map(item => item.replyEventId),
       }));
       return { packet, ids, prompt: value.prompt };

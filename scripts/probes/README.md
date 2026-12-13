@@ -1,6 +1,6 @@
-# M0 Probes
+# 本地探针与真实适配器
 
-本目录用于 [M0 底层探路](../../docs/history/MILESTONES-v1-v7.md)。在 Node.js ≥ 22.13、pnpm 和 Git 环境中运行 `pnpm install`，然后执行 `pnpm typecheck && pnpm probe:all`。
+[集成回归](../integration/README.md) 默认使用确定性测试进程。此处的真实适配器探针会访问已登录的模型服务并使用额度。在 Node.js ≥ 22.13、pnpm 和 Git 环境中运行 `pnpm install`，然后依次执行 `pnpm typecheck` 和 `pnpm probe:all`。
 
 - `pnpm probe:memory` 验证 `node:sqlite` FTS5 的中文短词、英文函数名与工作区隔离。
 - `pnpm probe:git-proc` 在临时 Git 仓库验证干净的 `HEAD` worktree、临时索引快照回退和三代进程树强清。

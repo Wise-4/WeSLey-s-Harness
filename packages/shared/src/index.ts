@@ -481,9 +481,8 @@ export interface TeamConfig {
 }
 
 export function suggestedTeam(roles: readonly Pick<RoleProfile, "id" | "handle">[]): TeamConfig {
-  const neonRoleId = roles.find(({ handle }) => handle === "neon")?.id;
   const astraRoleId = roles.find(({ handle }) => handle === "astra")?.id ?? "";
-  return { neonRoleId, astraRoleId, maxConcurrency: 10, subagentRoleIds: [] };
+  return { astraRoleId, maxConcurrency: 10, subagentRoleIds: [] };
 }
 
 export interface ExecutionNode {
@@ -572,7 +571,7 @@ export interface WorkerBatch {
 }
 
 export interface OrganizationState {
-  /** Missing on V8 waves, including older paused and pending work. */
+  /** Stored with the task so an incompatible database can be rejected before recovery. */
   flowVersion?: 9;
   conversationPlanEventId?: number;
   target?: { repoRoot: string; defaultBranch: string; head?: string };
@@ -586,8 +585,7 @@ export interface OrganizationState {
   steeringEventIds?: number[];
   request: string;
   revisionCount: number;
-  phase: "neon" | "small" | "astra" | "review" | "decision" | "done";
-  small?: { roleId: string; task: string; test: CommandSpec; nodeId?: string };
+  phase: "neon" | "astra" | "review" | "decision" | "done";
   resumePhase?: "neon" | "astra" | "review";
   revisionLimitReview?: boolean;
   briefing?: { summary: string; files: string[]; verification: string };
@@ -904,8 +902,7 @@ export interface WsEnvelope<T = unknown> {
     | "event.appended"
     | "turn.progress"
     | "agent.chunk"
-    | "diff.updated"
-    | "turn.retries_changed";
+    | "diff.updated";
   roomId: string;
   seq: number;
   ts: number;

@@ -263,7 +263,6 @@ async function handleApi(
   const post = request.method === "POST";
 
   if (resource === "memory") return handleKnowledgeMemory(runtime, request, response, url, parts);
-  if (get && resource === "runtime" && parts.length === 2) return respond(response, 200, { newFlow: runtime.newFlow });
 
   if (resource === "instructions" && parts.length === 2) {
     if (get) return respond(response, 200, runtime.store.operatorInstructions());
@@ -484,9 +483,6 @@ async function handleApi(
     }
     if (post && action === "turns" && key && subAction === "stop" && parts.length === 6) {
       return respond(response, 200, await runtime.stopTurn(id, key));
-    }
-    if (post && action === "turns" && key && subAction === "retry" && parts.length === 6) {
-      return respond(response, 202, runtime.retryTurn(id, key));
     }
     if (post && parts.length === 4) {
       if (action === "messages") {

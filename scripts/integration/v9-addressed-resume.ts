@@ -148,9 +148,7 @@ async function verify() {
     return found[0]!;
   };
   const opened: WebSocket[] = [];
-  const env = process.env.MYHARNESS_FLOW_VERSION;
   try {
-    process.env.MYHARNESS_FLOW_VERSION = "9";
     await mkdir(repo); await git("init", "--initial-branch=main", "--template=");
     await writeFile(join(repo, "checks.md"), "Queue attachment fixture"); await git("add", "--", "checks.md");
     await git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "initial");
@@ -163,8 +161,25 @@ async function verify() {
       ids[handle] = (await api<{ id: string }>("/roles", "POST", { handle, displayName: handle, rolePrompt: "",
         acpCommand: process.execPath, acpArgs: ["--import", import.meta.resolve("tsx"), fileURLToPath(import.meta.url), "--peer", handle, root] }, 201)).id;
     }
-    const createRoom = (title: string) => api<Room>("/workspaces/" + ws.id + "/rooms", "POST", { title,
-      team: { neonRoleId: ids.neon, astraRoleId: ids.astra, subagentRoleIds: [], maxConcurrency: 4 } }, 201);
+    async function createRoom(title: string) {
+      const room = await api<Room>("/workspaces/" + ws.id + "/rooms", "POST", { title }, 201);
+      return api<Room>("/rooms/" + room.id, "PATCH", {
+        team: { neonRoleId: ids.neon, astraRoleId: ids.astra, subagentRoleIds: [], maxConcurrency: 4 },
+      });
+    }
+
+    const investigation = await createRoom("Read-only team conversation");
+    await step("team-read-only", "ok");
+    await send(investigation.id, "只读调查这轮验收，不要改代码");
+    const consulted = await settle(investigation.id);
+    assert.equal((await roleAttempt("team-read-only", "neon")).mode, "readonly");
+    assert.equal(consulted.taskState.organization, undefined);
+    const inspect = new DatabaseSync(join(data, "data.sqlite"), { readOnly: true });
+    try {
+      assert.equal(inspect.prepare("SELECT count(*) AS n FROM memory_items WHERE room_id = ?").get(investigation.id)?.n, 0);
+    } finally { inspect.close(); }
+    await api("/rooms/" + investigation.id + "/messages", "POST", {text:"只读调查，不要改代码",mode:"work"}, 409);
+    assert.equal((await read(investigation.id)).events.length, consulted.events.length);
 
     const header = await createRoom("Header address");
     await step("header", "ok");
@@ -428,20 +443,10 @@ async function verify() {
     daemon = await startDaemon(data,0);
     await until(()=>read(oldQueueRoom.id),r=>!r.hasActiveJob&&r.events.some(e=>e.contentText==="legacy-queued reply"),"Legacy queued question did not settle");
     assert.equal((await roleAttempt("legacy-queued","astra")).mode,"readonly");
-    await daemon.close(); daemon = undefined;
-    process.env.MYHARNESS_FLOW_VERSION = "8";
-    daemon = await startDaemon(data,0);
-    const oldFlow = await createRoom("V8 unchanged");
-    await api("/rooms/" + oldFlow.id + "/messages","POST",{text:"旧版收件人",recipientRoleId:ids.astra},400);
-    await step("v8","ok"); await send(oldFlow.id,"@astra 你好");
-    const unchanged = await settle(oldFlow.id);
-    assert.equal(unchanged.messageFlowVersion,8); assert.equal(unchanged.displayState,undefined);
-    assert.equal(unchanged.conversationRoleId,undefined); await roleAttempt("v8","astra");
     console.log("PASS V9 editable direct ACP, interrupted writer reconciliation, GET/list/WS foreground status, durable legacy resume, queued recipient and actual primary session isolation");
   } finally {
     for (const socket of opened) socket.close();
     await daemon?.close(); await rm(root,{recursive:true,force:true});
-    if (env === undefined) delete process.env.MYHARNESS_FLOW_VERSION; else process.env.MYHARNESS_FLOW_VERSION = env;
   }
 }
 

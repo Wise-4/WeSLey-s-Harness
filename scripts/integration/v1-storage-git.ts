@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { createTaskWorktree, GitConflictError, removeRoomWorktrees } from "../../packages/server/src/git/git-guard.js";
+import { startDaemon } from "../../packages/server/src/index.js";
 import { Store, type RoomRecord } from "../../packages/server/src/storage/store.js";
 
 const run = promisify(execFile);
@@ -127,53 +128,46 @@ function verifyStorage(root: string): void {
   }
 }
 
-function verifyV8Migration(root: string) {
-  const path = join(root, "v7.sqlite");
-  const seed = new Store(path);
-  let sourceId: number;
-  try {
-    seed.putWorkspace({ id: "ws", name: "Workspace", repoRoot: root, defaultBranch: "main", createdAt: 1 });
-    for (const handle of ["neon", "astra", "worker"]) {
-      seed.putRole({ id: "id-" + handle, handle, displayName: handle, acpCommand: "node", acpArgs: [],
-        rolePrompt: "", profileVersion: 1, defaultAccess: "discuss" });
-    }
-    const room: RoomRecord = { id: "old", workspaceId: "ws", title: "旧任务", status: "awaiting_approval", createdAt: 1, updatedAt: 2,
-      taskState: { roomId: "old", mandateEpoch: 12, inboxGroup: "idle", taskBranch: "feat/old", worktreePath: root } };
-    seed.createRoom(room);
-    sourceId = seed.appendEvent(room, { kind: "agent_message", actorType: "agent", actorId: "id-neon", contentText: "空表兼容" }).id;
-    seed.indexMemory({ workspaceId: "ws", roomId: "old", sourceEventId: sourceId, sourceKind: "plan", title: "旧结论", rawText: "空表兼容" });
-  } finally { seed.close(); }
-
-  const old = new DatabaseSync(path);
-  try {
-    old.exec(`ALTER TABLE rooms ADD COLUMN active_plan_version INTEGER NOT NULL DEFAULT 1;
-      CREATE TABLE plans (room_id TEXT REFERENCES rooms(id));
-      INSERT INTO plans VALUES ('old');
-      CREATE TABLE workspace_tool_grants (workspace_id TEXT REFERENCES workspaces(id));
-      INSERT INTO workspace_tool_grants VALUES ('ws');
-      UPDATE rooms SET task_state_json = json_set(json_remove(task_state_json, '$.inboxGroup'), '$.toolPolicy', 'ask_unknown',
-        '$.activePlanVersion', 1, '$.activePlanSummary', '空表兼容', '$.pendingPlan', json('{}'));`);
-  } finally { old.close(); }
-
-  for (let open = 0; open < 2; open++) {
-    const store = new Store(path);
+async function verifyArchiveIsolation(root: string) {
+  for (const fixture of ["old-schema", "unversioned-task", "unrouted-queue"]) {
+    const dir = join(root, fixture);
+    const path = join(dir, "data.sqlite");
+    const seed = new Store(path);
+    let sourceId: number;
     try {
-      const room = store.getRoom("old")!;
-      assert.equal(room.status, "paused");
-      assert.deepEqual(room.taskState, {
-        roomId: "old", mandateEpoch: 12, inboxGroup: "decision", taskBranch: "feat/old", worktreePath: root,
-        pauseReason: "历史任务已暂停，请核对团队配置后向主脑发送任务。",
-        team: { neonRoleId: "id-neon", astraRoleId: "id-astra", subagentRoleIds: [], maxConcurrency: 10 },
-      });
-      assert.equal(store.getEvent("ws", sourceId)?.contentText, "空表兼容");
-      assert.equal(store.searchMemory("ws", "空表")[0]?.sourceEventId, sourceId);
-    } finally { store.close(); }
+      seed.putWorkspace({ id: "ws", name: "Workspace", repoRoot: root, defaultBranch: "main", createdAt: 1 });
+      const room: RoomRecord = { id: "old", workspaceId: "ws", title: "旧任务", status: "idle", createdAt: 1, updatedAt: 2,
+        taskState: { roomId: "old", mandateEpoch: 12, inboxGroup: "idle" } };
+      seed.createRoom(room);
+      sourceId = seed.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: "空表兼容" }).id;
+      seed.indexMemory({ workspaceId: "ws", roomId: "old", sourceEventId: sourceId, sourceKind: "conclusion", title: "旧结论", rawText: "空表兼容" });
+      const queuedRoute = fixture === "unrouted-queue" ? undefined : { kind: "direct", roleId: "astra" };
+      seed.enqueueMessage(room.id, { id: "queued", text: "旧指令", roleIds: [], createdAt: 2 }, JSON.stringify({ text: "旧指令", queuedRoute }), 0);
+    } finally { seed.close(); }
+
+    const old = new DatabaseSync(path);
+    try {
+      if (fixture === "old-schema") old.exec("DROP TABLE room_dialogue_sessions");
+      if (fixture === "unversioned-task") old.prepare("UPDATE rooms SET status = 'paused', task_state_json = json_set(task_state_json, '$.organization', json(?))")
+        .run(JSON.stringify({ phase: "astra", request: "旧工程", revisionCount: 0, nodes: [] }));
+    } finally { old.close(); }
+
+    const before = await readFile(path);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await assert.rejects(startDaemon(dir, 0).then(daemon => daemon.close()), /旧版数据仅供独立查阅/u);
+      assert.deepEqual(await readFile(path), before);
+      await assert.rejects(readFile(join(dir, "daemon.lock.sqlite")), { code: "ENOENT" });
+    }
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      assert.equal(db.prepare("SELECT content_text FROM events WHERE id = ?").get(sourceId)?.content_text, "空表兼容");
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM events").get()?.n, 1);
+      assert.equal(db.prepare("SELECT source_event_id FROM memory_fts JOIN memory_items ON memory_items.id = memory_fts.rowid WHERE memory_fts MATCH '空表'")
+        .get()?.source_event_id, sourceId);
+      assert.equal(db.prepare("SELECT text FROM room_message_queue WHERE id = 'queued'").get()?.text, "旧指令");
+      assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+    } finally { db.close(); }
   }
-  const db = new DatabaseSync(path);
-  try {
-    assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE name IN ('plans','workspace_tool_grants')").all(), []);
-    assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
-  } finally { db.close(); }
 }
 
 async function verifyGit(root: string): Promise<void> {
@@ -264,8 +258,8 @@ async function verifyGit(root: string): Promise<void> {
 const root = await mkdtemp(join(tmpdir(), "myharness-v1-regression-"));
 try {
   verifyStorage(root);
-  verifyV8Migration(root);
-  console.log("V1 storage OK: legacy avatar migration, transactional dependency cleanup, FTS removal, preserved history");
+  await verifyArchiveIsolation(root);
+  console.log("V1 storage OK: legacy avatar migration, transactional dependency cleanup, FTS removal, archive and queue isolation, preserved history");
   await verifyGit(root);
   console.log("V1 Git OK: safe multi-worktree removal, preserved refs and unrelated paths, refused hidden and uncommitted data");
 } finally {
