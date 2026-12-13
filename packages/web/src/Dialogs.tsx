@@ -360,8 +360,25 @@ function matchingPreset(role: RoleProfile, presets: RolePreset[]) {
     item.acpArgs.length === role.acpArgs.length && item.acpArgs.every((arg, i) => arg === role.acpArgs[i]));
 }
 
-function ModelFields({ preset, initial, inherit, fallback = [], onLoading }: {
-  preset?: RolePreset; initial?: OverrideInput; inherit?: RoleProfile; fallback?: ConfigOption[]; onLoading(busy: boolean): void;
+// The catalog belongs to the adapter; effort and speed belong to the exact model.
+type Catalog = { models?: ReturnType<typeof textChoices>; profiles: Map<string, ConfigOption[]>; rejected: Set<string> };
+const modelCatalogs = new WeakMap<RolePreset, Catalog>();
+
+function rememberModels(preset: RolePreset, selected: string | undefined, options?: ConfigOption[]) {
+  const cache: Catalog = modelCatalogs.get(preset) ?? { profiles: new Map(), rejected: new Set() };
+  if (options) {
+    cache.profiles.set(selected ?? "", options);
+    cache.models = textChoices(options, "model");
+    if (selected) cache.rejected.delete(selected);
+  } else if (selected) {
+    cache.profiles.delete(selected);
+    cache.rejected.add(selected);
+  }
+  modelCatalogs.set(preset, cache);
+}
+
+function ModelFields({ preset, roles, initial, inherit, history, onLoading }: {
+  preset?: RolePreset; roles: RoleProfile[]; initial?: OverrideInput; inherit?: RoleProfile; history?(model?: string): ConfigOption[]; onLoading(busy: boolean): void;
 }) {
   const [selection, setSelection] = useState<{ model: string; source: "initial" | "change" | "refresh" }>({
     model: initial?.model ?? "", source: "initial",
@@ -369,36 +386,53 @@ function ModelFields({ preset, initial, inherit, fallback = [], onLoading }: {
   const { model } = selection;
   const [effort, setEffort] = useState(initial?.effort ?? "");
   const [speed, setSpeed] = useState<string>(initial?.speedTier ?? "");
+  const fallback = history?.() ?? [];
   const [manual, setManual] = useState(!preset && !fallback.length);
   const [notice, setNotice] = useState("");
-  const [result, setResult] = useState<{ options: ConfigOption[]; error?: string }>();
-  const id = preset?.id;
+  const [error, setError] = useState("");
+  const edited = useRef({ effort: false, speed: false });
   const selected = model || inherit?.model;
-  const options = result?.options ?? fallback;
-  const [loading, setLoading] = useState(!!id);
-  useEffect(() => {
-    if (!id || manual) {
-      onLoading(false);
-      setLoading(false);
-      return;
+  const catalog = preset && modelCatalogs.get(preset);
+  const fallbackModel = fallback.find(o => o.key === "model")?.currentValue;
+  const options = catalog?.profiles.get(selected ?? "") ??
+    (!preset || fallbackModel === selected ? fallback : selected && history ? history(selected) : []);
+  const previous = textChoices(fallback, "model");
+  const models = catalog?.models ?? previous;
+  // Some hosts return a partial cold catalog. Keep prior IDs selectable for a new, exact probe.
+  const known = new Map(models.map(item => [item.value, item.name]));
+  if (preset) {
+    for (const item of previous) if (!known.has(item.value)) known.set(item.value, item.name + "（历史）");
+    for (const role of roles) {
+      if (role.model && !known.has(role.model) && matchingPreset(role, [preset])) known.set(role.model, role.model + "（已注册）");
     }
+  }
+  const candidates = [...known].map(([value, name]) => ({ value, name }));
+  const efforts = textChoices(options, "effort");
+  const speeds = optionsFor(options, "speed").map(item => speedTier(item.value));
+  const [settled, setSettled] = useState<typeof selection>();
+  const loading = !!preset && !manual && settled !== selection;
+  const invalid = effort && !efforts.some(item => item.value === effort) || speed && !speeds.includes(speed as SpeedTier);
+  const unconfirmed = !!preset && !manual && (!!invalid || !!selected &&
+    (catalog?.rejected.has(selected) || !models.some(item => item.value === selected)));
+  useLayoutEffect(() => onLoading(unconfirmed || loading && !models.length), [unconfirmed, loading, models.length, onLoading]);
+  useEffect(() => {
+    if (!preset || manual) return;
     const controller = new AbortController();
     const request = (name?: string) => {
       const query = new URLSearchParams();
       if (name) query.set("model", name);
       if (selection.source === "refresh") query.set("refresh", "1");
       // Cold ACP initialization can take up to 45 seconds.
-      return api<{ configOptions: ConfigOption[] }>("/roles/presets/" + id + "/options?" + query,
+      return api<{ configOptions: ConfigOption[] }>("/roles/presets/" + preset.id + "/options?" + query,
         { signal: controller.signal, timeoutMs: 50_000 });
     };
-    onLoading(true);
-    setLoading(true);
+    setError("");
     void request(selected).then(({ configOptions }) => {
       if (controller.signal.aborted) return;
-      setResult({ options: configOptions });
+      rememberModels(preset, selected, configOptions);
       if (selection.source !== "change") return;
-      const resetEffort = effort && !optionsFor(configOptions, "effort").some(item => item.value === effort);
-      const resetSpeed = speed && !optionsFor(configOptions, "speed").some(item => speedTier(item.value) === speed);
+      const resetEffort = !edited.current.effort && effort && !optionsFor(configOptions, "effort").some(item => item.value === effort);
+      const resetSpeed = !edited.current.speed && speed && !optionsFor(configOptions, "speed").some(item => speedTier(item.value) === speed);
       if (resetEffort) setEffort("");
       if (resetSpeed) setSpeed("");
       const reset = [resetEffort && "思考档位", resetSpeed && "速度"].filter(Boolean).join("、");
@@ -406,23 +440,18 @@ function ModelFields({ preset, initial, inherit, fallback = [], onLoading }: {
     }).catch(async (cause: unknown) => {
       if (controller.signal.aborted) return;
       // A removed model must not lock its owner out of the current catalog.
-      const latest = selected && cause instanceof ApiError && cause.status === 422
-        ? await request().catch(() => undefined) : undefined;
-      if (!controller.signal.aborted) setResult(previous => ({
-        options: latest?.configOptions ?? previous?.options ?? [], error: errorText(cause),
-      }));
-    }).finally(() => {
-      if (!controller.signal.aborted) {
-        setLoading(false);
-        onLoading(false);
+      setError(errorText(cause));
+      if (selected && cause instanceof ApiError && cause.status === 422) {
+        rememberModels(preset, selected);
+        const latest = await request().catch(() => undefined);
+        if (latest && !controller.signal.aborted) rememberModels(preset, undefined, latest.configOptions);
       }
+    }).finally(() => {
+      if (!controller.signal.aborted) setSettled(selection);
     });
     return () => controller.abort();
-  }, [id, selected, selection, manual, onLoading]);
+  }, [preset, selected, selection, manual]);
 
-  const models = textChoices(options, "model");
-  const efforts = textChoices(options, "effort");
-  const speeds = optionsFor(options, "speed").map(item => speedTier(item.value));
   const choice = (label: string, name: string, value: string, update: (next: string) => void,
     choices: Array<{ value: string; name: string }>, inherited?: string) => {
     const compatible = name === "model" || manual || choices.some(option => option.value === inherited);
@@ -431,9 +460,9 @@ function ModelFields({ preset, initial, inherit, fallback = [], onLoading }: {
     return <label className="harness-field">{label}
       {field ? <input name={name} className="harness-mono" aria-label={label} value={value} placeholder={placeholder}
         onChange={event => update(event.currentTarget.value)} /> :
-        <select name={name} aria-label={label} value={value} disabled={loading || !choices.length && !value}
+        <select name={name} aria-label={label} value={value} disabled={!choices.length && !value}
           onChange={event => { setNotice(""); update(event.currentTarget.value); }}>
-          <option value="">{loading ? "读取中…" : placeholder}</option>
+          <option value="">{loading && !choices.length && !value ? "读取中…" : placeholder}</option>
           {value && !choices.some(item => item.value === value) && <option value={value}>{value}（已保存）</option>}
           {choices.map(item => <option key={item.value} value={item.value}>{item.name}</option>)}
         </select>}
@@ -442,20 +471,26 @@ function ModelFields({ preset, initial, inherit, fallback = [], onLoading }: {
   const available = (Object.keys(speedLabel) as SpeedTier[]).filter(tier => manual || speeds.includes(tier));
   return <>
     <div className="harness-dialog-grid">
-      {choice("模型", "model", model, value => setSelection({ model: value, source: "change" }), models, inherit?.model)}
-      {choice("思考深度（effort）", "effort", effort, setEffort, efforts, inherit?.effort)}
-      {(available.length > 0 || speed) && choice("速度", "speedTier", speed, setSpeed,
+      {choice("模型", "model", model, value => {
+        edited.current = { effort: false, speed: false };
+        setSelection({ model: value, source: "change" });
+      }, candidates, inherit?.model)}
+      {choice("思考深度（effort）", "effort", effort, value => { edited.current.effort = true; setEffort(value); }, efforts, inherit?.effort)}
+      {(available.length > 0 || speed) && choice("速度", "speedTier", speed, value => { edited.current.speed = true; setSpeed(value); },
         available.map(value => ({ value, name: speedLabel[value] })), inherit?.speedTier)}
     </div>
-    {id && <div className="harness-probe-actions">
+    {preset && <div className="harness-probe-actions">
       <button type="button" className="button secondary" disabled={loading} onClick={() => {
         setManual(false);
         setSelection({ model, source: "refresh" });
-      }}>{loading ? "正在读取模型…" : "刷新模型"}</button>
-      {result?.error && <button type="button" className="button secondary" aria-pressed={manual}
-        onClick={() => setManual(!manual)}>手动输入</button>}
+      }}>{loading ? (candidates.length ? "后台更新模型…" : "正在读取模型…") : "刷新模型"}</button>
+      {error && <button type="button" className="button secondary" aria-pressed={manual}
+        onClick={() => { setSettled(undefined); setManual(!manual); }}>手动输入</button>}
     </div>}
-    {!loading && result?.error && <p role="alert" className="harness-dialog-error">{result.error}</p>}
+    {!loading && error && <p role="alert" className="harness-dialog-error">{error}</p>}
+    {unconfirmed && <p role="status" className="harness-dialog-hint">{loading
+      ? "正在核对所选型号与档位，可以继续选择模型。"
+      : "当前模型或档位未得到宿主确认，请刷新或重新选择。"}</p>}
     {notice && <p role="status" className="harness-dialog-hint">{notice}</p>}
   </>;
 }
@@ -589,7 +624,8 @@ function WorkerExperienceEditor({ roleId, workspace, actions }: { roleId: string
   </Section>;
 }
 
-function RoleEditor({ role, roles, presets, workspace, actions, onSave, onRequestDelete }: {
+function RoleEditor({ role, roles, presets, workspace, room, actions, onSave, onRequestDelete }: {
+  room?: RoomDetail;
   role?: RoleProfile; roles: RoleProfile[]; presets: RolePreset[]; actions: FormActions; onSave: DialogsProps["onSaveRole"];
   workspace?: Workspace;
   onRequestDelete(roleId: string): void;
@@ -658,7 +694,8 @@ function RoleEditor({ role, roles, presets, workspace, actions, onSave, onReques
         <AvatarSelector value={avatar} displayName={displayName} handle={handle} onChange={setAvatar} />
       </Section>
       <Section title="模型与行为">
-        <ModelFields key={selectedId} preset={preset} initial={preset === defaultPreset || !preset ? role : undefined} onLoading={setLoading} />
+        <ModelFields key={selectedId} preset={preset} roles={roles} initial={preset === defaultPreset || !preset ? role : undefined}
+          history={role && preset && preset === defaultPreset ? model => roleOptions(room, role, preset, model) : undefined} onLoading={setLoading} />
         {isAgy && <label className="harness-fast-switch" title="AGY 启动时不加载宿主的默认插件和自定义项">
           <input type="checkbox" checked={isolateHostPlugins} onChange={(event) => setIsolateHostPlugins(event.currentTarget.checked)} />
           隔离 AGY 宿主插件
@@ -707,7 +744,8 @@ function RoleEditor({ role, roles, presets, workspace, actions, onSave, onReques
   );
 }
 
-function RoleManager({ roles, presets, roleId, workspace, actions, onSave, onRequestDelete }: {
+function RoleManager({ roles, presets, roleId, workspace, room, actions, onSave, onRequestDelete }: {
+  room?: RoomDetail;
   roles: RoleProfile[]; presets: RolePreset[]; roleId?: string; actions: FormActions; onSave: DialogsProps["onSaveRole"];
   workspace?: Workspace;
   onRequestDelete(roleId: string): void;
@@ -734,7 +772,7 @@ function RoleManager({ roles, presets, roleId, workspace, actions, onSave, onReq
           </button>
         ))}
       </nav>}
-      <RoleEditor key={role?.id ?? "new"} role={role} roles={roles} presets={presets} workspace={workspace}
+      <RoleEditor key={role?.id ?? "new"} role={role} roles={roles} presets={presets} workspace={workspace} room={room}
         actions={actions} onSave={onSave} onRequestDelete={onRequestDelete} />
     </div>
   );
@@ -1118,7 +1156,7 @@ function DialogView({ dialog, roles, presets, workspaces, workspace, room, v9 = 
   if (dialog.kind === "roles") {
     return (
       <Modal title="角色管理" context="角色配置在所有工作区共用。" actions={actions} wide={!!roles.length}>
-        <RoleManager roles={roles} presets={presets} roleId={dialog.roleId} workspace={workspace}
+        <RoleManager roles={roles} presets={presets} roleId={dialog.roleId} workspace={workspace} room={room}
           actions={actions} onSave={onSaveRole} onRequestDelete={onRequestDeleteRole} />
       </Modal>
     );
@@ -1139,13 +1177,14 @@ function DialogView({ dialog, roles, presets, workspaces, workspace, room, v9 = 
   if (dialog.kind === "override") {
     const role = roles.find(({ id }) => id === dialog.roleId);
     const override = room?.sessions.find(({ roleId }) => roleId === dialog.roleId)?.override;
+    const preset = role && matchingPreset(role, presets);
     return (
       <Modal title={role ? `@${role.handle} 的会话设置` : "角色会话设置"} context={room ? `仅应用于当前房间 · ${room.title}` : "仅应用于当前房间"}
         actions={actions}>
         {role && room ? (
           <form className="harness-dialog-body" onSubmit={actions.submit((data) => onOverrideRole(role.id, settings(data)))}>
-            <ModelFields key={role.id} preset={matchingPreset(role, presets)} initial={override} inherit={role}
-              fallback={roleOptions(room, role.id)} onLoading={setModelLoading} />
+            <ModelFields key={role.id} preset={preset} roles={roles} initial={override} inherit={role}
+              history={model => roleOptions(room, role, preset, model)} onLoading={setModelLoading} />
             <details className="harness-command-panel">
               <summary>重置角色会话</summary>
               <p className="harness-dialog-hint">此角色下次使用持久会话时会新建会话。房间聊天记录、模型设置和任务都会保留。</p>

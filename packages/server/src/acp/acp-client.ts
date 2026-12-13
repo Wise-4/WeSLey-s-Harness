@@ -457,6 +457,7 @@ export class AcpClient implements AcpAdapter {
     const requested: Array<[AcpConfigKey, string | undefined]> = [
       ["model", settings.model], ["effort", settings.effort], ["speed", settings.speedTier], ["mode", settings.mode],
     ];
+    const applied: Array<{ key: AcpConfigKey; desired: string; value: string | boolean }> = [];
     try {
       for (const [key, desired] of requested) {
         if (desired === undefined) continue;
@@ -468,6 +469,7 @@ export class AcpClient implements AcpAdapter {
           if ((key === "effort" || key === "speed") && settings.inherited?.[key]) continue;
           throw new AcpConfigurationError(key, desired, views);
         }
+        applied.push({ key, desired, value });
         if (value === option.currentValue) continue;
 
         const raw = state.options.find((entry) => configKey(entry) === key && entry.id === option.id);
@@ -483,8 +485,6 @@ export class AcpClient implements AcpAdapter {
             throw await this.failure(error);
           });
           state.options = result.configOptions;
-          const views = configViews(state.options, state.modes);
-          if (views.find(({ id }) => id === raw.id)?.currentValue !== value) throw new AcpConfigurationError(key, desired, views);
         } else {
           if (!state.modes || typeof value !== "string") throw new AcpConfigurationError(key, desired, views);
           await agent.request(methodsSession.setMode, { sessionId, modeId: value }, this.setupRequestOptions())
@@ -492,7 +492,12 @@ export class AcpClient implements AcpAdapter {
           state.modes.currentModeId = value;
         }
       }
-      return configViews(state.options, state.modes);
+      // Applying effort or speed can also change the selected model. Verify the final snapshot as a unit.
+      const final = configViews(state.options, state.modes);
+      for (const { key, desired, value } of applied) {
+        if (final.find(o => o.key === key)?.currentValue !== value) throw new AcpConfigurationError(key, desired, final);
+      }
+      return final;
     } finally {
       state.configuring = false;
       this.refreshCapabilities();

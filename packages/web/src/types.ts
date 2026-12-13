@@ -9,6 +9,7 @@ export interface RolePreset {
   label: string;
   acpCommand: string;
   acpArgs: string[];
+  recent?: { roleId: string; profileVersion: number; configOptions: ConfigOption[] }[];
 }
 
 export interface DirectoryListing {
@@ -67,11 +68,17 @@ export interface RoomDetail extends RoomSummary, RoomConversationRouting {
   hasMoreEvents?: boolean;
 }
 
-export function roleOptions(room: RoomDetail | undefined, roleId: string): ConfigOption[] {
-  const active = room?.liveTurns.find((turn) => turn.roleId === roleId);
-  if (active?.configOptions.length) return active.configOptions;
-  const recent = room?.events.findLast((event) => event.kind === "agent_message" && event.actorId === roleId);
-  return (recent?.payload as { configOptions?: ConfigOption[] } | undefined)?.configOptions ?? [];
+export function roleOptions(room: RoomDetail | undefined, role: RoleProfile, preset?: RolePreset, model?: string): ConfigOption[] {
+  // A saved role can be pointed at another host. Unversioned history only identifies its original profile.
+  type Snapshot = { profileVersion?: number; configOptions?: ConfigOption[] };
+  const compatible = (snapshot?: Snapshot) => snapshot?.configOptions?.length && (snapshot.profileVersion ?? 1) === role.profileVersion &&
+    (!model || snapshot.configOptions.some(o => o.key === "model" && o.currentValue === model));
+  const active = room?.liveTurns.find(turn => turn.roleId === role.id && compatible(turn));
+  if (active) return active.configOptions;
+  const recent = room?.events.findLast(event => event.kind === "agent_message" && event.actorId === role.id &&
+    compatible(event.payload as Snapshot | undefined));
+  return (recent?.payload as Snapshot | undefined)?.configOptions ??
+    preset?.recent?.find(snapshot => snapshot.roleId === role.id && compatible(snapshot))?.configOptions ?? [];
 }
 
 export const statusLabels: Record<RoomStatus, string> = {

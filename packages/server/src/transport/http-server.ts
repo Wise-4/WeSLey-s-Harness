@@ -350,7 +350,9 @@ async function handleApi(
       if (get) return respond(response, 200, runtime.store.listRoles());
       if (post) return respond(response, 201, await runtime.putRole(roleInput(await readJsonBody(request))));
     }
-    if (get && id === "presets" && parts.length === 3) return respond(response, 200, rolePresets());
+    if (get && id === "presets" && parts.length === 3) return respond(response, 200, rolePresets().map(preset => ({
+      ...preset, recent: runtime.store.recentRoleOptions(preset.acpCommand, preset.acpArgs),
+    })));
     if (get && id === "presets" && action && key === "options" && parts.length === 5) {
       return respond(response, 200, await rolePresetOptions(action, url.searchParams.get("model"), url.searchParams.get("refresh") === "1"));
     }

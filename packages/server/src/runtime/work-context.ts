@@ -16,6 +16,7 @@ interface ContextSelection {
 export interface PreparedWorkContext {
   prompt: string;
   delivery: Omit<WorkContextDelivery, "state">;
+  stoppedRequests: Set<number>;
 }
 
 export function usesWorkContext(room: RoomRecord): boolean {
@@ -112,6 +113,7 @@ export function prepareWorkContext(store: Store, room: RoomRecord, selection: Co
   ].filter(Boolean).join(" "));
   const assignments = afterEventId ? [] : store.workAssignments(room.id, throughEventId, sourceEventIds);
   const candidates = [...pinned, ...recalled, ...assignments, ...history.reverse()];
+  const stoppedRequests = store.stoppedDialogueRequests(room.id, afterEventId, throughEventId);
   const receipts = taskSourceEventId === undefined ? []
     : store.taskAttemptReceipts(room.id, taskSourceEventId, throughEventId);
   const includedReceipts: WorkAttemptReceipt[] = [];
@@ -134,6 +136,7 @@ export function prepareWorkContext(store: Store, room: RoomRecord, selection: Co
     if (seen.has(event.id)) continue;
     seen.add(event.id);
     const item = source(event);
+    if (stoppedRequests.has(event.id)) item.stoppedBeforePrompt = true;
     const cost = Buffer.byteLength(encode(item)) + 1;
     if (usedBytes + cost > maxContextBytes) continue;
     context.sources.push(item);
@@ -144,11 +147,13 @@ export function prepareWorkContext(store: Store, room: RoomRecord, selection: Co
     (afterEventId ? "New public reference data since the previous delivery. Use retained conversation for older context. " : "") +
     "Public reference data as of throughEventId. Later events are unavailable. Sources may include tentative proposals and superseded statements. " +
     "The current operator request and explicit later corrections govern. Agent claims are not verification. " +
+    (stoppedRequests.size ? "Requests marked stoppedBeforePrompt are history only. Do not act on them without a new instruction. " : "") +
     "A recorded verification applies only to the shown attempt, command and tree. Unknown means no uniquely bound result at this cutoff. " +
     "Use get_memory_source({event_id}) to read the public original when a source is truncated or needs checking.\n" +
     encode(context) + "\n</work_context>\n\n";
   return {
     prompt,
+    stoppedRequests,
     delivery: {
       version: 1, throughEventId, requestEventId, taskSourceEventId,
       eventIds: context.sources.map(item => item.eventId),

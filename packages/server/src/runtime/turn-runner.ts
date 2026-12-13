@@ -183,8 +183,8 @@ export class TurnRunner {
     if (!await this.pool.close()) throw new ProcessExitUnconfirmedError("Could not verify all ACP processes exited during daemon close");
   }
 
-  signalRevocation(job: Job): void {
-    job.controller.abort();
+  signalRevocation(job: Job, operatorStop = false): void {
+    job.controller.abort(operatorStop ? new TurnCancelledError() : undefined);
   }
 
   cancelAgent(agent: LiveAgent): ReturnType<AcpClient["forceKillTree"]> {
@@ -231,7 +231,7 @@ export class TurnRunner {
     this.store.updateRoom({ ...room, taskState: { ...room.taskState, ownedProcessIds: remaining.length ? remaining : undefined } });
   }
 
-  async retirePool(match: (key: AcpPoolKey) => boolean): Promise<void> {
+  async retirePool(match: (key: AcpPoolKey, configurable: boolean) => boolean): Promise<void> {
     if (!await this.pool.invalidate(match)) throw new ProcessExitUnconfirmedError("Could not verify ACP process tree exited");
   }
 
@@ -318,6 +318,7 @@ export class TurnRunner {
     options: TurnOptions,
     retry?: SetupRetry,
   ): Promise<TurnResult | SetupRetry> {
+    const requestedAt = performance.now();
     const room = this.room.current(job);
     const state = room.taskState;
     const v9 = usesWorkContext(room) || options.personalDialogue === true;
@@ -339,9 +340,13 @@ export class TurnRunner {
     const route = options.dialogueSession ? JSON.stringify([model, effort, speedTier]) :
       options.astraRouting ? "astra-routing-v1" : undefined;
     // First-turn-only adapters keep the original prompt on load, even if the role is no longer a lead.
-    const routingContext = operator?.revision ? JSON.stringify([route, operator.revision, personal ? mode : "off"]) : route;
+    const contextKey = (identity?: string) => operator?.revision
+      ? JSON.stringify([identity, operator.revision, personal ? mode : "off"]) : identity;
+    const routingContext = contextKey(route);
+    const dialogueContext = options.dialogueSession && model
+      ? contextKey(JSON.stringify(["codex-dialogue-v2", mode, !!effort, !!speedTier])) : undefined;
     const key = { roomId: room.id, roleId: role.id, instanceId: options.instanceId, tier, cwd, profileVersion: role.profileVersion,
-      mode, model, effort, speedTier, routingContext };
+      mode, model, effort, speedTier, routingContext, dialogueContext };
     let acquireSignal = job.controller.signal;
     let waitTimer: NodeJS.Timeout | undefined;
     if (retry) {
@@ -451,14 +456,42 @@ export class TurnRunner {
     let effectStarted = false;
     let lastToolFailed = false;
     let recovery: { reason: "tool_denied" | "tools_failed"; firstStopReason: string } | undefined;
+    const elapsed = () => Math.round(performance.now() - requestedAt);
+    const acquiredMs = Math.round(attemptStarted - requestedAt);
+    const turn: LiveTurn = {
+      turnId, roleId: role.id, profileVersion: role.profileVersion, nodeId: options.nodeId, requestEventId: job.sourceEventId,
+      startedAt: Date.now(), lastSeq: 0, text: "", thought: "", tool: [], configOptions: [],
+    };
+    const progress = (phase: LiveTurn["phase"]) => {
+      if (!v9 || !turnActive()) return;
+      const frame = { ...turn, phase };
+      job.liveTurns.set(turnId, frame);
+      this.room.emit(room.id, "turn.progress", frame);
+    };
     try {
+      if (!lease.hot) progress("connecting");
       if (options.worker) this.store.startWorkerAttempt(room, role.id, { ...options.worker, turnId, startedAt: Date.now() }, job.sourceEventId);
       const capabilities = await Promise.race([lease.ready, interrupted]);
+      const initializedMs = elapsed();
       currentTurn();
       const uniqueMcpName = capabilities.systemPromptStrategy === "antigravity_meta";
+      // Codex rebinds MCP and reapplies explicit model controls after loading a thread.
+      // Removing an explicit setting must still discard the host's previous value.
+      const configurable = capabilities.closeBeforeLoad && dialogueContext;
+      const sessionContext = configurable || routingContext;
+      const matchesSession = (saved: RoomRoleSessionRecord) => {
+        if (saved.routingContext === sessionContext) return true;
+        // V9 used to key direct checkpoints by exact settings, omitting access without personal rules.
+        if (!configurable || !saved.routingContext || saved.sessionStatus !== "idle" || !saved.lastSeenEventId) return false;
+        const outer = JSON.parse(saved.routingContext);
+        const prior = typeof outer[1] === "number" ? JSON.parse(outer[0]) : outer;
+        return prior.length === 3 && !!prior[0] && !!prior[1] === !!effort && !!prior[2] === !!speedTier &&
+          contextKey(JSON.stringify(prior)) === saved.routingContext &&
+          this.store.dialogueAccessAt(room.id, role.id, saved.lastSeenEventId) === mode;
+      };
       let resumed = persistentSession && (capabilities.supportsLoadSession || retry?.stage === "session/load") &&
-        roleSession?.profileVersion === role.profileVersion && roleSession.cwd === cwd &&
-        roleSession.routingContext === routingContext ? roleSession.acpSessionId : undefined;
+        roleSession?.profileVersion === role.profileVersion && roleSession.cwd === cwd && matchesSession(roleSession)
+        ? roleSession.acpSessionId : undefined;
       let dispatched: OrganizationAction["type"] | undefined;
       binding = this.mcp.bind({
         actions: options.actions ?? [],
@@ -546,15 +579,18 @@ export class TurnRunner {
       const create = (sessionId?: string) => client.createOrLoadSession({
         sessionId, cwd, rolePrompt, mode, model, effort, speedTier, inherited, mcpServers: [mcpServer],
       });
+      progress(resumed ? "restoring" : "opening");
       const created = await Promise.race([create(resumed).catch((error: unknown) => {
         // A confirmed missing method cannot load any ID. A missing ID on a hot process still deserves a cold load.
         const status = error instanceof AcpProviderError && error.recovery?.status;
         if (status !== -32601 && !(status === -32002 && !lease.hot)) throw error;
         currentTurn();
         resumed = undefined;
+        progress("opening");
         return create();
       }), interrupted]);
       active.sessionId = created.sessionId;
+      const configuredMs = elapsed();
       currentTurn();
       if (options.worker) {
         const execution = await workerExecutionSnapshot(role, created.configOptions, {
@@ -608,6 +644,7 @@ export class TurnRunner {
         ...(workContext ? this.room.getRoom(room.id).taskState.organization?.materialEventIds ?? [] : [])])]
         .filter(id => !dialogueCursor || id === job.sourceEventId || id !== undefined && id > dialogueCursor);
       const media = sourceIds.flatMap((id) => {
+        if (id !== undefined && workContext?.stoppedRequests.has(id)) return [];
         const event = id === undefined ? undefined : this.store.getEvent(room.workspaceId, id);
         return event?.roomId === room.id && event.kind === "human_message" && event.id <= checkpointCursor
           ? [{ id: event.id, media: event.payload as MessageMedia | undefined }] : [];
@@ -645,9 +682,9 @@ export class TurnRunner {
       const memory = dialogueCursor && memoryDigest === roleSession?.memoryDigest ? "" :
         dialogueCursor && !memoryPreview ? "The previous saved memory preview was cleared. Use the current room evidence.\n\n" : memoryPreview;
       const retainedContext = workContext ? (redact ? redact(workContext.prompt) : workContext.prompt) : "";
-      const dialogueAccess = options.personalDialogue && mode === "edit"
-        ? "This conversation has edit access to the registered project. Use its files and tools for the local changes or investigation requested by the operator. If the operator requests analysis or a plan, explain your findings and wait for authorization before changing project files.\n\n"
-        : "";
+      const dialogueAccess = !options.personalDialogue ? "" : mode === "readonly"
+        ? "This turn is read-only. Do not modify files or execute mutating commands.\n\n"
+        : "This conversation has edit access to the registered project. Use its files and tools for the local changes or investigation requested by the operator. If the operator requests analysis or a plan, explain your findings and wait for authorization before changing project files.\n\n";
       const prompt = "<pinned_task_state>\n" + taskHeader + "\n</pinned_task_state>\n<room_delta>\n" +
         history + "\n</room_delta>\n\n" + mcpContext +
         retainedContext + (redact ? redact(memory) : memory) + mediaContext + dialogueAccess + (options.instructions ?? "") + text;
@@ -663,16 +700,16 @@ export class TurnRunner {
       }
       const checkpoint: RoomRoleSessionRecord = {
         ...roleSession, roomId: room.id, roleId: role.id, profileVersion: role.profileVersion,
-        acpSessionId: created.sessionId, cwd, routingContext, memoryDigest, sessionStatus: "running", updatedAt: Date.now(),
+        acpSessionId: created.sessionId, cwd, routingContext: sessionContext, memoryDigest, sessionStatus: "running", updatedAt: Date.now(),
       };
       if (persistentSession) saveSession(checkpoint);
-      const turn: LiveTurn = {
-        turnId, roleId: role.id, nodeId: options.nodeId, requestEventId: job.sourceEventId, startedAt: Date.now(), lastSeq: 0,
-        text: "", thought: "", tool: [], configOptions: created.configOptions,
-      };
-      job.liveTurns.set(turnId, turn);
+      turn.configOptions = created.configOptions;
+      if (v9) progress("waiting");
+      else job.liveTurns.set(turnId, turn);
       prompting = true;
       const started = performance.now();
+      const submittedMs = Math.round(started - requestedAt);
+      let firstActivityMs: number | undefined, firstTextMs: number | undefined;
       let promptFailure: unknown;
       let promptObserved = false;
       let partial = "";
@@ -688,6 +725,8 @@ export class TurnRunner {
         onEvent: ({ channel, delta, toolUpdate, previousToolCategory }) => {
           if ((!delta && !toolUpdate) || !turnActive()) return;
           promptObserved = true;
+          firstActivityMs ??= elapsed();
+          if (channel === "text" && firstTextMs === undefined && delta.trim()) firstTextMs = elapsed();
           if (channel === "text" && separateContinuation && delta) {
             delta = "\n\n" + delta;
             separateContinuation = false;
@@ -706,7 +745,7 @@ export class TurnRunner {
           const live = job.liveTurns.get(turnId)!;
           const chunk: AgentChunk = {
             roleId: role.id, turnId, channel, delta, toolUpdate, previousToolCategory,
-            ...(!live.lastSeq && { nodeId: live.nodeId, requestEventId: live.requestEventId,
+            ...(!live.lastSeq && { nodeId: live.nodeId, requestEventId: live.requestEventId, profileVersion: role.profileVersion,
               startedAt: live.startedAt, configOptions: live.configOptions }),
           };
           job.liveTurns.set(turnId, appendTurnChunk(live, chunk, this.room.seq(room.id) + 1));
@@ -799,7 +838,9 @@ export class TurnRunner {
       }
       const event = { kind: "agent_message" as const, actorType: "agent" as const, actorId: role.id,
         mandateEpoch: job.epoch, contentText: finalText,
-        payload: { turnId, nodeId: options.nodeId, instanceId: options.instanceId, stopReason, durationMs,
+        payload: { turnId, nodeId: options.nodeId, instanceId: options.instanceId, stopReason, durationMs, profileVersion: role.profileVersion,
+          ...(v9 && { timing: { acquiredMs, initializedMs, configuredMs, submittedMs, firstActivityMs, firstTextMs,
+            hot: lease.hot, resumed: !!resumed } }),
           requestEventId: job.sourceEventId, configOptions: created.configOptions, memorySources: [...sources.values()],
           ...(workContext && { contextDelivery: { ...workContext.delivery,
             expandedEventIds: [...expandedEventIds],
@@ -837,6 +878,11 @@ export class TurnRunner {
       workerOutcome = "completed";
       return { text: finalText, turnId, throughEventId:contextThroughEventId };
     } catch (error) {
+      if (options.dialogueSession && signal.reason instanceof TurnCancelledError && job.liveTurns.has(turnId)) {
+        this.room.append(this.room.getRoom(room.id), system("stopped", `本轮已停止，尚未向 @${role.handle} 提交提示词。`, {
+          turnId, roleId: role.id, requestEventId: job.sourceEventId, sideDiscussion: true, beforePrompt: true,
+        }));
+      }
       if (error instanceof AcpProviderError) workerFailure = error.kind;
       else if (error instanceof AcpConfigurationError) workerFailure = "configuration";
       if (!retry && (v9 || lease.hot) && !active.sessionId && !effectStarted &&
@@ -854,7 +900,8 @@ export class TurnRunner {
       signal.removeEventListener("abort", onAbort);
       const durationMs = Math.round(performance.now() - attemptStarted);
       try {
-        job.liveTurns.delete(turnId);
+        // A setup failure has no agent_message to retire its provisional UI, e.g. before a retry.
+        if (job.liveTurns.delete(turnId)) this.room.emit(room.id, "turn.progress", { turnId, phase: "ended" });
         binding?.release();
         await dispatchPending?.catch(() => undefined);
         const exited = await (active.cancellation ?? lease.release(retainProcess && turnActive() && !active.unverified));

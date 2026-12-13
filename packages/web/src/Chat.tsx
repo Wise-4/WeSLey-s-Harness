@@ -1,4 +1,4 @@
-import type { AgentToolActivity, TurnActivity } from "@myharness/shared";
+import type { AgentToolActivity, TurnActivity, TurnTiming } from "@myharness/shared";
 import {
   AtSign, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronUp, CircleAlert, Code2, Copy, FileCode2,
   GitCommitHorizontal, ListChecks, MessageSquare, PanelRight, RotateCcw, ShieldX, Square, Terminal, X,
@@ -15,7 +15,7 @@ import {
   type CommandSpec, type DecisionCard, type DecisionInput, type EmptyFailure, type MemoryUndonePayload, type MemoryUpdatedPayload, type MessageMedia,
   type OrganizationState, type RoleProfile, type RoomFileReference,
 } from "@myharness/shared";
-import { ActivityRail, ThoughtStep, ToolSteps } from "./ActivityRail.js";
+import { ActivityRail, LiveElapsed, ThoughtStep, ToolSteps } from "./ActivityRail.js";
 import { RoleAvatar, roleTone } from "./Avatar.js";
 import { CodeBlock } from "./CodeBlock.js";
 import { errorText } from "./api.js";
@@ -173,20 +173,41 @@ function CopyMarkdown({ text }: { text?: string }) {
   </button>;
 }
 
+const preparing = { connecting: "正在连接宿主", opening: "正在建立会话", restoring: "正在恢复会话", waiting: "等待模型输出" };
+
+function turnLabel(turn: LiveTurn) {
+  if (turn.phase) return preparing[turn.phase];
+  if (turn.toolCount && turn.blocks?.at(-1)?.type === "tool") return `处理中 · 已调用 ${turn.toolCount} 次工具`;
+  return turn.text ? "正在回复" : "模型处理中";
+}
+
+function ResponseTiming({ timing }: { timing: TurnTiming }) {
+  const { acquiredMs, initializedMs, configuredMs, submittedMs, firstActivityMs, firstTextMs } = timing;
+  const seconds = (ms: number) => ms < 1000 ? ms + " ms" : (ms / 1000).toFixed(1) + " 秒";
+  return <details className="mh-response-timing">
+    <summary>{firstTextMs !== undefined ? "首段文字 " + seconds(firstTextMs) : "回合用时明细"}</summary>
+    <div>取得执行槽 {seconds(acquiredMs)} · {timing.hot ? "复用进程" : "启动宿主"} {seconds(initializedMs - acquiredMs)}
+      {" · "}{timing.resumed ? "恢复会话" : "建立会话"} {seconds(configuredMs - initializedMs)}
+      {" · 准备材料 "}{seconds(submittedMs - configuredMs)}</div>
+    <div>提交后{firstActivityMs === undefined ? "未收到活动" : "首次活动 " + seconds(firstActivityMs - submittedMs)}
+      {" · "}{firstTextMs === undefined ? "无正文" : "首段文字 " + seconds(firstTextMs - submittedMs)}</div>
+  </details>;
+}
+
 function MessageHeading({ role, at, human, humanName, options, live, children }: {
   role?: RoleProfile;
   at: number;
   human?: boolean;
   humanName?: string;
   options?: ConfigOption[];
-  live?: boolean;
+  live?: LiveTurn;
   children?: ReactNode;
 }) {
   return <div className="mh-message-heading">
     <strong>{human ? humanName || "你" : role?.displayName ?? "角色"}</strong>
     {role && <span className="mh-handle">@{role.handle}</span>}
     <ConfigBadges options={options} />
-    {live && <span className="mh-live-tag"><i aria-hidden="true" /> 正在回复</span>}
+    {live && <span className="mh-live-tag"><i aria-hidden="true" />{turnLabel(live)} · <LiveElapsed startedAt={at} /></span>}
     <Timestamp at={at} />
     {children}
   </div>;
@@ -239,7 +260,7 @@ const LiveMessage = memo(function LiveMessage({ turn, role, rolesByHandle, displ
   return <article className="mh-message mh-message--agent" data-role-tone={roleTone(author)} data-turn-id={turn.turnId} data-collapsed={collapsed || undefined}>
     <RoleAvatar role={author} active />
     <div className="mh-message-content">
-      <MessageHeading role={role} at={turn.startedAt} options={display === "briefing" ? undefined : turn.configOptions} live>
+      <MessageHeading role={role} at={turn.startedAt} options={display === "briefing" ? undefined : turn.configOptions} live={turn}>
         <CopyMarkdown text={turn.text} />
         <CollapseToggle collapsed={collapsed} onToggle={() => setCollapsed((value) => !value)} />
         <button className="mh-turn-stop" type="button" aria-label={role ? `停止 @${role.handle}` : "停止回合"}
@@ -247,11 +268,11 @@ const LiveMessage = memo(function LiveMessage({ turn, role, rolesByHandle, displ
           <Square size={11} aria-hidden="true" /> {stopping ? "停止中" : "停止"}
         </button>
       </MessageHeading>
-      {collapsed
+      {!turn.phase && (collapsed
         ? <button type="button" className="mh-message-collapsed" onClick={() => setCollapsed(false)}>
           {collapseSummary(turn.text, "正在回复（点击展开）")}
         </button>
-        : <AgentBody text={turn.text} activity={turn} display={display} roles={rolesByHandle} live startedAt={turn.startedAt} />}
+        : <AgentBody text={turn.text} activity={turn} display={display} roles={rolesByHandle} live startedAt={turn.startedAt} />)}
     </div>
   </article>;
 });
@@ -309,6 +330,7 @@ function ChatMessage({ event, role, recipient, rolesByHandle, display, operator,
   const [collapsed, setCollapsed] = useMessageFold(folds, event.id, human ? undefined : collapseAllSignal);
   const payload = event.payload as (MessageMedia & {
     mode?: string;
+    timing?: TurnTiming;
     configOptions?: ConfigOption[]; stopReason?: string; activity?: TurnActivity; emptyFailure?: EmptyFailure; turnId?: string; durationMs?: number; toolRecovery?: unknown;
   }) | undefined;
   const body = event.contentText;
@@ -342,6 +364,7 @@ function ChatMessage({ event, role, recipient, rolesByHandle, display, operator,
         {payload?.emptyFailure && <FailedReply failure={payload.emptyFailure} turnId={turnId} busy={retryBusy} recovered={!!payload.toolRecovery}
           onRetry={turnId && retryableTurnIds?.includes(turnId) ? onRetry : undefined} />}
         <MemorySourceBadges hits={sources} onOpen={onOpenSource} />
+        {display !== "briefing" && payload?.timing && <ResponseTiming timing={payload.timing} />}
         {!human && !payload?.emptyFailure && incomplete && <div className="mh-message-actions">
           <span className="mh-message-note mh-incomplete" title={reason}><CircleAlert size={13} aria-hidden="true" /> {stopLabels[reason] ?? "回复未完成"}</span>
         </div>}
@@ -921,7 +944,7 @@ function RoomTimeline({ room, roles, proposalId, onShowPlan, display = "briefing
           const onStop = () => onStopTurn(turn.turnId);
           const node = turn.nodeId ? organization?.nodes.find(({ id }) => id === turn.nodeId) : undefined;
           if (display === "briefing" && turn.nodeId && node?.tier !== "neon") {
-            return <ProcessCapsule key={turn.turnId} label={`@${role?.handle ?? turn.roleId} · ${node ? "执行中" : "独立调查中"}`} live
+            return <ProcessCapsule key={turn.turnId} label={`@${role?.handle ?? turn.roleId} · ${turn.phase ? preparing[turn.phase] : node ? "执行中" : "独立调查中"}`} live
               onOpenStage={node ? onOpenStage : onShowPlan} nodeId={node?.id}>
               <button type="button" className="icon-button" disabled={stopping} onClick={onStop}
                 aria-label={role ? `停止 @${role.handle}` : "停止回合"} title="仅停止此回合"><Square size={11} /></button>

@@ -8,6 +8,8 @@ export interface AcpPoolKey extends AcpSessionSettings {
   cwd: string;
   profileVersion: number;
   routingContext?: string;
+  /** Alternative identity for direct sessions that support verified configuration changes. */
+  dialogueContext?: string;
   mode: "readonly" | "edit";
 }
 
@@ -16,6 +18,7 @@ type Exit = Awaited<ReturnType<AcpClient["forceKillTree"]>>;
 interface Entry {
   key: AcpPoolKey;
   id: string;
+  dialogueId?: string;
   client: AcpClient;
   ready: Promise<AcpCapabilitiesNormalized>;
   busy: boolean;
@@ -62,13 +65,15 @@ export class AcpSessionPool {
 
   async acquire(key: AcpPoolKey, launch: () => AcpClient, signal: AbortSignal, roomCapacity = 0, foreground = false): Promise<AcpLease> {
     const id = poolId(key);
+    const dialogueId = key.dialogueContext && poolId({ ...key, routingContext: key.dialogueContext,
+      model: undefined, effort: undefined, speedTier: undefined });
     const maximum = process.env.MYHARNESS_ACP_POOL_MAX ? this.limits.maximum :
       Math.max(this.limits.maximum, roomCapacity) + Number(foreground);
     for (;;) {
       signal.throwIfAborted();
       if (this.closing) throw new Error("ACP session pool is closing");
       const entries = [...this.entries];
-      const existing = entries.find((entry) => entry.id === id);
+      const existing = entries.find(entry => entry.id === id || dialogueId !== undefined && entry.dialogueId === dialogueId);
       if (existing) {
         if (existing.usable && !existing.busy) return this.lease(existing, true);
       } else if (entries.length < maximum) {
@@ -78,7 +83,9 @@ export class AcpSessionPool {
         this.entries.add(entry);
         const exited = () => { if (entry.usable) void this.retire(entry); };
         void client.processExited?.then(exited, exited);
-        void ready.catch(exited);
+        void ready.then(capabilities => {
+          if (capabilities.closeBeforeLoad && capabilities.supportsLoadSession) entry.dialogueId = dialogueId;
+        }, exited);
         return this.lease(entry, false);
       } else {
         const oldest = entries.filter((entry) => entry.usable && !entry.busy)
@@ -89,8 +96,8 @@ export class AcpSessionPool {
     }
   }
 
-  async invalidate(match: (key: AcpPoolKey) => boolean): Promise<boolean> {
-    const outcomes = await Promise.all([...this.entries].filter(({ key }) => match(key)).map((entry) => this.retire(entry)));
+  async invalidate(match: (key: AcpPoolKey, configurable: boolean) => boolean): Promise<boolean> {
+    const outcomes = await Promise.all([...this.entries].filter(entry => match(entry.key, !!entry.dialogueId)).map(entry => this.retire(entry)));
     return outcomes.every(({ verifiedExited }) => verifiedExited);
   }
 

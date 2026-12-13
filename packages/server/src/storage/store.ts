@@ -13,7 +13,7 @@ import { decodeKnowledgeDoc, decodeKnowledgeIndex, decodeKnowledgeSource, decode
   memoryOwner, memoryProfileDocPrefix, sectionResult, visibleMemory, type KnowledgeDocInput, type KnowledgeDocRow, type KnowledgeDocSource,
   type ScopedMemoryRow, type SectionIndexItem } from "./knowledge.js";
 import { buildSearchMatch, indexSearchText } from "./memory-tokenizer.js";
-import { roomActivityKinds, roomMilestoneLabels, suggestedTeam, type OperatorInstructions } from "@myharness/shared";
+import { roomActivityKinds, roomMilestoneLabels, suggestedTeam, type AcpConfigOptionView, type OperatorInstructions } from "@myharness/shared";
 import { backfillRoomSearch, knowledgeIndexes, memoryItemColumns, roomSearchSchema, schema } from "./schema.js";
 import type { WorkAttemptReceipt } from "../../../shared/src/work-context.js";
 
@@ -276,6 +276,22 @@ export class Store {
 
   listRoles(): RoleProfile[] {
     return this.all<RoleRow>(`SELECT ${roleColumns} FROM roles ORDER BY handle`).map(decodeRole);
+  }
+
+  /** At most one indexed lookup per registered role. Only picker options can leave the original room. */
+  recentRoleOptions(command: string, args: string[]) {
+    const rows = this.all<{ roleId: string; profileVersion: number; options: string | null }>(`
+      SELECT r.id AS roleId, r.profile_version AS profileVersion, json_extract(e.payload_json,'$.configOptions') AS options
+      FROM roles r JOIN events e ON e.id=(
+        SELECT id FROM events WHERE actor_id=r.id AND kind='agent_message' ORDER BY id DESC LIMIT 1
+      ) WHERE r.acp_command=? AND r.acp_args_json=?
+        AND coalesce(json_extract(e.payload_json,'$.profileVersion'),1)=r.profile_version`, command, JSON.stringify(args));
+    return rows.flatMap(({roleId, profileVersion, options}) => {
+      if (!options) return [];
+      const configOptions = (JSON.parse(options) as AcpConfigOptionView[])
+        .filter(({key}) => key === "model" || key === "effort" || key === "speed");
+      return configOptions.length ? [{ roleId, profileVersion, configOptions }] : [];
+    });
   }
 
   defaultTeam(flow: 8 | 9 = 8): TeamConfig | undefined {
@@ -776,6 +792,12 @@ export class Store {
       WHERE digest = excluded.digest`).run(roomId, id, digest, JSON.stringify(result));
   }
 
+  stoppedDialogueRequests(roomId: string, afterId: number, throughId: number) {
+    return new Set(this.all<{ request: number }>(`SELECT json_extract(payload_json,'$.requestEventId') AS request
+      FROM events WHERE room_id=? AND id>? AND id<=? AND kind='stopped' AND json_extract(payload_json,'$.beforePrompt')=1`,
+      roomId, afterId, throughId).map(row => row.request));
+  }
+
   /** Public context candidates. The event cutoff is applied before every bounded selection. */
   contextHistory(roomId: string, throughEventId: number, sourceEventIds: number[] = [], afterEventId = 0): RoomEvent[] {
     const rows = this.statement(`WITH messages AS (
@@ -945,6 +967,13 @@ export class Store {
     const row = this.get<{ checkpoint: string }>(
       "SELECT checkpoint_json AS checkpoint FROM room_dialogue_sessions WHERE room_id=? AND role_id=?", roomId, roleId);
     return row && JSON.parse(row.checkpoint) as RoomRoleSessionRecord;
+  }
+
+  dialogueAccessAt(roomId: string, roleId: string, cursor: number) {
+    return this.get<{ access: "edit" | "readonly" }>(`SELECT json_extract(payload_json,'$.access') AS access
+      FROM events WHERE room_id=? AND id>? AND kind='context_prepared'
+        AND json_extract(payload_json,'$.tier')='direct' AND json_extract(payload_json,'$.roleId')=?
+        AND json_extract(payload_json,'$.throughEventId')=? ORDER BY id LIMIT 1`, roomId, cursor, roleId, cursor)?.access;
   }
 
   putDialogueSession(session: RoomRoleSessionRecord): void {

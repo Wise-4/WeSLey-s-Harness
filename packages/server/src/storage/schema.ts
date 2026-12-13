@@ -70,8 +70,11 @@ export const schema = `
     WHERE kind='context_prepared' AND json_extract(payload_json,'$.tier')='direct' AND json_extract(payload_json,'$.access')='edit';
   CREATE INDEX IF NOT EXISTS direct_replies ON events(room_id,actor_id,json_extract(payload_json,'$.requestEventId'),id)
     WHERE kind='agent_message' AND json_extract(payload_json,'$.sideDiscussion')=1;
+  CREATE INDEX IF NOT EXISTS stopped_dialogues ON events(room_id,id)
+    WHERE kind='stopped' AND json_extract(payload_json,'$.beforePrompt')=1;
   CREATE INDEX IF NOT EXISTS agent_history_by_role ON events(room_id, actor_id, id)
     WHERE kind IN ('agent_message', 'agent_assigned', 'agent_artifact', 'tool_denied');
+  CREATE INDEX IF NOT EXISTS latest_role_config ON events(actor_id, id DESC) WHERE kind='agent_message';
   CREATE INDEX IF NOT EXISTS agent_history_system ON events(room_id, kind, id)
     WHERE kind IN ('agent_silent', 'test_result');
   CREATE INDEX IF NOT EXISTS memory_update_sources ON events(json_extract(payload_json, '$.entryId'), id DESC)

@@ -102,6 +102,17 @@ async function verify() {
     const diagnosis = crash.events.findLast(({ kind }) => kind === "paused")?.contentText;
     assert.match(diagnosis ?? "", /ACP_FIXTURE_FATAL: provider config failed/u);
     assert(!diagnosis!.includes("discard-me"));
+    const model = { id:"model",key:"model",name:"Model",currentValue:"one",options:[{value:"one",name:"One"}] };
+    store.appendEvent(view, { kind:"agent_message",actorType:"agent",actorId:role.id,contentText:"private answer",
+      payload:{configOptions:[model,{key:"mode",currentValue:"edit"}],activity:{thought:"private detail"}} });
+    assert.deepEqual(store.recentRoleOptions(role.acpCommand,role.acpArgs),
+      [{roleId:role.id,profileVersion:1,configOptions:[model]}]);
+    assert.deepEqual(store.recentRoleOptions(role.acpCommand,[]),[]);
+    store.putRole({...role,profileVersion:2});
+    assert.deepEqual(store.recentRoleOptions(role.acpCommand,role.acpArgs),[]);
+    store.appendEvent(view, { kind:"agent_message",actorType:"agent",actorId:role.id,payload:{profileVersion:2,configOptions:[model]} });
+    assert.deepEqual(store.recentRoleOptions(role.acpCommand,role.acpArgs),
+      [{roleId:role.id,profileVersion:2,configOptions:[model]}]);
     const binary = join(root, process.platform === "win32" ? "codex.exe" : "codex");
     await writeFile(binary, "", { mode: 0o700 });
     const env = { PATH: root, CODEX_PATH: undefined, MYHARNESS_CODEX_EXECUTABLE: undefined };

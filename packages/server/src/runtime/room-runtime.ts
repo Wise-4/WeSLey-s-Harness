@@ -1530,7 +1530,8 @@ export class RoomRuntime {
       const before = acpConfig(role, previous?.override);
       const after = acpConfig(role, override);
       if (acpConfigKeys.some((key) => before[key] !== after[key])) {
-        await this.turns.retirePool((key) => key.roomId === roomId && key.roleId === roleId);
+        const retune = acpConfigKeys.every(key => !!before[key] === !!after[key]);
+        await this.turns.retirePool((key, configurable) => key.roomId === roomId && key.roleId === roleId && !(retune && configurable));
       }
       if (this.closing) conflict("The daemon is closing");
       const reset = acpConfigKeys.some((key) => before[key] !== undefined && after[key] === undefined);
@@ -1593,13 +1594,13 @@ export class RoomRuntime {
       ? { processCheck: { status: "needs_check", pauseReason: errorMessage(error) } } : {};
   }
 
-  private revoke(room: RoomRecord, reason: string, persist?: () => void): RoomRecord {
+  private revoke(room: RoomRecord, reason: string, operatorStop: boolean, persist?: () => void): RoomRecord {
     const updated = this.change(room, "stopping", {
       mandateEpoch: room.taskState.mandateEpoch + 1, pauseReason: reason, stoppedSnapshot: undefined,
       organization: interruptOrganization(room.taskState.organization),
       ...(room.taskState.setup?.status === "running" && { setup: { status: "interrupted", detail: reason } }),
     }, system("stopped", reason), persist);
-    for (const job of this.roomJobs(room.id)) this.turns.signalRevocation(job);
+    for (const job of this.roomJobs(room.id)) this.turns.signalRevocation(job, operatorStop);
     return updated;
   }
 
@@ -1655,7 +1656,7 @@ export class RoomRuntime {
   private async stopRoom(room: RoomRecord, reason: string, operatorStop: boolean): Promise<RoomRecord> {
     const job = this.jobs.get(room.id);
     let cleared = false;
-    this.revoke(room, reason, operatorStop ? () => { cleared = this.store.deleteQueuedMessages(room.id); } : undefined);
+    this.revoke(room, reason, operatorStop, operatorStop ? () => { cleared = this.store.deleteQueuedMessages(room.id); } : undefined);
     if (cleared) this.publishQueue(room.id);
     const org = room.taskState.organization;
     const status = !operatorStop && (!org || org.phase === "done") ? "idle" : "paused";
@@ -1676,12 +1677,12 @@ export class RoomRuntime {
       throw new HttpError(404, "Turn is no longer active");
     }
     this.available(room);
-    agent.controller.abort();
+    agent.controller.abort(new TurnCancelledError());
     agent.stopped = (async () => {
       const reason = "Turn stopped by operator";
       try {
         if (agent.writesTask) {
-          this.revoke(room, reason);
+          this.revoke(room, reason, true);
           await this.seal(roomId, job, reason, agent);
         } else {
           const result = await this.turns.cancelAgent(agent);

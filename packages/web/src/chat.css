@@ -194,6 +194,9 @@
   background: currentColor;
   animation: mh-live 1.4s ease-in-out infinite;
 }
+.mh-response-timing { margin-block-start: 8px; color: var(--muted); font-size: var(--fs-meta); line-height: 1.7; }
+.mh-response-timing summary { width: fit-content; cursor: pointer; }
+.mh-response-timing summary:hover { color: var(--text); }
 
 .mh-turn-stop {
   display: inline-flex;

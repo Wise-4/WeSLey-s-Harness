@@ -65,6 +65,10 @@ astra 的功能性问题先回到 neon。neon 可签发 `functional` 待决策�
 
 热切房先显示标签页内缓存（最多 8 间，每间最近 120 条事件），新连接用 HTTP 快照重建序号基线，再合并 WS 帧。阅读位置按房间保留事件 ID 与相对偏移，回到更早的记录时可按游标补页。文本草稿和批注绑定的提交保存在本地浏览器，同标签内保留图片、文件引用和发送状态。
 
+V9 房间 WS 在取得执行槽后发送 `turn.progress`。其载荷为 `LiveTurn`，`phase` 为 `connecting`、`opening`、`restoring` 或 `waiting`。快照 `liveTurns` 使用相同的临时状态，`startedAt` 从取得执行槽起计。热进程可跳过连接，首个 `agent.chunk` 清除准备阶段。正常结束由 `agent_message` 收尾，准备失败或重试前发送 `{turnId,phase:"ended"}`。这些临时帧不增加历史事件和通知。已联网的发消息操作跟随序号应用推送，断连时通过快照重新对齐。
+
+V9 的 `agent_message.payload.timing` 记录本次角色尝试开始后的累计毫秒数，按顺序为 `acquiredMs`、`initializedMs`、`configuredMs`、`submittedMs`、`firstActivityMs?` 和 `firstTextMs?`。最后两项分别取首个有效 ACP 活动、首个非空正文，缺失时省略。布尔值 `hot` 指复用进程，`resumed` 指加载原会话。原 `durationMs` 仍从提交提示词起计。以上均为服务端时间，排队等待被调度和浏览器绘制另计。
+
 ## ACP 会话
 
 统一通过 `@agentclientprotocol/sdk` 的 stdio 会话执行。初始化读取 `agentCapabilities`，配置采用适配器实际返回的 configOptions 和选项值。支持标准追加 systemPrompt、Antigravity 的追加扩展以及首轮角色上下文。角色记录保留 acpCommand、acpArgs、模型、effort、速度、头像和配置版本；房间 override 独立于全局配置。
@@ -108,7 +112,7 @@ astra 的功能性问题先回到 neon。neon 可签发 `functional` 待决策�
 - `GET /workspaces/directories?path=<绝对路径>`：工作区选择器列出当前目录的可见子目录和 Git 标识，默认浏览用户主目录。返回 `{path, name, parent?, isRepository, entries:[{name,path,isRepository}], shortcuts:[{label,path}]}`，选择结果仍由注册接口验证。
 - `GET/POST /roles` 列出或创建角色。通过 `PUT /roles/:roleId` 更新配置。
 - `DELETE /roles/:roleId`：删除未被运行任务或待续写任务使用的角色及其会话配置。历史事件保留原 actorId。
-- `GET /roles/presets`：返回本机角色预设 `[{id, label, acpCommand, acpArgs}]`。可用 ID 为 `agy`、`codex-acp`、`claude-agent-acp`，npm 适配器使用已安装的 Node 入口。
+- `GET /roles/presets` 返回本机角色预设 `[{id,label,acpCommand,acpArgs,recent}]`。可用 ID 为 `agy`、`codex-acp`、`claude-agent-acp`，npm 适配器使用已安装的 Node 入口。`recent` 为同一启动命令和参数下各注册角色最近回复中的 `{roleId,profileVersion,configOptions}[]`，仅含匹配当前版本的模型、深度和速度。新回复、实时回合和首个流式分片带 `profileVersion`，缺版本的历史仅匹配初始版本 1。选项按型号匹配，HTTP 422 后该型号失去确认，直到重新探测成功或由用户显式改为手工设置。提交提示词之前按最终 ACP 回执校验实际生效的配置。
 - `GET /roles/presets/:presetId/options?model=<模型 ID>` 返回 `{configOptions}`。角色管理与房间覆盖使用同一个预设探测入口。临时 ACP 会话先应用所选模型，再返回可用的模型、思考深度和速度；成功结果按预设和模型短期缓存，`refresh=1` 强制重拉。型号已下线时可重读默认目录。显式设置的无效值报错，房间切换至不同模型时仅沿用该模型支持的全局思考深度与速度。
 - Codex ACP 预设探测与运行共用宿主选择。优先使用 `CODEX_PATH`，其次为 `MYHARNESS_CODEX_EXECUTABLE`、绝对 PATH 条目中的 Codex 可执行文件，缺失时采用适配器内置版本。对已有角色同样生效。宿主负责加载个人及项目指令，myHarness 通过 ACP 传入角色 Prompt。
 - `GET/POST /workspaces/:wsId/rooms` 列出或新建房间。列表默认 `?archive=active`，另支持 `archived` 和 `all`。房间的 `archivedAt` 是毫秒时间戳或 null。
@@ -178,6 +182,10 @@ Web 点击执行或在当前待执行方案上输入明确授权短句（例如 
 对话批准的方案可绑定同一仓库中唯一匹配的外部 linked worktree，`organization.target` 保存规范目录和实际检出分支。执行、恢复与交付重新核对 Git 注册和绑定分支。工程在隔离任务树上运行，基线来自目标 HEAD，交付仍走既有预检。目标不明、其他工程在途或产出尚待核对时，保留现场并给出具体冲突。
 
 V9 用户直聊在 `room_dialogue_sessions` 按房间与角色记录 ACP 会话、目录、配置、材料水位和记忆预览摘要。支持 `loadSession` 且匹配时续接；成功上一轮之后只加载新增公开材料，记忆预览有变化才补送。不可复用或上一轮未确认时使用完整有界上下文。角色重置清除对应对话检查点。队列保留接收人和已接受的读写范围。Neon/Astra 直聊可以 `propose_work`（可带 `worktree`）和 `explore`，调查子代理在独立只读快照执行；正式编辑派工走工程授权。没有指定全局 ACP 上限时，前台直聊可额外占一个槽位。
+
+V9 对支持关闭并加载的 Codex 直聊，在显式型号、同一房间、角色、目录、角色版本、访问模式、个人指令上下文且配置字段有无一致时，允许换型号或档位复用原进程及会话。关闭旧订阅并携带本轮 MCP 绑定加载原 ID，核对最终选项，配置不符时终止提交。旧格式检查点从同房间、同角色、同水位的 `context_prepared` 核对原访问模式。上一轮已成功且条件匹配时，升级后首次切换也能续接。其他宿主和独立子实例继续按原规则隔离。
+
+用户在直聊提示词提交前主动停止，追加带 `{turnId,roleId,requestEventId,sideDiscussion:true,beforePrompt:true}` 的 `stopped` 事件。之后的 `work_context` 在可见截止点内标记对应原话为 `stoppedBeforePrompt:true`，仅供回顾，不自动附送旧附件。初始化失败、自动重试、超时和内部撤销不会产生这条人工停止记录。
 
 **证据。** `context_prepared` 先记 cutoff、来源事件、尝试 ID 和提供的上下文字节。`inputBytes` 统计历史材料，`promptTextBytes` 统计整段发往 ACP 的文本（不含二进制图片和供应端封装）。`agent_message.payload.contextDelivery.state` 区分已送达与未确认；实际展开的原件另记 `expandedEventIds`，送达不代表模型理解。回执按 room、taskSourceEventId、nodeId、turnId 与测试/产出事件关联；旧记录无法唯一匹配时为 unknown。独立测试版本绑定具体树和验收修订。工程提交前先登记 publishing 意图，Git 原子写入任务分支与 `refs/myharness/deliveries/<room>/<source>-<revision>`；恢复时对账后只补结果。`work_proposed, work_audit, technical_result` 皆为公开事件。V9 过程消息附 `audience:progress`，保留角色历史/全量时间线及当前状态，不推高工作区未读或默认简报流。已结案后历史事件不能派工。
 

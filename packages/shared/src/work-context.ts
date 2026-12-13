@@ -9,6 +9,7 @@ export interface WorkContextSource {
   actorId: string;
   text: string;
   truncated: boolean;
+  stoppedBeforePrompt?: true;
   assignment?: Pick<ExecutionNode, "planItemKey" | "writeScope" | "dependsOn" | "rationale" | "inputs"> & { nodeId:string; base?:string };
   references?: {
     fileReferences?: Array<{ source: "repo" | "task"; path: string }>;

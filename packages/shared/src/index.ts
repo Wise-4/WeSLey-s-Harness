@@ -800,8 +800,22 @@ export interface TurnActivity {
   blocks?: TurnBlock[];
 }
 
+/** Monotonic offsets in milliseconds from entering one role attempt, not from the whole task. */
+export interface TurnTiming {
+  acquiredMs: number;
+  initializedMs: number;
+  configuredMs: number;
+  submittedMs: number;
+  firstActivityMs?: number;
+  firstTextMs?: number;
+  hot: boolean;
+  resumed: boolean;
+}
+
 export interface LiveTurn extends TurnActivity {
   roleId: string;
+  profileVersion?: number;
+  phase?: "connecting" | "opening" | "restoring" | "waiting";
   turnId: string;
   nodeId?: string;
   requestEventId?: number;
@@ -812,8 +826,11 @@ export interface LiveTurn extends TurnActivity {
   configOptions: AcpConfigOptionView[];
 }
 
+export type TurnProgress = LiveTurn | { turnId: string; phase: "ended" };
+
 export interface AgentChunk {
   roleId: string;
+  profileVersion?: number;
   turnId: string;
   nodeId?: string;
   requestEventId?: number;
@@ -829,6 +846,7 @@ const toolHistoryLimit = 500;
 const blockHistoryLimit = 1024;
 
 export function appendTurnChunk(turn: LiveTurn, chunk: AgentChunk, seq: number): LiveTurn {
+  if (turn.phase) turn = { ...turn, phase: undefined };
   const blocks = turn.blocks ?? [];
   if (chunk.channel === "tool") {
     const line = chunk.delta.trim().slice(0, 1000);
@@ -884,6 +902,7 @@ export interface WsEnvelope<T = unknown> {
     | "workspace.room_activity"
     | "terminal.updated"
     | "event.appended"
+    | "turn.progress"
     | "agent.chunk"
     | "diff.updated"
     | "turn.retries_changed";

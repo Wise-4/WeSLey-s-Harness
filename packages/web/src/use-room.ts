@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { appendTurnChunk, isRoomActivity, type AgentChunk, type DiffSourceResult, type LiveTurn, type RoomQueueItem, type RoomStateChanged, type TerminalState, type WsEnvelope } from "@myharness/shared";
+import { appendTurnChunk, isRoomActivity, type AgentChunk, type DiffSourceResult, type LiveTurn, type RoomQueueItem, type RoomStateChanged, type TerminalState, type TurnProgress, type WsEnvelope } from "@myharness/shared";
 import { api, ApiError, errorText, roomEventsPath, roomPath } from "./api.js";
 import type { GitDiff, RoomDetail, RoomEvent, RoomHistoryPage } from "./types.js";
 
@@ -55,11 +55,19 @@ export function roomUpdate(view: RoomDetail, envelope: WsEnvelope): RoomDetail {
         ? Math.max(view.lastActivityId ?? 0, event.id) : view.lastActivityId,
         agentParticipants, liveTurns: view.liveTurns.filter((turn) => turn.turnId !== turnId) };
     }
+    case "turn.progress": {
+      const turn = envelope.payload as TurnProgress;
+      if (turn.phase === "ended") return { ...next, liveTurns: view.liveTurns.filter(item => item.turnId !== turn.turnId) };
+      return { ...next, liveTurns: view.liveTurns.some(item => item.turnId === turn.turnId)
+        ? view.liveTurns.map(item => item.turnId === turn.turnId ? turn : item)
+        : [...view.liveTurns, turn] };
+    }
     case "agent.chunk": {
       const chunk = envelope.payload as AgentChunk;
       const previous = view.liveTurns.find((turn) => turn.turnId === chunk.turnId);
       const initial: LiveTurn = previous ?? {
-        turnId: chunk.turnId, roleId: chunk.roleId, startedAt: chunk.startedAt ?? envelope.ts, lastSeq: 0,
+        turnId: chunk.turnId, roleId: chunk.roleId, profileVersion: chunk.profileVersion,
+        startedAt: chunk.startedAt ?? envelope.ts, lastSeq: 0,
         nodeId: chunk.nodeId, requestEventId: chunk.requestEventId,
         text: "", thought: "", tool: [], configOptions: chunk.configOptions ?? [],
       };

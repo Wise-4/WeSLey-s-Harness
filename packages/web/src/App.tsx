@@ -5,7 +5,7 @@ import { isRoomActivity, type DecisionInput, type DeleteResult, type GitSnapshot
 import { api, ApiError, errorText, roomPath, workspacePath, workspaceRooms } from "./api.js";
 import type { ChatDisplay, CollapseAllSignal, ComposerHandle } from "./Chat.js";
 import type { StageRequest } from "./Inspector.js";
-import type { DialogRequest } from "./Dialogs.js";
+import { Dialogs, type DialogRequest } from "./Dialogs.js";
 import { readDefaultTeam, readOperatorProfile, readPreference, readPreferenceObject, readSidebarCollapsed,
   saveOperatorProfile, savePreference, saveSidebarCollapsed, type OperatorProfile } from "./preferences.js";
 import { RoomNotificationButtons, RoomNotificationToast, useRoomNotifications } from "./RoomNotifications.js";
@@ -29,7 +29,6 @@ function readChatDisplay(): ChatDisplay {
 }
 
 const selectionKey = "myharness.selection";
-const Dialogs = lazy(() => import("./Dialogs.js").then(({ Dialogs }) => ({ default: Dialogs })));
 const MemorySearch = lazy(() => import("./Memory.js").then(({ MemorySearch }) => ({ default: MemorySearch })));
 const ProfileDialog = lazy(() => import("./Profile.js").then(({ ProfileDialog }) => ({ default: ProfileDialog })));
 const OperatorInstructionsEditor = lazy(() => import("./OperatorInstructions.js").then(({ OperatorInstructionsEditor }) => ({ default: OperatorInstructionsEditor })));
@@ -538,7 +537,9 @@ export function App() {
       await api(roomPath(roomId) + path, { body, method });
       if (visibleRoom.current === roomId) {
         if (success) setAlert({ tone: "success", text: success });
-        refresh();
+        // The connected room has already received the accepted event and state over WS.
+        // Refetching the whole history here would buffer incoming chunks behind another GET.
+        if (path !== "/messages" || connection !== "online") refresh();
       }
     } catch (error) {
       const message = path === "/revert-turn" && error instanceof ApiError && error.status === 409
@@ -552,7 +553,7 @@ export function App() {
     } finally {
       endRoomAction(roomId);
     }
-  }, [roomId, refresh]);
+  }, [roomId, refresh, connection]);
 
   async function registerWorkspace(input: { name: string; repoRoot: string }): Promise<"created" | "existing"> {
     const existing = workspaces.find(({ repoRoot }) => repoRoot === input.repoRoot);
