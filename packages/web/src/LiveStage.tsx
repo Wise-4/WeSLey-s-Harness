@@ -1,13 +1,12 @@
 import { Check, ChevronDown, ChevronRight, GitBranch, X } from "lucide-react";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import type { AgentHistoryDetail, AgentHistoryEntry, AgentHistoryPage, ExecutionNode, LiveTurn, OrganizationState, RoleProfile } from "@myharness/shared";
+import type { AgentHistoryDetail, AgentHistoryEntry, AgentHistoryPage, AgentParticipant, ExecutionNode, LiveTurn, OrganizationState, RoleProfile } from "@myharness/shared";
 import { compactDuration } from "./ActivityRail.js";
 import { api, errorText, roomPath } from "./api.js";
 import { RoleAvatar } from "./Avatar.js";
 import { MessageMarkdown } from "./Chat.js";
 import type { RoomDetail } from "./types.js";
 
-const tierLabels = { neon: "neon", astra: "astra", subagent: "subagent" };
 const nodeStatuses: Record<ExecutionNode["status"], string> = {
   running: "执行中", waiting: "等待中", completed: "已完成", stopped: "已停止", failed: "失败",
 };
@@ -37,11 +36,8 @@ function NodeStatus({ node }: { node: ExecutionNode }) {
   </span>;
 }
 
-export interface RoomParticipant {
-  roleId: string;
+interface RoomParticipant extends AgentParticipant {
   role?: RoleProfile;
-  turns: number;
-  lastAt: number;
   live: boolean;
 }
 
@@ -77,7 +73,7 @@ export function ExecutionTree({ nodes, roles, updatedAt, selectedId, onSelect, p
   function renderNodes(parent?: string): ReactNode {
     return <ul className="mh-stage-lane">
       {children.get(parent)?.map((node) => {
-        const title = `${tierLabels[node.tier]} · @${handles.get(node.roleId) ?? node.roleId}`;
+        const title = `${node.tier} · @${handles.get(node.roleId) ?? node.roleId}`;
         const change = node.changes?.trim().split("\n").find((line) => /files? changed/u.test(line))?.trim();
         const goal = node.tier === "subagent" ? compactLine(node.goal) : undefined;
         const saved = node.workerStage === "committed" || node.workerStage === "merged";
@@ -182,7 +178,7 @@ export function NodeDetails({ node, role, organization, updatedAt, onModel }: {
   const summary = [node.goal, background, assignment?.goal, node.progress].includes(node.summary) ? undefined : node.summary;
   return <section className="mh-node-details" aria-label="执行节点详情">
     <header>
-      <div><h2>{role?.displayName ?? node.roleId}</h2><small>{tierLabels[node.tier]} · @{role?.handle ?? node.roleId}</small></div>
+      <div><h2>{role?.displayName ?? node.roleId}</h2><small>{node.tier} · @{role?.handle ?? node.roleId}</small></div>
       {role && <button type="button" className="button secondary" onClick={() => onModel(role.id)}>会话设置</button>}
     </header>
     <div className="mh-stage-node-meta">
@@ -217,7 +213,7 @@ export function ParticipantDetails({ participant, updatedAt, onModel }: {
 }) {
   const role = participant.role;
   const handle = role?.handle ?? participant.roleId;
-  return <section className="mh-node-details mh-participant-details" aria-label="参与对话角色详情">
+  return <section className="mh-node-details" aria-label="参与对话角色详情">
     <header>
       <div><h2>{role?.displayName ?? participant.roleId}</h2><small>参与对话 / 直聊 · @{handle}</small></div>
       {role && <button type="button" className="button secondary" onClick={() => onModel(role.id)}>会话设置</button>}

@@ -71,7 +71,7 @@ async function discoverRolePresetOptions(id: PresetId, requestedModel: string | 
   const cwd = await mkdtemp(join(tmpdir(), "myharness-acp-options-"));
   const client = new AcpClient({ command: preset.acpCommand, args: preset.acpArgs, cwd });
   try {
-    const { configOptions } = await client.createOrLoadSession({ cwd, rolePrompt: "", model: requestedModel ?? undefined, discoverModels: true });
+    const configOptions = await client.discoverOptions(cwd, requestedModel ?? undefined);
     return { configOptions: configOptions.filter(({ key }) => key === "model" || key === "effort" || key === "speed") };
   } catch (error) {
     if (error instanceof AcpConfigurationError) {
@@ -116,8 +116,16 @@ export async function rolePresetOptions(presetId: string, requestedModel: string
   const promise = discoverRolePresetOptions(id, requestedModel).then((value) => {
     // A refresh can supersede an older request for the same key.
     if (pendingOptions.get(key)?.promise === promise) {
-      cachedOptions.set(key, { value, expiresAt: performance.now() + optionsTtlMs });
-      if (cachedOptions.size > maxCachedOptions) cachedOptions.delete(cachedOptions.keys().next().value!);
+      const now = performance.now();
+      const record = { value, expiresAt: now + optionsTtlMs };
+      cachedOptions.set(key, record);
+      // 默认目录和其中当前型号的档位来自同一份 ACP 回执。其他型号仍需实际切换后核对。
+      const model = value.configOptions.find(item => item.key === "model");
+      if (!requestedModel && model?.options.some(item => item.value === model.currentValue)) {
+        const alias = JSON.stringify([id, model.currentValue]);
+        if (!pendingOptions.has(alias) && (cachedOptions.get(alias)?.expiresAt ?? 0) <= now) cachedOptions.set(alias, record);
+      }
+      while (cachedOptions.size > maxCachedOptions) cachedOptions.delete(cachedOptions.keys().next().value!);
     }
     return value;
   }).finally(() => {

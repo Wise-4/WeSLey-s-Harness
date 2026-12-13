@@ -6,7 +6,7 @@ import type { RoomDetail } from "./types.js";
 export function useProposal(room?: RoomDetail) {
   const org = room?.taskState.organization;
   const team = room?.taskState.team;
-  const id = room && team && !room.archivedAt && !room.taskState.processCheck &&
+  const id = room && team && room.hasProposal !== false && !room.archivedAt && !room.taskState.processCheck &&
     !room.hasActiveJob && (!org || org.phase === "done" || org.phase === "neon") ? room.id : undefined;
   const [attempt, setAttempt] = useState(0);
   const [snapshot, setSnapshot] = useState<{ key: string; proposal?: RoomProposal; error?: string }>();

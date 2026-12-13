@@ -22,6 +22,8 @@ import {
   type SessionConfigOption,
   type SessionModeState,
   type SessionNotification,
+  type SessionOptionsRequest,
+  type SessionOptionsResponse,
   type SystemPrompt,
   type ToolCallContent,
   type ToolCallUpdate,
@@ -47,6 +49,7 @@ const cancelGraceMs = 300;
 
 export interface AcpCapabilitiesNormalized {
   supportsLoadSession: boolean;
+  supportsSessionOptions?: boolean;
   closeBeforeLoad?: boolean;
   refreshModelCatalog?: boolean;
   systemPromptStrategy: "standard_session" | "antigravity_meta" | "first_turn_block";
@@ -274,6 +277,7 @@ function capabilitiesFrom(response: InitializeResponse): AcpCapabilitiesNormaliz
     : antigravity?.systemPrompt?.append === true ? "antigravity_meta" : "first_turn_block";
   return {
     supportsLoadSession: caps?.loadSession === true,
+    ...(caps?.sessionCapabilities?.options && { supportsSessionOptions: true }),
     ...((response.agentInfo?.name === "@agentclientprotocol/codex-acp" || response.agentInfo?.name === "@zed-industries/codex-acp") &&
       caps?.sessionCapabilities?.close != null && { closeBeforeLoad: true }),
     ...(response.agentInfo?.name === "@agentclientprotocol/claude-agent-acp" &&
@@ -386,6 +390,22 @@ export class AcpClient implements AcpAdapter {
       await this.forceKillTree();
       throw failure;
     }
+  }
+
+  async discoverOptions(cwd: string, model?: string): Promise<AcpConfigOptionView[]> {
+    // session/options 只报告默认配置。明确指定型号时直接走实际配置，避免串行探测两次。
+    const capabilities = await this.start();
+    if (!model && capabilities.supportsSessionOptions && !capabilities.refreshModelCatalog) {
+      try {
+        const result = await this.agent().request<SessionOptionsResponse, SessionOptionsRequest>(
+          methodsSession.options, { cwd }, this.setupRequestOptions());
+        const views = configViews(result.configOptions ?? [], result.modes);
+        if (views.some(option => option.key === "model" && option.options.length)) return views;
+      } catch (error) {
+        if (!(error instanceof RequestError && error.code === -32601)) throw await this.failure(error);
+      }
+    }
+    return (await this.createOrLoadSession({ cwd, rolePrompt: "", model, discoverModels: true })).configOptions;
   }
 
   async createOrLoadSession(input: AcpSessionOptions): Promise<{ sessionId: string; configOptions: AcpConfigOptionView[] }> {

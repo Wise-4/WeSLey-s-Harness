@@ -1,6 +1,7 @@
 import { createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { ChatTimeline } from "/src/Chat.tsx";
+import { retainHistory, roomUpdate } from "/src/use-room.ts";
 import "/src/themes.css";
 import "/src/styles.css";
 
@@ -109,6 +110,20 @@ async function run() {
   const final = event(10001);
   await update({ room: { ...props.room, events: [...props.room.events, final], liveTurns: [] } });
   check(anchor === row(id) && near(topOf(anchor), offset) && document.activeElement === view(), "Finalized event moved reading history or focus");
+  const prior = props.room;
+  const newPage = { events: history.slice(-5), hasMoreEvents: true, hasNewerEvents: false };
+  const lagged = room("A", history.slice(-100, -40), true);
+  check(retainHistory({ ...lagged, history: newPage }, lagged).history === newPage,
+    "An out-of-date tail snapshot discarded newer history from the server");
+  const distant = room("A", Array.from({ length: 60 }, (_, i) => event(11001 + i)), true);
+  const reconnected = retainHistory(prior, distant);
+  check(reconnected.history?.events === prior.events && reconnected.events === distant.events, "Reconnect spliced disjoint page ranges");
+  await update({ room: reconnected });
+  check(anchor === row(id) && near(topOf(anchor), offset), "Reconnect lost the previous reading position");
+  const joined = retainHistory(reconnected, room("A", Array.from({ length: 60 }, (_, i) => event(10002 + i)), true));
+  check(!joined.history && joined.events.at(-1).id === 10061 && joined.events.length === prior.events.length + 60,
+    "Adjacent pages did not merge exactly once");
+  await update({ room: prior });
 
   await update({ room: room("B", Array.from({ length: 90 }, (_, i) => event(20001 + i, "B"))) });
   check(atTail() && article(20090), "Room B should initially follow its own tail");
@@ -165,8 +180,66 @@ async function run() {
   await update({ room: savedRoom });
   check(atTail() && calls.length === previousCalls, "Returning to room A did not retain tail following");
 
+  const answer = { ...event(30001, "C"), actorId: role.id, actorType: "agent", kind: "agent_message",
+    contentText: Array.from({ length: 90 }, (_, i) => "Long answer paragraph " + i).join("\n\n"),
+    payload: { sideDiscussion: true, stopReason: "end_turn" } };
+  const longRoom = room("C", [answer, ...Array.from({ length: 40 }, (_, i) => event(30002 + i, "C"))]);
+  await update({ room: longRoom, display: "briefing" });
+  view().scrollTop = 0;
+  await settle();
+  const rawButton = () => Array.from(article(answer.id).querySelectorAll("button")).find(button => button.textContent === "完整答复");
+  rawButton().click();
+  await settle();
+  view().scrollTop += topOf(row(answer.id)) + 1100;
+  await settle();
+  const reading = topOf(row(answer.id));
+  check(near(reading, -1100), "Could not scroll into the long answer");
+  await update({ room: room("B", [event(20001, "B")]) });
+  await update({ room: longRoom });
+  check(article(answer.id).textContent.includes("Long answer paragraph 35") && near(topOf(row(answer.id)), reading),
+    "Switching rooms collapsed the expanded answer or lost its reading position");
+  view().scrollTop = view().scrollHeight;
+  await settle();
+  check(!article(answer.id), "Long answer was not virtualized");
+  view().scrollTop = 0;
+  await settle();
+  check(article(answer.id).textContent.includes("Long answer paragraph 35"), "Virtualization collapsed the long answer");
+  const hidden = { ...answer, id: 40001, seq: 40001, roomId: "D", payload: { audience: "progress" } };
+  const resultRoom = room("D", [hidden, ...Array.from({ length: 40 }, (_, i) => event(40002 + i, "D"))]);
+  await update({ room: resultRoom, historyTarget: { roomId: "D", id: hidden.id } });
+  view().scrollTop += topOf(row(hidden.id)) + 1100;
+  await settle();
+  await update({ room: room("B", [event(20001, "B")]), historyTarget: undefined });
+  await update({ room: resultRoom });
+  check(article(hidden.id) && near(topOf(row(hidden.id)), -1100),
+    "Scrolling within a search result lost the revealed row on room switch");
+
+  const oldTail = room("E", Array.from({ length: 5 }, (_, i) => event(50001 + i, "E")));
+  const opening = { ...room("E", []), openingHistory: true,
+    history: { events: oldTail.events, hasMoreEvents: false, hasNewerEvents: false } };
+  const disjoint = retainHistory(opening, room("E", Array.from({ length: 60 }, (_, i) => event(50021 + i, "E")), true));
+  await update({ room: disjoint, historyTarget: { roomId: "E", id: 50003 } });
+  check(article(50003) && document.querySelector(".mh-latest-button") &&
+    view().textContent.includes("加载较新消息"), "A disjoint reconnect left the old tail without a route to new messages");
+  const behind = retainHistory(opening, room("E", oldTail.events.slice(0, 4)));
+  const caughtUp = roomUpdate(behind, { type: "event.appended", seq: 1, roomId: "E", payload: oldTail.events[4] });
+  check(!caughtUp.history && caughtUp.events.length === 5, "A WS frame reaching the historical window did not join the tail");
+
+  const decisionEvent = { ...event(60001, "F"), kind: "decision_requested", payload: card };
+  const write = { ...event(60002, "F"), kind: "memory.updated", payload: { target: "facts", key: "report", action: "upsert" } };
+  const resolved = { ...room("F", [
+    { ...event(60020, "F"), payload: { cardId: card.id, optionId: "yes" } },
+    { ...event(60021, "F"), kind: "memory.undone", payload: { eventId: write.id } },
+  ]), history: { events: [decisionEvent, write], hasNewerEvents: true, hasMoreEvents: false } };
+  await update({ room: resolved, historyTarget: undefined });
+  const resolvedFlags = () => article(decisionEvent.id).textContent.includes("已拍板") && article(write.id).textContent.includes("已撤销");
+  check(resolvedFlags(), "Live replies were not linked to the historical window");
+  await update({ room: retainHistory(resolved, room("F", [event(60120, "F")], true)) });
+  check(resolvedFlags(), "Replacing a disjoint tail lost a decision answer or memory undo");
+
   return `Timeline browser: ${historyRows} mounted rows at a middle viewport, 0 historical body reads over 8 stream updates, anchor ${id} preserved within 2 px. Pagination, source focus, expansion, display modes, decisions and tail following passed.`;
 }
 
-run().then((result) => ({ result }), (failure) => ({ error: failure.stack ?? String(failure) })).then((body) =>
-  fetch("/timeline-check", { method: "POST", body: JSON.stringify(body) }));
+run().then(result => { window.timelineReport = { result }; }, failure => {
+  window.timelineReport = { error: failure.stack ?? String(failure) };
+});

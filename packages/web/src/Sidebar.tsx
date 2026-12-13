@@ -4,9 +4,9 @@ import {
 } from "lucide-react";
 import { useCallback, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
-import type { InboxGroup, RoleProfile, RoomSearchHit } from "@myharness/shared";
+import type { InboxGroup, RoleProfile } from "@myharness/shared";
 import { RoleAvatar } from "./Avatar.js";
-import { RoomSearch } from "./RoomSearch.js";
+import { RoomSearch, type SearchSelection } from "./RoomSearch.js";
 import { type OperatorProfile } from "./preferences.js";
 import { themes, type Theme } from "./themes.js";
 import { roomHeadline, type RoomSummary, type Workspace } from "./types.js";
@@ -33,7 +33,7 @@ interface SidebarProps {
   onDeleteRoom(room: RoomSummary): void;
   onArchiveRoom(room: RoomSummary): void;
   onToggleArchives(): void;
-  onSearchResult(hit: RoomSearchHit): void;
+  onSearchResult(hit: SearchSelection): void;
   onOpenProfile(): void;
   onInstructions(): void;
   onThemeChange(theme: Theme): void;
@@ -148,6 +148,7 @@ export function Sidebar({
 }: SidebarProps) {
   const [menu, setMenu] = useState<OpenMenu>();
   const [searchWorkspace, setSearchWorkspace] = useState<string>();
+  const searchButton = useRef<HTMLButtonElement>(null);
   const closeMenu = useCallback(() => setMenu(undefined), []);
   const workspace = workspaces.find(({ id }) => id === workspaceId);
   const searchOpen = !!workspaceId && searchWorkspace === workspaceId;
@@ -202,7 +203,7 @@ export function Sidebar({
         <header className="harness-nav-heading">
           <h2 id="room-section-title">会话</h2>
           <div className="harness-nav-actions">
-            <button className="icon-button harness-nav-icon" type="button" aria-label="搜索房间与消息" title="搜索房间与消息"
+            <button ref={searchButton} className="icon-button harness-nav-icon" type="button" aria-label="搜索房间与消息" title="搜索房间与消息"
               aria-expanded={searchOpen} onClick={() => setSearchWorkspace(searchOpen ? undefined : workspaceId)} disabled={!workspaceId}>
               <Search size={15} aria-hidden="true" />
             </button>
@@ -215,7 +216,8 @@ export function Sidebar({
             </button>
           </div>
         </header>
-        {searchOpen ? <RoomSearch key={workspaceId} workspaceId={workspaceId} onSelect={(hit) => {
+        {searchOpen ? <RoomSearch key={workspaceId} workspaceId={workspaceId} currentRoomId={roomId}
+          onClose={() => { setSearchWorkspace(undefined); searchButton.current?.focus(); }} onSelect={(hit) => {
           setSearchWorkspace(undefined);
           onSearchResult(hit);
         }} /> : <div className="harness-inbox">

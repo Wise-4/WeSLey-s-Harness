@@ -24,7 +24,7 @@ pnpm p2:accept
 | `node --import tsx scripts/integration/v7-durable-message-queue.ts` | 独立 daemon 正常与异常重启、事务回滚、原始附件、并发取消与 FIFO |
 | `node --import tsx scripts/integration/ux-room-notifications.ts` | 真实跨工作区 WS、单次通知、重连、异常及手动 Stop |
 | `wave2-agent-history.ts` | 真实 SQLite、HTTP、Git、ACP 和浏览器；同角色两个实例、旧参与者、跨恢复历史、旧验证与子任务 Diff |
-| `wave2-navigator.ts` | 170 轮真实房间，跨页跳转、过期请求取消、焦点与窄屏目录 |
+| `wave2-navigator.ts` | 170 轮真实房间，交错事件 ID、双向翻页、二次深跳、窗口外的拍板和撤销、回到最新、过期请求取消、焦点与窄屏目录 |
 | `wave2-worker-recovery.ts` | 独立 daemon 在派单、子提交、父树应用窗口异常退出，换端口对账，核验调用次数、人工暂存和冲突工作树 |
 | `wave2-worker-feedback.ts` | 真实 ACP 名册、按节点归因的测试、经验版本冲突、跨工作区隔离和浏览器编辑清空 |
 | `wave2-composer-browser.ts` | Chromium 真实键盘、剪贴板和中文合成，验证列表、文件角色补全、附件、切房和 Diff 草稿 |
@@ -32,7 +32,7 @@ pnpm p2:accept
 | `wave3-decision.ts` | HTTP / SQLite 单次消费、预设附补充与自定义答复，返工上限只读复审中纠偏和更新验证命令，Chromium 提交与刷新回显 |
 | `wave3-diff-review.ts` | Git 行锚点和版本核验、生产包交办、归档访问和恢复、整改中纠偏与中间提交归因、人工核销、旧草稿、验收树无变化或改写提交历史的拒绝路径、受保护路径历史核验、换端口重启 |
 | `wave3-worker-setup.ts` | 两个并行 worker 的真实 pnpm 离线安装和局部测试、主仓配置在派单期间变化时的副本一致性、失败重试、Stop 恢复与人工暂存保护 |
-| `wave3-room-search.ts` | SQLite 旧库回填和增量索引、跨工作区隔离、归档后消息返回 409，恢复前后的输入状态，以及 Chromium 中英搜索与跨三页跳回归档消息 |
+| `wave3-room-search.ts` | SQLite 旧库回填和增量索引、跨工作区隔离、归档写入 409、恢复输入、直达归档原文与相邻消息、二次跳转、Worker 按需启停、取消旧请求和失败后显式重试 |
 | `wave3-primary-sessions.ts` | 换端口跨波次的 ACP 会话 ID、只读终审隔离、稳定工作树切换、跨波次配置更新与旧目录保护、Chromium 手动重置 |
 | `pnpm probe:acp` | 连接本机已认证订阅 CLI，验证实际适配器能力 |
 
@@ -42,15 +42,15 @@ pnpm p2:accept
 
 `pnpm p2:accept` 先构建 Web，再以四并发运行 [回归清单](../run-integration.ts)。新增浏览器用例使用锁定的 Playwright，可用本机 Chrome，或先运行 `pnpm exec playwright install chromium` 安装匹配的 Chromium。`MYHARNESS_CHROMIUM_EXECUTABLE` 可指定其他安装位置。各专项可用 `node --import tsx scripts/integration/<文件名>` 单独执行。
 
-下列第一波独立用例使用临时浏览器配置和回环端口。先执行 Web 构建；前两项读取已有的 Playwright 安装，可用 `MYHARNESS_PLAYWRIGHT_MODULE` 指定其模块路径，`MYHARNESS_CHROMIUM_EXECUTABLE` 可指定浏览器可执行文件。
+下列用例使用临时浏览器配置和回环端口。单独运行前先执行 Web 构建。前两项可用 `MYHARNESS_PLAYWRIGHT_MODULE` 指定已有的 Playwright 安装路径。最后一项也可在命令后追加 Chrome 或 Chromium 可执行文件路径。
 
 ```text
 node --import tsx scripts/integration/ux-room-switch-browser.ts
 node scripts/integration/ux-room-notifications-browser.mjs
-node --import tsx scripts/integration/ux-chat-timeline-browser.ts "<Chrome 或 Chromium 的可执行文件>"
+node --import tsx scripts/integration/ux-chat-timeline-browser.ts
 ```
 
-分别覆盖热切首帧与草稿、通知交互与权限、长时间线阅读锚点与流更新。以相同的 Playwright 配置运行 `node --import tsx scripts/integration/p1-acp-pool.ts --browser`，可经由真实 daemon 和 Vite 代理验证人工解绑的 PID 展示、取消、二次确认及时间线记录。系统桌面横幅及商业模型单独实机验收。
+切房和时间线已纳入完整回归。断线错过超过一页的拍板答复和记忆撤销时，按事件 ID 补状态，不重拉正文。切房用例通过可控 HTTP 和 WS 时序验证热切首帧、草稿、断线重连、迟到响应和历史窗口恢复。时间线用例检查万条事件下的挂载量、流更新期间历史正文读取次数、阅读锚点漂移和不连续快照。通知用例覆盖交互与权限。以相同的 Playwright 配置运行 `node --import tsx scripts/integration/p1-acp-pool.ts --browser`，可经由真实 daemon 和 Vite 代理验证人工解绑的 PID 展示、取消、二次确认及时间线记录。系统桌面横幅及商业模型单独实机验收。
 
 ### 跨房间历史定位基准
 
@@ -62,7 +62,9 @@ node --import tsx scripts/integration/history-jump-benchmark.ts --engineering --
 node --import tsx scripts/integration/history-jump-benchmark.ts --primary --sizes 100000 --samples 30 --warmup 1 .
 ```
 
-压力档在改动前锁定为 10 万条中性消息，点击此前未打开房间里的第 9 条命中。默认动效，校验目标原文和相邻正文，连续四帧位置与高度变化不超过 0.5 px 时取首帧。独立启动三组，排除预热，合并 90 个样本取升序第 86 个值。输入到搜索结果、点击到首帧、稳定可读、总时间和数据量分开报告。不要把这个压力档当作所有房间的体验。
+压力档在改动前锁定为 10 万条中性消息，点击此前未打开房间里的第 9 条命中。默认动效，校验目标原文和相邻正文，目标消息连续四帧位置与高度变化不超过 0.5 px 时取首帧。独立启动三组，排除预热，合并 90 个样本取升序第 86 个值。输入到搜索结果、点击到首帧、稳定可读、总时间和数据量分开报告。不要把这个压力档当作所有房间的体验。
+
+冻结驱动的 `historyRequests`、`prefetch` 和 `apiBytes` 只覆盖页面的资源计时。Worker 读取原文时，另用 Playwright 监听网络请求，并在 Worker 内记录 `PerformanceResourceTiming`。用各自的 `performance.timeOrigin` 换算到同一时间轴，核对请求发生在点击后。按原有统计截止点，把 Worker 的 `encodedBodySize` 加到页面的字节数上。保留原始结果，单列补测，不能将页面里的 0 次解读为免请求。
 
 ## 按行为核对旧流程退出
 
@@ -80,12 +82,15 @@ node --import tsx scripts/integration/history-jump-benchmark.ts --primary --size
 
 方案授权回归覆盖活动时的重复批准和排队、错误或否定目标、工作树前缀歧义、已批准方案的首个隔离回合，以及移除检出目录后原验收提交的交付目标。
 
-模型设置相关回归覆盖 `personal-room` 中 Codex 宿主优先级、`p1-acp-pool` 中可选继承与显式参数拒绝，以及 `v9-conversation-browser` 中的模型刷新和档位切换。`v9-addressed-resume` 覆盖带冒号的只读指令及多行限制。`v9-work-plan` 核对直聊调查实际读到未提交的项目修改。
+模型设置相关回归覆盖 `personal-room` 中 Codex 宿主优先级、`p1-acp-pool` 中可选继承与显式参数拒绝，以及 `v9-conversation-browser` 中的模型刷新和档位切换。`v9-addressed-resume` 覆盖带冒号、带「请」的只读指令、多行限制、读写模式切换及旧排队记录的收件人与权限。`v9-work-plan` 核对直聊调查实际读到未提交的项目修改。
 
 可单独运行 `node --import tsx scripts/integration/<名称>.ts`。常规集成使用真实 ACP 协议测试子进程、临时 Git/SQLite，不消耗商业模型配额。
 
 | 名称 | 核对的用户路径 |
 | --- | --- |
+| astra-workbench-browser | 短答、Markdown 长答、引用追问、同一委托两次 38/38、未测项和原文、并行进度、独立停止请求及窄屏显示。 |
+| astra-memory-browser | 候选确认、改写、忽略和撤销。检查跨项目归档原话、返回锚点、编辑时的版本冲突与索引状态。 |
+| astra-recall | 可写直聊自动沉淀、临时与只读反例、撤销后重放、推断需确认、同一角色降级、跨项目只读、续接后不得把外部原件变成提案、删除后撤销不得复活。 |
 | v9-model-picker-browser | 在 Chrome 中阻塞探测，验证房间历史、空房间的同版本选项、适配器隔离、旧请求失效、部分目录、422 后刷新失败以及最终保存内容。 |
 | v9-first-response | 在临时 Git 仓库与 ACP 子进程内卡住建立和恢复会话，验证首屏提示、刷新、首个工具与正文的时间顺序、在线发送不重读历史、换型号保留进程和会话、联动配置出错禁止发送、早停后保留取消标记。用旧格式检查点验证首次换型号继续原线程、改为只读时单独开会话。 |
 | v9-addressed-resume | 真实项目目录写入、换端读回、直聊续接增量材料、原主任务保持暂停、两个 WS 与列表投影一致，以及断连后的核对不重写。 |
@@ -98,7 +103,7 @@ node --import tsx scripts/integration/history-jump-benchmark.ts --primary --size
 | v9-work-plan | 旧接待转单主脑、保护未出场的审查者、调查消息不重复通知、鉴权错误归因。挂起的旧接待 → Astra 直聊调查和提案 → 普通消息批准 → 同仓 linked worktree 派工。验证冷启动续接、Neon 并行问进度、目标基线、重复批准、失败后对话恢复、A/B/C 的执行次数和输入提交。实测旧方案与移动基线拒绝、脏树拦截、还原后实际合入目标工作树。 |
 | v9-conflict-recovery | 四个真实 Git 文本冲突由 Astra 修复；依赖只能消费验证后的父树提交，核对工作区通知数量。 |
 | v9-memory-feedback | 偏好来源、删除与撤销、旧库迁移、跨房同名节点、配置归因、独立测试和重试成本。 |
-| v9-single-lead | 单主脑普通首句、个人偏好、授权、同角色独立派工与审计、验收后简报事务中断、目标变化时补回结论。 |
+| v9-single-lead | 单主脑普通首句、个人偏好、授权、同角色独立派工与审计、主脑读取外部原件后由同一角色执行和独立审查、验收后简报事务中断、目标变化时补回结论。 |
 | v9-team-editor-browser | 真实 Astra 服务、当前及新房间默认团队、Unicode 昵称，含按配置查看派工档案、未知配置和键盘操作。 |
 | v9-operator-instructions | 全局个人指令作用域、双窗口并发编辑、旧版本冲突、清空、冷启动、会话隔离、只读约束与默认团队。 |
 | v9-acp-recovery | ACP 临时握手错误、加载原 ID、缺方法、错 ID、旧 MCP 令牌、总时限、Stop 与提示后不重放。 |

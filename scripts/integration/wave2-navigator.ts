@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import type { ExecutionNode, RoomMilestone } from "../../packages/shared/src/index.js";
+import type { ExecutionNode, RoomHistoryPage, RoomMilestone } from "../../packages/shared/src/index.js";
 import { RoomRuntime } from "../../packages/server/src/runtime/room-runtime.js";
 import { Store, type RoomEvent, type RoomEventInput, type RoomRecord } from "../../packages/server/src/storage/store.js";
 import { startHttpServer } from "../../packages/server/src/transport/http-server.js";
@@ -69,6 +69,8 @@ try {
   const card = { id: "first-decision", kind: "functional", question: "早期拍板问题", options: [{ id: "yes", label: "已选方案" }] };
   const duplicate = "交付摘要唯一正文";
   let approval!: RoomEvent;
+  let update!: RoomEvent;
+  let otherEvent!: RoomEvent;
   let incident!: RoomEvent;
   let brief!: RoomEvent;
   let oldWorker!: RoomEvent;
@@ -79,10 +81,15 @@ try {
       requests.push(request);
       if (round === 1) {
         approval = record(room, "decision_requested", "", round, card);
-        record(room, "human_message", "已选方案", round, { cardId: card.id, optionId: "yes" }, "operator");
+        otherEvent = record(other, "human_message", "另一个房间的消息", rounds, undefined, "operator");
+        update = record(room, "memory.updated", "写入项目事实", round,
+          { target: "facts", entryId: "history", section: "验证", key: "history", reason: "核对旧记录" }, "astra");
         oldWorker = record(room, "agent_message", "早期子任务历史正文", round,
           { instanceId: "old-worker", requestEventId: request.id, stopReason: "end_turn" }, "worker");
       }
+      // 结果落在旧窗口和实时尾页之间，不能依赖这两页恰好包含结果。
+      if (round === 29) record(room, "human_message", "已选方案", round, { cardId: card.id, optionId: "yes" }, "operator");
+      if (round === 42) record(room, "memory.undone", "撤销记录", round, { eventId: update.id, target: "facts", entryId: "history" });
       if (round === 53) incident = record(room, "paused", "中段真实异常", round);
       if (round === 101) brief = record(room, "briefing", "", round, { summary: "中段交付简报", files: [], verification: historyPayload });
       for (let step = 1; step <= 2; step++) {
@@ -96,11 +103,11 @@ try {
   for (const node of nodes) {
     record(room, "agent_message", `内部过程 ${node.id}`, rounds,
       { instanceId: node.id, requestEventId: latest.id, stopReason: "end_turn" }, "worker");
+    if (node === nodes[0]) record(room, "agent_message", "中途旁聊", rounds, { sideDiscussion: true, stopReason: "end_turn" }, "worker");
   }
   record(room, "agent_message", "同角色直聊应显示", rounds, { sideDiscussion: true, stopReason: "end_turn" }, "worker");
   record(room, "agent_message", duplicate, rounds, { requestEventId: latest.id, stopReason: "end_turn" }, "neon");
   record(room, "briefing", duplicate, rounds, { summary: duplicate, files: ["test.ts"], verification: "ok" });
-  const otherEvent = record(other, "human_message", "另一个房间的消息", rounds, undefined, "operator");
 
   http = await startHttpServer(runtime, async () => assert.fail("Unexpected MCP request in navigation fixture"));
   const snapshot = await api<{ events: RoomEvent[]; hasMoreEvents: boolean }>(path(room));
@@ -121,6 +128,34 @@ try {
   await api("/api/rooms/missing/milestones", 404);
   await api(path(room) + "/milestones?afterId=-1", 400);
   await api(path(room) + "/events?limit=101", 400);
+  const history = (query: string, expected = 200) => api<RoomHistoryPage>(path(room) + "/events?" + query, expected);
+  for (const bad of ["aroundId=-1", "afterId=0", "beforeId=1&aroundId=1", "aroundId=1&afterId=2", "afterId=1&afterId=2"]) {
+    await history(bad, 400);
+  }
+  await history(`aroundId=${otherEvent.id}`, 404);
+  await history(`aroundId=${index.throughId + 1}`, 404);
+  const early = await history(`aroundId=${approval.id}&limit=3`);
+  assert.deepEqual(early.events.map(e => e.id), [requests[0]!.id, approval.id, update.id]);
+  assert(!early.hasMoreEvents && early.hasNewerEvents);
+  assert.deepEqual(early.historyContext, { answers: [{ cardId: card.id, optionId: "yes" }], undone: [update.id] });
+  const contextPath = path(room) + "/history-context";
+  assert.deepEqual(await api(contextPath + `?eventId=${approval.id}&eventId=${update.id}`), early.historyContext);
+  assert.deepEqual(await api(contextPath + `?eventId=${update.id}`), { undone: [update.id] });
+  await api(contextPath, 400);
+  await api(contextPath + "?eventId=0", 400);
+  await api(contextPath + `?eventId=${approval.id}&eventId=${approval.id}`, 400);
+  await api(contextPath + "?" + Array.from({ length: 101 }, (_, i) => "eventId=" + (i + 1)).join("&"), 400);
+  await api(contextPath + `?eventId=${oldWorker.id}`, 404);
+  await api(path(other) + `/history-context?eventId=${approval.id}`, 404);
+  await api(contextPath + `?eventId=${update.id}&eventId=${otherEvent.id}`, 404);
+  const forward = await history(`afterId=${update.id}&limit=2`);
+  assert.deepEqual(forward.events.map(e => e.seq), [4, 5]);
+  assert(forward.hasNewerEvents);
+  const last = await history(`afterId=${index.throughId}`);
+  assert(!last.hasNewerEvents && !last.events.length);
+  const middle = await history(`aroundId=${incident.id}&limit=5`);
+  assert(middle.hasMoreEvents && middle.hasNewerEvents);
+  assert.deepEqual(middle.events.map(e => e.seq), [-2, -1, 0, 1, 2].map(offset => incident.seq + offset));
   let before = snapshot.events[0]!.id;
   let pages = 0;
   for (;;) {
@@ -210,21 +245,26 @@ try {
   await directory.press("Enter");
   await list.getByRole("option").first().waitFor();
   await choose(incident.id, "中段真实异常");
-  assert(historyCalls.length > 1 && historyCalls.length < pages, `Cold middle jump used ${historyCalls.length} pages`);
+  assert.deepEqual(historyCalls.map(url => new URL(url).searchParams.get("aroundId")), [String(incident.id)]);
   assert.match(await activePoint().getAttribute("aria-label") ?? "", /中段真实异常/);
   await list.press("Home");
   await list.press("Enter");
   await focused(requests[0]!.id);
-  assert(historyCalls.length >= 4, `First jump used ${historyCalls.length} pages`);
+  assert.deepEqual(historyCalls.map(url => new URL(url).searchParams.get("aroundId")), [incident.id, requests[0]!.id].map(String));
   assert.match(await activePoint().getAttribute("aria-label") ?? "", /第 1 轮提问/);
   assert.equal(await list.evaluate((element: Element) => element === document.activeElement), true);
   assert(await list.getByRole("option").count() <= 13);
   await choose(approval.id, card.question);
   assert.equal(await article(approval.id).getByRole("button", { name: "已选方案" }).getAttribute("aria-pressed"), "true");
+  await article(update.id).getByText("已撤销", { exact: true }).waitFor();
+  assert.equal(await article(update.id).getByRole("button", { name: "撤销", exact: true }).count(), 0);
   await list.press("Escape");
   const oldProcess = timeline.getByRole("button", { name: /@worker · 1 条执行记录.*查看记录/ });
   await oldProcess.click();
   await article(oldWorker.id).getByText("早期子任务历史正文").waitFor();
+  await page.getByRole("button", { name: "加载较新消息" }).click();
+  await page.waitForFunction(() => document.querySelector(".mh-history-start button:not(:disabled)"));
+  assert(new URL(historyCalls.at(-1)!).searchParams.has("afterId"));
 
   await directory.click();
   const scrollSteps = page.evaluate(async (to: number) => {
@@ -258,8 +298,15 @@ try {
   const added = runtime["append"](room, { kind: "human_message", actorId: "operator", actorType: "human", contentText: "实时新增定位点" });
   await list.getByRole("option").filter({ hasText: "实时新增定位点" }).waitFor();
   assert.deepEqual((await api<Index>(path(room) + `/milestones?afterId=${index.throughId}`)).milestones.map(({ id }) => id), [added.id]);
-  await page.locator(".mh-timeline-scroll").evaluate((element: HTMLElement) => { element.scrollTop = 0; });
+  await list.press("Home");
+  await list.press("Enter");
+  await focused(requests[0]!.id);
   await page.waitForFunction(() => document.querySelector('.mh-navigator-mark[aria-current="location"]')?.getAttribute("aria-label")?.includes("第 1 轮提问"));
+  await list.press("Escape");
+  await page.getByRole("button", { name: "滚动到底部" }).click();
+  await article(added.id).waitFor();
+  assert.equal(await article(requests[0]!.id).count(), 0);
+  assert.equal(await page.getByRole("button", { name: "加载较新消息" }).count(), 0);
 
   const holdNextHistory = async () => {
     let requested!: () => void;

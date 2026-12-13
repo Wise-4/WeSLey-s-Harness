@@ -2,7 +2,7 @@ import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { RoomEvent } from "./types.js";
 
 export type TimelineEntry = RoomEvent | RoomEvent[];
-type Position = { eventId: number; offset: number; beyondHistory?: boolean } | undefined;
+type Position = { eventId: number; offset: number; beyondHistory?: boolean; reveal?: boolean } | undefined;
 type Range = { start: number; end: number };
 
 const estimatedHeight = 84;
@@ -11,6 +11,7 @@ const maxRows = 96;
 const overscan = 480;
 const tailThreshold = 64;
 const positions = new Map<string, NonNullable<Position>>();
+export const timelinePosition = (roomId: string) => positions.get(roomId);
 
 export function timelineEntryId(entry: TimelineEntry): number {
   return Array.isArray(entry) ? entry[0]!.id : entry.id;
@@ -42,7 +43,8 @@ export function useTimelineWindow(roomId: string, display: string, entries: Time
   const view = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const history = useRef<HTMLDivElement>(null);
-  const initial = useRef(positions.get(roomId)).current;
+  const initial = useRef(timelinePosition(roomId)).current;
+  const mounted = useRef(false);
   // An absent position follows the tail. Otherwise the offset is relative to the top of the event row.
   const position = useRef<Position>(initial);
   const shownTarget = useRef<object | undefined>(undefined);
@@ -51,7 +53,7 @@ export function useTimelineWindow(roomId: string, display: string, entries: Time
   const heights = useMemo(() => new Map<number, number>(), [display]);
   const [revision, setRevision] = useState(0);
   const [showLatest, setShowLatest] = useState(false);
-  const [readingEventId, setReadingEventId] = useState(initial?.eventId);
+  const [readingEventId, setReadingEventId] = useState(target?.id ?? initial?.eventId);
   const { ids, byEvent } = useMemo(() => {
     const byEvent = new Map<number, number>();
     const ids = entries.map((entry, index) => {
@@ -85,8 +87,11 @@ export function useTimelineWindow(roomId: string, display: string, entries: Time
     const clamped = Math.max(0, Math.min(relative, Math.max(0, offsets.at(-1)! - element.clientHeight)));
     const first = Math.max(0, Math.min(ids.length - 1, firstGreater(offsets, clamped - overscan) - 1));
     const end = Math.min(ids.length, first + maxRows, firstGreater(offsets, clamped + element.clientHeight + overscan));
-    setWindow((previous) => previous?.ids === ids && previous.range.start === first && previous.range.end === end
-      ? previous : { ids, range: { start: first, end } });
+    setWindow((previous) => {
+      if (!previous && first === 0 && end === ids.length && end <= initialRows) return previous;
+      if (previous?.ids === ids && previous.range.start === first && previous.range.end === end) return previous;
+      return { ids, range: { start: first, end } };
+    });
     setShowLatest(element.scrollHeight - element.scrollTop - element.clientHeight >= tailThreshold);
   }, [ids, offsets]);
 
@@ -94,13 +99,15 @@ export function useTimelineWindow(roomId: string, display: string, entries: Time
     if (!ids.length) return;
     const relative = element.scrollTop - top;
     const index = Math.min(ids.length - 1, Math.max(0, firstGreater(offsets, relative) - 1));
-    return { eventId: ids[index]!, offset: relative - offsets[index]!, beyondHistory: relative >= offsets.at(-1)! };
-  }, [ids, offsets]);
+    const eventId = ids[index]!;
+    const reveal = target?.id === eventId || position.current?.reveal && position.current.eventId === eventId;
+    return { eventId, offset: relative - offsets[index]!, beyondHistory: relative >= offsets.at(-1)!, reveal };
+  }, [ids, offsets, target?.id]);
 
   const setScroll = useCallback((element: HTMLElement, top: number) => {
     const clamped = Math.max(0, Math.min(top, element.scrollHeight - element.clientHeight));
-    if (Math.abs(clamped - element.scrollTop) < 1) return;
-    element.scrollTop = clamped;
+    // 换页时浏览器可能已将 scrollTop 截到新边界，对应的 scroll 事件不能再触发翻页。
+    if (Math.abs(clamped - element.scrollTop) >= 1) element.scrollTop = clamped;
     appliedScroll.current = element.scrollTop;
   }, []);
 
@@ -173,14 +180,15 @@ export function useTimelineWindow(roomId: string, display: string, entries: Time
         applyScroll(element, element.scrollTop + bounds.top - element.getBoundingClientRect().top - Math.max(12, (element.clientHeight - bounds.height) / 3));
         if (!navigation) article.focus({ preventScroll: true });
         const row = article.closest<HTMLElement>("[data-timeline-row]");
-        const next = row ? { eventId: target.id, offset: element.getBoundingClientRect().top - row.getBoundingClientRect().top }
+        const next = row ? { eventId: target.id, offset: element.getBoundingClientRect().top - row.getBoundingClientRect().top, reveal: true }
           : readPosition(element, top);
         position.current = next;
         remember(roomId, next);
         shownTarget.current = request;
         setReadingEventId(target.id);
         logicalRelative = next ? (offsets[indexFor(next.eventId)] ?? 0) + next.offset : element.scrollTop - top;
-        if (navigation) glideToAnchor(element, previousTop);
+        // 新房间没有旧画面可供滚动，首次挂载直接停在原文。同房导航保留动效。
+        if (navigation && mounted.current) glideToAnchor(element, previousTop);
       } else {
         logicalRelative = offsets[indexFor(target.id)] ?? 0;
         applyScroll(element, top + logicalRelative);
@@ -189,9 +197,14 @@ export function useTimelineWindow(roomId: string, display: string, entries: Time
       const { eventId, offset, beyondHistory } = position.current;
       const index = indexFor(eventId);
       // A folded row may now be shorter than the offset captured while it was expanded.
-      const distance = beyondHistory ? offset : Math.min(offset, offsets[index + 1]! - offsets[index]! - 1);
-      logicalRelative = offsets[index]! + distance;
-      applyScroll(element, top + logicalRelative);
+      const row = history.current.querySelector<HTMLElement>(`[data-timeline-row="${ids[index]}"]`);
+      const rect = row?.getBoundingClientRect();
+      const height = rect?.height ?? offsets[index + 1]! - offsets[index]!;
+      const distance = beyondHistory ? offset : Math.min(offset, height - 1);
+      // ResizeObserver 首次测量前，长行内的真实偏移可能超过整屏估算值。
+      // 物理滚动仍按原文恢复，虚拟窗口的估算坐标须留在锚点行，避免来回卸载。
+      logicalRelative = Math.min(offsets[index]! + distance, offsets[index + 1]! - 1);
+      applyScroll(element, rect ? element.scrollTop + rect.top - element.getBoundingClientRect().top + distance : top + logicalRelative);
     } else if (!position.current) {
       applyScroll(element, element.scrollHeight);
     }
@@ -200,6 +213,7 @@ export function useTimelineWindow(roomId: string, display: string, entries: Time
 
   useLayoutEffect(() => stopGlide, [request, stopGlide]);
   useLayoutEffect(restore, [restore, range.start, range.end]);
+  useLayoutEffect(() => { mounted.current = true; }, []);
   useLayoutEffect(() => {
     if (!view.current || !content.current) return;
     const observer = new ResizeObserver(restore);

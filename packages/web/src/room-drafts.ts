@@ -1,9 +1,10 @@
 import { messageMediaLimits, type ImageMimeType, type RoomFileReference } from "@myharness/shared";
 
 export interface DraftImage { id: string; name: string; mimeType: ImageMimeType; file: File; url: string }
+export interface DraftQuote { id: number; label: string }
 
 interface DraftState {
-  content: { text: string; reviewTaskHead?: string; recipient?: "team"; recipientRoleId?: string };
+  content: { text: string; reviewTaskHead?: string; recipient?: "team"; recipientRoleId?: string; quote?: DraftQuote };
   images: DraftImage[];
   references: RoomFileReference[];
   phase?: "encoding" | "sending";
@@ -41,6 +42,7 @@ function readContent(id: string): DraftState["content"] {
     const saved = JSON.parse(localStorage.getItem(draftKey(id)) ?? "null");
     if (typeof saved?.text === "string") {
       return { text: saved.text, reviewTaskHead: typeof saved.reviewTaskHead === "string" ? saved.reviewTaskHead : undefined,
+        ...(Number.isSafeInteger(saved.quote?.id) && saved.quote.id > 0 && typeof saved.quote.label === "string" && { quote: saved.quote }),
         ...(saved.recipient === "team" ? { recipient: "team" } :
           typeof saved.recipientRoleId === "string" && { recipientRoleId: saved.recipientRoleId }) };
     }
@@ -77,8 +79,9 @@ export function roomDraft(id: string): RoomDraft {
       const next = { ...value, ...changes };
       if (next.content !== value.content) {
         try {
-          if (next.content.text) localStorage.setItem(draftKey(id), JSON.stringify(next.content));
-          else localStorage.removeItem(draftKey(id));
+          if (next.content.text || next.content.quote || next.content.recipient || next.content.recipientRoleId) {
+            localStorage.setItem(draftKey(id), JSON.stringify(next.content));
+          } else localStorage.removeItem(draftKey(id));
           saved = true;
         } catch { saved = false; }
       }

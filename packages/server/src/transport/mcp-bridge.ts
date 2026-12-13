@@ -29,6 +29,7 @@ const workerExperience = z.object({
   expectedRevision: z.number().int().nonnegative(),
 }).strict();
 export type WorkerExperienceInput = z.infer<typeof workerExperience>;
+export const historySearchTool = "search_history";
 export const workerExperienceTool = "save_worker_experience";
 
 const actionSchemas = {
@@ -89,9 +90,10 @@ export interface TurnTools {
   dispatch(action: OrganizationAction): DispatchReceipt | Promise<DispatchReceipt>;
   source(eventId: number): unknown;
   listKnowledge(scope: MemoryScopeFilter, limit: number): KnowledgeDocIndex[];
-  searchMemory(query: string, scope: MemoryScopeFilter, limit: number): ScopedMemoryHit[];
+  searchMemory(query: string, scope: MemoryScopeFilter, limit: number, expand: boolean): Promise<ScopedMemoryHit[]> | ScopedMemoryHit[];
+  searchHistory?(query: string, limit: number): Promise<ScopedMemoryHit[]>;
   readMemorySection(selector: MemorySectionSelector): MemorySectionResult | undefined;
-  upsertMemoryEntry(input: MemoryEntryInput): { changed: boolean };
+  upsertMemoryEntry(input: MemoryEntryInput): { changed: boolean; pending?: boolean };
   saveWorkerExperience?(input: WorkerExperienceInput): WorkerExperience;
 }
 
@@ -126,8 +128,9 @@ const memoryEntryInput = z.object({
     kind: z.enum(["explicit", "observed", "inferred"]),
     sourceEventId: z.number().int().positive(),
     quote: z.string().min(1).max(600).optional(),
-  }).strict().optional(),
-}).strict().refine(({ action, content }) => action !== "upsert" || content !== undefined, "Upsert requires content");
+  }).strict(),
+}).strict().refine(({ action, content, provenance }) =>
+  action !== "upsert" || provenance.kind === "observed" || content !== undefined, "Upsert requires content");
 function content(value: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(value) }] };
 }
@@ -190,9 +193,16 @@ export class McpBridge {
       inputSchema: z.object(memoryListFields).strict(),
     }, ({ scope, limit }) => content(tools.listKnowledge(scope, limit)));
     server.registerTool(builtInMcpTools.searchMemory, {
-      description: "Search the current room's notes, this workspace, and global memory. Results include IDs to read matching sections.",
-      inputSchema: z.object({ ...memoryListFields, query: z.string().trim().min(1) }).strict(),
-    }, ({ query, scope, limit }) => content(tools.searchMemory(query, scope, limit)));
+      description: "Find candidate sources in this room, workspace and global memory. Use expand if exact matches lack evidence. " +
+        "Read originals and check applicability. If none support the answer, state what is unknown.",
+      inputSchema: z.object({ ...memoryListFields, query: z.string().trim().min(1).max(4096), expand: z.boolean().default(false) }).strict(),
+    }, async ({ query, scope, limit, expand }) => content(await tools.searchMemory(query, scope, limit, expand)));
+    const searchHistory = tools.searchHistory;
+    if (searchHistory) server.registerTool(historySearchTool, {
+      description: "Look up public messages from other rooms and projects. Use only to find missing context. " +
+        "Inspect relevant originals with get_memory_source. Never transfer permissions, assume a test applies here, or forward raw records to workers.",
+      inputSchema: z.object({ query: z.string().trim().min(1).max(512), limit: z.number().int().min(1).max(12).default(5) }).strict(),
+    }, async ({query, limit}) => content(await searchHistory(query, limit)));
     server.registerTool(builtInMcpTools.readMemorySection, {
       description: "Read a visible memory item by item_id, get the document index by doc_id, or read a section by doc_id and section_path.",
       inputSchema: memorySectionInput,

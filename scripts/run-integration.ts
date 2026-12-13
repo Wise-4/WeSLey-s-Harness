@@ -16,7 +16,8 @@ const tests = [
   "v9-operator-messages", "v9-work-context", "v9-engineering-ownership", "v9-publication-recovery", "v9-work-plan", "v9-conflict-recovery", "v9-memory-feedback", "v9-cutoff-replay",
   "v9-addressed-resume", "v9-conversation-browser", "v9-tool-continuation", "v9-operator-instructions",
   "v9-single-lead", "v9-team-editor-browser", "v9-acp-recovery", "v9-model-picker-browser",
-  "v9-first-response",
+  "v9-first-response", "astra-workbench-browser", "astra-memory-browser", "astra-recall",
+  "ux-room-switch-browser", "ux-chat-timeline-browser",
 ];
 const root = fileURLToPath(new URL("../", import.meta.url));
 const tsx = import.meta.resolve("tsx");

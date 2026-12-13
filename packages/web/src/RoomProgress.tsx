@@ -1,15 +1,19 @@
 import { ArrowUpRight, Check, ChevronRight, Circle, CircleAlert, CircleCheck, GitBranch, GitCommitHorizontal, GitMerge,
-  ListChecks, LoaderCircle, MessageCircle, Play, RefreshCw } from "lucide-react";
+  History, ListChecks, LoaderCircle, MessageCircle, Play, RefreshCw } from "lucide-react";
 import { useMemo, useState } from "react";
-import type { ExecutionNode, RoleProfile, RoomProposal } from "@myharness/shared";
+import type { ExecutionNode, RoleProfile, RoomProposal, WorkMilestone } from "@myharness/shared";
+import type { RoomDirectory } from "./use-room-directory.js";
 import { errorText } from "./api.js";
 import type { ProposalView } from "./use-proposal.js";
-import { MessageMarkdown } from "./Chat.js";
+import { firstMessageLine, MessageMarkdown } from "./MessageMarkdown.js";
 import { RoleAvatar } from "./Avatar.js";
 import { statusLabels, type ConfigOption, type MessageDraft, type RoomDetail } from "./types.js";
 import "./progress.css";
 
 interface ProgressProps {
+  timeline: boolean;
+  milestones: RoomDirectory<WorkMilestone>;
+  onTimeline(show: boolean): void;
   plan: ProposalView;
   room: RoomDetail;
   roles: RoleProfile[];
@@ -90,6 +94,46 @@ const stages = { queued: "排队中", running: "进行中", committed: "待整�
 const coverage = { functional: "功能", quality: "工程质量", performance: "性能" };
 const verdict = { passed: "已通过", not_applicable: "不适用", unverified: "未验证" };
 
+const milestoneTime = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+
+function milestoneTitle(item: WorkMilestone) {
+  switch (item.kind) {
+    case "human_message": return item.id === item.taskSourceEventId ? "原始委托" : "用户补充与决定";
+    case "decision_requested": return "请求拍板";
+    case "work_proposed": return "确认的方案";
+    case "agent_assigned": return "分派任务";
+    case "work_inputs_bound": return "确定执行基线";
+    case "work_progress": return item.stage === "merged" ? "已整合" : "整合冲突";
+    case "agent_artifact": return "子任务产出";
+    case "test_result": return item.exitCode === 0 ? "验证通过" : "验证未通过";
+    case "work_audit": return item.verdict === "pass" ? "审查通过" : "审查要求修订";
+    case "technical_result": return "技术结论";
+    case "commit_created": return "提交到本地";
+    case "briefing": return "答复";
+    default: return "原始记录";
+  }
+}
+
+function WorkTimeline({ milestones, onLocateEvent }: Pick<ProgressProps, "milestones" | "onLocateEvent">) {
+  const { items, failed, ready, request } = milestones;
+  return <>
+    {failed ? <p role="alert" className="mh-inspector-error">时间线加载失败 <button type="button" className="mh-progress-link" onClick={request}>重试</button></p>
+      : !ready ? <p role="status" className="mh-inspector-empty">正在读取任务记录…</p>
+      : !items.length && <p className="mh-inspector-empty">这次委托还没有记录。</p>}
+    <ol className="mh-task-timeline" aria-label="本次委托的时间线">
+      {items.toReversed().map(item => <li key={item.id}>
+        <button type="button" onClick={() => onLocateEvent(item.id)} title="定位到这条原始记录"
+          data-warning={item.stage === "conflict" || item.verdict === "revise" || item.exitCode !== undefined && item.exitCode !== 0 || undefined}>
+          <span><strong>{milestoneTitle(item)}</strong><time title={new Date(item.createdAt).toLocaleString("zh-CN")}>{milestoneTime.format(item.createdAt)}</time>
+            <ArrowUpRight size={13} /></span>
+          {item.summary && <span>{firstMessageLine(item.summary)}</span>}
+          {item.tree && <code title={item.tree}>树 {item.tree.slice(0, 9)}</code>}
+        </button>
+      </li>)}
+    </ol>
+  </>;
+}
+
 function Assignments({ nodes, roles, integrated, onNode }: {
   nodes: ExecutionNode[]; roles: RoleProfile[]; integrated: Set<string | undefined>; onNode(node: ExecutionNode): void;
 }) {
@@ -108,7 +152,7 @@ function Assignments({ nodes, roles, integrated, onNode }: {
   })}</ul>;
 }
 
-function Work({ room, roles, busy, onResume, onDiff, onDelivery, onNode, onLocateEvent }: ProgressProps) {
+function Work({ room, roles, busy, onResume, onDiff, onDelivery, onNode, onLocateEvent, timeline, milestones, onTimeline }: ProgressProps) {
   const state = room.taskState;
   const org = state.organization!;
   const engine = org.engineering;
@@ -121,12 +165,19 @@ function Work({ room, roles, busy, onResume, onDiff, onDelivery, onNode, onLocat
   const done = org.phase === "done";
   const current = engine ? phases[engine.stage] : statusLabels[room.status];
   const decision = org.decision;
-  const title = decision ? "需要你决定" : paused ? result ? "结论已保存，简报中断" : "主任务已暂停"
+  const blocked = room.status === "needs_check" || room.status === "stopping";
+  const title = blocked ? statusLabels[room.status] : decision ? "需要你决定" : paused ? result ? "结论已保存，简报中断" : "主任务已暂停"
     : done ? result?.kind === "change" ? "改动已验收" : "已完成" : current;
   const source = org.conversationPlanEventId ?? state.taskSourceEventId;
-  const branch = org.target?.defaultBranch ?? (result?.commit && state.deliveryTarget?.defaultBranch);
+  const branch = org.target?.defaultBranch ?? (result?.commit && result.commit === state.finalCommitSha && state.deliveryTarget?.defaultBranch);
   const base = org.target?.head ?? (org.evidence && state.baseCommitSha);
-  const audit = engine?.audit;
+  const snapshot = result?.snapshot;
+  const evidence = org.evidence && (!snapshot || org.evidence.tree === snapshot.worktreeTree &&
+    org.evidence.head === snapshot.head && org.evidence.indexTree === snapshot.indexTree) ? org.evidence : undefined;
+  const tree = snapshot?.worktreeTree ?? evidence?.tree;
+  const audit = engine?.audit && engine.audit.acceptanceRevision === engine.acceptanceRevision &&
+    (!tree || engine.audit.snapshot.worktreeTree === tree && engine.audit.snapshot.head === (snapshot?.head ?? evidence?.head) &&
+      engine.audit.snapshot.indexTree === (snapshot?.indexTree ?? evidence?.indexTree)) ? engine.audit : undefined;
   const latestMaterial = org.materialEventIds?.at(-1);
   const reviewer = audit && org.nodes.find(node => node.id === audit.nodeId);
   const models = useMemo(() => {
@@ -149,13 +200,18 @@ function Work({ room, roles, busy, onResume, onDiff, onDelivery, onNode, onLocat
   const summary = result?.summary ?? org.briefing?.summary;
   const acceptance = engine?.acceptance ?? [];
   const stopReason = state.pauseReason;
-  const next = decision ? "请在对话中选择方案，Astra 会沿用已有结果。" : paused || done ? undefined
+  const next = blocked ? undefined : decision ? "请在对话中选择方案，Astra 会沿用已有结果。" : paused ? undefined
+    : done ? delivered ? "已合入目标分支。" : commit && state.finalCommitSha === commit ? "本地提交待合入，先核对下方的验证依据。"
+      : result?.limitations[0] ? "未验证 · " + result.limitations[0] : undefined
     : conflicts.length ? `${conflicts.length} 项存在冲突。Astra 负责整合，完成后重新验证。`
-    : engine?.stage === "implement" && workers.length > integrated.size ? "整合完成后会对整体改动做回归验证。"
+    : engine?.stage === "implement" ? "整合完成后会对整体改动做回归验证。"
     : engine?.stage === "verify" ? "回归通过后，由独立会话审查同一份改动。"
-    : engine?.stage === "audit" ? "独立核对功能、工程质量和性能，再交给 Astra 验收。" : undefined;
+    : engine?.stage === "audit" ? "独立核对功能、工程质量和性能，再交给 Astra 验收。"
+    : engine?.stage === "accept" ? "Astra 正在核对审查结论与候选版本。"
+    : engine?.stage === "understand" ? "先核对问题和验收条件。" : undefined;
   return <section className="mh-current-work" aria-label="当前任务">
-    <header className="mh-progress-heading" data-tone={paused || decision ? "warning" : undefined}>
+    <div className="mh-work-overview">
+    <header className="mh-progress-heading" data-tone={paused || decision || blocked ? "warning" : undefined}>
       {done ? <CircleCheck size={18} /> : paused ? <CircleAlert size={18} /> : <ListChecks size={18} />}
       <h2>{title}</h2>
       {source && <button type="button" className="mh-progress-link" onClick={() => onLocateEvent(source)}>
@@ -165,26 +221,32 @@ function Work({ room, roles, busy, onResume, onDiff, onDelivery, onNode, onLocat
       ? "你已停止上一轮。" : stopReason ?? current}</p>}
     {paused && !decision && !room.archivedAt && !state.processCheck && <button type="button" className="button secondary"
       disabled={busy || room.hasActiveJob} onClick={onResume}><Play size={14} />{result ? "只重试简报" : "继续主任务"}</button>}
-    {summary ? <div className="mh-work-summary"><MessageMarkdown text={summary} /></div>
-      : <p className="mh-work-goal">{acceptance[0] || org.assignment?.goal || org.request}</p>}
+    <p className="mh-work-goal">{firstMessageLine(summary || acceptance[0] || org.assignment?.goal || org.request)}</p>
+    {!done && workers.length > 0 && <progress value={integrated.size} max={workers.length} aria-label="子任务整合进度" />}
+    {next && <p className="mh-work-next" data-warning={!!conflicts.length || !!decision || next.startsWith("未验证") || undefined}>{next}</p>}
+    {state.taskSourceEventId && <div className="mh-work-switch" role="group" aria-label="进展明细">
+      <button type="button" aria-pressed={!timeline} onClick={() => onTimeline(false)}><ListChecks size={14}/>任务清单</button>
+      <button type="button" aria-pressed={timeline} onClick={() => onTimeline(true)}><History size={14}/>时间线</button>
+    </div>}
+    </div>
+    {timeline ? <WorkTimeline milestones={milestones} onLocateEvent={onLocateEvent} /> : <>
     {acceptance.length > 1 && <details><summary>查看 {acceptance.length} 项验收条件</summary>
       <ol>{acceptance.map((item, i) => <li key={i}>{item}</li>)}</ol>
     </details>}
     {(branch || base) && <div className="mh-work-branch"><GitBranch size={14} /><span>{branch ?? "任务基线"}</span>
       {base && <code title={base}>{base.slice(0, 8)}</code>}</div>}
-    {next && <p className="mh-work-next" data-warning={!!conflicts.length || !!decision || undefined}>{next}</p>}
     {latestMaterial && <button type="button" className="mh-progress-link" onClick={() => onLocateEvent(latestMaterial)}>
       查看最近补充 <ArrowUpRight size={14} /></button>}
     {!done && workers.length > 0 && <div className="mh-progress-section">
       <div className="mh-progress-heading"><h3>任务分工</h3><span>已整合 {integrated.size} / {workers.length}</span></div>
-      <progress value={integrated.size} max={workers.length} aria-label="子任务整合进度" />
       {assignments}
     </div>}
-    {(org.evidence || audit || result) && <div className="mh-work-evidence">
+    {(evidence || audit || result) && <div className="mh-work-evidence">
       <div className="mh-progress-heading"><h3>{commit ? "验证与交付" : "验证依据"}</h3>
-        {org.evidence && <button type="button" className="mh-progress-link" onClick={onDiff}>查看变更<ChevronRight size={14} /></button>}
+        {evidence && <button type="button" className="mh-progress-link" onClick={onDiff}>查看变更<ChevronRight size={14} /></button>}
       </div>
-      {org.evidence && <div><span>回归验证</span><strong data-passed={org.evidence.exitCode === 0}>{org.evidence.exitCode === 0 ? "通过" : "失败"}</strong></div>}
+      {evidence && <div><span>回归验证</span><strong data-passed={evidence.exitCode === 0}>{evidence.exitCode === 0 ? "通过" : "失败"}</strong></div>}
+      {tree && <div><span>验证树</span><code title={tree}>{tree.slice(0, 9)}</code></div>}
       {audit && <details className="mh-audit-record">
         <summary>独立审查 · {audit.verdict === "pass" ? "通过" : "需修订"}{sameModel && " · " + sameModel}</summary>
         {reviewerHandle && <small>@{reviewerHandle} · 独立会话 </small>}{model && <code>{model}</code>}
@@ -206,6 +268,7 @@ function Work({ room, roles, busy, onResume, onDiff, onDelivery, onNode, onLocat
       <summary>任务分工 · 已整合 {integrated.size} / {workers.length}</summary>
       {assignments}
     </details>}
+    </>}
   </section>;
 }
 

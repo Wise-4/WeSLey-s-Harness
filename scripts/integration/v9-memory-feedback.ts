@@ -8,6 +8,7 @@ import { summarizeWorkerCombinations, type WorkerExecutionSnapshot } from "../..
 import { Store, type RoomRecord } from "../../packages/server/src/storage/store.js";
 import { MemoryProfiles } from "../../packages/server/src/storage/memory-profiles.js";
 import { memoryProfileContext } from "../../packages/server/src/runtime/memory-context.js";
+import { Retention } from "../../packages/server/src/runtime/retention.js";
 import { workerExecutionSnapshot, workerSelectionEvidence } from "../../packages/server/src/storage/worker-attribution.js";
 
 const command = { command: process.execPath, args: ["verify.mjs"] };
@@ -42,7 +43,7 @@ try {
   const room = create("room");
   const sibling = create("sibling");
   const foreign = create("foreign", "other");
-  const statement = "Ferry 由公司免费提供。慢任务可以排队，先保证验证。";
+  const statement = "请记住，Ferry 由公司免费提供。记住，慢任务可以排队，先保证验证。";
   const human = store.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: statement });
   const source = human.id;
   room.taskState.taskSourceEventId = source;
@@ -86,6 +87,41 @@ try {
   profiles.undo(room, revised.id);
   assert.deepEqual(profiles.read("preference"), initial);
   assert.throws(() => profiles.undo(room, revised.id), /already been undone/);
+  for (const [text,excerpt,action] of [
+    ["我不喜欢用英文回复","用英文回复","upsert"],
+    ["以后回复能用英语吗，先帮我分析一下","以后回复能用英语吗，先帮我分析一下","upsert"],
+    ["删除临时日志文件","删除临时日志文件","remove"],
+    ["不要删除费用偏好","删除费用偏好","remove"],
+    ["不要删除费用偏好","不要删除费用偏好","remove"],
+  ] as const) {
+    const statement = store.appendEvent(room,{kind:"human_message",actorType:"human",actorId:"operator",contentText:text});
+    assert.throws(()=>profiles.upsert(room,role.id,write("preference","cost",excerpt,{action,
+      provenance:{kind:"explicit",sourceEventId:statement.id,quote:excerpt}})),/complete operator statement/u);
+  }
+  assert.deepEqual(profiles.read("preference"),initial);
+  assert.throws(()=>profiles.upsert(room,role.id,write("facts","stale","",{action:"remove"})),/source event/u);
+  for (const [target, key, text] of [
+    ["preference", "cost", "删除项目事实 stale"],
+    ["facts", "stale", "删除刚才记录的费用偏好"],
+    ["preference", "cost", "删除偏好 reply-language"],
+    ["preference", "cost", "删除偏好：报告和项目事实"],
+    ["preference", "cost", "删除偏好：reply-language"],
+    ["facts", "stale", "删除项目事实 other"],
+  ] as const) {
+    const request = store.appendEvent(room, {kind:"human_message",actorType:"human",actorId:"operator",contentText:text});
+    assert.throws(()=>profiles.upsert(room,role.id,write(target,key,"",{action:"remove",
+      provenance:{kind:"explicit",quote:text,sourceEventId:request.id}})),/complete operator statement/u);
+  }
+  assert.deepEqual(profiles.read("preference"),initial);
+  const sharedSource = (key:string,quote:string) => profiles.upsert(sibling,role.id,write("preference",key,quote,{
+    provenance:{kind:"explicit",sourceEventId:siblingSource.id,quote},
+  })).event!;
+  const one=sharedSource("cost-2","Ferry 由公司免费提供。");
+  const two=sharedSource("queue-2","慢任务可以排队，先保证验证。");
+  profiles.undo(sibling,two.id);
+  assert(store.withdrawnMessage(siblingSource),"A complete message contains the revoked sentence");
+  assert(profiles.read("preference").evidence?.some(e=>e.updateEventId===one.id),"Keep the valid preference from that same message");
+  profiles.undo(sibling,one.id);
   const remove = write("preference", "cost", "", { action: "remove" });
   assert.throws(() => profiles.upsert(room, role.id, remove), /source event/);
   const quote = "删除刚才记录的费用偏好";
@@ -101,22 +137,29 @@ try {
       provenance: { kind: "observed", sourceEventId },
     })), /successful independent verification/);
   }
-  const observed = profiles.upsert(room, role.id, write("facts", "build", "Verified build command", {
+  const observed = profiles.upsert(room, role.id, write("facts", "build", "Entire product verified", {
     provenance: { kind: "observed", sourceEventId: passed.id },
   })).event!;
   const inference = profiles.upsert(room, role.id, write("facts", "routing", "Ferry should be the default", {
-    provenance: { kind: "inferred", sourceEventId: source },
-  })).event!;
+    provenance: { kind: "inferred", sourceEventId: selfReport.id },
+  }));
   const factProfile = profiles.read("facts", "primary");
-  assert.match(factProfile.markdown, /\[待验证推断\] Ferry should be the default/);
-  assert.match(memoryProfileContext(profiles, "primary", false), /unverified inference/);
+  assert(factProfile.markdown.includes("verify.mjs") && !factProfile.markdown.includes("Entire product verified"));
+  assert.deepEqual(inference,{ changed: false, pending: true });
+  assert(!memoryProfileContext(profiles,"primary",false).includes("Ferry"));
   const hits = store.searchScopedMemory({ workspaceId: "primary", roomId: room.id }, "Ferry", "workspace");
-  assert(hits.some(hit => hit.snippet.includes("[待验证推断]")));
+  assert.equal(hits.length,0);
+  const [candidate] = store.candidates(room.workspaceId);
+  assert.equal(candidate!.target,"facts");
+  assert.deepEqual(store.candidates(foreign.workspaceId),[]);
+  const approval = new Retention(store,profiles,()=>{}).resolve(room,candidate!.id,"accept","Use Ferry for this project");
+  assert(memoryProfileContext(profiles,"primary",false).includes("Use Ferry for this project"));
   assert.equal(store.searchScopedMemory({ workspaceId: "other", roomId: foreign.id }, "Ferry", "workspace").length, 0);
-  profiles.undo(room, inference.id);
+  profiles.undo(room,approval.updateEventId!);
+  assert(!memoryProfileContext(profiles,"primary",false).includes("Ferry"));
   assert.deepEqual(profiles.read("facts", "primary").evidence?.map(e => e.updateEventId), [observed.id]);
   const beforeEdit = profiles.read("facts", "primary");
-  profiles.save("facts", "primary", beforeEdit.markdown.replace("Verified build command", "Operator corrected the command"), beforeEdit.revision);
+  profiles.save("facts", "primary", beforeEdit.markdown.replace("verify.mjs", "changed.mjs"), beforeEdit.revision);
   assert.equal(profiles.read("facts", "primary").evidence, undefined);
   assert.throws(() => profiles.upsert(room, role.id, write("facts", "unverified", "Unsourced fact")), /source event/);
 

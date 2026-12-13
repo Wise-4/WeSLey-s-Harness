@@ -172,6 +172,17 @@ async function handleKnowledgeMemory(runtime: RoomRuntime, request: IncomingMess
     if (scope === "all" || scope === "global") readMemoryProfile(runtime.memoryProfiles, "preference");
     if (workspaceId && (scope === "all" || scope === "workspace")) readMemoryProfile(runtime.memoryProfiles, "facts", workspaceId);
   };
+  if (action === "candidates" && method === "GET" && parts.length === 3) {
+    const workspaceId = context("workspace").workspaceId!;
+    return respond(response, 200, { candidates: store.candidates(workspaceId), semantic: runtime.recall.state });
+  }
+  if (action === "candidates" && method === "POST" && id && parts.length === 4) {
+    const body = await readJsonBody(request, 4096) as Record<string, unknown>;
+    if (!body || (body.action !== "accept" && body.action !== "dismiss")) throw new HttpError(400, "Invalid decision");
+    const room = runtime.getRoom(memoryString(body.roomId, "roomId", 128));
+    const text = body.content === undefined ? undefined : memoryString(body.content, "content", 512);
+    return respond(response, 200, runtime.retention.resolve(room, memoryNumber(id, "id", 1), body.action, text));
+  }
   if (action === "profile" && parts.length === 3 && (method === "GET" || method === "PUT")) {
     const target = memoryProfileTarget(query.get("target"));
     if (target === "preference" && query.has("workspaceId")) throw new HttpError(400, "Personal preference is global");
@@ -193,7 +204,7 @@ async function handleKnowledgeMemory(runtime: RoomRuntime, request: IncomingMess
     const search = query.get("query")?.trim();
     sync(visible, scope);
     return respond(response, 200, search
-      ? { hits: store.searchScopedMemory(visible, memoryString(search, "query", 4096), scope, limit, offset) }
+      ? { hits: await runtime.recall.search(visible, memoryString(search, "query", 4096), scope, limit, offset) }
       : { docs: store.listKnowledge(visible, scope, limit, offset) });
   }
   if (method === "GET" && action === "section" && parts.length === 3) {
@@ -420,10 +431,21 @@ async function handleApi(
         response.off("close", cancel);
       }
     }
+    if (get && action === "history-context" && parts.length === 4) {
+      const ids = url.searchParams.getAll("eventId").map(value => memoryNumber(value, "eventId", 1));
+      if (!ids.length || ids.length > 100 || new Set(ids).size !== ids.length) {
+        throw new HttpError(400, "Expected 1 to 100 unique history event IDs");
+      }
+      const context = runtime.store.roomHistoryContext(id, ids);
+      if (!context) throw new HttpError(404, "Decision or memory update not found in this room");
+      return respond(response, 200, context);
+    }
     if (get && action === "events" && parts.length === 4) {
-      const before = url.searchParams.get("beforeId");
+      const cursors = (["beforeId", "aroundId", "afterId"] as const).filter(key => url.searchParams.has(key));
+      const key = cursors[0];
+      if (key && (cursors.length !== 1 || url.searchParams.getAll(key).length !== 1)) throw new HttpError(400, "Expected one event cursor");
       const limit = memoryNumber(url.searchParams.get("limit") ?? "50", "limit", 1, 100);
-      return respond(response, 200, runtime.roomEvents(id, before === null ? undefined : memoryNumber(before, "beforeId", 1), limit));
+      return respond(response, 200, runtime.roomEvents(id, key && memoryNumber(url.searchParams.get(key)!, key, 1), limit, key));
     }
     if (get && action === "agent-history") {
       if (parts.length === 4) {
@@ -446,7 +468,8 @@ async function handleApi(
     }
     if (get && action === "milestones" && parts.length === 4) {
       const after = memoryNumber(url.searchParams.get("afterId") ?? "0", "afterId", 0);
-      return respond(response, 200, runtime.roomMilestones(id, after));
+      const task = url.searchParams.get("taskId");
+      return respond(response, 200, runtime.roomMilestones(id, after, task === null ? undefined : memoryNumber(task, "taskId", 1)));
     }
     if (request.method === "DELETE" && action === "queue" && (parts.length === 4 || key && parts.length === 5)) {
       return respond(response, 200, runtime.cancelQueued(id, key));
@@ -582,6 +605,10 @@ export async function startHttpServer(runtime: RoomRuntime, onMcp: McpHandler, {
       resolve((server.address() as AddressInfo).port);
     });
   });
+  // 全局候选也可能在另一房间确认。只给当前打开的房间推送各自可见的数量。
+  runtime.store.onCandidatesChanged = () => {
+    for (const roomId of new Set(subscriptions.values())) runtime.publishCandidateCount(roomId);
+  };
   const unsubscribe = runtime.subscribe((envelope) => {
     let encoded: string | undefined;
     for (const [client, roomId] of subscriptions) {
@@ -614,6 +641,7 @@ export async function startHttpServer(runtime: RoomRuntime, onMcp: McpHandler, {
     url: `http://${bindAddress}:${listenPort}`,
     close(): Promise<void> {
       return closing ??= new Promise((resolve, reject) => {
+        runtime.store.onCandidatesChanged = undefined;
         unsubscribe();
         for (const client of sockets.clients) client.terminate();
         sockets.close();

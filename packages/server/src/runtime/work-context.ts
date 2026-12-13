@@ -11,9 +11,11 @@ interface ContextSelection {
   nodeId?: string;
   afterEventId?: number;
   dialogueRoleId?: string;
+  externalReader?: boolean;
 }
 
 export interface PreparedWorkContext {
+  historyIds: number[];
   prompt: string;
   delivery: Omit<WorkContextDelivery, "state">;
   stoppedRequests: Set<number>;
@@ -89,15 +91,25 @@ export function prepareWorkContext(store: Store, room: RoomRecord, selection: Co
   const { throughEventId, requestEventId, nodeId, afterEventId = 0, dialogueRoleId } = selection;
   const organization = room.taskState.organization;
   const taskSourceEventId = room.taskState.taskSourceEventId;
+  // 本轮明确引用的原话优先于增量游标。引用只交付正文，不恢复旧动作或旧附件。
+  const request = requestEventId && requestEventId <= throughEventId ? store.getEvent(room.workspaceId, requestEventId) : undefined;
+  const quoted = new Set(request?.roomId === room.id && request.kind === "human_message"
+    ? (request.payload as { sourceEventIds?: number[] } | undefined)?.sourceEventIds : undefined);
   const sourceEventIds = [...new Set([
-    ...(organization?.steeringEventIds?.toReversed() ?? []), requestEventId, ...(selection.sourceEventIds ?? []),
+    requestEventId, ...quoted, ...(organization?.steeringEventIds?.toReversed() ?? []), ...(selection.sourceEventIds ?? []),
     ...(organization?.materialEventIds?.toReversed() ?? []), taskSourceEventId,
     ...(organization?.sourceEventIds?.toReversed() ?? []),
-  ].filter((id): id is number => id !== undefined && (id > afterEventId || id === requestEventId)))];
+  ].filter((id): id is number => id !== undefined && (id > afterEventId || id === requestEventId || quoted.has(id))))];
+  const historyIds = new Set<number>();
   const history = store.contextHistory(room.id, throughEventId, sourceEventIds, afterEventId).filter(event => {
-    const reply = event.payload as { sideDiscussion?: boolean; requestEventId?: number } | undefined;
-    return !(afterEventId && event.kind === "agent_message" && event.actorId === dialogueRoleId &&
-      reply?.sideDiscussion && reply.requestEventId !== undefined && reply.requestEventId <= afterEventId);
+    const reply = event.payload as { sideDiscussion?: boolean; requestEventId?: number; externalHistory?: boolean; historyIds?: number[] } | undefined;
+    if (!quoted.has(event.id) && afterEventId && event.kind === "agent_message" && event.actorId === dialogueRoleId &&
+        reply?.sideDiscussion && reply.requestEventId !== undefined && reply.requestEventId <= afterEventId) return false;
+    if (event.id !== requestEventId && store.withdrawnMessage(event)) return false;
+    if (!reply?.externalHistory) return true;
+    if (!selection.externalReader || !reply.historyIds || !store.visibleHistory(room.id,reply.historyIds,throughEventId)) return false;
+    for (const id of reply.historyIds) historyIds.add(id);
+    return true;
   });
   const byId = new Map(history.map(event => [event.id, event]));
   const pinned = sourceEventIds.flatMap(id => byId.has(id) ? [byId.get(id)!] : []);
@@ -109,7 +121,7 @@ export function prepareWorkContext(store: Store, room: RoomRecord, selection: Co
   ].filter(Boolean).join(" "));
   const assignments = afterEventId ? [] : store.workAssignments(room.id, throughEventId, sourceEventIds);
   const candidates = [...pinned, ...recalled, ...assignments, ...history.reverse()];
-  const stoppedRequests = store.stoppedDialogueRequests(room.id, afterEventId, throughEventId);
+  const stoppedRequests = store.stoppedDialogueRequests(room.id, quoted.size ? Math.min(afterEventId, ...quoted) : afterEventId, throughEventId);
   const receipts = taskSourceEventId === undefined ? []
     : store.taskAttemptReceipts(room.id, taskSourceEventId, throughEventId);
   const includedReceipts: WorkAttemptReceipt[] = [];
@@ -149,6 +161,7 @@ export function prepareWorkContext(store: Store, room: RoomRecord, selection: Co
     encodeContext(context) + "\n</work_context>\n\n";
   return {
     prompt,
+    historyIds: [...historyIds],
     stoppedRequests,
     delivery: {
       version: 1, throughEventId, requestEventId, taskSourceEventId,

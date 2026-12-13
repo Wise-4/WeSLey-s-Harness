@@ -1,7 +1,7 @@
 import { roomMilestoneLabels, type RoomMilestone } from "@myharness/shared";
 import { ChevronDown, ChevronUp, List, RotateCcw } from "lucide-react";
 import { memo, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
-import { api, roomPath } from "./api.js";
+import { useRoomDirectory } from "./use-room-directory.js";
 import "./room-navigator.css";
 
 const itemHeight = 40;
@@ -27,7 +27,6 @@ function adjacentTurn(items: RoomMilestone[], current: number, step: -1 | 1) {
 }
 
 const milestoneText = ({ kind, summary }: RoomMilestone) => summary || roomMilestoneLabels[kind];
-type MilestoneIndex = { milestones: RoomMilestone[]; throughId: number };
 
 export const RoomNavigator = memo(function RoomNavigator({
   roomId, latestEventId, prefetch, readingEventId, onJump, pendingId, failure, onRetry,
@@ -41,38 +40,15 @@ export const RoomNavigator = memo(function RoomNavigator({
   failure?: string;
   onRetry: () => void;
 }) {
-  const [items, setItems] = useState<RoomMilestone[]>([]);
-  const [requested, setRequested] = useState(false);
-  const [hasIndex, setHasIndex] = useState(false);
-  const [indexFailed, setIndexFailed] = useState(false);
-  const [attempt, setAttempt] = useState(0);
+  const { items, ready: hasIndex, failed: indexFailed, request } = useRoomDirectory(roomId, latestEventId, !!prefetch);
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
   const [firstRow, setFirstRow] = useState(0);
-  const through = useRef<number | undefined>(undefined);
   const root = useRef<HTMLElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const listId = useId();
   const current = currentIndex(items, readingEventId);
-  const enabled = prefetch || requested || hasIndex;
-
-  useEffect(() => {
-    if (!enabled) return;
-    if (through.current !== undefined && (latestEventId ?? 0) <= through.current && !indexFailed) return;
-    const controller = new AbortController();
-    void api<MilestoneIndex>(roomPath(roomId) + `/milestones?afterId=${through.current ?? 0}`, { signal: controller.signal })
-      .then(({ milestones, throughId }) => {
-        if (controller.signal.aborted) return;
-        through.current = throughId;
-        if (milestones.length) setItems((previous) => [...previous, ...milestones]);
-        setHasIndex(true);
-        setIndexFailed(false);
-      }).catch(() => {
-        if (!controller.signal.aborted) setIndexFailed(true);
-      });
-    return () => controller.abort();
-  }, [enabled, roomId, latestEventId, attempt]);
 
   useLayoutEffect(() => {
     if (!open || !list.current) return;
@@ -135,7 +111,7 @@ export const RoomNavigator = memo(function RoomNavigator({
   const end = Math.min(items.length, firstRow + viewportRows + overscanRows + 1);
   const activeRendered = active >= start && active < end;
   return <nav ref={root} className="mh-room-navigator" aria-label="对话导航"
-    onMouseEnter={() => setRequested(true)} onFocus={() => setRequested(true)} onKeyDown={(event) => {
+    onMouseEnter={request} onFocus={request} onKeyDown={(event) => {
     if (open && event.key === "Escape") {
       event.stopPropagation();
       setOpen(false);
@@ -144,7 +120,7 @@ export const RoomNavigator = memo(function RoomNavigator({
   }}>
     <button ref={trigger} className="icon-button" type="button" aria-label="对话目录" title="对话目录"
       aria-expanded={open} aria-controls={open ? listId : undefined} onClick={() => {
-        setRequested(true);
+        request();
         setOpen((value) => !value);
       }}><List size={15} /></button>
     <button className="icon-button" type="button" aria-label="上一轮" title="上一轮"
@@ -168,7 +144,7 @@ export const RoomNavigator = memo(function RoomNavigator({
       </div>}
       {open && <>
         <div className="mh-navigator-header"><strong>对话目录</strong><span>{items.length} 个定位点</span></div>
-        {indexFailed && <button className="button secondary" type="button" onClick={() => setAttempt((value) => value + 1)}>
+        {indexFailed && <button className="button secondary" type="button" onClick={request}>
           目录加载失败，重试
         </button>}
         {!indexFailed && !items.length && <div className="mh-navigator-status" role="status">

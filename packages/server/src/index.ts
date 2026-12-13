@@ -64,10 +64,11 @@ export async function startDaemon(dataDir: string, port: number) {
   await checkDataDirectory(dataDir);
   const release = await claimDirectory(dataDir);
   let store: Store | undefined;
+  let started: RoomRuntime | undefined;
   try {
     store = new Store(join(dataDir, "data.sqlite"));
     const mcp = new McpBridge();
-    const runtime = new RoomRuntime(store, dataDir, mcp);
+    const runtime = started = new RoomRuntime(store, dataDir, mcp);
     await runtime.recover();
     const server = await startHttpServer(runtime, (token, request, response) => mcp.handle(token, request, response), { port });
     mcp.setBaseUrl(server.url);
@@ -88,8 +89,10 @@ export async function startDaemon(dataDir: string, port: number) {
       },
     };
   } catch (error) {
-    store?.close();
-    release();
+    try { await started?.close(); } finally {
+      store?.close();
+      release();
+    }
     throw error;
   }
 }

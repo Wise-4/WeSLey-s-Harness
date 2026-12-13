@@ -1,7 +1,7 @@
-import type { AcpConfigOptionView, AgentParticipant, DiffReviewVersion, LiveTurn, OverrideInput,
+import type { AcpConfigOptionView, AgentParticipant, DiffReviewVersion, LiveTurn, OverrideInput, RoomHistoryPage, RoomHistoryContext,
   RoleProfile, RoomConversationRouting, RoomDisplayState, RoomEvent, RoomQueueItem, RoomRecord, RoomStatus } from "@myharness/shared";
 
-export type { LiveTurn, OverrideInput, RoomEvent };
+export type { LiveTurn, OverrideInput, RoomEvent, RoomHistoryPage };
 export type { MessageInput as MessageDraft, RoleInput, WorkspaceRecord as Workspace } from "@myharness/shared";
 export type ConfigOption = AcpConfigOptionView;
 export interface RolePreset {
@@ -28,6 +28,8 @@ export interface RoomSummary extends RoomRecord {
 
 export interface MemoryHit {
   id: number;
+  workspaceId?: string;
+  workspaceName?: string;
   roomId?: string;
   sourceEventId?: number;
   title: string;
@@ -35,12 +37,7 @@ export interface MemoryHit {
   createdAt: number;
 }
 
-export interface RoleSession {
-  roleId: string;
-  roomId: string;
-  override?: OverrideInput;
-  sessionStatus: string;
-}
+export type MemorySource = Pick<MemoryHit, "workspaceId" | "roomId" | "sourceEventId">;
 
 export interface GitDiff {
   files: string[];
@@ -49,14 +46,14 @@ export interface GitDiff {
   review?: DiffReviewVersion;
 }
 
-export interface RoomHistoryPage {
-  events: RoomEvent[];
-  hasMoreEvents: boolean;
-}
-
 export interface RoomDetail extends RoomSummary, RoomConversationRouting {
   events: RoomEvent[];
-  sessions: RoleSession[];
+  history?: RoomHistoryPage;
+  historyContext?: RoomHistoryContext;
+  openingHistory?: boolean;
+  pendingMemoryCount?: number;
+  hasProposal?: boolean;
+  sessions: { roleId: string; override?: OverrideInput }[];
   diff?: GitDiff | { error: string };
   hasActiveJob?: boolean;
   streamSeq: number;

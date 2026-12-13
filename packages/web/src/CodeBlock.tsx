@@ -145,7 +145,7 @@ function tokenize(code: string, language: string, spec: LanguageSpec): Token[] {
   return tokens;
 }
 
-export function plainText(node: ReactNode): string {
+function plainText(node: ReactNode): string {
   if (typeof node === "string") return node;
   if (Array.isArray(node)) return node.map(plainText).join("");
   return isValidElement<{ children?: ReactNode }>(node) ? plainText(node.props.children) : "";
@@ -190,7 +190,7 @@ export function CodeBlock({ children, collapseLong = true }: { children?: ReactN
         {collapsible && <button type="button" aria-controls={id} aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
           <ChevronDown size={13} aria-hidden="true" /> {expanded ? "收起代码" : "展开代码"}
         </button>}
-        {raw && <button type="button" className="mh-code-copy" data-copied={copy === "done" || undefined} onClick={() => {
+        {raw && <button type="button" data-copied={copy === "done" || undefined} onClick={() => {
           if (!navigator.clipboard) { setCopy("failed"); return; }
           void navigator.clipboard.writeText(raw).then(() => {
             setCopy("done");

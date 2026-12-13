@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { launchTestBrowser } from "./fixtures/test-browser.js";
 import type { MessageDraft, RoomDetail, RoomEvent } from "../../packages/web/src/types.js";
 
 // Uses an installed Playwright and its Chromium. Set MYHARNESS_PLAYWRIGHT_MODULE for an external installation.
 const require = createRequire(import.meta.url);
-const { chromium } = require(process.env.MYHARNESS_PLAYWRIGHT_MODULE ?? "playwright");
 const webRequire = createRequire(new URL("../../packages/web/package.json", import.meta.url));
 const { preview } = await import(webRequire.resolve("vite"));
 
@@ -159,7 +159,9 @@ function controls(page: any) {
 
 try {
   const url = server.resolvedUrls.local[0] + "?workspace=" + workspaceId;
-  const browser = await chromium.launch({ executablePath: process.env.MYHARNESS_CHROMIUM_EXECUTABLE });
+  const browser = process.env.MYHARNESS_PLAYWRIGHT_MODULE
+    ? await require(process.env.MYHARNESS_PLAYWRIGHT_MODULE).chromium.launch({ executablePath: process.env.MYHARNESS_CHROMIUM_EXECUTABLE })
+    : await launchTestBrowser();
   try {
     const options = { viewport: { width: 1000, height: 760 } };
     const page = await browser.newPage(options);
@@ -314,6 +316,7 @@ try {
     rooms.set("a", alpha);
     const blocked = await browser.newPage(options);
     await blocked.addInitScript(() => {
+      Object.defineProperty(window, "BroadcastChannel", { value: undefined });
       for (const method of ["getItem", "setItem", "removeItem"]) {
         Object.defineProperty(Storage.prototype, method, { value() { throw new Error("Fixture storage disabled"); } });
       }
@@ -328,7 +331,136 @@ try {
     assert.equal(await fallback.draft(), "");
     await fallback.room("Alpha").click();
     assert.equal(await fallback.draft(), "Alpha storage fallback");
-    console.log("Room switch browser: cold and warm visits, eviction, HTTP/WS ordering and isolation, daemon reset, per-room sends, media, deletion, reload and blocked storage passed.");
+
+    // 冷跳的详情请求可能晚于首屏，还可能携带重连前的旧序号。
+    const oldPage = Array.from({ length: 5 }, (_, i) => message("b", i + 1, "Beta history " + (i + 1)));
+    const windows: string[] = [];
+    await blocked.route("**/room-search?*", (route: Route) => route.fulfill({ json: { hits: [
+      { roomId: "b", title: "Beta", snippet: "Beta history 3", eventId: 3, archivedAt: null },
+    ] } }));
+    await blocked.route("**/rooms/b/events?*", (route: Route) => {
+      windows.push(route.request().url());
+      return route.fulfill({ json: { room: beta, events: oldPage, hasMoreEvents: false, hasNewerEvents: true } });
+    });
+    await blocked.getByRole("button", { name: "搜索房间与消息" }).click();
+    await blocked.getByRole("searchbox").fill("Beta history");
+    const lagged = holdSnapshot("b");
+    await blocked.locator(".harness-search-hit").click();
+    const oldRow = blocked.locator('#event-3[data-memory-target="true"]');
+    await oldRow.waitFor();
+    await lagged.requested;
+    const top = () => oldRow.evaluate((row: Element) =>
+      row.getBoundingClientRect().top - row.closest(".mh-timeline-scroll")!.getBoundingClientRect().top);
+    const position = await top();
+    const oldSocket = roomSockets.get("b")!;
+    const tail = Array.from({ length: 60 }, (_, i) => message("b", i + 20, "Beta tail " + (i + 20)));
+    const restartedBeta = { ...beta, events: tail, streamSeq: 0, hasMoreEvents: true };
+    rooms.set("b", restartedBeta);
+    await oldSocket.close();
+    await blocked.waitForFunction(() => document.body.textContent?.includes("重连中"));
+    lagged.release({ ...beta, events: [message("b", 200, "Obsolete tail")] });
+    await blocked.waitForFunction(() => document.body.textContent?.includes("本地已连接"));
+    const newSocket = roomSockets.get("b")!;
+    assert.notEqual(newSocket, oldSocket);
+    const liveAfterRestart = message("b", 80, "Beta live after restart");
+    append(newSocket, "b", 1, liveAfterRestart);
+    await blocked.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert(Math.abs(await top() - position) <= 2, "Reconnect displaced the active historical window");
+    assert.equal(await fallback.message("Beta live after restart").count(), 0);
+    await blocked.getByRole("button", { name: "滚动到底部" }).click();
+    await fallback.message("Beta live after restart").waitFor();
+    assert.equal(await fallback.message("Obsolete tail").count(), 0);
+    await blocked.getByRole("button", { name: "搜索房间与消息" }).click();
+    await blocked.getByRole("searchbox").fill("Beta history");
+    await blocked.locator(".harness-search-hit").click();
+    await oldRow.waitFor();
+    await fallback.room("Alpha").click();
+    await fallback.message("Alpha first message").waitFor();
+    rooms.set("b", { ...restartedBeta, events: [...tail.slice(1), liveAfterRestart], streamSeq: 1 });
+    await fallback.room("Beta").click();
+    await oldRow.waitFor();
+    assert(Math.abs(await top() - position) <= 2, "Returning to the room lost the old anchor");
+    assert.deepEqual(windows.map(url => new URL(url).searchParams.get("aroundId")), ["3", "3", "3"]);
+    await blocked.getByRole("button", { name: "滚动到底部" }).click();
+    await fallback.message("Beta live after restart").waitFor();
+    assert.equal(await fallback.message("Obsolete tail").count(), 0);
+
+    const contexts: string[][] = [];
+    await blocked.route("**/rooms/b/history-context?*", (route: Route) => {
+      contexts.push(new URL(route.request().url()).searchParams.getAll("eventId"));
+      return route.fulfill({ json: { answers: [{ cardId: "choose", optionId: "ok" }], undone: [2] } });
+    });
+    // 旧窗口在断线前还没有结果，答复和撤销在重连时都已翻出新的尾页。
+    oldPage[0] = { ...oldPage[0]!, kind: "decision_requested", payload: { id: "choose", kind: "functional",
+      question: "确认方案？", options: [{ id: "ok", label: "按此执行" }] } };
+    oldPage[1] = { ...oldPage[1]!, kind: "memory.updated", payload: { target: "facts", key: "report", action: "upsert" } };
+    async function reopenHistory() {
+      await fallback.room("Alpha").click();
+      await fallback.message("Alpha first message").waitFor();
+      const snapshot = blocked.waitForResponse((res: { url(): string }) => res.url().includes("/rooms/b?includeDiff=false"));
+      await blocked.getByRole("button", { name: "搜索房间与消息" }).click();
+      await blocked.getByRole("searchbox").fill("Beta history");
+      await blocked.locator(".harness-search-hit").click();
+      await snapshot;
+      await oldRow.waitFor();
+      await blocked.locator("#event-2").getByRole("button", { name: "撤销", exact: true }).waitFor();
+      await blocked.waitForFunction(() => document.body.textContent?.includes("本地已连接"));
+      await blocked.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    }
+    await reopenHistory();
+    assert.equal(contexts.length, 0, "Opening a fresh historical window should not fetch redundant context");
+    const disconnected = roomSockets.get("b")!;
+    const newTail = Array.from({ length: 60 }, (_, i) => message("b", i + 160, "Beta gap " + (i + 160)));
+    rooms.set("b", { ...restartedBeta, events: newTail });
+    const pageCount = windows.length;
+    const anchor = await top();
+    await disconnected.close();
+    await blocked.locator("#event-1").getByText("已拍板", { exact: true }).waitFor();
+    await blocked.locator("#event-2").getByText("已撤销", { exact: true }).waitFor();
+    await blocked.waitForFunction(() => document.body.textContent?.includes("本地已连接"));
+    assert.deepEqual(contexts, [["1", "2"]]);
+    assert.equal(windows.length, pageCount, "Reconnecting should only refresh outcomes, never the history bodies");
+    assert(Math.abs(await top() - anchor) <= 2, "Refreshing outcomes changed the reading position");
+    const newerTail = Array.from({ length: 60 }, (_, i) => message("b", i + 300, "Beta new " + (i + 300)));
+    rooms.set("b", { ...restartedBeta, events: newerTail });
+    await roomSockets.get("b")!.close();
+    await blocked.waitForFunction(() => document.body.textContent?.includes("重连中"));
+    await blocked.waitForFunction(() => document.body.textContent?.includes("本地已连接"));
+    assert.equal(contexts.length, 1, "Settled history should never be requested again");
+    // 补查很慢时，最新快照和实时帧仍可用；返回底部后迟到的结果不能抢回旧窗口。
+    await reopenHistory();
+    const heldContext = deferred<void>(), releaseContext = deferred<void>();
+    await blocked.route("**/rooms/b/history-context?*", async (route: Route) => {
+      heldContext.resolve();
+      await releaseContext.promise;
+      await route.fulfill({ json: { undone: [2] } }).catch(() => {});
+    });
+    const failingContext = deferred<void>(), fail = deferred<void>();
+    await blocked.route("**/rooms/b/history-context?*", async (route: Route) => {
+      failingContext.resolve();
+      await fail.promise;
+      await route.fulfill({ status: 404, json: { error: "Status unavailable" } });
+    }, { times: 1 });
+    const latestTail = Array.from({ length: 60 }, (_, i) => message("b", i + 440, "Beta latest " + (i + 440)));
+    rooms.set("b", { ...restartedBeta, events: latestTail });
+    await roomSockets.get("b")!.close();
+    await waitForRequest(failingContext.promise, "history context");
+    await blocked.waitForFunction(() => document.body.textContent?.includes("本地已连接"));
+    fail.resolve();
+    await blocked.getByText(/历史状态未同步/).waitFor();
+    assert(await oldRow.isVisible(), "A missing outcome must not discard the room");
+    await blocked.getByRole("button", { name: "重试", exact: true }).click();
+    await waitForRequest(heldContext.promise, "history context retry");
+    await blocked.getByRole("button", { name: "滚动到底部" }).click();
+    await fallback.message("Beta latest 499").waitFor({ timeout: 2000 });
+    await blocked.waitForFunction(() => document.body.textContent?.includes("本地已连接"));
+    append(roomSockets.get("b")!, "b", 1, message("b", 500, "Beta newest live frame"));
+    await fallback.message("Beta newest live frame").waitFor({ timeout: 2000 });
+    releaseContext.resolve();
+    await blocked.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await oldRow.count(), 0);
+    assert.equal(await fallback.message("Obsolete tail").count(), 0);
+    console.log("Room switch browser: cold and warm visits, eviction, HTTP/WS ordering and isolation, daemon reset, missing outcomes, stale context, per-room sends, media, deletion, reload and blocked storage passed.");
   } finally {
     await browser.close();
   }

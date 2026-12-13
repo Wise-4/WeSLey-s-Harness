@@ -276,8 +276,6 @@
   font-weight: 540;
 }
 
-.harness-field > span { color: var(--muted); font-weight: 400; }
-
 .harness-field :where(input,select,textarea) {
   display: block;
   width: 100%;

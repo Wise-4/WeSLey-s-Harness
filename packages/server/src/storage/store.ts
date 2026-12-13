@@ -2,9 +2,10 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
+import type { DecisionCard, DecisionInput, MemoryCandidate, RoomHistoryContext, RoomHistoryPage } from "@myharness/shared";
 import { summarizeWorkerCombinations, type AttributedWorkerFeedback, type RecordedWorkerAttempt, type WorkerExecutionSnapshot } from "../../../shared/src/worker-evidence.js";
 import type { MemoryProfileEvidence } from "../../../shared/src/memory-evidence.js";
-import { workerFeedbackSampleSize, type RoomMilestone, type AgentHistoryDetail, type AgentHistoryEntry, type AgentHistoryPage,
+import { workerFeedbackSampleSize, type RoomMilestone, type WorkMilestone, type AgentHistoryDetail, type AgentHistoryEntry, type AgentHistoryPage,
   type AgentParticipant, type DiffReviewNote, type TurnActivity, type KnowledgeDoc, type KnowledgeDocIndex, type MemoryContext, type MemoryScopeFilter, type MemorySectionResult, type MemorySectionSelector,
   type MessageImage, type RoleProfile, type RoomEvent, type RoomEventKind, type RoomQueueItem, type RoomRecord, type RoomRoleOverride, type RoomSearchPage,
   type ScopedMemoryHit, type TaskState, type TeamConfig, type WorkerAttempt, type WorkerExperience,
@@ -13,6 +14,7 @@ import { decodeKnowledgeDoc, decodeKnowledgeIndex, decodeKnowledgeSource, decode
   memoryOwner, memoryProfileDocPrefix, sectionResult, visibleMemory, type KnowledgeDocInput, type KnowledgeDocRow, type KnowledgeDocSource,
   type ScopedMemoryRow, type SectionIndexItem } from "./knowledge.js";
 import { buildSearchMatch, indexSearchText } from "./memory-tokenizer.js";
+import { sensitive, reusableHistory, unrecorded } from "./memory-safety.js";
 import { roomActivityKinds, roomMilestoneLabels, suggestedTeam, type AcpConfigOptionView, type OperatorInstructions } from "@myharness/shared";
 import { backfillRoomSearch, knowledgeIndexes, memoryItemColumns, roomSearchSchema, schema } from "./schema.js";
 import type { WorkAttemptReceipt } from "../../../shared/src/work-context.js";
@@ -44,7 +46,7 @@ export interface MemoryItemInput {
   workspaceId: string;
   roomId?: string;
   sourceEventId?: number;
-  sourceKind: ScopedMemoryHit["sourceKind"];
+  sourceKind: Exclude<ScopedMemoryHit["sourceKind"], "message">;
   title: string;
   rawText: string;
   fileRefs?: string[];
@@ -145,7 +147,10 @@ export class Store {
   private readonly statements = new Map<string, StatementSync>();
   private transactionDepth = 0;
 
-  constructor(dbPath: string) {
+  onKnowledgeChange?: (changedItemId?: number) => void;
+  onCandidatesChanged?: () => void;
+
+  constructor(readonly dbPath: string) {
     if (dbPath !== ":memory:") mkdirSync(dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
     try {
@@ -523,18 +528,14 @@ export class Store {
       .map(({ roleIdsJson, ...item }) => ({ ...item, roleIds: JSON.parse(roleIdsJson) as string[] }));
   }
 
-  queueHead(roomId: string): Pick<RoomQueueItem, "id" | "text"> | undefined {
-    return this.get("SELECT id, text FROM room_message_queue WHERE room_id = ? ORDER BY position LIMIT 1", roomId);
+  queueHead(roomId: string): { id: string; input: string } | undefined {
+    return this.get("SELECT id, input_json AS input FROM room_message_queue WHERE room_id = ? ORDER BY position LIMIT 1", roomId);
   }
 
   hasQueuedMessage(roomId: string, id?: string): boolean {
     return (id === undefined
       ? this.get("SELECT 1 FROM room_message_queue WHERE room_id = ? LIMIT 1", roomId)
       : this.get("SELECT 1 FROM room_message_queue WHERE room_id = ? AND id = ?", roomId, id)) !== undefined;
-  }
-
-  queuedInput(roomId: string, id: string): string {
-    return this.get<{ inputJson: string }>("SELECT input_json AS inputJson FROM room_message_queue WHERE room_id = ? AND id = ?", roomId, id)!.inputJson;
   }
 
   queueUsage(roomId: string): { size: number; imageBytes: number } {
@@ -560,6 +561,7 @@ export class Store {
       RETURNING ${eventColumns}`).get(room.id, room.workspaceId, room.id, event.kind, event.actorType, event.actorId,
       event.mandateEpoch ?? room.taskState.mandateEpoch, event.contentText ?? null, JSON.stringify(event.payload) ?? null,
       Date.now()) as EventRow;
+    if (event.kind === "human_message" || event.kind === "agent_message") this.onKnowledgeChange?.();
     return decodeEvent(row);
   }
 
@@ -573,11 +575,69 @@ export class Store {
       .map(decodeEvent);
   }
 
-  roomEventPage(roomId: string, beforeId: number | undefined, limit: number): { events: RoomEvent[]; hasMoreEvents: boolean } {
+  roomEventPage(roomId: string, beforeId: number | undefined, limit: number): RoomHistoryPage {
     const rows = beforeId === undefined
       ? this.all<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? ORDER BY id DESC LIMIT ?`, roomId, limit + 1)
       : this.all<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND id < ? ORDER BY id DESC LIMIT ?`, roomId, beforeId, limit + 1);
-    return { events: rows.slice(0, limit).reverse().map(decodeEvent), hasMoreEvents: rows.length > limit };
+    const events = rows.slice(0, limit).reverse().map(decodeEvent);
+    return { events, hasMoreEvents: rows.length > limit,
+      ...(beforeId !== undefined && { historyContext: this.historyContext(roomId, events) }) };
+  }
+
+  // 房间事件 ID 跨房间交错，用两次有界索引查找，不能用 ID 加减推断距离。
+  roomEventWindow(roomId: string, id: number, limit: number, around: boolean): RoomHistoryPage | undefined {
+    const earlier = around ? Math.floor(limit / 2) : 0;
+    const before = around ? this.all<EventRow>(`SELECT ${eventColumns} FROM events
+      WHERE room_id = ? AND id < ? ORDER BY id DESC LIMIT ?`, roomId, id, earlier + 1) : [];
+    const later = limit - Math.min(earlier, before.length);
+    const after = this.all<EventRow>(`SELECT ${eventColumns} FROM events
+      WHERE room_id = ? AND id ${around ? ">=" : ">"} ? ORDER BY id LIMIT ?`, roomId, id, later + 1);
+    if (around && after[0]?.id !== id) return;
+    const events = [...before.slice(0, earlier).reverse(), ...after.slice(0, later)].map(decodeEvent);
+    return { events, hasMoreEvents: !around || before.length > earlier, hasNewerEvents: after.length > later,
+      historyContext: this.historyContext(roomId, events) };
+  }
+
+  // 补上窗口外的结果，避免旧拍板重新变成待选、已撤销的记忆重新显示为有效。
+  private historyContext(roomId: string, events: RoomEvent[]): RoomHistoryContext | undefined {
+    const cards: string[] = [], updates: number[] = [];
+    for (const event of events) {
+      if (event.kind === "decision_requested") cards.push((event.payload as DecisionCard).id);
+      if (event.kind === "memory.updated") updates.push(event.id);
+    }
+    if (!cards.length && !updates.length) return;
+    return this.historyOutcomes(roomId, events.at(-1)!.id, cards, updates);
+  }
+
+  // 断线补查只从原事件提取拍板卡 ID 或记忆更新 ID，不读取正文。
+  roomHistoryContext(roomId: string, ids: number[]): RoomHistoryContext | undefined {
+    const events = this.all<{ id: number; kind: string; cardId: string }>(`SELECT id, kind,
+      json_extract(payload_json, '$.id') AS cardId FROM events WHERE room_id = ?
+      AND id IN (SELECT value FROM json_each(?)) AND kind IN ('decision_requested', 'memory.updated')`, roomId, JSON.stringify(ids));
+    if (events.length !== ids.length) return;
+    const cards: string[] = [], updates: number[] = [];
+    for (const event of events) {
+      if (event.kind === "decision_requested") cards.push(event.cardId);
+      else updates.push(event.id);
+    }
+    return this.historyOutcomes(roomId, Math.min(...ids), cards, updates);
+  }
+
+  private historyOutcomes(roomId: string, last: number, cards: string[], updates: number[]): RoomHistoryContext {
+    const context: RoomHistoryContext = {};
+    if (cards.length) context.answers = this.all<{ cardId: string; optionId: string | null; text: string | null }>(
+      `SELECT json_extract(payload_json, '$.cardId') AS cardId,
+        json_extract(payload_json, '$.optionId') AS optionId, json_extract(payload_json, '$.text') AS text
+      FROM events WHERE room_id = ? AND id > ? AND kind = 'human_message'
+        AND json_extract(payload_json, '$.cardId') IS NOT NULL
+        AND json_extract(payload_json, '$.cardId') IN (SELECT value FROM json_each(?))`, roomId, last, JSON.stringify(cards))
+      .map(({ cardId, optionId, text }): DecisionInput => optionId === null
+        ? { cardId, text: text! } : { cardId, optionId, ...(text !== null && { text }) });
+    if (updates.length) context.undone = this.all<{ id: number }>(`SELECT json_extract(payload_json, '$.eventId') AS id
+      FROM events WHERE room_id = ? AND id > ? AND kind = 'memory.undone'
+        AND json_extract(payload_json, '$.eventId') IN (SELECT value FROM json_each(?))`, roomId, last, JSON.stringify(updates))
+      .map(row => row.id);
+    return context;
   }
 
   agentParticipants(roomId: string): AgentParticipant[] {
@@ -632,6 +692,42 @@ export class Store {
     return { ...(row.text !== null && { text: row.text }), ...(tools?.length && { tools, toolCount: activity?.toolCount ?? tools.length }) };
   }
 
+  workMilestones(roomId: string, taskId: number, afterId: number): WorkMilestone[] {
+    // 只投影和该次委托有关的元数据，避免将工具输出和完整 Diff 带到进展栏。
+    const rows = this.statement(`WITH ids AS (
+      SELECT id FROM events WHERE room_id = $room AND id > $after AND json_extract(payload_json,'$.taskSourceEventId') = $task
+        AND kind IN ('human_message','decision_requested','work_proposed','agent_assigned','work_inputs_bound','work_progress',
+          'agent_artifact','test_result','work_audit','technical_result','commit_created','briefing')
+        AND (kind <> 'agent_assigned' OR json_extract(payload_json,'$.planItemKey') IS NOT NULL)
+        AND (kind <> 'human_message' OR json_extract(payload_json,'$.mode') IN ('steer','supplement')
+          OR json_extract(payload_json,'$.cardId') IS NOT NULL)
+      UNION SELECT $task
+      UNION SELECT json_extract(payload_json,'$.proposalEventId') FROM events WHERE room_id=$room AND id=$task
+    )
+    SELECT id,kind,created_at AS createdAt,$task AS taskSourceEventId,
+      substr(trim(COALESCE(json_extract(payload_json,'$.question'),json_extract(payload_json,'$.summary'),content_text,
+        json_extract(payload_json,'$.commit'),'')),1,160) AS summary,
+      json_extract(payload_json,'$.nodeId') AS nodeId,
+      coalesce(json_extract(payload_json,'$.tree'),json_extract(payload_json,'$.snapshot.worktreeTree')) AS tree,
+      CASE WHEN kind='test_result' THEN CASE WHEN json_extract(payload_json,'$.timedOut') THEN -1
+        ELSE coalesce(json_extract(payload_json,'$.code'),-1) END END AS exitCode,
+      json_extract(payload_json,'$.verdict') AS verdict,json_extract(payload_json,'$.stage') AS stage
+    FROM events WHERE room_id=$room AND id IN (SELECT id FROM ids) AND id>$after ORDER BY id`)
+      .all({ room: roomId, task: taskId, after: afterId }) as unknown as WorkMilestone[];
+    for (const entry of rows) {
+      for (const key of ["nodeId", "tree", "verdict", "stage", "exitCode"] as const) {
+        if (entry[key] == null) delete entry[key];
+      }
+    }
+    return rows;
+  }
+
+  acceptedEventId(roomId: string, taskId: number, acceptedAt: number) {
+    return this.get<{id:number}>(`SELECT id FROM events WHERE room_id=? AND kind='technical_result'
+      AND json_extract(payload_json,'$.taskSourceEventId')=? AND json_extract(payload_json,'$.acceptedAt')=?
+      ORDER BY id DESC LIMIT 1`,roomId,taskId,acceptedAt)?.id;
+  }
+
   roomMilestones(roomId: string, afterId: number): RoomMilestone[] {
     const kinds = Object.keys(roomMilestoneLabels);
     return this.all<RoomMilestone>(`SELECT id, kind, created_at AS createdAt, substr(trim(COALESCE(
@@ -654,9 +750,10 @@ export class Store {
 
   /** Pre-focus V9 rooms: only an observed read-only direct ACP turn is proof of the addressee. */
   legacyConversation(room: RoomRecord): TaskState["conversation"] {
+    // 去掉 h.id 的列亲和性，SQLite 才能按 direct_context_request 的 JSON 表达式等值查找。
     const rows = this.all<{ id: number; roleId: string | null }>(`SELECT h.id, CASE WHEN json_extract(h.payload_json,'$.mode')='work' THEN NULL ELSE (
       SELECT json_extract(p.payload_json,'$.roleId') FROM events p
-      WHERE p.room_id=h.room_id AND p.kind='context_prepared' AND json_extract(p.payload_json,'$.requestEventId')=h.id
+      WHERE p.room_id=h.room_id AND p.kind='context_prepared' AND json_extract(p.payload_json,'$.requestEventId')=+h.id
         AND json_extract(p.payload_json,'$.tier')='direct' AND json_extract(p.payload_json,'$.access')='readonly'
       ORDER BY p.id DESC LIMIT 1) END AS roleId FROM events h
       WHERE h.room_id=? AND h.id>? AND h.kind='human_message' AND json_extract(h.payload_json,'$.cardId') IS NULL
@@ -749,6 +846,8 @@ export class Store {
       FROM events r JOIN events h ON h.room_id=r.room_id AND h.id=json_extract(r.payload_json,'$.requestEventId')
       WHERE r.room_id=? AND r.actor_id=? AND r.kind='agent_message' AND h.kind='human_message'
       AND json_extract(r.payload_json,'$.sideDiscussion')=1 AND json_extract(r.payload_json,'$.stopReason')='end_turn'
+      AND json_extract(r.payload_json,'$.requestEventId') IS NOT NULL
+      AND json_extract(r.payload_json,'$.externalHistory') IS NULL
       AND r.id>? AND r.content_text<>'' ORDER BY r.id DESC LIMIT 16`,
       room.id, roleId, after);
     for (const { id, request } of replies) {
@@ -790,7 +889,10 @@ export class Store {
         ('human_message', 'agent_message', 'briefing', 'decision_requested', 'test_result', 'commit_created', 'agent_assigned',
          'work_inputs_bound', 'work_proposed', 'work_audit', 'technical_result')
     )
-    SELECT ${eventFields}, CASE WHEN kind <> 'agent_message' OR $after > 0 THEN payload_json END AS payloadJson
+    SELECT ${eventFields}, CASE WHEN kind <> 'agent_message' OR $after > 0 THEN payload_json
+      ELSE json_object('externalHistory',json_extract(payload_json,'$.externalHistory'),
+        'historyIds',json_extract(payload_json,'$.historyIds'),
+        'requestEventId',json_extract(payload_json,'$.requestEventId')) END AS payloadJson
     FROM events WHERE id IN (
       SELECT id FROM messages UNION ALL SELECT id FROM updates UNION ALL SELECT id FROM pinned
     ) ORDER BY id`).all({ $room: roomId, $after: afterEventId, $through: throughEventId,
@@ -820,7 +922,7 @@ export class Store {
       FROM room_search_fts AS f
       JOIN room_search_entries AS entry ON entry.id = f.rowid
       JOIN events AS e ON e.id = entry.event_id AND e.room_id = entry.room_id
-      WHERE room_search_fts MATCH ? AND e.room_id = ? AND e.id <= ? AND e.kind = 'human_message'
+      WHERE room_search_fts MATCH ? AND e.room_id = ? AND e.id <= ? AND e.kind = 'human_message' AND ${unrecorded}
       ORDER BY bm25(room_search_fts), e.id DESC LIMIT ?`, match, roomId, throughEventId, limit)
       .map(decodeEvent);
   }
@@ -847,6 +949,7 @@ export class Store {
       FROM events AS e LEFT JOIN worker_attempts AS a
         ON a.turn_id = json_extract(e.payload_json, '$.turnId') AND a.room_id = e.room_id AND a.role_id = e.actor_id
       WHERE e.room_id = ? AND e.id <= ? AND e.kind = 'agent_message'
+        AND json_extract(e.payload_json,'$.externalHistory') IS NULL
         AND json_extract(e.payload_json, '$.turnId') IS NOT NULL
         AND COALESCE(json_extract(e.payload_json, '$.taskSourceEventId'), json_extract(e.payload_json, '$.requestEventId')) = ?
       ORDER BY e.id DESC LIMIT ?`, roomId, throughEventId, taskSourceEventId, limit);
@@ -908,6 +1011,29 @@ export class Store {
   hasMemoryUndo(roomId: string, eventId: number): boolean {
     return this.get("SELECT 1 FROM events WHERE room_id = ? AND kind = 'memory.undone' AND json_extract(payload_json, '$.eventId') = ? LIMIT 1",
       roomId, eventId) !== undefined;
+  }
+
+  hasMemoryUpdate(id: number, entryId: string): boolean {
+    return !!this.get(`SELECT 1 FROM events WHERE id=? AND kind='memory.updated'
+      AND json_extract(payload_json,'$.entryId')=?`,id,entryId);
+  }
+
+  // 直聊和工程共用回执。保留旧命中的身份用于核对，不把旧授权带到下一轮。
+  historyReadAt(roomId: string, roleId: string, cursor: number): number[] {
+    const row = this.get<{ ids: string }>(`SELECT json_extract(payload_json,'$.historyIds') AS ids FROM events
+      WHERE room_id=? AND actor_id=? AND id>? AND kind='agent_message' AND json_extract(payload_json,'$.externalHistory')=1
+        AND json_extract(payload_json,'$.contextDelivery.throughEventId')=? ORDER BY id DESC LIMIT 1`, roomId,roleId,cursor,cursor);
+    return row?.ids ? JSON.parse(row.ids) : [];
+  }
+
+  visibleHistory(roomId: string, ids: number[], through: number) {
+    return ids.length > 0 && this.historyByIds(roomId,ids,through).length === ids.length;
+  }
+
+  withdrawnMessage(event: RoomEvent) {
+    const id = event.kind === "human_message" || event.kind === "memory.confirmed" ? event.id :
+      event.kind === "agent_message" ? (event.payload as {requestEventId?:number} | undefined)?.requestEventId : undefined;
+    return id != null && this.withdrawnSource(id,true);
   }
 
   hasNewerMemoryUpdate(entryId: string, eventId: number): boolean {
@@ -988,6 +1114,7 @@ export class Store {
         raw_text = excluded.raw_text, indexed_text = excluded.indexed_text, file_refs_json = excluded.file_refs_json
       RETURNING id`).get(item.workspaceId, roomId ?? null, item.sourceEventId ?? null, item.sourceKind, item.title,
       item.rawText, indexedText, JSON.stringify(item.fileRefs ?? []), Date.now()) as { id: number };
+    this.onKnowledgeChange?.(row.id);
     return row.id;
   }
 
@@ -1023,6 +1150,67 @@ export class Store {
 
   memoryProfileRevision(docId: string): string | undefined {
     return this.get<{ revision: string }>("SELECT content_hash AS revision FROM knowledge_docs WHERE id = ?", docId)?.revision;
+  }
+
+  proposeMemory(key: string, content: string, reason: string, source?: RoomEvent, target: MemoryCandidate["target"] = "preference") {
+    const { changes } = this.statement(`INSERT INTO memory_candidates(target,key,workspace_id,room_id,source_event_id,content,reason,created_at)
+      VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`).run(target, key, source?.workspaceId ?? null,
+      source?.roomId ?? null, source?.id ?? null, content, reason, Date.now());
+    if (changes) this.onCandidatesChanged?.();
+  }
+
+  candidateCount(workspaceId: string) {
+    return this.get<{ count: number }>(`SELECT count(*) AS count FROM memory_candidates
+      WHERE state='pending' AND (workspace_id=? OR workspace_id IS NULL)`,workspaceId)!.count;
+  }
+
+  candidates(workspaceId: string): MemoryCandidate[] {
+    return this.all<MemoryCandidate>(`SELECT id,target,key,content,reason,created_at AS createdAt,
+      room_id AS roomId,source_event_id AS sourceEventId
+      FROM memory_candidates WHERE state='pending' AND (workspace_id=? OR workspace_id IS NULL) ORDER BY id DESC`, workspaceId)
+      .map(({ roomId, sourceEventId, ...item }) => roomId ? { ...item, roomId, sourceEventId } : item);
+  }
+
+  decideCandidate(id: number, workspaceId: string, state: "accepted" | "dismissed") {
+    return this.get<MemoryCandidate>(`UPDATE memory_candidates SET state=?
+      WHERE id=? AND state='pending' AND (workspace_id=? OR workspace_id IS NULL)
+      RETURNING id, target, key, content, reason, created_at AS createdAt, room_id AS roomId, source_event_id AS sourceEventId`,
+      state, id, workspaceId);
+  }
+
+  memorySourceUsed(sourceId: number): boolean {
+    // 包括已经撤销的写入，防止重启或重复投递使它再次生效。
+    return !!this.get(`SELECT 1 FROM events WHERE kind='memory.updated'
+      AND json_extract(payload_json,'$.provenance.sourceEventId')=? LIMIT 1`, sourceId);
+  }
+
+  withdrawnSource(sourceId: number, wholeMessage = false): boolean {
+    const writes = this.all<{ id: number; roomId: string; entryId: string }>(`SELECT id, room_id AS roomId,
+      json_extract(payload_json,'$.entryId') AS entryId FROM events WHERE kind='memory.updated'
+      AND json_extract(payload_json,'$.provenance.sourceEventId')=?`, sourceId);
+    // 同一条原话可明确保存多项。整段交接须避开任一已撤销项，其余条目仍可按键生效。
+    const withdrawn = (write: typeof writes[number]) => this.hasMemoryUndo(write.roomId, write.id) || this.hasNewerMemoryUpdate(write.entryId, write.id);
+    return wholeMessage ? writes.some(withdrawn) : writes.length > 0 && writes.every(withdrawn);
+  }
+
+  revokedSince(workspaceId: string, after: number): boolean {
+    // 新树的实测回执不否定旧树当时的结果。只有撤销、删除或更正条目才让宿主丢弃旧上下文。
+    return !!this.get(`SELECT 1 FROM events WHERE id>? AND
+      (kind='memory.undone' OR kind='memory.updated' AND json_type(payload_json,'$.before') IS NOT NULL
+        AND json_extract(payload_json,'$.provenance.kind') IS NOT 'observed')
+      AND (workspace_id=? OR json_extract(payload_json,'$.target')='preference') LIMIT 1`, after, workspaceId);
+  }
+
+  previousPreference(source: RoomEvent, phrase: string): boolean {
+    return !!this.get(`SELECT 1 FROM room_search_fts AS f
+      JOIN room_search_entries AS item ON item.id=f.rowid JOIN events AS e ON e.id=item.event_id
+      WHERE room_search_fts MATCH ? AND e.workspace_id=? AND e.kind='human_message' AND e.id<?
+        AND instr(e.content_text,?)>0 AND json_extract(e.payload_json,'$.directAccess')='edit'
+        AND ${unrecorded}
+        AND EXISTS (SELECT 1 FROM events reply WHERE reply.room_id=e.room_id AND reply.kind='agent_message'
+          AND json_extract(reply.payload_json,'$.sideDiscussion')=1 AND json_extract(reply.payload_json,'$.requestEventId')=e.id
+          AND json_extract(reply.payload_json,'$.stopReason')='end_turn') LIMIT 1`,
+      buildSearchMatch(phrase), source.workspaceId, source.id, phrase);
   }
 
   memoryProfileEvidence(docId: string): MemoryProfileEvidence[] {
@@ -1098,6 +1286,7 @@ export class Store {
         const update = this.statement("UPDATE memory_items SET indexed_text = ? WHERE id = ?");
         for (const row of rows) update.run(indexedSection(row.path, row.title, row.text), row.id);
       }
+      this.onKnowledgeChange?.();
       return { status: prior ? "updated" : "imported", doc: { docId, scope, title, summary, tags, updatedAt,
         sectionCount: sameContent ? prior.sectionCount : sections.length, ...(sourcePath !== undefined && { sourcePath }) } };
     });
@@ -1133,6 +1322,39 @@ export class Store {
         AND (item.source_event_id IS NULL OR item.source_event_id <= ?)
       ORDER BY bm25(memory_fts), item.id DESC LIMIT ? OFFSET ?`, match, ...visible.values, throughEventId, memoryPageSize(limit), Math.max(0, offset))
       .map(decodeScopedMemory);
+  }
+
+  memoryByIds(context: MemoryContext, scope: MemoryScopeFilter, ids: number[], through: number) {
+    const visible = visibleMemory(context, scope, "item");
+    return this.all<ScopedMemoryRow>(`SELECT ${scopedMemoryColumns} FROM memory_items AS item
+      WHERE item.id IN (SELECT value FROM json_each(?)) AND ${visible.sql}
+        AND (item.source_event_id IS NULL OR item.source_event_id <= ?)`, JSON.stringify(ids), ...visible.values, through)
+      .map(decodeScopedMemory);
+  }
+
+  historyMatches(roomId: string, query: string, through: number, limit: number) {
+    const match = buildSearchMatch(query);
+    if (!match) return [];
+    const rows = this.all<{id:number}>(`SELECT e.id FROM room_search_fts f
+      JOIN room_search_entries hit ON f.rowid=hit.id JOIN events e ON e.id=hit.event_id
+      WHERE room_search_fts MATCH ? AND e.room_id<>? AND e.id<=? AND ${reusableHistory}
+      ORDER BY bm25(room_search_fts),e.id DESC LIMIT ?`, match, roomId, through, limit * 3);
+    const hits = this.historyByIds(roomId, rows.map(r => r.id), through);
+    return hits.slice(0, limit);
+  }
+
+  // 跨项目只读入口与 visibleMemory 隔离，查到来源不授予修改、删除或派工权限。
+  historyByIds(roomId: string, ids: number[], through: number): ScopedMemoryHit[] {
+    const rows = this.all<{ id: number; workspaceId: string; roomId: string; title: string; workspaceName: string;
+      body: string; createdAt: number }>(`SELECT e.id,e.workspace_id AS workspaceId,e.room_id AS roomId,
+        r.title,w.name AS workspaceName,e.content_text AS body,e.created_at AS createdAt
+      FROM json_each(?) AS wanted JOIN events e ON e.id=wanted.value
+      JOIN rooms r ON r.id=e.room_id JOIN workspaces w ON w.id=e.workspace_id
+      WHERE e.room_id<>? AND e.id<=? AND ${reusableHistory}
+      ORDER BY wanted.key`, JSON.stringify(ids), roomId, through);
+    return rows.filter(row => !sensitive(row.body) && !sensitive(row.title)).map(({body,...record}) => ({
+      ...record, scope:"room", sourceEventId:record.id, sourceKind:"message", snippet:body.slice(0,240),
+    }));
   }
 
   readMemorySection(context: MemoryContext, selector: MemorySectionSelector): MemorySectionResult | undefined {

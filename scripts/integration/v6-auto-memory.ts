@@ -99,9 +99,9 @@ async function fixture(scratch: string) {
       }
       const { requestEventId } = JSON.parse(prompt.split("\n").find(line => line.startsWith('{"version":1,"roomId":'))!);
       const runChange = async ({ args, changed }: ExpectedChange) => {
-        const value = await call(tool, args.action === "upsert" ? { ...args,
-          provenance: { kind: "explicit", quote: args.content, sourceEventId: requestEventId },
-        } : args);
+        const value = await call(tool, { ...args,
+          provenance: { kind: "explicit", quote: args.action === "remove" ? "删除项目事实 " + args.key : args.content, sourceEventId: requestEventId },
+        });
         if (changed === "error") {
           assert(value.result?.isError || value.error, JSON.stringify(value));
         } else {
@@ -207,7 +207,7 @@ async function verify() {
     async function turn(room: RoomRecord, operation: string, changes: ExpectedChange[] = [], search?: SearchProbe) {
       await writeFile(join(scratch, "scenario.json"), JSON.stringify({ operation, changes, search } satisfies Scenario));
       const message = await request<RoomEvent>(roomPath(room.id) + "/messages", 202, "POST", {
-        text: ["Check the current project and reply", ...changes.map(({ args }) => args.content)].filter(Boolean).join("\n"),
+        text: ["Check the current project and reply", ...changes.map(({ args }) => args.action === "remove" ? "删除项目事实 " + args.key : args.content)].filter(Boolean).join("\n"),
       });
       const view = await waitFor(operation, async () => {
         const current = await roomView(room.id);
@@ -303,8 +303,8 @@ async function verify() {
 
     const beforeRemove = await get("facts", repositoryA.id);
     const removed = await turn(sibling, "remove fact", [{ args: remove("parallel"), changed: true }]);
-    assert(removed.loaded, "The second turn in the same repository should resume its ACP session");
-    // The original quote remains in the conversation after undo, but not in active project knowledge.
+    assert(!removed.loaded, "A revoked memory cannot survive inside a restored ACP session");
+    // The original quote remains in the UI. The next ACP prompt uses the effective project knowledge.
     const retained = /<retained_memory>([\s\S]*?)<\/retained_memory>/u.exec(removed.prompt)![1]!;
     for (const current of [preference, initialFact, parallelFact, manualFact]) assert(retained.includes(current));
     assert(!retained.includes(replacementFact));
@@ -314,6 +314,8 @@ async function verify() {
     assert.deepEqual(await undo(sibling.id, deleteEvent.id), { undone: true });
     assert.deepEqual(await get("facts", repositoryA.id), beforeRemove);
     assert.equal(await readFile(factsPath, "utf8"), beforeRemove.markdown);
+    assert(!(await turn(sibling,"after undo")).loaded);
+    assert((await turn(sibling,"unchanged profile")).loaded, "Unchanged memory should preserve the active ACP session");
 
     const roundTrip = await turn(sibling, "same key round trip", ["AbaFirst", "AbaSecond", "AbaFirst"].map((content) =>
       ({ args: update("facts", "same-key", content), changed: true })));

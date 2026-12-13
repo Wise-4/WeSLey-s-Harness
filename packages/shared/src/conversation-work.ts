@@ -8,8 +8,16 @@ export function dialogueText(text: string, handle: string): string {
   return prefix && normalizeRoleHandle(prefix[1]!) === normalizeRoleHandle(handle) ? trimmed.slice(prefix[0].length) : trimmed;
 }
 
+// 限定在指令开头，避免把“给只读用户加权限”等开发请求识别成只读。
+const readOnlyRequest = new RegExp(
+  String.raw`(?:^|[\s，,。；;：:！!?？])(?:本次|本轮|这次)?(?:请你?)?(?:帮我)?(?:务必)?先?(?:暂时?)?` +
+  String.raw`(?:(?:仅做?)?只读|(?:别|不要|不许|不)(?:做|进行)?(?:任何)?(?:改动?|改写|修改|编辑|写入)` +
+  String.raw`(?:[\s，,。；;：:！!?？]|(?:任何)?(?:代码|文件|项目|仓库)|$))`, "u");
+
 export function requestsReadOnly(text: string): boolean {
-  return /(?:^|[\s，,。；;：:])(?:只读|(?:先)?(?:别|不要|不许|暂不)(?:改(?:动|写)?|修改|编辑|写入)(?:[\s，,。；;：:！!?？]|代码|文件|项目|仓库|$))/u.test(text);
+  return readOnlyRequest.test(text) ||
+    /(?:^|[.;，,。；:：!！?？\n])\s*(?:please\s+)?(?:read[ -]only(?:\s+(?:review|analysis|audit|check|investigation)\b|[,:.!]|$)|(?:do not|don't|never)\s+(?:modify|edit|write|change)\b)/iu
+      .test(text.trimStart().replace(address,""));
 }
 
 // Only a complete instruction can authorize work. A malformed target stays part of the sentence.

@@ -14,7 +14,7 @@ ID 对应已注册角色。`neonRoleId` 可省略，指定时须与 `astraRoleId
 
 `POST /rooms/:id/messages` 接受 `{text, attachments?, fileReferences?, test?, reviewTaskHead?, mode?, expectedEpoch?}`，返回 202 和已记录的事件或排队项。显式收件人和点名优先，默认直接与 Astra 对话，详见下文。neon 主对话和直聊以注册仓库为工作目录，可执行本地编辑与命令。Diff 批注通过 `reviewTaskHead` 核对原审阅提交。用户提供的 `test` 优先于角色提出的回归命令，命令形状为 `{command,args,timeoutMs?}`。
 
-运行中显式传 `mode: "queue"` 将独立消息排在当前工作之后，冻结收件人和访问模式，按 FIFO 消费。自动排队的追问绑定原任务，若委托已替换则停止派发。显式只读请求即使在双主脑房间也进入只读直聊，不更新长期记忆。与工程执行同时提交时返回 409。普通组织消息传 `mode: "steer"` 时同时提交当前 `expectedEpoch`。服务端在同一事务保存操作者事件、媒体引用、验证命令与新的授权纪元，再撤销旧回合、核验进程退出并续跑。续跑从 `organization.steeringEventIds` 按顺序恢复纠偏内容，保留原任务来源、子任务产出、旁聊和队列。工作树初始化、待拍板、受管进程待核查、正在发布提交或纪元过期时，纠偏返回 409。
+运行中显式传 `mode: "queue"` 将独立消息排在当前工作之后，冻结收件人和访问模式，按 FIFO 消费。自动排队的追问绑定原任务，若委托已替换则停止派发。显式只读请求即使在双主脑房间也进入只读直聊，不更新长期记忆。同时指定 `mode:work`、`mode:steer` 或 `proposal` 返回 409。旧队列按原收件人投递，只读原话优先。缺少编辑授权的旧直聊按只读投递，不能抢走用户后来选择的焦点。普通组织消息传 `mode: "steer"` 时同时提交当前 `expectedEpoch`。服务端在同一事务保存操作者事件、媒体引用、验证命令与新的授权纪元，再撤销旧回合、核验进程退出并续跑。续跑从 `organization.steeringEventIds` 按顺序恢复纠偏内容，保留原任务来源、子任务产出、旁聊和队列。工作树初始化、待拍板、受管进程待核查、正在发布提交或纪元过期时，纠偏返回 409。
 
 ## 当轮 MCP
 
@@ -39,11 +39,21 @@ Astra 实现回合可调用 `save_worker_experience {nodeId,note,expectedRevisio
 
 主脑需要用户选择时可签发 `functional` 待决策卡。两次非功能返工后仍需修改时签发 `revision_limit` 卡。卡片带 `id,kind,question,options`。`POST /rooms/:id/decision` 接受 `{cardId,optionId}`、`{cardId,optionId,text}` 或 `{cardId,text}`。非空白答复最多 4,000 个 UTF-16 码元。答复事件与卡片消费在同一事务提交，重复提交、过期卡和无效选项返回 409。完整选项与原文进入续跑上下文。返工上限卡仅在显式选择 `revise` 时进入 Astra，其他答复进入独立复审。复审中纠偏沿用此权限，新指定的验证命令须重新执行。显式恢复其他中断任务使用 `POST /rooms/:id/resume`。
 
-`list_knowledge_index`、`search_memory`、`read_memory_section` 和 `get_memory_source` 在本轮可见的知识范围内读取。`upsert_memory_entry` 以 `{target,section,key,action,content?,reason}` 写入或移除条目。全局偏好只允许对话主脑根据操作者原话写入。写入项目事实限于允许记忆写入的回合。
+`list_knowledge_index`、`search_memory`、`read_memory_section` 和 `get_memory_source` 在本轮可见的知识范围内读取。`upsert_memory_entry` 接受 `{target,section,key,action,content?,reason,provenance}`。写入和删除都需提供来源，返回 `{changed}`。推断仅登记候选，返回 `{changed:false,pending:true}`。权限与来源规则见[存储与知识](#存储与知识)。
+
+## 当前任务与阅读窗口
+
+- `GET /rooms/:id/milestones?afterId=…` 是房间对话目录。附加正整数 `taskId` 时改取该次委托的时间线，仍返回 `{milestones,throughId}`。仅返回本房间原始提案、分工、整合、拍板、回归、审查和交付的短记录。每项含 `id,kind,createdAt,summary,taskSourceEventId`，有证据时附 `nodeId,tree,exitCode,verdict,stage`。明细按事件 ID 读取，游标是数据库事件 ID，不是 WebSocket 序号。
+- `work_progress` 只记录有分工键的节点进入 `merged` 或 `conflict` 的转换。技术结果带 `acceptanceRevision`，对应简报保留 `technicalResultEventId`、`limitations`、`evidenceEventIds` 及可用的 `tree` 和 `commit`，不得用较短的解释覆盖未测范围。
+- `GET /rooms/:id/events` 的 `beforeId`、`aroundId`、`afterId` 是互斥的正整数游标，重复传入返回 400。`limit` 默认为 50，范围 1–100。省略游标取尾页，`beforeId` 和 `afterId` 分别取游标以前和以后的记录，均不含游标。`aroundId` 按房间索引读取目标和相邻原文，目标不在该房间返回 404。已知 ID 不经过相似检索。
+- 响应的 `events` 按 ID 升序，`hasMoreEvents` 表示尚有更早记录。`aroundId` 和 `afterId` 另给出 `hasNewerEvents`，`aroundId` 同时返回 `room` 以便跨房定位。页内有拍板卡或记忆写入时，`historyContext.answers` 和 `historyContext.undone` 按需补充窗口之后的答复和被撤销的原事件 ID。窗口与实时尾页按房间内的 `seq` 连续性衔接，允许事件 ID 与其他房间交错。
+- 打开搜索面板时启动专用 Web Worker，关闭面板即终止。只有选中跨房消息后才按 `aroundId` 读取最多 5 条事件。每个面板使用独立的随机 `BroadcastChannel`，按请求序号接收结果。更改关键词、切换目标或离开面板时取消旧请求，面板关闭时释放频道和线程。线程未就绪或环境不支持时由页面直接读取。已发出的读取超时或失败后由用户重试。
+- `GET /rooms/:id/history-context?eventId=12&eventId=17` 只返回 `{answers?,undone?}`。断线缺页且仍有未决状态时，用原始事件 ID 补查。每次 1–100 个不重复正整数，参数错误返回 400。缺失、跨房、非 `decision_requested` 或 `memory.updated` 返回 404。慢响应不阻塞实时尾页，失败可重试。
+- 展示层以 `technicalResultEventId`、任务、树和提交核对简报，保留对应版本的限制与回归入口。普通长文从 Markdown 原文块摘取重点，复制取全文。引用追问将同房来源放入 `sourceEventIds`，即使已超过增量游标也重送所引用的正文，不沿用附件或批准。
 
 ## 房间快照和推送
 
-`GET /rooms/:id` 返回 `status, taskState, events, hasMoreEvents, liveTurns, activeRoleIds, queue, streamSeq` 等字段。列表和快照直接暴露 `taskState.inboxGroup`。
+`GET /rooms/:id` 返回 `status, taskState, events, hasMoreEvents, liveTurns, activeRoleIds, queue, streamSeq, pendingMemoryCount, hasProposal` 等字段。`hasProposal` 只说明存在需要继续核对的候选。没有候选时省去目标分支查询。新回复、换团队或授权纪元变化时重新核对。先打开旧窗口时，完整目录在使用导航或回到最新后加载。记忆候选只给数量，新增或处理候选时给已打开房间推送各自作用域下的 `memory.candidates {count}`。打开记忆页再读取候选正文。列表和快照直接暴露 `taskState.inboxGroup`。
 
 | inboxGroup | 含义 |
 | --- | --- |
@@ -96,6 +106,16 @@ Astra 实现回合可调用 `save_worker_experience {nodeId,note,expectedRevisio
 
 ## 存储与知识
 
+**证据与候选。** 可写的主脑对话结束后，明确的长期偏好可由同房间用户原话自动记录。经过整体验证且已经接受的代码交付只记录可核对的版本与验证结果。临时要求、只读回合、私有检查和未验证推断不自动变成长期规则。反复出现的使用习惯可进入待确认区。旧版档案本身不接入检索。
+
+- `GET /memory/candidates?workspaceId=…` 返回 `{candidates,semantic}`。候选包含 `id,target,key,content,reason,createdAt`，有来源时附 `roomId,sourceEventId`。本地模型状态为 `off|standby|indexing|ready|unavailable`。只有待处理项需要用户确认。
+- `POST /memory/candidates/:id` 接受 `{action:"accept"|"dismiss",roomId,content?}`。接受可带修正后的原文，保存可撤销的确认与来源。`target` 为 `preference` 或 `facts`。确认先追加 `memory.confirmed`，再写入同一事务下的档案更新。忽略不写档案。归档、候选已处理、越过工作区、更正时同键冲突返回 409。已生效的写入沿用 `POST /memory/undo`。
+- `search_memory` 保留房间、工作区、全局的可见范围。明确代码标识符和路径优先精确检索，材料不足时在首屏补查语义并合并排名。`expand:true` 可显式要求补查。后续分页保留全文检索顺序。检索重新核对可见范围和事件上界。冷查询最多等待 1.2 秒，热查询最多等待 300 毫秒。索引构建期间及不可用时继续全文检索。
+- `search_history` 仅向本次负责的 Astra 主脑开放，在工作台其他房间和工作区查找公开记录，命中项包含来源工作区、房间与事件 ID。跨工作区原文通过 `get_memory_source` 按本次命中读取，不能靠枚举 ID 获取。外部材料仅供参考，不得用作本次批准或验收。执行者与审查者只得到必要摘要。跨房命中为 `sourceKind:message`。记录来源时不保存外部正文片段，涉及外部资料的回复附 `externalHistory:true` 和 `historyIds`。续接前复核原始来源，失效时重建会话。相关回复不会进入其他角色的普通上下文、执行回执和原文展开路径。转交任务或写回前核对本轮和已续接的历史来源，拦截整段照搬。受限普通答复也不可回退为可批准的提案。助手负责按任务需要概括，程序无法判断任意改写是否足够精简。
+- `provenance:{kind,sourceEventId,quote?}` 绑定当前房间。`explicit` 要求本轮人类原话，写入内容须为准确摘录。只有对话主脑可写全局偏好。偏好要求明确的长期表达，不能截取否定句中的片段。删除偏好或项目事实要引用本轮完整的移除要求，范围必须一致。原话明确指定条目键时也要匹配。`observed` 由服务端从成功测试或已验收提交生成受限描述，不采用模型自行扩大的结论。`inferred` 仅可提交项目建议，用户确认前不进入生效档案。只读、私有检查及工具失败后的补答不能写记忆。
+- `memory_candidates` 按目标、工作区、键和正文去重。`memory_vectors` 是可重建的 BLOB 缓存，按来源类别和 ID 定位，记录模型、内容摘要和维数。推理与排序在后台执行，记录变更使旧向量失效，旧权限不能通过命中缓存恢复。删除房间会移除仍与来源一致的托管条目，保留人工改写。同键撤销时若上一版本依赖已删除的来源，只移除当前版本。
+- `memory.undone` 与条目更正使旧原生回合失效。经验证的新版本回执只适用于它自己的版本。新会话更改读写模式或从主脑调为普通角色时，不能接续先前权限下的原生会话。
+
 `workspaces,roles,rooms,events,room_role_sessions` 保存工作区、角色、房间和消息。`rooms.task_state_json` 保存团队槽位、组织阶段、节点、验证证据、Git 绑定及卡片。隔离子工作树沿用工作区的 `symlinkFiles` 副本和 `setupCommand`。节点可选 `workerSetup` 记录初始化状态、退出码及诊断。已完成初始化的节点沿原树恢复。重试未完成的初始化前核对冻结基线和暂存区。新波次复用目录时从主仓更新已核验的受保护副本。同一任务内，子树从主任务树复制这些文件，主仓其后的变化随下一波生效。子实例拥有独立 ACP 会话，避免覆盖同角色持久会话的游标。V7 数据原位迁移，保留事件、Git 绑定、角色覆盖、附件、已采纳方案的历史事件与记忆来源；旧工具信任和方案工作流表退役。
 
 `rooms.task_state_json` 中的 `organization.workerBatch` 保存冻结基线、派单节点 ID、父树起始快照及可选应用计划。批次和全部节点先于 MCP 派单回执持久化。隔离子提交与所属引用原子发布，恢复时核对引用、父提交与父树快照。若父树现场已变化，保留修改、标记冲突并交回 Astra。`worker_attempts` 以 turnId 去重，`worker_experience` 按 workspaceId 和 roleId 保存笔记与版本。
@@ -116,7 +136,7 @@ Astra 实现回合可调用 `save_worker_experience {nodeId,note,expectedRevisio
 - `GET/POST /roles` 列出或创建角色。通过 `PUT /roles/:roleId` 更新配置。
 - `DELETE /roles/:roleId`：删除未被运行任务或待续写任务使用的角色及其会话配置。历史事件保留原 actorId。
 - `GET /roles/presets` 返回本机角色预设 `[{id,label,acpCommand,acpArgs,recent}]`。可用 ID 为 `agy`、`codex-acp`、`claude-agent-acp`，npm 适配器使用已安装的 Node 入口。`recent` 为同一启动命令和参数下各注册角色最近回复中的 `{roleId,profileVersion,configOptions}[]`，仅含匹配当前版本的模型、深度和速度。新回复、实时回合和首个流式分片带 `profileVersion`，缺版本的历史仅匹配初始版本 1。选项按型号匹配，HTTP 422 后该型号失去确认，直到重新探测成功或由用户显式改为手工设置。提交提示词之前按最终 ACP 回执校验实际生效的配置。
-- `GET /roles/presets/:presetId/options?model=<模型 ID>` 返回 `{configOptions}`。角色管理与房间覆盖使用同一个预设探测入口。临时 ACP 会话先应用所选模型，再返回可用的模型、思考深度和速度；成功结果按预设和模型短期缓存，`refresh=1` 强制重拉。型号已下线时可重读默认目录。显式设置的无效值报错，房间切换至不同模型时仅沿用该模型支持的全局思考深度与速度。
+- `GET /roles/presets/:presetId/options?model=<模型 ID>` 返回 `{configOptions}`。角色管理与房间覆盖共用预设探测。未指定型号时，支持 `session/options` 的适配器可直接返回默认型号、思考深度和速度。当前型号可复用同一份有效回执。切换到其他型号或缺少查询能力时，在临时会话应用后读取。成功结果按预设和模型缓存 60 秒，`refresh=1` 强制重拉。显式设置的无效值报错，房间切换至不同模型时仅沿用该模型支持的全局思考深度与速度。
 - Codex ACP 预设探测与运行共用宿主选择。优先使用 `CODEX_PATH`，其次为 `MYHARNESS_CODEX_EXECUTABLE`、绝对 PATH 条目中的 Codex 可执行文件，缺失时采用适配器内置版本。对已有角色同样生效。宿主负责加载个人及项目指令，myHarness 通过 ACP 传入角色 Prompt。
 - `GET/POST /workspaces/:wsId/rooms` 列出或新建房间。列表默认 `?archive=active`，另支持 `archived` 和 `all`。房间的 `archivedAt` 是毫秒时间戳或 null。
 - `POST /rooms/:id/archive` 和 `/restore` 更新房间归档状态。归档要求房间空闲且没有待处理的任务、队列或进程核查。重复请求幂等。房间与工作区活动推送同步归档变更。归档房内对话与 Diff 批注只读。发送消息（含点名、排队和纠偏）、新增或修改批注、删除批注、交办整改和核销均返回 409，并提示先点击「恢复房间」。恢复后可继续原任务的交互。
@@ -155,15 +175,13 @@ Astra 实现回合可调用 `save_worker_experience {nodeId,note,expectedRevisio
 
 **个人指令。** `GET /api/instructions` 读取本地数据目录内唯一的 `{text,scope,revision}`。初值是空文本、`all`、0。`PUT /api/instructions` 接受 `{text,scope,expectedRevision}`，上限 8,192 个 UTF-16 码元。版本冲突返回 409，同内容同范围重复保存不递增。空文本清空指令。`leads` 只覆盖主脑回合和主脑直聊，同角色作为子代理不接收。`all` 扩至所有 V9 角色。写入 `operator_instructions` 后自下一回合生效，不改原生指令文件。配置参与会话续接检查。`context_prepared.payload.operatorInstructions` 只含 `revision,scope,applied`，不记录指令原文。
 
-**偏好和证据。** V9 由交谈中的主脑按操作者原话维护全局偏好。私有检查目录、只读、任务实现和子代理回合不可写偏好。增改需 `provenance:{kind:"explicit",sourceEventId,quote}`，原话须来自同房间人工消息且与内容一致。删除须引用当前用户请求，重复删除无变更。工作区事实、偏好和手写个人指令各自维护。
-
 正式委托、直聊和排队共同遵循方案版本约束。批准短句在有活动回合或待消费队列时返回 409，同一请求键的重试优先读取已接受回执。歧义目标、待排除分支、未找到的显式目标需由操作者选定。确认提案后的首个分析回合使用隔离检出，工程实施另用任务树。已验收提交随任务保留 `deliveryTarget`，移除任务目录或继续对话后仍使用原交付目标。
 
 **当前方案与执行基线。** `GET /api/rooms/:id/proposal` 返回 `{proposal?:{eventId,seq,roleId,summary,canSwitchToAstra?,branches:[{branch,head}],suggestedBranch?,targetIssue?}}`。按房间现行委托与清空水位选取较新的直聊或正式提案，旧版 Astra 直聊支持从明确索取方案的成功答复中恢复候选。执行中、归档、进程待核对及已有未完成工程时，返回空对象。可接手的旧 Neon 接待须无任务树、无待决定问题、无工程证据且没有未核清的写入。候选来自当前仓库登记的完整本地分支工作树，排除受管任务树与锁定、失效条目。分支名或路径有歧义时由操作者选择。
 
 Web 点击执行或在当前待执行方案上输入明确授权短句（例如 `go`、`按方案执行`、`按照路线持续推进吧`），会向消息接口传 `mode:"work"`、`proposal:{eventId,branch,head}` 和 `requestId`。后端重新核对提案、房间和 Git 状态；旧提案、旧提交或活动冲突返回 409。相同请求键的同参重试返回已有回执。创建任务树前再次核对目标 HEAD。交付时以绑定分支为目标，使用其独立索引和 Git 公共目录；预检与双端 SHA 校验、操作者确认、脏工作树保护继续生效。
 
-**工作台。** `GET /api/rooms/:id?includeDiff=false` 可读取不含任务 Diff 的快照，缺省仍包含任务 Diff。V9 初始展示进展，进入变更时独立取 Diff，离开时停止轮询。执行中的补充和纠偏携带显示中的纪元。明确的「继续」可在挂起的 Astra 工程上使用，未完成直聊的恢复优先。
+**工作台。** `GET /api/rooms/:id?includeDiff=false` 可读取不含任务 Diff 的快照，缺省仍包含任务 Diff。工作台初始展示进展，进入变更时独立取 Diff，离开时停止轮询。执行中的补充和纠偏携带显示中的纪元。明确的「继续」可在挂起的 Astra 工程上使用，未完成直聊的恢复优先。
 
 **消息路由。** `POST /rooms/:id/messages` 采用下列规则。新任务保留 `organization.flowVersion=9` 作为持久格式标识。
 
@@ -171,14 +189,14 @@ Web 点击执行或在当前待执行方案上输入明确授权短句（例如 
 | --- | --- |
 | 普通文字或当前团队提案后单独说 `go` | 无当前直聊时，单主脑默认直达 Astra，双主脑默认由 Neon 接待。已结束波次有与其原始委托匹配的 `work_proposed` 时，短授权引用原件、提案和本条消息，进入 Astra。闲聊不会自动复活旧委托。 |
 | `{"text":"…","mode":"work"}` | Web 的「交给 Astra 执行」使用该模式。Astra 直接进入正式工程流程，确认验收条件进入实现后可用 `assign_workers` 派工。显式 `@neon` 配合 `mode:work` 可在已授权的实现阶段登记到同一个计划。 |
-| 直聊及后续消息 | V9 接受开头点名、独占一行的角色名，或第一行背景末尾的独立点名加换行正文。代码、引用、邮箱与一般叙述不构成收件人；歧义返回 400。合法点名优先于输入框选择的 `recipientRoleId`，后者优先于当前直聊焦点。`recipient:"team"` 显式返回团队，不能同时给出这两个字段。下拉选角保留正文和草稿原文，消息回执摘要区分收件人。新 V9 直聊（含 `mode:consult`）在注册项目目录以 ACP `edit` 运行；`consult` 表示不接管正式工程任务。用户指定的工作范围仍然有效。已入队的消息固定投递目标，晚出队不会抢回用户后来选的角色。 |
+| 直聊及后续消息 | 接受开头点名、独占一行的角色名，或第一行背景末尾的独立点名加换行正文。代码、引用、邮箱与一般叙述不构成收件人；歧义返回 400。合法点名优先于输入框选择的 `recipientRoleId`，后者优先于当前直聊焦点。`recipient:"team"` 显式返回团队，不能同时给出这两个字段。下拉选角保留正文和草稿原文，消息回执摘要区分收件人。新 V9 直聊（含 `mode:consult`）在注册项目目录以 ACP `edit` 运行；`consult` 表示不接管正式工程任务。用户指定的工作范围仍然有效。已入队的消息固定投递目标，晚出队不会抢回用户后来选的角色。 |
 | 给 Astra 的明确执行短句 | 普通直聊的 `go`、「按这个方案派人继续」等明确指令引用该房间 Astra 已记录的方案，原请求与执行回执一起落库。旧直聊可用成功回答明确方案问题的回复接续。可追加「，目标工作树：feat/branch」消解歧义。对话中出现的疑问、引用和显式只读继续按直聊处理。纯接待阶段挂起且无执行产出时，Astra 可接手。已暂停的同一工程沿用任务来源、计划项和工作树；未确认的写入仍先核对。 |
 | `mode:supplement` / `mode:steer` + `expectedEpoch` | 补材料只追加原件，后续回合可取，不撤销当前回合；强纠偏撤销旧执行，保留工作现场，旧验收失效。纪元不符返回 409。 |
 | `requestId` / `sourceEventIds`（可选） | 稳定请求键最长 120；同房间同键同参数返回既有事件或排队回执，同键改参 409。入队、接受与回执原子落库；已撤销的队列项不自动重放。显式来源上限 32 条，必须属于同房间。 |
 
 **工程授权。** 普通 Neon 接待与 Astra 的 understand 阶段可使用项目工具；Astra 可以 `explore`、记录提案或提供 `report(kind=diagnosis|poc)`。须指出证据原件和范围；POC 要有预期、观察、适用范围。`begin_engineering` 冻结验收问题和审核角色。写者以 `report(kind=change,test)` 结束实现，daemon 实测后由独立实例在专属临时工作树 `submit_audit`，覆盖功能、工程质量及性能。调查员可以写自己的探针；提交审查或接受结论时及回合结束时，私有受审目录的 HEAD、索引和内容必须与冻结候选相符。Astra 在相同 Git HEAD、索引树、工作树和验收版本下 `accept_result`；`technical_result` 与接受状态先入库，若配置 Neon 则由它补说明。读写阶段有明确的功能拍板与返工上限。
 
-**计划和恢复。** `assign_workers.tasks[]` 在 V9 必须给 `planItemKey, writeScope, rationale`，可给 `dependsOn,test,reworkOf`；任务键在本委托内跨角色唯一，同参数重放返回原来的 `items:[{planItemKey,nodeId}]`，不同参数拒绝。有消费者的上游要有独立测试；未知依赖和环不允许。路径归属按相对路径组件、NFC、大小写归一判断；单个 `*` 代表整个目录树。归属用于排程，不是文件系统写入白名单。父批次只有一个激活者，冻结基线后并行执行互不覆盖的就绪任务。依赖只认合入父树的提交；C 的 `inputs` 记录上游键、节点和实际提交。同一事务追加 `work_inputs_bound` 保存派单理由、写入范围和冻结基线；下一波覆盖房间当前状态后，旧委托仍可按事件追问。冲突原件保留，Astra 在父树处置并通过 `resolve_worker` 的独立检查后才释放依赖。可按授权继续恢复已知失败；写请求丢失回执而无可核对产出时保留现场，不自动重新发送。
+**计划和恢复。** `assign_workers.tasks[]` 须提供 `planItemKey, writeScope, rationale`，可给 `dependsOn,test,reworkOf`；任务键在本委托内跨角色唯一，同参数重放返回原来的 `items:[{planItemKey,nodeId}]`，不同参数拒绝。有消费者的上游要有独立测试；未知依赖和环不允许。路径归属按相对路径组件、NFC、大小写归一判断；单个 `*` 代表整个目录树。归属用于排程，不是文件系统写入白名单。父批次只有一个激活者，冻结基线后并行执行互不覆盖的就绪任务。依赖只认合入父树的提交；C 的 `inputs` 记录上游键、节点和实际提交。同一事务追加 `work_inputs_bound` 保存派单理由、写入范围和冻结基线；下一波覆盖房间当前状态后，旧委托仍可按事件追问。冲突原件保留，Astra 在父树处置并通过 `resolve_worker` 的独立检查后才释放依赖。可按授权继续恢复已知失败；写请求丢失回执而无可核对产出时保留现场，不自动重新发送。
 
 注册工作区时支持独立的 linked worktree 根目录。同一 Git 仓库的不同 checkout 可以分别注册。新任务树基于当前房间注册目录的 HEAD 创建，交付预检按该工作区登记的分支定位。
 
@@ -190,15 +208,15 @@ V9 对支持关闭并加载的 Codex 直聊，在显式型号、同一房间、�
 
 用户在直聊提示词提交前主动停止，追加带 `{turnId,roleId,requestEventId,sideDiscussion:true,beforePrompt:true}` 的 `stopped` 事件。之后的 `work_context` 在可见截止点内标记对应原话为 `stoppedBeforePrompt:true`，仅供回顾，不自动附送旧附件。初始化失败、自动重试、超时和内部撤销不会产生这条人工停止记录。
 
-**证据。** `context_prepared` 先记 cutoff、来源事件、尝试 ID 和提供的上下文字节。`inputBytes` 统计历史材料，`promptTextBytes` 统计整段发往 ACP 的文本（不含二进制图片和供应端封装）。`agent_message.payload.contextDelivery.state` 区分已送达与未确认；实际展开的原件另记 `expandedEventIds`，送达不代表模型理解。回执按 room、taskSourceEventId、nodeId、turnId 与测试/产出事件关联；旧记录无法唯一匹配时为 unknown。独立测试版本绑定具体树和验收修订。工程提交前先登记 publishing 意图，Git 原子写入任务分支与 `refs/myharness/deliveries/<room>/<source>-<revision>`；恢复时对账后只补结果。`work_proposed, work_audit, technical_result` 皆为公开事件。V9 过程消息附 `audience:progress`，保留角色历史/全量时间线及当前状态，不推高工作区未读或默认简报流。已结案后历史事件不能派工。
+**证据。** `context_prepared` 先记 cutoff、来源事件、尝试 ID 和提供的上下文字节。`inputBytes` 统计历史材料，`promptTextBytes` 统计整段发往 ACP 的文本（不含二进制图片和供应端封装）。`agent_message.payload.contextDelivery.state` 区分已送达与未确认；实际展开的原件另记 `expandedEventIds`，送达不代表模型理解。回执按 room、taskSourceEventId、nodeId、turnId 与测试/产出事件关联；旧记录无法唯一匹配时为 unknown。独立测试版本绑定具体树和验收修订。工程提交前先登记 publishing 意图，Git 原子写入任务分支与 `refs/myharness/deliveries/<room>/<source>-<revision>`；恢复时对账后只补结果。`work_proposed, work_audit, technical_result` 皆为公开事件。过程消息附 `audience:progress`，保留角色历史/全量时间线及当前状态，不推高工作区未读或默认简报流。已结案后历史事件不能派工。
 
 **结果与通知。** 单主脑由 Astra 直接给出技术结论。`technical_result` 附证据、限制及可选实验记录。`briefing` 带 `authorRoleId`，沿用同一技术结论时附 `technical:true`。保留一条完成通知，默认消息流合并重复结论。双主脑时 Neon 润色失败可只重试简报。直聊派出的独立调查按用户原请求记录，派工过程及子代理答复标记 `audience:"progress"`，不抢对话焦点或额外通知。完整记录可追溯。进展栏按已加载的实际配置记录区分与实现者或主脑同模型的审查，不按当前角色设置倒推旧模型。
 
-**派工归因。** `worker_attempts.failure_kind` 对应尝试的可选 `failure`。可识别值为 `auth_required`、`quota_exhausted`、`provider_error`、`configuration`、`tool_denied`、`tools_failed`，无明确依据时留空。V9 名册提供有效配置、同类 `combinations` 与 `excludedTurns`。按配置分组记录总耗时、计时次数、独立测试、超时、失败原因、空回、取消、冲突、返工。节点按房间及节点 ID 去重，最后一次尝试决定该节点当前检验结果，重试仍计入尝试成本。未知模型或努力档位不比较。未指定速度只匹配同样未报告速度的记录。覆盖模型时不假定继承的档位一定受支持。历史聚合不构成固定能力评分。
+**派工归因。** `worker_attempts.failure_kind` 对应尝试的可选 `failure`。可识别值为 `auth_required`、`quota_exhausted`、`provider_error`、`configuration`、`tool_denied`、`tools_failed`，无明确依据时留空。名册提供有效配置、同类 `combinations` 与 `excludedTurns`。按配置分组记录总耗时、计时次数、独立测试、超时、失败原因、空回、取消、冲突、返工。节点按房间及节点 ID 去重，最后一次尝试决定该节点当前检验结果，重试仍计入尝试成本。未知模型或努力档位不比较。未指定速度只匹配同样未报告速度的记录。覆盖模型时不假定继承的档位一定受支持。历史聚合不构成固定能力评分。
 
-**记忆和统计。** Markdown 保持偏好/项目事实的真源，SQLite 保存来源、可撤销更新和可搜索副本。V9 用户偏好必须能回到用户明确原话；观察和推断带标签。执行开始后记录适配器实际配置及新建/续接状态；未知保持空值。按工作区、角色、宿主、模型、努力、角色配置版本和任务类别分组，节点、尝试、独立测试、超时、冲突分列。可选离线分析见 [worker-feedback.py](scripts/analysis/worker-feedback.py)，无在线 DuckDB 写入或新 daemon 依赖。
+**记忆和统计。** Markdown 保持偏好/项目事实的真源，SQLite 保存来源、可撤销更新和可搜索副本。执行开始后记录适配器实际配置及新建/续接状态；未知保持空值。按工作区、角色、宿主、模型、努力、角色配置版本和任务类别分组，节点、尝试、独立测试、超时、冲突分列。可选离线分析见 [worker-feedback.py](scripts/analysis/worker-feedback.py)，无在线 DuckDB 写入或新 daemon 依赖。
 
-**房间显示。** 持久的 `status/taskState.inboxGroup` 仍用于组织调度、恢复、归档和合入。V9 有前台直聊时，房间列表、详情、房间 WS（含首帧）与工作区 WS 统一提供 `displayState:{status,inboxGroup,conversationRoleId}`。所选请求正在运行时显示 `discussing`，确有完成回执时为 `idle`，未完成且无活跃回合时为 `paused`。旧主任务的暂停不会让前台显示暂停。新任务和恢复的 V9 工程按当前阶段计算运行状态。实现阶段为 `coding`，回归、独立审查、主脑验收为 `auditing`。真实决策仍归待拍板；全局停止、进程复检和归档优先，不覆盖为前台直聊。客户端接到没有投影的新状态时清除旧显示。
+**房间显示。** 持久的 `status/taskState.inboxGroup` 仍用于组织调度、恢复、归档和合入。有前台直聊时，房间列表、详情、房间 WS（含首帧）与工作区 WS 统一提供 `displayState:{status,inboxGroup,conversationRoleId}`。所选请求正在运行时显示 `discussing`，确有完成回执时为 `idle`，未完成且无活跃回合时为 `paused`。旧主任务的暂停不会让前台显示暂停。新任务和恢复的工程按当前阶段计算运行状态。实现阶段为 `coding`，回归、独立审查、主脑验收为 `auditing`。真实决策仍归待拍板；全局停止、进程复检和归档优先，不覆盖为前台直聊。客户端接到没有投影的新状态时清除旧显示。
 
 **直聊焦点与恢复。** `GET /rooms/:id` 和 `room.state_changed` 给出 `conversationRoleId?,resumeTarget?,organizationResumeRoleId?`。房间状态中的 `conversation` 保留角色、当前提问与最初原件；旧房间按同房间已记录的只读直聊 ACP 投递与答复推断，不改写历史。入队时冻结直聊权限；升级前已经排队的直聊仍按原只读权限投递。焦点由用户收件选择决定，不因后台回合回复而切换。
 
@@ -208,6 +226,6 @@ V9 对支持关闭并加载的 Codex 直聊，在显式型号、同一房间、�
 
 **连接恢复。** ACP 在 `initialize`、`session/new`、`session/load` 收到结构化临时 502、503、504，或热进程报告精确对应原会话 ID 的 `session/load` 缺失（-32002）时，提示发送前可更换进程一次。必须已撤销旧令牌、核验进程退出并沿用原总时限。记录 `acp_setup_retry`，包含阶段、状态码、角色、原回合及请求标识。热进程找不到会话时先用原 ID 冷载，确认同一 ID 不存在才新建。适配器声明支持加载但明确返回 `-32601` 且 `data.method=session/load` 时，在原进程新建上下文，重新交付有界原件。鉴权、额度、配置错误、取消和结果不明均不触发此恢复。
 
-**模型清单。** 声明支持 `session/close` 的 Claude Agent ACP 可能在网关冷启动时先返回不完整的可选模型。探测模型列表时会在同一进程补读一次。实际回合首次创建或恢复时若找不到指定型号，也会在发送提示前关闭订阅并补读一次。恢复时沿用原会话 ID。仍缺失则拒绝使用该型号。已发送的提示及不支持关闭的适配器不走此路径。
+**模型清单。** 适配器声明支持时可通过 `session/options` 读取默认目录。首查后 60 秒内可复用同预设已核实型号的清单，强制刷新跳过缓存。未声明支持或明确缺少方法时使用临时会话。实际提交前重新核对生效配置。声明支持 `session/close` 的 Claude Agent ACP 可能在网关冷启动时先返回不完整的可选模型。探测模型列表时会在同一进程补读一次。实际回合首次创建或恢复时若找不到指定型号，也会在发送提示前关闭订阅并补读一次。恢复时沿用原会话 ID。仍缺失则拒绝使用该型号。已发送的提示及不支持关闭的适配器不走此路径。
 
 **工具失败。** 直聊或接待的读操作明确失败或遭拒，适配器空回或在工具失败后取消时，系统在确认没有进行中的工具和已尝试的副作用后，最多在同一原角色 ACP 会话追加一次文字补答（可写会话先收回宿主写权限）；不重发原始委托或图片，不重跑宿主命令。证据或报告不足仍记录为未完成。事件可带 `agent_message.payload.toolRecovery:{reason,firstStopReason}`。配置过的远端可以用可信 Git 执行完整的 `git ls-remote <remote> refs/heads/<branch>` 或标签查询；只读回合才适用此命令约束。

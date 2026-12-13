@@ -11,7 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { agent, methods, ndJsonStream, RequestError, type McpServer, type SessionConfigOption } from "@agentclientprotocol/sdk/unstable";
-import { AcpClient, AcpConfigurationError } from "../../packages/server/src/acp/acp-client.js";
+import { AcpClient, AcpConfigurationError, AcpProviderError } from "../../packages/server/src/acp/acp-client.js";
 import { AcpSessionPool, type AcpPoolKey } from "../../packages/server/src/acp/acp-session-pool.js";
 import { createTaskWorktree } from "../../packages/server/src/git/git-guard.js";
 import { startDaemon } from "../../packages/server/src/index.js";
@@ -35,6 +35,7 @@ async function fixture() {
   const agy = process.argv.includes("--p1-agy-mcp-names");
   const codex = process.argv.includes("--p1-codex-mcp-rebind");
   const catalog = process.argv.includes("--claude-catalog");
+  const discovery = process.argv.find(arg => arg.startsWith("--options="))?.slice("--options=".length);
   let generation = 0;
   let localSessionOpen = false;
   let sessionId: string = randomUUID();
@@ -68,11 +69,25 @@ async function fixture() {
     }
   }
   const peer = agent().onRequest(methods.agent.initialize, ({ params }) => ({ protocolVersion: params.protocolVersion,
-    agentCapabilities: { loadSession: true, mcpCapabilities: { http: !agy }, ...((codex || catalog) && { sessionCapabilities: { close: {} } }) },
+    agentCapabilities: { loadSession: true, mcpCapabilities: { http: !agy },
+      sessionCapabilities: { ...((codex || catalog) && { close: {} }), ...(discovery && discovery !== "unsupported" && { options: {} }) } },
     ...(catalog && { agentInfo: { name: "@agentclientprotocol/claude-agent-acp", version: "0.114.0" } }),
     ...(codex && { agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.13.0" } }),
     ...(agy && { _meta: { antigravity: { systemPrompt: { append: true } } } }),
-  })).onRequest(methods.agent.session.new, ({ params }) => {
+  })).onRequest(methods.agent.session.options, ({ params }) => {
+    assert(discovery && discovery !== "unsupported" && discovery !== "switch");
+    assert.equal(params.cwd, process.cwd());
+    assert.equal(params.sessionId, undefined);
+    if (discovery === "missing") throw RequestError.methodNotFound("session/options");
+    if (discovery === "auth") throw RequestError.authRequired();
+    if (discovery === "empty") return {};
+    return { modes, configOptions: options() };
+  }).onRequest(methods.agent.session.new, ({ params }) => {
+    if (discovery) {
+      assert(!["auth", "default"].includes(discovery), "Default option lookup must not start a session");
+      assert.deepEqual(params.mcpServers, []);
+      return { sessionId, modes, configOptions: options() };
+    }
     if (catalog) {
       assert(!localSessionOpen);
       sessionId = "catalog-" + (++generation);
@@ -145,6 +160,16 @@ async function waitFor<T>(poll: () => Promise<T>, ready: (value: T) => boolean):
 }
 
 async function verifyCatalog(cwd: string) {
+  for (const [scenario, model] of [["default"], ["switch", "fixture-small"], ["switch", "fixture-large"],
+    ["switch", "not-a-model"], ["unsupported"], ["empty"], ["missing"], ["auth"]] as const) {
+    const client = new AcpClient({ command: process.execPath, args: [...fixtureArgs, "--options=" + scenario], cwd });
+    try {
+      const result = client.discoverOptions(cwd, model);
+      if (scenario === "auth") await assert.rejects(result, error => error instanceof AcpProviderError && error.kind === "auth_required");
+      else if (model === "not-a-model") await assert.rejects(result, AcpConfigurationError);
+      else assert.equal((await result).find(option => option.key === "model")?.currentValue, model ?? "fixture-small");
+    } finally { assert((await client.forceKillTree()).verifiedExited); }
+  }
   const mcpServers = [{ type: "http" as const, name: "myharness-mcp", url: "http://127.0.0.1:1/fixture", headers: [] }];
   for (const [model, existing] of [["fixture-large"], ["fixture-small"], ["missing"], [], ["fixture-large", "prior-thread"]] as const) {
     const client = new AcpClient({ command: process.execPath, args: [...fixtureArgs, "--claude-catalog"], cwd });

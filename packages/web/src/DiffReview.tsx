@@ -1,17 +1,19 @@
-import { Fragment, useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { Fragment, useEffect, useMemo, useState, type FormEvent } from "react";
 import { Check, MessageSquarePlus, Pencil, Send, Trash2 } from "lucide-react";
 import { diffAnchor, diffAnchorKey, diffReviewBatchLimit, diffReviewBodyLimit, diffSideLabel, findDiffAnchor, formatDiffReview,
   type DiffAnchor, type DiffComment, type DiffReviewNote, type DiffReviewVersion, type PatchFile, type PatchLine } from "@myharness/shared";
 import { api, errorText, roomPath } from "./api.js";
 import "./diff-review.css";
 
-const sides = ["before", "after"] as const;
 export type DiffView = "unified" | "split";
 
 function savedComments(key: string): DiffComment[] {
   try {
     const saved = JSON.parse(sessionStorage.getItem(key) ?? "[]") as unknown;
-    return Array.isArray(saved) ? saved as DiffComment[] : [];
+    if (!Array.isArray(saved)) return [];
+    return saved.filter(item => typeof item?.body === "string" && typeof item.anchor?.path === "string" &&
+      (item.anchor.side === "before" || item.anchor.side === "after") &&
+      Number.isSafeInteger(item.anchor.line) && typeof item.anchor.code === "string");
   }
   catch { return []; }
 }
@@ -20,38 +22,39 @@ export function useDiffComments(roomId: string) {
   const key = `myharness.diff-comments.${roomId}`;
   const [comments, setComments] = useState(() => savedComments(key));
   const [editing, setEditing] = useState<DiffComment>();
+  const byAnchor = useMemo(() => new Map(comments.map(comment => [diffAnchorKey(comment.anchor), comment])), [comments]);
 
-  useEffect(() => {
+  function update(next: DiffComment[]) {
+    setComments(next);
     try {
-      if (comments.length) sessionStorage.setItem(key, JSON.stringify(comments));
+      if (next.length) sessionStorage.setItem(key, JSON.stringify(next));
       else sessionStorage.removeItem(key);
     } catch { /* Keep the local draft usable when browser storage is unavailable. */ }
-  }, [key, comments]);
+  }
 
   function save(comment: DiffComment) {
     const id = diffAnchorKey(comment.anchor);
-    setComments((previous) => previous.some(({ anchor }) => diffAnchorKey(anchor) === id)
-      ? previous.map((item) => diffAnchorKey(item.anchor) === id ? comment : item)
-      : [...previous, comment]);
+    update(byAnchor.has(id)
+      ? comments.map(item => diffAnchorKey(item.anchor) === id ? comment : item)
+      : [...comments, comment]);
     setEditing(undefined);
   }
 
   function remove(id: string) {
-    setComments((previous) => previous.filter(({ anchor }) => diffAnchorKey(anchor) !== id));
+    update(comments.filter(({ anchor }) => diffAnchorKey(anchor) !== id));
     if (editing && diffAnchorKey(editing.anchor) === id) setEditing(undefined);
   }
 
   function clear() {
-    try { sessionStorage.removeItem(key); } catch { /* Keep the local draft usable when browser storage is unavailable. */ }
-    setComments([]);
+    update([]);
     setEditing(undefined);
   }
 
-  return { comments, editing, setEditing, save, remove, clear };
+  return { comments, byAnchor, editing, setEditing, save, remove, clear };
 }
 
 interface ReviewDraft {
-  comments: readonly DiffComment[];
+  byAnchor: ReadonlyMap<string, DiffComment>;
   editing?: DiffComment;
   setEditing(comment?: DiffComment): void;
   save(comment: DiffComment): void;
@@ -61,7 +64,8 @@ interface ReviewDraft {
   bodyLimit?: number;
 }
 
-function CommentRow({ review, id, comment, moved }: { review: ReviewDraft; id: string; comment?: DiffComment; moved?: boolean }) {
+function CommentRow({ review, id, moved }: { review: ReviewDraft; id: string; moved?: boolean }) {
+  const comment = review.byAnchor.get(id);
   const editing = review.editing && diffAnchorKey(review.editing.anchor) === id ? review.editing : undefined;
   const anchor = editing?.anchor ?? comment?.anchor;
   if (!anchor) return null;
@@ -100,123 +104,78 @@ function anchorOf(file: PatchFile, line: PatchLine | undefined, side: DiffAnchor
   return anchor && { anchor, id: diffAnchorKey(anchor) };
 }
 
-function Gutter({ target, number, review, saved, active }: {
-  target?: AnchorTarget;
-  number?: number;
-  review?: ReviewDraft;
-  saved: ReadonlyMap<string, DiffComment>;
-  active?: string;
-}) {
-  if (!target || number === undefined) return <span className="mh-inspector-line-number" aria-hidden="true">{number ?? ""}</span>;
-  if (!review) return <span className="mh-inspector-line-number" aria-hidden="true">{number}</span>;
-  const { anchor, id } = target;
-  const comment = saved.get(id);
-  const editable = review.canEdit?.(id) ?? true;
-  const label = `${comment ? editable ? "编辑" : "查看" : "添加"}批注 ${anchor.path} ${diffSideLabel(anchor.side)}第 ${anchor.line} 行`;
-  return <button type="button" className="mh-inspector-line-number mh-diff-gutter"
-    aria-label={label} title={label} data-commented={!!comment || active === id || undefined}
-    disabled={!editable || review.pending}
-    onClick={() => review.setEditing(comment ?? { anchor, body: "" })}>{number}</button>;
-}
+type PatchRow = PatchLine | { kind: "change"; left?: PatchLine; right?: PatchLine };
 
-function Comments({ targets, review, saved, active }: {
-  targets: Array<AnchorTarget | undefined>;
-  review?: ReviewDraft;
-  saved: ReadonlyMap<string, DiffComment>;
-  active?: string;
-}): ReactNode {
-  if (!review) return null;
-  return <>{targets.map((target) => target && (saved.has(target.id) || active === target.id)
-    ? <CommentRow key={target.id} id={target.id} review={review} comment={saved.get(target.id)} />
-    : null)}</>;
-}
-
-type SplitRow =
-  | { kind: "context"; line: PatchLine }
-  | { kind: "change"; left?: PatchLine; right?: PatchLine }
-  | { kind: "meta"; line: PatchLine };
-
-function splitRows(file: PatchFile): SplitRow[] {
-  const rows: SplitRow[] = [];
-  let removals: PatchLine[] = [];
-  let additions: PatchLine[] = [];
+function splitRows(file: PatchFile): PatchRow[] {
+  const rows: PatchRow[] = [];
+  const removals: PatchLine[] = [];
+  const additions: PatchLine[] = [];
   const flush = () => {
     const length = Math.max(removals.length, additions.length);
     for (let index = 0; index < length; index++) rows.push({ kind: "change", left: removals[index], right: additions[index] });
-    removals = [];
-    additions = [];
+    removals.length = additions.length = 0;
   };
   for (const line of file.lines) {
     if (line.kind === "remove") { removals.push(line); continue; }
     if (line.kind === "add") { additions.push(line); continue; }
     flush();
-    if (line.kind === "context") rows.push({ kind: "context", line });
-    else rows.push({ kind: "meta", line });
+    rows.push(line);
   }
   flush();
   return rows;
 }
 
-function UnifiedPatch({ file, review, saved, active }: {
-  file: PatchFile;
-  review?: ReviewDraft;
-  saved: ReadonlyMap<string, DiffComment>;
-  active?: string;
-}) {
-  const rows = useMemo(() => file.lines.map((line) => {
-    const targets = sides.map((side) => anchorOf(file, line, side));
-    return { line, targets };
-  }), [file]);
-  return <div className="mh-inspector-patch" data-view="unified" aria-label={`Git patch ${file.path}`} tabIndex={0} role="region">
-    {rows.map(({ line, targets }, index) => <Fragment key={index}>
-      <div className="mh-inspector-patch-line" data-kind={line.kind}>
-        {sides.map((side, column) => <Gutter key={side} target={targets[column]} number={line[side]}
-          review={review} saved={saved} active={active} />)}
-        <span>{line.text || " "}</span>
-      </div>
-      <Comments targets={targets} review={review} saved={saved} active={active} />
-    </Fragment>)}
-  </div>;
-}
+export function PatchView({ file, view, review }: { file: PatchFile; view: DiffView; review?: ReviewDraft }) {
+  const split = view === "split";
+  const reviewable = !!review;
+  const active = review?.editing && diffAnchorKey(review.editing.anchor);
+  const rows = useMemo(() => (split ? splitRows(file) : file.lines).map(row => {
+    const left = row.kind === "change" ? row.left : row;
+    const right = row.kind === "change" ? row.right : row;
+    return { row, left, right,
+      before: reviewable ? anchorOf(file, left, "before") : undefined,
+      after: reviewable ? anchorOf(file, right, "after") : undefined };
+  }), [file, split, reviewable]);
 
-function SplitPatch({ file, review, saved, active }: {
-  file: PatchFile;
-  review?: ReviewDraft;
-  saved: ReadonlyMap<string, DiffComment>;
-  active?: string;
-}) {
-  const rows = useMemo(() => splitRows(file), [file]);
-  return <div className="mh-inspector-patch" data-view="split" aria-label={`Git patch ${file.path}`} tabIndex={0} role="region">
-    {rows.map((row, index) => {
-      if (row.kind === "meta") return <div key={index} className="mh-patch-split-row mh-patch-split-meta" data-kind={row.line.kind}>
-        <span>{row.line.text || " "}</span>
-      </div>;
-      const left = row.kind === "context" ? anchorOf(file, row.line, "before") : anchorOf(file, row.left, "before");
-      const right = row.kind === "context" ? anchorOf(file, row.line, "after") : anchorOf(file, row.right, "after");
-      const leftLine = row.kind === "context" ? row.line : row.left;
-      const rightLine = row.kind === "context" ? row.line : row.right;
-      const hasComments = !!review && [left, right].some((target) => target && (saved.has(target.id) || active === target.id));
+  function gutter(number?: number, target?: AnchorTarget) {
+    if (!review || !target) return <span className="mh-inspector-line-number" aria-hidden="true">{number}</span>;
+    const { anchor, id } = target;
+    const comment = review.byAnchor.get(id);
+    const editable = review.canEdit?.(id) ?? true;
+    const label = `${comment ? editable ? "编辑" : "查看" : "添加"}批注 ${anchor.path} ${diffSideLabel(anchor.side)}第 ${anchor.line} 行`;
+    return <button type="button" className="mh-inspector-line-number mh-diff-gutter"
+      aria-label={label} title={label} data-commented={!!comment || active === id || undefined}
+      disabled={!editable || review.pending}
+      onClick={() => review.setEditing(comment ?? { anchor, body: "" })}>{number}</button>;
+  }
+
+  function comment(target?: AnchorTarget) {
+    if (review && target && (review.byAnchor.has(target.id) || active === target.id)) {
+      return <CommentRow key={target.id} id={target.id} review={review} />;
+    }
+  }
+
+  return <div key={view} className="mh-inspector-patch" data-view={view} aria-label={`Git patch ${file.path}`} tabIndex={0} role="region">
+    {rows.map(({ row, left, right, before, after }, index) => {
+      if (split && (row.kind === "metadata" || row.kind === "hunk")) return <div key={index}
+        className="mh-patch-split-row mh-patch-split-meta" data-kind={row.kind}><span>{row.text || " "}</span></div>;
+      const first = comment(before);
+      const second = comment(after);
       return <Fragment key={index}>
-        <div className="mh-patch-split-row" data-kind={row.kind}>
-          <Gutter target={left} number={leftLine?.before} review={review} saved={saved} active={active} />
-          <span className="mh-patch-split-code" data-kind={leftLine ? row.kind === "context" ? "context" : "remove" : undefined}>{leftLine?.text || " "}</span>
-          <Gutter target={right} number={rightLine?.after} review={review} saved={saved} active={active} />
-          <span className="mh-patch-split-code" data-kind={rightLine ? row.kind === "context" ? "context" : "add" : undefined}>{rightLine?.text || " "}</span>
-        </div>
-        {hasComments && <div className="mh-patch-split-comment">
-          <Comments targets={[left, right]} review={review} saved={saved} active={active} />
+        {split ? <div className="mh-patch-split-row" data-kind={row.kind}>
+          {gutter(left?.before, before)}
+          <span className="mh-patch-split-code" data-kind={left?.kind}>{left?.text || " "}</span>
+          {gutter(right?.after, after)}
+          <span className="mh-patch-split-code" data-kind={right?.kind}>{right?.text || " "}</span>
+        </div> : <div className="mh-inspector-patch-line" data-kind={row.kind}>
+          {gutter(left?.before, before)}
+          {gutter(right?.after, after)}
+          <span>{left?.text || " "}</span>
         </div>}
+        {(first || second) && (split ? <div className="mh-patch-split-comment">{first}{second}</div> : <>{first}{second}</>)}
       </Fragment>;
     })}
   </div>;
-}
-
-export function PatchView({ file, view, review }: { file: PatchFile; view: DiffView; review?: ReviewDraft }) {
-  const saved = useMemo(() => new Map((review?.comments ?? []).map((item) => [diffAnchorKey(item.anchor), item])), [review?.comments]);
-  const active = review?.editing && diffAnchorKey(review.editing.anchor);
-  return view === "split"
-    ? <SplitPatch file={file} review={review} saved={saved} active={active || undefined} />
-    : <UnifiedPatch file={file} review={review} saved={saved} active={active || undefined} />;
 }
 
 function hasAnchor(file: PatchFile, { path, side, line, code }: DiffAnchor): boolean {
@@ -233,16 +192,19 @@ export function DiffReviewActions({ files, review, onCompose, showAll, stale }: 
 }) {
   const moved = useMemo(() => review.comments.filter(({ anchor }) => !files.some((file) => hasAnchor(file, anchor))), [review.comments, files]);
   if (!review.comments.length) return null;
+  const drafts = (showAll ? review.comments : moved).map(({ anchor }) => {
+    const id = diffAnchorKey(anchor);
+    return <CommentRow key={id} id={id} review={review} moved />;
+  });
   return <section className="mh-diff-review" aria-label="Diff 批注草稿">
     <div className="mh-diff-review-heading">
       <strong>批注草稿</strong>
       <small aria-live="polite">{review.comments.length} 条</small>
       <button type="button" className="button secondary mh-diff-clear" onClick={review.clear}>清空全部</button>
     </div>
-    {showAll ? review.comments.map((comment) => <CommentRow key={diffAnchorKey(comment.anchor)} id={diffAnchorKey(comment.anchor)}
-      comment={comment} review={review} moved />) : moved.length > 0 && <details className="mh-diff-moved">
+    {showAll ? drafts : moved.length > 0 && <details className="mh-diff-moved">
       <summary>{moved.length} 条原始位置已变化</summary>
-      {moved.map((comment) => <CommentRow key={diffAnchorKey(comment.anchor)} id={diffAnchorKey(comment.anchor)} comment={comment} review={review} moved />)}
+      {drafts}
     </details>}
     <div className="mh-diff-review-controls">
       <button type="button" className="button secondary" disabled={stale || moved.length > 0} onClick={() => {
@@ -294,7 +256,7 @@ export function usePersistentDiffReview(roomId: string, version: DiffReviewVersi
   }
 
   const draft: ReviewDraft | undefined = versionId && enabled ? {
-    comments: [...byAnchor.values()],
+    byAnchor,
     editing: editing?.version === versionId ? editing.comment : undefined,
     setEditing: (comment) => setEditing(comment && { version: versionId, comment,
       note: editing?.version === versionId && diffAnchorKey(editing.comment.anchor) === diffAnchorKey(comment.anchor)

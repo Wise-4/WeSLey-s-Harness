@@ -504,7 +504,7 @@ function AvatarSelector({ value, displayName, handle, onChange }: {
     <RoleAvatar role={{ avatar: value, displayName, handle }} size="lg" />
     <div className="harness-avatar-controls">
       <div className="harness-avatar-options">
-        <button type="button" className="harness-avatar-option harness-avatar-auto" aria-label="自动头像" aria-pressed={!value && !custom}
+        <button type="button" className="harness-avatar-option" aria-label="自动头像" aria-pressed={!value && !custom}
           title="自动头像" onClick={() => { setCustom(false); onChange(); }}>Aa</button>
         {avatarPresets.map(({ id, label, Icon, tone }) => <button key={id} type="button" className="harness-avatar-option" data-role-tone={tone}
           aria-label={label} aria-pressed={value === id && !custom} title={label}

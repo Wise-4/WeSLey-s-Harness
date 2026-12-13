@@ -74,7 +74,8 @@ function makeOldDatabase(dbPath: string, repo: string, otherRepo: string) {
       `${oldMessage} ${"前文".repeat(120)} HiddenFromSnippet`, JSON.stringify({ activity: { thought: privateMarker, tool: [{ title: privateMarker }] } }));
     addEvent.run(old, workspace, 2, "test_result", "system", "daemon", "InternalTestOutput", null);
     for (let seq = 3; seq <= oldConversationSize; seq++) {
-      addEvent.run(old, workspace, seq, "human_message", "human", "operator", `日常记录 ${seq} PageMarker`, null);
+      const text = `日常记录 ${seq} PageMarker` + (seq === 109 ? " MidLookup " + "中段消息".repeat(50) + " MidProof" : "");
+      addEvent.run(old, workspace, seq, "human_message", "human", "operator", text, null);
     }
     addEvent.run("other-room", otherWorkspace, 1, "human_message", "human", "operator", `${oldMessage} OtherWorkspaceOnly`, null);
     return Number(lastInsertRowid);
@@ -286,6 +287,23 @@ async function verify() {
     const searchBox = page.getByRole("searchbox", { name: "输入房名或消息关键词" });
     const hits = page.locator(".harness-search-hit");
     await searchToggle.click();
+    const requests: string[] = [];
+    page.on("request", r => { if (r.url().includes("/room-search?")) requests.push(r.url()); });
+    await searchBox.dispatchEvent("compositionstart");
+    await searchBox.fill("shu");
+    await searchBox.fill("数据库检索");
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(requests.length,0);
+    await searchBox.dispatchEvent("compositionend");
+    await hits.first().waitFor();
+    assert.equal(requests.length,1);
+    await searchBox.press("ArrowDown");
+    assert(await hits.first().evaluate(element => document.activeElement === element));
+    await page.keyboard.press("ArrowUp");
+    await page.keyboard.press("Escape");
+    await searchBox.waitFor({state:"hidden"});
+    assert(await searchToggle.evaluate(element => document.activeElement === element));
+    await searchToggle.click();
     await searchBox.fill("PageMarker");
     await page.getByRole("button", { name: "更多结果" }).click();
     await hits.nth(39).waitFor();
@@ -321,14 +339,35 @@ async function verify() {
       return !!target && !!viewport && target.bottom > viewport.top && target.top < viewport.bottom;
     }, oldEventId);
     assert.match(await anchor.innerText(), /数据库检索校验 OldLookup/u);
-    assert(historyCalls.length >= 3, `Expected a cross-room jump across at least 3 pages, got ${historyCalls.length}`);
+    assert.match(await anchor.innerText(), /HiddenFromSnippet/u);
+    assert.deepEqual(historyCalls.map(url => new URL(url).searchParams.get("aroundId")), [String(oldEventId)]);
     assert.equal(new URL(page.url()).searchParams.get("archive"), "1");
+    const middle = (await search("MidLookup")).hits[0]!.eventId!;
+    const jump = async (query: string) => {
+      await searchToggle.click();
+      await searchBox.fill(query);
+      await hits.first().click();
+    };
+    await jump("MidLookup");
+    const middleTarget = page.locator(`#event-${middle}[data-memory-target="true"]`);
+    await middleTarget.getByText(/MidProof/u).waitFor();
+    for (const seq of [108, 110]) await page.getByText(`日常记录 ${seq} PageMarker`, { exact: true }).waitFor();
+    assert.deepEqual(historyCalls.map(url => new URL(url).searchParams.get("aroundId")), [oldEventId, middle].map(String));
+    assert(await editor.isDisabled());
+    await page.getByRole("button", { name: "滚动到底部" }).click();
+    await page.getByText(`日常记录 ${oldConversationSize} PageMarker`, { exact: true }).waitFor();
+    assert.equal(await middleTarget.count(), 0);
+    await jump("OldLookup");
+    await anchor.waitFor();
+    assert.equal(new URL(historyCalls.at(-1)!).searchParams.get("aroundId"), String(oldEventId));
+    assert(await editor.isDisabled());
     await page.reload();
     await heading(oldTitle).waitFor();
     await oldRoomLink.waitFor();
     await searchToggle.click();
     await searchBox.fill("FrontDesk");
-    await hits.getByText("当前工作房间 FrontDesk").click();
+    await hits.getByText("当前工作房间 FrontDesk").waitFor();
+    await searchBox.press("Enter");
     await heading("当前工作房间 FrontDesk").waitFor();
     await searchToggle.click();
     await searchBox.fill("OriginalCatalog");
@@ -342,7 +381,47 @@ async function verify() {
     await editor.fill("恢复后可继续输入");
     assert(await editor.isEditable());
     assert.equal((await search("OldLookup")).hits[0]?.archivedAt, null);
-    console.log(`Chromium: archive/default visibility, restore, pagination, stale request, title search, and archived room history jump across ${historyCalls.length} HTTP pages passed.`);
+    // 搜索面板启动空线程。取消旧定位、重试失败的新定位都不能多取一次原文。
+    await page.goto(initialUrl.href);
+    await heading("当前工作房间 FrontDesk").waitFor();
+    const readers = () => page.workers().filter(worker => worker.url().includes("history-worker"));
+    assert.equal(readers().length, 0);
+    const priorCalls = historyCalls.length;
+    await searchToggle.click();
+    await searchBox.fill("OldLookup");
+    await hits.first().waitFor();
+    assert.equal(readers().length, 1);
+    assert.equal(historyCalls.length, priorCalls, "Opening search fetched an event body");
+    const events = `**${eventsPath}?*`;
+    let releaseWindow!: () => void;
+    const delayedWindow = new Promise<void>(resolve => { releaseWindow = resolve; });
+    await page.route(events, async route => {
+      await delayedWindow;
+      await route.continue().catch(() => {});
+    }, { times: 1 });
+    const oldWindow = page.waitForRequest(events);
+    await hits.first().click();
+    const oldRequest = await oldWindow;
+    const aborted = page.waitForEvent("requestfailed", request => request === oldRequest);
+    await searchBox.fill("MidLookup");
+    await hits.first().waitFor();
+    releaseWindow();
+    await aborted;
+    await heading("当前工作房间 FrontDesk").waitFor();
+    await page.route(events, route => route.fulfill({ status: 503, json: { error: "窗口暂不可用" } }), { times: 1 });
+    await hits.first().click();
+    const failure = page.getByRole("alert").filter({ hasText: "窗口暂不可用" });
+    await failure.waitFor();
+    assert.equal(historyCalls.length, priorCalls + 2);
+    const stopped = readers()[0]!.waitForEvent("close");
+    await failure.getByRole("button", { name: "重试" }).click();
+    await middleTarget.waitFor();
+    await stopped;
+    assert.equal(readers().length, 0);
+    assert.equal(await anchor.count(), 0);
+    assert.deepEqual(historyCalls.slice(priorCalls).map(url => new URL(url).searchParams.get("aroundId")),
+      [oldEventId, middle, middle].map(String));
+    console.log("Chromium: worker cancellation, explicit retry, close, archive visibility, restore, pagination, stale request, title search, single-window jumps to archived full text, adjacent records and latest passed.");
   } finally {
     try { await browser?.close(); }
     finally {

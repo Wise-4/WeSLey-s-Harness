@@ -364,6 +364,19 @@ export type MemoryScopeFilter = MemoryScope | "all";
 
 export type MemoryProfileTarget = "preference" | "facts";
 
+export type SemanticState = "off" | "standby" | "indexing" | "ready" | "unavailable";
+
+export interface MemoryCandidate {
+  id: number;
+  target: MemoryProfileTarget;
+  key: string;
+  content: string;
+  reason: string;
+  createdAt: number;
+  roomId?: string;
+  sourceEventId?: number;
+}
+
 export interface MemoryProfile {
   evidence?: import("./memory-evidence.js").MemoryProfileEvidence[];
   target: MemoryProfileTarget;
@@ -423,12 +436,14 @@ export interface KnowledgeDoc extends KnowledgeDocIndex {
 export interface ScopedMemoryHit {
   id: number;
   scope: MemoryScope;
+  workspaceId?: string;
+  workspaceName?: string;
   docId?: string;
   sectionId?: number;
   sectionPath?: string;
   roomId?: string;
   sourceEventId?: number;
-  sourceKind: "plan" | "experiment" | "audit" | "conclusion" | "imported";
+  sourceKind: "plan" | "experiment" | "audit" | "conclusion" | "imported" | "message";
   title: string;
   snippet: string;
   createdAt: number;
@@ -679,6 +694,18 @@ export interface RoomEvent {
   createdAt: number;
 }
 
+export interface RoomHistoryContext {
+  answers?: DecisionInput[];
+  undone?: number[];
+}
+
+export interface RoomHistoryPage {
+  events: RoomEvent[];
+  hasMoreEvents: boolean;
+  hasNewerEvents?: boolean;
+  historyContext?: RoomHistoryContext;
+}
+
 export interface RoomStateChanged extends RoomConversationRouting {
   status: RoomStatus;
   taskState: TaskState;
@@ -692,6 +719,7 @@ export interface RoomStateChanged extends RoomConversationRouting {
 export type RoomEventKind =
   | "acp_setup_retry"
   | "work_proposed"
+  | "work_progress"
   | "work_inputs_bound"
   | "work_audit"
   | "technical_result"
@@ -701,6 +729,7 @@ export type RoomEventKind =
   | "agent_artifact"
   | "checkpoint.created"
   | "memory.updated"
+  | "memory.confirmed"
   | "memory.undone"
   | "human_message"
   | "agent_message"
@@ -751,6 +780,16 @@ export interface RoomMilestone {
   kind: keyof typeof roomMilestoneLabels;
   createdAt: number;
   summary: string;
+}
+
+export interface WorkMilestone extends Omit<RoomMilestone, "kind"> {
+  kind: RoomEventKind;
+  taskSourceEventId: number;
+  nodeId?: string;
+  tree?: string;
+  exitCode?: number;
+  verdict?: string;
+  stage?: string;
 }
 
 export interface AcpConfigOptionView {
@@ -897,6 +936,7 @@ export interface WsEnvelope<T = unknown> {
   type:
     | "room.state_changed"
     | "room.queue_changed"
+    | "memory.candidates"
     | "workspace.room_activity"
     | "terminal.updated"
     | "event.appended"

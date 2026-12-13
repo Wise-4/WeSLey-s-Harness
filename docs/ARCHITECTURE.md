@@ -18,6 +18,11 @@ flowchart LR
     Agent -->|ACP stdio| Host[本机模型宿主]
     Host -->|当轮令牌| Tools[McpBridge]
     Tools --> Room
+    Tools --> Recall[本轮记忆权限]
+    Recall --> State
+    Recall -->|按需| Vector[本地 WASM Worker]
+    Room -->|答复后| Keep[偏好、事实与候选]
+    Keep --> State
 ```
 
 ## 去哪里修改
@@ -32,6 +37,14 @@ flowchart LR
 | [交付](../packages/server/src/runtime/delivery-service.ts) · [Git](../packages/server/src/git/git-guard.ts) | 工作树、环境副本、检查点、Diff、批注与本地合入预检 |
 | [HTTP](../packages/server/src/transport/http-server.ts) · [MCP](../packages/server/src/transport/mcp-bridge.ts) | 传输边界、输入校验、回合令牌与工具动作 |
 | [Web](../packages/web/src/App.tsx) · [房间连接](../packages/web/src/use-room.ts) | 阅读位置、草稿、快照、增量帧与按需加载 |
+| [答复](../packages/web/src/Answer.tsx) · [进展](../packages/web/src/RoomProgress.tsx) · [目录](../packages/web/src/use-room-directory.ts) | 按技术结果 ID 对照简报与未测范围，目录和任务时间线复用增量查询 |
+| [沉淀](../packages/server/src/runtime/retention.ts) · [本轮记忆](../packages/server/src/runtime/turn-memory.ts) · [召回](../packages/server/src/runtime/recall.ts) | 证据与候选、来源权限、词法和语义候选的合并 |
+
+## 从搜索到原文
+
+搜索面板启动空闲的[历史读取线程](../packages/web/src/history-worker.ts)，选中目标后从房间内的复合索引读取邻近正文。Worker 未就绪时页面直接读取。旧阅读窗口和最新消息分别保存，房间内的 `seq` 相连时合并。WS 推送序号只用于对齐实时快照。断线跨过整页时，仅为仍缺失的拍板与撤销状态补查。拆分窗口可向前、向后翻页，也可直接回到最新。停留在旧窗口时，导航目录在首次交互时读取。房间快照只提供待确认记忆的数量与是否存在提案，核实分支和读取候选内容都按需进行。
+
+[时间线](../packages/web/src/use-timeline-window.ts) 记录当前消息与像素偏移。虚拟行卸载时保留展开状态。流式长答从顶层正文空行划分稳定段落，围栏和跨段引用由 Markdown 解析器处理整篇。流式更新不重复解析历史正文。
 
 ## 对话与恢复
 

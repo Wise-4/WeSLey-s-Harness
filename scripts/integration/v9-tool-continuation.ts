@@ -18,7 +18,7 @@ const fixtureFlag = "--continuation-fixture";
 const answer = "本地证据 A 已核对；远端情况未核实。";
 const editing = ["neonWrite","directWrite","unpromptedCommand","partialCommand"];
 const request = (scenario: string) => (editing.includes(scenario)
-  ? "Write the requested local marker once in this project." : "Verify evidence A.") + " CASE:" + scenario;
+  ? "Write the requested local marker once in this project." : scenario === "memory" ? "Remember: Verify evidence A." : "Verify evidence A.") + " CASE:" + scenario;
 const run = promisify(execFile);
 
 async function peer(root: string, handle: string) {

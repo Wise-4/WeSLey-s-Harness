@@ -8,8 +8,10 @@
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.12.0",
+    "@huggingface/tokenizers": "0.2.0",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@myharness/shared": "workspace:*",
+    "onnxruntime-web": "1.31.1",
     "ws": "8.23.1",
     "zod": "4.6.7"
   },

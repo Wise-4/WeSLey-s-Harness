@@ -7,16 +7,18 @@ import { DiffReviewActions, PatchView, PersistentDiffReview, useDiffComments, us
 import { AgentHistory, ExecutionTree, NodeDetails, ParticipantDetails, roomParticipants, Verification } from "./LiveStage.js";
 import { MemorySourceBadges, memorySources } from "./MemorySourceBadges.js";
 import { readPreference, savePreference } from "./preferences.js";
-import { type MemoryHit, type MessageDraft, type RoomDetail } from "./types.js";
+import { type MemorySource, type MessageDraft, type RoomDetail, type Workspace } from "./types.js";
 import { RoomProgress } from "./RoomProgress.js";
 import type { ProposalView } from "./use-proposal.js";
+import { useRoomDirectory } from "./use-room-directory.js";
+import type { WorkMilestone } from "@myharness/shared";
 import "./inspector.css";
 
 const FileBrowser = lazy(() => import("./FileBrowser.js").then(({ FileBrowser }) => ({ default: FileBrowser })));
 
-const MemoryProfiles = lazy(() => import("./Memory.js").then(({ MemoryProfiles }) => ({ default: MemoryProfiles })));
+const MemoryWorkspace = lazy(() => import("./Memory.js").then(({ MemoryWorkspace }) => ({ default: MemoryWorkspace })));
 
-export interface StageRequest { roomId: string; source?: DiffSourceKind; nodeId?: string; progress?: boolean }
+export interface StageRequest { roomId: string; source?: DiffSourceKind; nodeId?: string; progress?: boolean; memory?: boolean }
 
 const widthStorageKey = "myharness.inspector.width";
 const viewStorageKey = "myharness.diff.view";
@@ -339,6 +341,7 @@ function TaskCheckpoints({ room, roles, busy, onRestored }: {
 }
 
 interface StageProps {
+  workspaces?: Workspace[];
   plan: ProposalView;
   onSend(draft: MessageDraft): Promise<void>;
   onResume(): void;
@@ -347,7 +350,7 @@ interface StageProps {
   archived?: boolean;
   deliveryActions?: ReactNode;
   room: RoomDetail;
-  onOpenSource(hit: MemoryHit): void;
+  onOpenSource(hit: MemorySource): void;
   onLocateEvent(id: number): void;
   onOpenMemory(): void;
   onModel(roleId: string): void;
@@ -361,7 +364,7 @@ interface StageProps {
 
 const noNodes: ExecutionNode[] = [];
 
-function InspectorTabs({ room, archived = room.archivedAt != null, onLocateEvent, onOpenSource, onOpenMemory, onModel, onClose, roles, onComposeReview,
+function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, onLocateEvent, onOpenSource, onOpenMemory, onModel, onClose, roles, onComposeReview,
   deliveryActions, stageRequest, busy, onRestored, onSend, onResume, onDiffVisible, onDelivery, plan }: StageProps) {
   const id = useId();
   const scroller = useRef<HTMLDivElement>(null);
@@ -376,6 +379,17 @@ function InspectorTabs({ room, archived = room.archivedAt != null, onLocateEvent
   const selectedParticipant = typeof view === "string" || selectedNode
     ? undefined : participants.find((participant) => participant.roleId === view.roleId);
   const tab = typeof view === "string" ? view : selectedNode || selectedParticipant ? undefined : tabs[0].id;
+  const [timelineTask, setTimelineTask] = useState<number>();
+  const candidateCount = room.pendingMemoryCount ?? 0;
+  const timeline = timelineTask !== undefined && timelineTask === task.taskSourceEventId;
+  const milestones = useRoomDirectory<WorkMilestone>(
+    tab === "progress" && timeline ? room.id : undefined, room.events.at(-1)?.id, timeline, task.taskSourceEventId,
+  );
+  const positions = useRef({ tasks: 0, timeline: 0 });
+  const section = timeline ? "timeline" : "tasks";
+  useLayoutEffect(() => {
+    positions.current = { tasks: 0, timeline: 0 };
+  }, [task.taskSourceEventId]);
   useEffect(() => {
     onDiffVisible(tab === "diff");
     return () => onDiffVisible(false);
@@ -403,13 +417,17 @@ function InspectorTabs({ room, archived = room.archivedAt != null, onLocateEvent
   const reviewRefresh = [task.mandateEpoch, task.finalCommitSha, room.status, remoteAttempt].join(":");
   const persistentReview = usePersistentDiffReview(room.id, version, tab === "diff", reviewRefresh);
   const files = useMemo(() => tab === "diff" && activeDiff ? parsePatch(activeDiff.patch, activeDiff.files) : [], [tab, activeDiff]);
-  const sources = useMemo(() => room.events.flatMap(memorySources), [room.events]);
+  const sources = useMemo(() => tab === "memory" ? room.events.flatMap(memorySources) : [], [tab, room.events]);
   const memoryActivity = room.events.findLast(({ kind }) => kind === "memory.updated" || kind === "memory.undone")?.id;
 
   useEffect(() => {
     if (stageRequest?.roomId !== room.id) return;
-    setView(stageRequest.nodeId ? { nodeId: stageRequest.nodeId } : stageRequest.progress ? "progress" : "diff");
-    if (stageRequest.progress && scroller.current) scroller.current.scrollTop = 0;
+    setView(stageRequest.nodeId ? { nodeId: stageRequest.nodeId } : stageRequest.progress ? "progress" : stageRequest.memory ? "memory" : "diff");
+    if (stageRequest.progress) {
+      setTimelineTask(undefined);
+      positions.current.tasks = 0;
+      if (scroller.current) scroller.current.scrollTop = 0;
+    }
     if (stageRequest.source) setSource(stageRequest.source);
   }, [stageRequest, room.id]);
 
@@ -460,8 +478,8 @@ function InspectorTabs({ room, archived = room.archivedAt != null, onLocateEvent
   }, [room.id, tab, source, branch, hasTask, taskVersionId, requestTaskStamp, remoteAttempt]);
 
   useLayoutEffect(() => {
-    if (scroller.current) scroller.current.scrollTop = 0;
-  }, [tab, selectedNode?.id, selectedParticipant?.roleId, source, branch]);
+    if (scroller.current) scroller.current.scrollTop = tab === "progress" ? positions.current[section] : 0;
+  }, [tab, section, task.taskSourceEventId, selectedNode?.id, selectedParticipant?.roleId, source, branch]);
 
   function navigateTabs(event: KeyboardEvent<HTMLButtonElement>, index: number) {
     const offset = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
@@ -489,6 +507,7 @@ function InspectorTabs({ room, archived = room.archivedAt != null, onLocateEvent
           onClick={() => setView(value)} onKeyDown={(event) => navigateTabs(event, index)}
           ref={(node) => { tabButtons.current[index] = node; }}>
           <Icon size={15} aria-hidden="true" />{label}
+          {value === "memory" && candidateCount > 0 && <small className="mh-candidate-count" aria-label={candidateCount + " 项待确认"}>{candidateCount}</small>}
         </button>)}
       </div>
       <button type="button" className="icon-button mh-inspector-close" aria-label="收起工作舞台" title="收起工作舞台" onClick={onClose}>
@@ -499,11 +518,13 @@ function InspectorTabs({ room, archived = room.archivedAt != null, onLocateEvent
       onSelect={(nodeId) => setView({ nodeId, roleId: nodes.find(({ id }) => id === nodeId)?.roleId })}
       participants={participants.filter(({ roleId }) => !taskRoles.has(roleId) || roleId === selectedParticipant?.roleId)}
       selectedParticipantId={selectedParticipant?.roleId} onSelectParticipant={(roleId) => setView({ roleId })} />}
-    <div className="mh-inspector-scroll" data-tab={tab} ref={scroller}>
+    <div className="mh-inspector-scroll" data-tab={tab} ref={scroller} onScroll={tab === "progress"
+      ? event => { positions.current[section] = event.currentTarget.scrollTop; } : undefined}>
       {tabs.map(({ id: value }) => <div key={value} hidden={tab !== value} role="tabpanel"
         className="mh-inspector-content" data-panel={value} id={`${id}-panel-${value}`} aria-labelledby={`${id}-tab-${value}`}>
         {tab === "progress" && value === "progress" && <>
           <RoomProgress room={room} plan={plan} roles={roles} busy={busy} onSend={onSend} onResume={onResume}
+            timeline={timeline} milestones={milestones} onTimeline={show => setTimelineTask(show ? task.taskSourceEventId : undefined)}
             onLocateEvent={onLocateEvent} onDiff={() => setView("diff")} onDelivery={onDelivery}
             onNode={node => setView({ nodeId: node.id, roleId: node.roleId })}
             onParticipant={roleId => {
@@ -553,7 +574,8 @@ function InspectorTabs({ room, archived = room.archivedAt != null, onLocateEvent
         </Suspense>}
         {value === "memory" && tab === value && <>
           <Suspense fallback={<p className="mh-inspector-empty" role="status">正在打开记忆档案…</p>}>
-            <MemoryProfiles workspaceId={room.workspaceId} activityId={memoryActivity} />
+            <MemoryWorkspace workspaceId={room.workspaceId} roomId={room.id} workspaces={workspaces} archived={archived}
+              activityId={memoryActivity} latestEventId={room.events.at(-1)?.id} onOpen={onOpenSource} candidateCount={candidateCount} />
           </Suspense>
           <button type="button" className="button secondary mh-stage-memory-search" onClick={onOpenMemory}>
             <Search size={14} aria-hidden="true" />搜索项目记忆

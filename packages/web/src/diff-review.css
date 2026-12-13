@@ -33,12 +33,11 @@
   color: var(--text);
   background: color-mix(in srgb, var(--elevated) 78%, transparent);
 }
-.mh-inspector-patch > .mh-diff-comment,
-.mh-patch-split-comment .mh-diff-comment {
+.mh-inspector-patch > .mh-diff-comment {
   width: min(100%, calc(var(--mh-inspector-width, 408px) - 42px), calc(100vw - 42px));
   justify-self: start;
 }
-.mh-patch-split-comment .mh-diff-comment { width: 100%; }
+.mh-patch-split-comment .mh-diff-comment { width: 100%; justify-self: start; }
 .mh-diff-comment p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .mh-diff-comment pre { margin: 0; overflow-x: auto; color: var(--muted); font: var(--fs-meta)/1.5 var(--mono); }
 .mh-diff-comment form { display: grid; gap: 6px; }
@@ -68,4 +67,3 @@
 .mh-diff-review-heading small, .mh-diff-moved { color: var(--faint); font-size: var(--fs-meta); }
 .mh-diff-clear { margin-left: auto; min-height: 23px; padding: 2px 8px; font-size: var(--fs-meta); }
 .mh-diff-moved > summary { cursor: pointer; }
-.mh-diff-review-controls > select { flex: 1; min-width: 0; }

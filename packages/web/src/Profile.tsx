@@ -102,7 +102,7 @@ export function ProfileDialog({ profile, onSave, onClose }: {
         <RoleAvatar role={role} size="lg" />
         <div className="harness-avatar-controls">
           <div className="harness-avatar-options">
-            <button type="button" className="harness-avatar-option harness-avatar-auto" aria-label="自动头像"
+            <button type="button" className="harness-avatar-option" aria-label="自动头像"
               aria-pressed={!avatar} title="自动头像" onClick={() => { setCustom(false); setAvatar(undefined); }}>Aa</button>
             {avatarPresets.map(({ id, label, Icon, tone }) => <button key={id} type="button" className="harness-avatar-option" data-role-tone={tone}
               aria-label={label} aria-pressed={avatar === id} title={label}

@@ -1,7 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Check, ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleAlert, Command, Ellipsis, FolderGit2, FolderOpen, GitBranch, GitMerge, Menu, MessageSquare, Network, PanelLeftOpen, PanelRight, Play, RefreshCw, RotateCcw, Search, Square, Terminal, X } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Check, ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleAlert, Command, Ellipsis, FolderGit2, FolderOpen, GitBranch, GitMerge, Menu, MessageSquare, Network, PanelLeftOpen, PanelRight, Play, RefreshCw, RotateCcw, Search, Square, Terminal, X } from "lucide-react";
 import { isRoomActivity, type DecisionInput, type DeleteResult, type GitSnapshot, type PreviousProcessAcknowledgement, type RoleProfile,
-  type DeliveryPreview, type DeliveryResult, type RoomActivityUpdate, type RoomResumeInput, type RoomSearchHit, type RoomStatus, type StopTurnResult, type TeamConfig, type WorkspaceSettingsUpdate, type WsEnvelope } from "@myharness/shared";
+  type DeliveryPreview, type DeliveryResult, type RoomActivityUpdate, type RoomResumeInput, type RoomStatus, type StopTurnResult, type TeamConfig, type WorkspaceSettingsUpdate, type WsEnvelope } from "@myharness/shared";
+import type { SearchSelection } from "./RoomSearch.js";
 import { api, ApiError, errorText, roomPath, workspacePath, workspaceRooms } from "./api.js";
 import type { ChatDisplay, CollapseAllSignal, ComposerHandle } from "./Chat.js";
 import type { StageRequest } from "./Inspector.js";
@@ -12,7 +13,7 @@ import { RoomNotificationButtons, RoomNotificationToast, useRoomNotifications } 
 import { forgetRoomDraft } from "./room-drafts.js";
 import { Sidebar } from "./Sidebar.js";
 import { applyTheme, readTheme, type Theme } from "./themes.js";
-import { roomHeadline, statusLabels, type MemoryHit, type MessageDraft, type OverrideInput, type RoleInput, type RolePreset,
+import { roomHeadline, statusLabels, type MemorySource, type MessageDraft, type OverrideInput, type RoleInput, type RolePreset,
   type RoomDetail, type RoomEvent, type RoomSummary, type Workspace } from "./types.js";
 import { useRoom } from "./use-room.js";
 import { useProposal } from "./use-proposal.js";
@@ -175,7 +176,7 @@ function Notices({ room, roles, busy, hasProposal, onResume, onAsk, onTeam, onMo
         </details>}
       </section>;
     }
-    return <section className="room-notices" aria-label="任务状态"><div className="notice notice-compact">
+    return <section className="room-notices" aria-label="任务状态"><div className="notice">
       <AlertTriangle size={16} aria-hidden="true" /><div className="notice-content">
         <strong>{direct ? "上次直聊未完成" : partner && ownerHandle ? `@${ownerHandle} 的${separateTitle}` : taskTitle}</strong>
         {partner && <p>当前与 @{partner} 对话，直接输入即可。</p>}
@@ -239,8 +240,9 @@ export function App() {
   const [stoppingTurns, setStoppingTurns] = useState<ReadonlySet<string>>(() => new Set());
   const [alert, setAlert] = useState<{ text: string; tone: "error" | "success"; roomId?: string; action?: { label: string; run(): void } }>();
   const [memoryOpen, setMemoryOpen] = useState(false);
-  const [historyTarget, setHistoryTarget] = useState<{ roomId: string; id: number }>();
+  const [historyTarget, setHistoryTarget] = useState<{ roomId: string; id: number; opening?: RoomDetail }>();
   const [focusedSource, setFocusedSource] = useState<RoomEvent>();
+  const [sourceReturn, setSourceReturn] = useState<{ workspaceId: string; roomId: string; archived: boolean; label: string; memory: boolean }>();
   const sourceRequest = useRef<AbortController | undefined>(undefined);
   const workspace = workspaces.find(({ id }) => id === selection.workspaceId) ?? workspaces[0];
   const workspaceId = workspace?.id;
@@ -254,17 +256,18 @@ export function App() {
   const source = focusedSource?.workspaceId === workspaceId && focusedSource?.roomId === selection.roomId ? focusedSource : undefined;
   const searchRoomId = selection.workspaceId === workspaceId && selection.searchResult ? selection.roomId : undefined;
   const roomId = source?.roomId ?? searchRoomId ?? selectedRoom?.id;
-  const { room, connection, error: roomError, refresh, forgetRoom, loadHistory, terminalUpdate } = useRoom(roomId, inspector && diffVisible);
-  const plan = useProposal(room);
+  const { room, connection, error: roomError, refresh, forgetRoom, loadHistory, terminalUpdate } =
+    useRoom(roomId, inspector && diffVisible, historyTarget ?? source);
+  const plan = useProposal(room?.openingHistory ? undefined : room);
   const documentTitle = room?.title ?? selectedRoom?.title;
   const notifications = useRoomNotifications(roomId, documentTitle ? `${documentTitle} · Strata` : "Strata", readActivity, openRoomNotice);
   const observeRoomActivity = useEffectEvent(notifications.observe);
-  const busy = !!roomId && busyRooms.has(roomId);
+  const busy = !!room?.openingHistory || !!roomId && busyRooms.has(roomId);
   const visibleRoom = useRef(roomId);
 
   useLayoutEffect(() => { visibleRoom.current = roomId; }, [roomId]);
   useEffect(() => {
-    setCollapseAll({ collapsed: false, version: 0 });
+    setCollapseAll(current => current.version === 0 ? current : { collapsed: false, version: 0 });
   }, [roomId]);
   useEffect(() => {
     const query = window.matchMedia("(min-width: 1051px)");
@@ -394,6 +397,9 @@ export function App() {
   const listedRoom = rooms.find(({ id }) => id === roomId);
   const selectedArchived = (room && (!listedRoom || room.updatedAt > listedRoom.updatedAt) ? room : listedRoom)?.archivedAt != null;
   useEffect(() => {
+    if (source && selectedArchived) setArchiveWorkspace(source.workspaceId);
+  }, [source, selectedArchived]);
+  useEffect(() => {
     if (catalogReady && !archivedSelectionLoading && (!workspaceId || roomListReady)) {
       storeSelection({ workspaceId, roomId, archived: selectedArchived });
     }
@@ -456,6 +462,7 @@ export function App() {
 
   function selectRoom(selection: Selection) {
     sourceRequest.current?.abort();
+    setSourceReturn(undefined);
     setFocusedSource(undefined);
     setHistoryTarget(undefined);
     setSelection(selection);
@@ -468,10 +475,10 @@ export function App() {
     setNav(false);
   }
 
-  function openRoomSearchResult(hit: RoomSearchHit) {
+  function openRoomSearchResult(hit: SearchSelection) {
     if (hit.archivedAt != null) setArchiveWorkspace(workspaceId);
     selectRoom({ workspaceId, roomId: hit.roomId, searchResult: true, archived: hit.archivedAt != null });
-    if (hit.eventId !== null) setHistoryTarget({ roomId: hit.roomId, id: hit.eventId });
+    if (hit.eventId !== null) setHistoryTarget({ roomId: hit.roomId, id: hit.eventId, opening: hit.opening });
     setNav(false);
     if (!wide) setInspector(false);
   }
@@ -481,39 +488,62 @@ export function App() {
     setArchiveWorkspace(archivesOpen ? undefined : workspaceId);
   }
 
-  const openMemorySource = useCallback(async (hit: MemoryHit, callerSignal?: AbortSignal): Promise<void> => {
+  const openMemorySource = useCallback(async (hit: MemorySource, callerSignal?: AbortSignal, memory = false): Promise<void> => {
     const id = hit.sourceEventId;
     if (!workspaceId || id === undefined) throw new Error("这条记忆尚无可定位的原话。");
+    const target = hit.workspaceId ?? workspaceId;
+    if (target !== workspaceId && !hit.roomId) throw new Error("这条跨工作区引用缺少来源房间。");
     sourceRequest.current?.abort();
     const controller = new AbortController();
     sourceRequest.current = controller;
     const signal = callerSignal ? AbortSignal.any([controller.signal, callerSignal]) : controller.signal;
     try {
-      const event = await api<RoomEvent>(`/workspaces/${encodeURIComponent(workspaceId)}/events/${id}`, { signal });
+      const event = await api<RoomEvent>(`${workspacePath(target)}/events/${id}`, { signal });
       if (signal.aborted) return;
-      if (event.id !== id || event.workspaceId !== workspaceId || (hit.roomId && event.roomId !== hit.roomId)) {
+      if (event.id !== id || event.workspaceId !== target || (hit.roomId && event.roomId !== hit.roomId)) {
         throw new Error("原话与该记忆的房间信息不一致。");
       }
+      if (!workspaces.some(item => item.id === target)) {
+        const latest = await api<Workspace[]>("/workspaces", { signal });
+        if (signal.aborted) return;
+        if (!latest.some(item => item.id === target)) throw new Error("来源工作区已不存在。");
+        setWorkspaces(latest);
+      }
+      if (roomId && roomId !== event.roomId) setSourceReturn(previous => previous ?? {
+        workspaceId, roomId, archived: selectedArchived, memory,
+        label: [workspace?.name, documentTitle].filter(Boolean).join(" / "),
+      });
       setMemoryOpen(false);
       setHistoryTarget(undefined);
       setFocusedSource(event);
-      setSelection({ workspaceId, roomId: event.roomId });
-      if (!rooms.some(({ id }) => id === event.roomId)) setRoomsAttempt((value) => value + 1);
+      setSelection({ workspaceId: target, roomId: event.roomId });
+      if (target === workspaceId && !rooms.some(({ id }) => id === event.roomId)) setRoomsAttempt((value) => value + 1);
       setNav(false);
       if (!wide) setInspector(false);
     } catch (error) {
       if (signal.aborted) return;
-      if (error instanceof ApiError && error.status === 404) throw new Error("当前工作区中找不到这条原话。");
+      if (error instanceof ApiError && error.status === 404) throw new Error("来源工作区中找不到这条原话。");
       throw error;
     } finally {
       if (sourceRequest.current === controller) sourceRequest.current = undefined;
     }
-  }, [workspaceId, rooms, wide]);
+  }, [workspaceId, workspace?.name, roomId, selectedArchived, documentTitle, workspaces, rooms, wide]);
 
-  const openMemoryBadge = useCallback((hit: MemoryHit) => {
+  const openMemoryBadge = useCallback((hit: MemorySource, memory = false) => {
     setAlert(undefined);
-    void openMemorySource(hit).catch((error: unknown) => setAlert({ tone: "error", text: errorText(error) }));
+    void openMemorySource(hit, undefined, memory).catch((error: unknown) => setAlert({ tone: "error", text: errorText(error) }));
   }, [openMemorySource]);
+
+  function returnFromSource() {
+    if (!sourceReturn) return;
+    const { workspaceId, roomId, archived, memory } = sourceReturn;
+    if (archived) setArchiveWorkspace(workspaceId);
+    selectRoom({ workspaceId, roomId, archived, searchResult: true });
+    if (memory) {
+      setStageRequest({ roomId, memory: true });
+      if (wide) setInspector(true);
+    }
+  }
 
   function beginRoomAction(id: string) {
     if (pendingRoomActions.current.has(id)) return false;
@@ -726,6 +756,10 @@ export function App() {
   }, [roomId]);
   const openTimelineStage = useCallback((nodeId?: string) => openStage({ nodeId }), [openStage]);
   const openPlan = useCallback(() => openStage({ progress: true }), [openStage]);
+  const openTaskDiff = useCallback(() => openStage({ source: "task" }), [openStage]);
+  const quoteReply = useCallback<ComposerHandle["quoteReply"]>((quote, explainWith) => {
+    composer.current?.quoteReply(quote, explainWith);
+  }, []);
   async function send(draft: MessageDraft) {
     try {
       await roomAction("/messages", draft);
@@ -755,13 +789,19 @@ export function App() {
   const loadError = catalogError || roomsError || roomError;
   const connecting = roomId ? connection : catalogReady ? "online" : "connecting";
   const connectionText = { online: "本地已连接", connecting: "连接中", reconnecting: "重连中" }[connecting];
+  const navigation = {
+    workspaces, workspaceId, roomId, roles, theme,
+    onWorkspaceChange(id: string) { if (id !== workspaceId) selectRoom({ workspaceId: id }); },
+    onRoomChange(id: string) { selectRoom({ workspaceId, roomId: id }); setNav(false); },
+    onThemeChange: changeTheme,
+    onConfigureTeam: openTeam,
+    onOpenProfile: () => setProfileOpen(true),
+    onManageRoles: () => setDialog({ kind: "roles" }),
+  };
 
   return (
     <div className={"workspace-shell" + (sidebarCollapsed ? " sidebar-collapsed" : "") + (inspector && room ? " inspector-open" : "") + (nav ? " nav-open" : "")}>
-      <Sidebar workspaces={workspaces} roles={roles} rooms={sidebarRooms} workspaceId={workspaceId} roomId={roomId} archivesOpen={archivesOpen}
-        readActivity={readActivity} theme={theme} profile={profile} onThemeChange={changeTheme}
-        onWorkspaceChange={(id) => { if (id !== workspaceId) selectRoom({ workspaceId: id }); }}
-        onRoomChange={(id) => { selectRoom({ workspaceId, roomId: id }); setNav(false); }}
+      <Sidebar {...navigation} rooms={sidebarRooms} archivesOpen={archivesOpen} readActivity={readActivity} profile={profile}
         onAddWorkspace={() => setDialog({ kind: "workspace" })}
         onWorkspaceSettings={(workspace) => setDialog({ kind: "workspaceSettings", workspace })}
         onAddRoom={() => setDialog({ kind: "room" })}
@@ -770,10 +810,7 @@ export function App() {
         onArchiveRoom={(room) => { void archiveRoom(room); }}
         onToggleArchives={toggleArchives}
         onSearchResult={openRoomSearchResult}
-        onConfigureTeam={openTeam}
-        onOpenProfile={() => setProfileOpen(true)}
         onInstructions={() => setInstructionsOpen(true)}
-        onManageRoles={() => setDialog({ kind: "roles" })}
         onCollapseSidebar={toggleSidebar} />
 
       <header className="room-header">
@@ -808,7 +845,6 @@ export function App() {
             aria-label={collapseAll.collapsed ? "展开全部 Agent 对话" : "收起全部 Agent 对话"}
             title="一键收起/展开全部 Agent 对话" onClick={toggleCollapseAll}>
             {collapseAll.collapsed ? <ChevronsUpDown size={15} aria-hidden="true" /> : <ChevronsDownUp size={15} aria-hidden="true" />}
-            <span>{collapseAll.collapsed ? "展开全部" : "收起全部"}</span>
           </button>}
           {room ? <HeaderMenu onTeam={openTeam} onPalette={() => setPaletteOpen(true)} notifications={notifications} />
             : <RoomNotificationButtons controls={notifications} />}
@@ -816,13 +852,17 @@ export function App() {
             title="终端（⌘J / Ctrl+J）" aria-expanded={terminalOpen} onClick={() => setTerminalOpen((open) => !open)}>
             <Terminal size={17} aria-hidden="true" />
           </button>}
-          {room && <button className="icon-button inspection-toggle" type="button" onClick={() => { setNav(false); setInspector(!inspector); }}
+          {room && <button className="icon-button" type="button" onClick={() => { setNav(false); setInspector(!inspector); }}
             aria-label={inspector ? "隐藏工作舞台" : "打开工作舞台"} aria-expanded={inspector} title="工作舞台 (⌘I)"><PanelRight size={18} /></button>}
         </div>
       </header>
 
       <main className="room-panel">
-        {loadError && <div className="flash flash-error" role="alert">
+        {sourceReturn && <div className="mh-source-return">
+          <button type="button" onClick={returnFromSource}><ArrowLeft size={14}/><span>返回 {sourceReturn.label}</span></button>
+          <small>{workspaceId === sourceReturn.workspaceId ? "原话" : "跨工作区引用"}{source && " · #" + source.id}</small>
+        </div>}
+        {loadError && <div className="flash-error" role="alert">
           <CircleAlert size={17} /><span>{loadError}</span>
           <button type="button" className="button secondary" onClick={() => {
             if (catalogError) setCatalogAttempt((value) => value + 1);
@@ -851,7 +891,8 @@ export function App() {
             <ChatTimeline key={"timeline-" + room.id} room={room} roles={roles} display={chatDisplay} operator={profile} focusedSource={source} historyTarget={historyTarget} onOpenSource={openMemoryBadge}
               stoppingTurnIds={stoppingTurns} onStopTurn={stopTurn} busy={busy}
               onLoadHistory={loadHistory} onDecide={room.taskState.processCheck ? undefined : decide} onOpenStage={openTimelineStage} collapseAllSignal={collapseAll}
-              proposalId={plan.proposal?.eventId} onShowPlan={openPlan} />
+              proposalId={plan.proposal?.eventId} onShowPlan={openPlan} onTaskDiff={openTaskDiff}
+              onQuote={selectedArchived ? undefined : quoteReply} />
             {selectedArchived ? <div className="mh-composer-wrap">
               <div className="mh-composer">
                 <textarea className="mh-composer-input" rows={1} aria-label="发消息" disabled placeholder="房间已归档，请先点击「恢复房间」。" />
@@ -886,7 +927,8 @@ export function App() {
           setFocusedSource(undefined);
           setHistoryTarget({ roomId: room.id, id });
           if (!wide) setInspector(false);
-        }} onClose={() => setInspector(false)} onRevert={revert} onOpenSource={openMemoryBadge}
+        }} onClose={() => setInspector(false)} onRevert={revert} onOpenSource={hit => openMemoryBadge(hit, true)}
+          workspaces={workspaces}
           onOpenMemory={() => setMemoryOpen(true)} onModel={openRoleModel} busy={busy} collapsedSidebar={sidebarCollapsed}
           roles={roles} stageRequest={stageRequest} onRestored={refresh} onComposeReview={(text) => {
             composer.current?.insertReviewDraft(text, room.taskState.worktreePath ? room.taskState.finalCommitSha : undefined);
@@ -909,21 +951,16 @@ export function App() {
           </div>} />
       </Suspense>}
       <Suspense fallback={null}>
-        {paletteOpen && <CommandPalette workspaces={workspaces} workspaceId={workspaceId} rooms={activeSidebarRooms} roomId={roomId}
-          theme={theme} inspector={inspector && !!room} sidebarCollapsed={sidebarCollapsed} roles={roles}
+        {paletteOpen && <CommandPalette {...navigation} rooms={activeSidebarRooms}
+          inspector={inspector && !!room} sidebarCollapsed={sidebarCollapsed}
           onClose={() => setPaletteOpen(false)}
-          onWorkspaceChange={(id) => { if (id !== workspaceId) selectRoom({ workspaceId: id }); }}
-          onRoomChange={(id) => { selectRoom({ workspaceId, roomId: id }); setNav(false); }}
           onNewRoom={() => setDialog({ kind: "room" })}
           onToggleInspector={() => { if (roomId) setInspector(!inspector); }}
           onToggleSidebar={toggleSidebar}
-          onThemeChange={changeTheme}
           onFocusComposer={() => composer.current?.focus()}
           onOpenMemory={() => setMemoryOpen(true)}
-          onManageRoles={() => setDialog({ kind: "roles" })}
-          onOpenProfile={() => setProfileOpen(true)}
           onDiffSource={(source) => openStage({ source })}
-          onConfigureTeam={openTeam} onOverrideRole={openRoleModel} />}
+          onOverrideRole={openRoleModel} />}
         {memoryOpen && workspace && <MemorySearch key={`${workspace.id}:${roomId ?? ""}`} workspace={workspace} rooms={sidebarRooms} roomId={roomId}
           onClose={() => setMemoryOpen(false)} onOpen={openMemorySource} />}
         {instructionsOpen && <OperatorInstructionsEditor onClose={() => setInstructionsOpen(false)} />}

@@ -1,9 +1,10 @@
-import { ArrowUpRight, FolderOpen, Plus, Search, Upload, X } from "lucide-react";
+import { ArrowUpRight, Check, CircleHelp, FolderOpen, Pencil, Plus, Quote, RefreshCw, Search, Undo2, Upload, X } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-import type { KnowledgeDoc, KnowledgeImportResult, MemoryProfile, MemoryProfileTarget, MemoryScope, MemoryScopeFilter,
+import type { KnowledgeDoc, KnowledgeImportResult, MemoryCandidate, MemoryProfile, MemoryProfileTarget, MemoryScope, MemoryScopeFilter, SemanticState,
   MemorySectionResult, MemorySectionSelector, ScopedMemoryHit } from "@myharness/shared";
 import { api, ApiError, errorText, memoryProfilePath } from "./api.js";
-import type { DirectoryListing, MemoryHit, RoomSummary, Workspace } from "./types.js";
+import type { DirectoryListing, MemoryHit, MemorySource, RoomSummary, Workspace } from "./types.js";
+import { MessageMarkdown } from "./MessageMarkdown.js";
 import "./memory.css";
 
 const dateFormat = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" });
@@ -13,15 +14,23 @@ const scopeLabels: Record<MemoryScopeFilter, string> = {
 const scopes = ["room", "workspace", "global", "all"] as const;
 const pageSize = 20;
 
-function MemoryProfileCard({ target, workspaceId, onSaved, activityId }: {
-  target: MemoryProfileTarget; workspaceId: string; onSaved?(): void; activityId?: number;
+interface ProfileControls {
+  onOpen(hit: MemorySource): void;
+  workspaces?: Workspace[];
+  onUndo(roomId: string, eventId: number): void;
+  disabled: boolean;
+}
+
+function MemoryProfileCard({ target, workspaceId, onSaved, activityId, controls }: {
+  target: MemoryProfileTarget; workspaceId: string; onSaved?(): void; activityId?: number | string; controls?: ProfileControls;
 }) {
   const heading = useId();
   const title = target === "preference" ? "个人偏好" : "项目事实";
   const path = memoryProfilePath(target, workspaceId);
   const writeRequest = useRef<AbortController | undefined>(undefined);
   const [profile, setProfile] = useState<MemoryProfile>();
-  const [draft, setDraft] = useState<string>();
+  // 自动刷新可以更新档案，草稿只在用户明确处理冲突后才切换基线。
+  const [draft, setDraft] = useState<{ text: string; revision: string }>();
   const [latest, setLatest] = useState<MemoryProfile>();
   const [notice, setNotice] = useState<{ text: string; error?: boolean }>();
   const [reload, setReload] = useState(0);
@@ -39,16 +48,16 @@ function MemoryProfileCard({ target, workspaceId, onSaved, activityId }: {
   useEffect(() => () => writeRequest.current?.abort(), []);
 
   function resolveConflict(keepDraft: boolean) {
-    if (!latest) return;
+    if (!latest || !draft) return;
     setProfile(latest);
-    if (!keepDraft) setDraft(latest.markdown);
+    setDraft({ text: keepDraft ? draft.text : latest.markdown, revision: latest.revision });
     setLatest(undefined);
     setNotice(undefined);
   }
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!profile || draft === undefined || latest || writeRequest.current || draft === profile.markdown) return;
+    if (!profile || !draft || latest || writeRequest.current || draft.text === profile.markdown) return;
     const request = new AbortController();
     writeRequest.current = request;
     const { signal } = request;
@@ -56,7 +65,7 @@ function MemoryProfileCard({ target, workspaceId, onSaved, activityId }: {
     setNotice(undefined);
     try {
       const updated = await api<MemoryProfile>(path, {
-        method: "PUT", body: { markdown: draft, expectedRevision: profile.revision }, signal,
+        method: "PUT", body: { markdown: draft.text, expectedRevision: draft.revision }, signal,
       });
       if (signal.aborted) return;
       setProfile(updated);
@@ -85,7 +94,7 @@ function MemoryProfileCard({ target, workspaceId, onSaved, activityId }: {
     <header className="mh-memory-result-heading">
       <h3 id={heading}>{title} <code>{target}.md</code></h3>
       {target === "facts" && profile && draft === undefined && <button type="button" className="button secondary"
-        onClick={() => { setDraft(profile.markdown); setNotice(undefined); }} aria-label={`编辑${title}`}>编辑</button>}
+        onClick={() => { setDraft({ text: profile.markdown, revision: profile.revision }); setNotice(undefined); }} aria-label={`编辑${title}`}>编辑</button>}
     </header>
     {target === "preference" && <p className="mh-memory-status">在对话中告诉房间负责人要记住的偏好。每次写入都可从消息记录撤销。</p>}
     {!profile && (notice
@@ -93,12 +102,31 @@ function MemoryProfileCard({ target, workspaceId, onSaved, activityId }: {
         onClick={() => { setNotice(undefined); setReload((value) => value + 1); }}>重试</button>
       : <p className="mh-memory-status" role="status">正在读取…</p>)}
     {profile && draft === undefined && (profile.markdown.trim()
-      ? <pre className="mh-memory-profile-text" tabIndex={0}>{profile.markdown}</pre>
+      ? controls ? <div className="mh-memory-profile-text" tabIndex={0}><MessageMarkdown text={profile.markdown} /></div>
+        : <pre className="mh-memory-profile-text" tabIndex={0}>{profile.markdown}</pre>
       : <p className="mh-memory-status">暂无内容。</p>)}
+    {controls && !!profile?.evidence?.length && draft === undefined && <details className="mh-memory-evidence">
+      <summary>条目来源 · {profile.evidence.length}</summary>
+      {profile.evidence.map(item => {
+        const sourceId = item.provenance.sourceEventId;
+        const name = controls.workspaces?.find(space => space.id === item.sourceWorkspaceId)?.name;
+        return <div key={item.updateEventId}>
+          <p>{item.content}</p>
+          <small>{{ explicit: "明确记录", observed: "观察", inferred: "推断" }[item.provenance.kind]} · {item.section}</small>
+          <div className="mh-memory-actions">
+            <button type="button" className="mh-memory-link" onClick={() => controls.onOpen({
+              workspaceId: item.sourceWorkspaceId, roomId: item.sourceRoomId, sourceEventId: sourceId,
+            })}>{name ?? "来源"} · 原文 #{sourceId}<ArrowUpRight size={13}/></button>
+            <button type="button" className="mh-memory-link" disabled={controls.disabled}
+              onClick={() => controls.onUndo(item.sourceRoomId, item.updateEventId)}>撤销更新</button>
+          </div>
+        </div>;
+      })}
+    </details>}
     {draft !== undefined && <form onSubmit={save}>
       <label>{title} Markdown
-        <textarea className="field" value={draft} rows={7} disabled={saving}
-          onChange={(event) => setDraft(event.currentTarget.value)} />
+        <textarea className="field" value={draft.text} rows={7} disabled={saving}
+          onChange={(event) => setDraft({ ...draft, text: event.currentTarget.value })} />
       </label>
       {latest && <div className="mh-memory-profile-conflict">
         <p role="alert">档案已有更新，草稿已保留。核对最新版本后再保存。</p>
@@ -116,7 +144,7 @@ function MemoryProfileCard({ target, workspaceId, onSaved, activityId }: {
             setLatest(undefined);
             setNotice(undefined);
           }}>取消</button>
-        <button type="submit" className="button primary" disabled={saving || !!latest || draft === profile?.markdown}>
+        <button type="submit" className="button primary" disabled={saving || !!latest || draft.text === profile?.markdown}>
           {saving ? "保存中…" : "保存"}
         </button>
       </div>
@@ -126,12 +154,129 @@ function MemoryProfileCard({ target, workspaceId, onSaved, activityId }: {
   </section>;
 }
 
-export function MemoryProfiles({ workspaceId, activityId, onSaved }: {
-  workspaceId: string; activityId?: number; onSaved?(): void;
+export function MemoryProfiles({ workspaceId, activityId, onSaved, controls }: {
+  workspaceId: string; activityId?: number | string; onSaved?(): void; controls?: ProfileControls;
 }) {
   return <div className="mh-memory-profiles">
-    <MemoryProfileCard target="preference" workspaceId={workspaceId} onSaved={onSaved} activityId={activityId} />
-    <MemoryProfileCard key={workspaceId} target="facts" workspaceId={workspaceId} onSaved={onSaved} activityId={activityId} />
+    <MemoryProfileCard target="preference" workspaceId={workspaceId} onSaved={onSaved} activityId={activityId} controls={controls} />
+    <MemoryProfileCard key={workspaceId} target="facts" workspaceId={workspaceId} onSaved={onSaved} activityId={activityId} controls={controls} />
+  </div>;
+}
+
+const semanticLabels: Record<SemanticState, string> = {
+  standby: "本地语义检索按需启动",
+  off: "语义检索未开启 · 使用全文检索", indexing: "语义索引构建中 · 仍可全文检索",
+  ready: "语义检索已就绪", unavailable: "语义检索不可用 · 使用全文检索",
+};
+
+type CandidateAction = "accept" | "dismiss";
+interface CandidatePage { candidates: MemoryCandidate[]; semantic: SemanticState }
+interface MemoryReceipt { changed: boolean; roomId: string; updateEventId?: number }
+
+function PendingMemory({ item, workspaceId, disabled, onOpen, onResolve }: {
+  item: MemoryCandidate; workspaceId: string; disabled: boolean; onOpen(hit: MemorySource): void;
+  onResolve(action: CandidateAction, content?: string): void;
+}) {
+  const [draft, setDraft] = useState<string>();
+  const [expanded, setExpanded] = useState(false);
+  const source = item.sourceEventId;
+  const content = draft ?? item.content;
+  const invalid = draft !== undefined && (/\p{Cc}/u.test(content.trim()) || new TextEncoder().encode(content.trim()).byteLength > 512);
+  return <article className="mh-pending-memory">
+    <div className="mh-candidate-label"><CircleHelp size={14}/>{item.target === "facts" ? "本项目" : "个人偏好"} · 待确认 · 暂未使用</div>
+    {draft === undefined ? <h4>{item.content}</h4> : <label>修正{item.target === "facts" ? "项目事实" : "个人偏好"}
+      <textarea className="field" rows={3} value={draft} disabled={disabled} onChange={event => setDraft(event.target.value)} />
+    </label>}
+    {invalid && <p className="harness-dialog-error" role="alert">请使用单行文字，最长 512 字节。</p>}
+    <button type="button" className="mh-memory-link" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+      <Quote size={13}/>{expanded ? "收起来源" : "为什么建议记住？"}
+    </button>
+    {expanded && <div className="mh-candidate-source">
+      <p>{item.reason}</p>
+      {source !== undefined && <button type="button" className="mh-memory-link" onClick={() => onOpen({
+        workspaceId, roomId: item.roomId, sourceEventId: source,
+      })}>查看原话 #{source}<ArrowUpRight size={13}/></button>}
+      <time dateTime={new Date(item.createdAt).toISOString()}>{dateFormat.format(item.createdAt)}</time>
+    </div>}
+    <div className="mh-memory-actions">
+      <button type="button" className="button primary" disabled={disabled || !content.trim() || invalid}
+        onClick={() => onResolve("accept", draft?.trim())}><Check size={14}/>确认记住</button>
+      {draft === undefined
+        ? <button type="button" className="button secondary" disabled={disabled} onClick={() => setDraft(item.content)}><Pencil size={13}/>改写</button>
+        : <button type="button" className="button secondary" disabled={disabled} onClick={() => setDraft(undefined)}>取消改写</button>}
+      <button type="button" className="mh-memory-link" disabled={disabled} onClick={() => onResolve("dismiss")}>忽略</button>
+    </div>
+  </article>;
+}
+
+export function MemoryWorkspace({ workspaceId, roomId, workspaces, archived, activityId, latestEventId, onOpen, candidateCount }: {
+  workspaceId: string; roomId: string; workspaces?: Workspace[]; archived: boolean;
+  activityId?: number; latestEventId?: number; onOpen(hit: MemorySource): void; candidateCount: number;
+}) {
+  const [page, setPage] = useState<CandidatePage>();
+  const [reload, setReload] = useState(0);
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState(false);
+  const [notice, setNotice] = useState<{ text: string; receipt?: MemoryReceipt; error?: boolean }>();
+  const disabled = pending || archived;
+  const refresh = () => setReload(value => value + 1);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setError("");
+    void api<CandidatePage>("/memory/candidates?" + new URLSearchParams({ workspaceId }), { signal: controller.signal })
+      .then(value => {
+        if (controller.signal.aborted) return;
+        setPage(value);
+      }).catch(cause => {
+        if (!controller.signal.aborted) setError(errorText(cause));
+      });
+    return () => controller.abort();
+  }, [workspaceId, latestEventId, reload, candidateCount]);
+
+  async function update(path: string, body: object, action: CandidateAction | "undo", item?: MemoryCandidate) {
+    if (disabled) return;
+    setPending(true);
+    setNotice(undefined);
+    try {
+      const receipt = await api<MemoryReceipt>(path, { body });
+      if (item) setPage(current => current && { ...current, candidates: current.candidates.filter(row => row.id !== item.id) });
+      const target = item?.target === "facts" ? "项目事实" : "个人偏好";
+      if (action === "accept") setNotice({ text: "已确认并更新" + target + "。", receipt });
+      else setNotice({ text: action === "undo" ? "已撤销这次更新。" : "已忽略，未写入" + target + "。" });
+      refresh();
+    } catch (cause) {
+      const conflict = cause instanceof ApiError && cause.status === 409;
+      if (conflict) refresh();
+      setNotice({ error: true, text: conflict ? "记录已变化，请核对刷新后的内容。" : errorText(cause) });
+    } finally {
+      setPending(false);
+    }
+  }
+  function undo(roomId: string, eventId: number) {
+    void update("/memory/undo", { roomId, eventId }, "undo");
+  }
+  const receipt = notice?.receipt;
+  return <div className="mh-memory-workspace">
+    <header>
+      <div><h2>记忆与来源</h2>
+        {page && <small data-semantic={page.semantic}><i/>{semanticLabels[page.semantic]}</small>}
+      </div>
+      <button type="button" className="icon-button" aria-label="刷新记忆" title="刷新记忆" disabled={pending} onClick={refresh}>
+        <RefreshCw size={15}/>
+      </button>
+    </header>
+    {error && <p role="alert" className="harness-dialog-error">{error}</p>}
+    {!page && !error && <p role="status" className="mh-memory-status">正在读取待确认项…</p>}
+    {notice && <div className="mh-candidate-notice" role={notice.error ? "alert" : "status"}>
+      <span>{notice.text}</span>
+      {receipt?.updateEventId && <button type="button" className="mh-memory-link" disabled={disabled}
+        onClick={() => undo(receipt.roomId, receipt.updateEventId!)}><Undo2 size={13}/>撤销确认</button>}
+    </div>}
+    {page?.candidates.map(item => <PendingMemory key={item.id} item={item} workspaceId={workspaceId} disabled={disabled} onOpen={onOpen}
+      onResolve={(action, content) => { void update("/memory/candidates/" + item.id, { roomId, action, content }, action, item); }} />)}
+    <MemoryProfiles workspaceId={workspaceId} activityId={String(activityId) + ":" + reload}
+      controls={{ onOpen, workspaces, onUndo: undo, disabled }} />
   </div>;
 }
 

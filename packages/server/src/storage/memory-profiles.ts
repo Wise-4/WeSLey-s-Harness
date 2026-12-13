@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { MemoryEntryInput, MemoryEntryProvenance, MemoryProfile, MemoryProfileTarget, MemoryScope, MemoryUndonePayload, MemoryUpdatedPayload } from "@myharness/shared";
+import type { CommandSpec, MemoryEntryInput, MemoryProfile, MemoryProfileTarget, MemoryScope, MemoryUndonePayload, MemoryUpdatedPayload } from "@myharness/shared";
 import { HttpError } from "../runtime/inputs.js";
+import { matchesStatement, sensitive } from "./memory-safety.js";
 import { memoryProfileDocPrefix } from "./knowledge.js";
 import { chunkKnowledge, knowledgeSummary } from "./markdown-chunker.js";
 import type { RoomEvent, RoomRecord, Store } from "./store.js";
@@ -25,7 +26,7 @@ type ProfileLocation = Pick<MemoryProfile, "target" | "workspaceId"> & {
 type DiskProfile = typeof emptyDisk;
 type Entry = { section: string; content: string };
 type ChangeSpan = { start: number; end: number; previousText: string; afterRevision: string; previouslyExisted: boolean };
-type MemoryUpdateRecord = MemoryUpdatedPayload & { before?: Entry; after?: Entry; inverse?: ChangeSpan; provenance?: MemoryEntryProvenance };
+type MemoryUpdateRecord = MemoryUpdatedPayload & { before?: Entry; beforeUpdateId?: number; after?: Entry; inverse?: ChangeSpan };
 
 function changeSpan(previous: DiskProfile, markdown: string): ChangeSpan {
   const before = previous.markdown;
@@ -123,6 +124,21 @@ function entryValue(entry: Entry | undefined): Entry | undefined {
 const equalEntry = (left: Entry | undefined, right: Entry | undefined) =>
   left?.section === right?.section && left?.content === right?.content;
 
+// 回执能证明的范围由服务端生成。不能把一条命令成功解释为整个功能已经验收。
+function observation(source: RoomEvent): string {
+  const result = source.payload as { code?: number; timedOut?: boolean; testExitCode?: number; tree?: string;
+    command?: CommandSpec; audit?: string; limitations?: string[] } | undefined;
+  const commit = source.kind === "commit_created" && result?.testExitCode === 0 && result.tree && result.audit === "pass";
+  if (!result?.command || !(commit || source.kind === "test_result" && result.code === 0 && !result.timedOut)) {
+    throw new HttpError(400, "Observed memory requires a successful independent verification or verified commit event");
+  }
+  const command = [result.command.command, ...result.command.args].join(" ");
+  const version = [commit && "提交 " + source.contentText!.slice(0,12), result.tree && "树 " + result.tree.slice(0,12)].filter(Boolean).join("，");
+  const basis = version || "事件 #" + source.id;
+  const note = result.limitations?.length ? "另有 " + result.limitations.length + " 项未验证，见原始验收记录。" : "";
+  return "仅适用于" + basis + "。" + command + " 退出码为 0。" + (commit ? "独立审查通过。" : "") + note;
+}
+
 export class MemoryProfiles {
   private readonly root: string;
 
@@ -160,28 +176,31 @@ export class MemoryProfiles {
     return this.commit(location, current, markdown, (profile) => profile);
   }
 
-  upsert(room: RoomRecord, roleId: string, input: MemoryEntryInput & { provenance?: MemoryEntryProvenance }): { changed: boolean; event?: RoomEvent } {
+  upsert(room: RoomRecord, roleId: string, input: MemoryEntryInput): { changed: boolean; event?: RoomEvent; pending?: boolean } {
     const section = input.section.trim();
     const reason = input.reason.trim();
     const { target, key, action } = input;
-    const content = input.content?.trim();
+    const { source, provenance } = this.validateProvenance(room, input);
+    const content = provenance.kind === "observed" ? observation(source) : input.content?.trim();
+    if (sensitive([content, section, reason].join(" "))) throw new HttpError(400, "Sensitive information cannot be retained");
     if (!section || /[\r\n]|[ \t]+#+$/u.test(section) || control.test(section) || !keyPattern.test(key) ||
         !reason || /[\r\n]/u.test(reason) || control.test(reason) ||
         action === "upsert" && (!content || /[\r\n]/u.test(content) || control.test(content))) {
       throw new HttpError(400, "Provide a valid memory section, key, single-line content for an upsert, and reason");
     }
     const location = this.location(target, target === "facts" ? room.workspaceId : undefined);
-    const provenance = action === "upsert" || target === "preference" ? this.validateProvenance(room, input) : undefined;
+    if (provenance.kind === "inferred") {
+      this.store.proposeMemory(key, content!, reason, source, target);
+      return { changed: false, pending: true };
+    }
     const current = this.disk(location);
     const parsed = parse(current.markdown);
     const before = entryValue(parsed.entries.get(key));
-    const retained = provenance?.kind === "inferred" && !content!.startsWith("[待验证推断] ") ? "[待验证推断] " + content : content;
-    const after = action === "upsert" ? { section, content: retained! } : undefined;
+    const previous = before && this.syncIndex(location,current).evidence?.find(entry => entry.key === key);
+    const after = action === "upsert" ? { section, content: content! } : undefined;
     if (!parsed.malformed && equalEntry(before, after)) {
       if (action === "remove") return { changed: false };
-      const profile = this.syncIndex(location, current);
-      const oldEvidence = profile.evidence?.find(entry => entry.key === key)?.provenance;
-      if (JSON.stringify(oldEvidence) === JSON.stringify(provenance)) return { changed: false };
+      if (JSON.stringify(previous?.provenance) === JSON.stringify(provenance)) return { changed: false };
     }
     const markdown = changeEntry(parsed, key, after);
     if (target === "preference" && action === "upsert" && Buffer.byteLength(markdown) > preferenceAgentBytes) {
@@ -190,15 +209,15 @@ export class MemoryProfiles {
     const payload: MemoryUpdateRecord = {
       target, workspaceId: location.workspaceId, key, action, section: after?.section ?? before!.section, reason,
       entryId: location.docId + ":" + key, before, after, inverse: changeSpan(current, markdown),
-      ...(provenance && { provenance }),
+      beforeUpdateId: previous?.updateEventId, provenance,
     };
     return this.commit(location, current, markdown, () => ({
       changed: true,
-      event: this.store.appendEvent(room, { kind: "memory.updated", actorType: "agent", actorId: roleId, payload }),
+      event: this.store.appendEvent(room, { kind: "memory.updated", actorType: roleId === "operator" ? "human" : "agent", actorId: roleId, payload }),
     }));
   }
 
-  private validateProvenance(room: RoomRecord, input: MemoryEntryInput & { provenance?: MemoryEntryProvenance }): MemoryEntryProvenance {
+  private validateProvenance(room: RoomRecord, input: MemoryEntryInput) {
     const provenance = input.provenance;
     if (!provenance) throw new HttpError(400, "Memory writes require a public source event and its evidence kind");
     if (!["explicit", "observed", "inferred"].includes(provenance.kind) ||
@@ -206,27 +225,50 @@ export class MemoryProfiles {
       throw new HttpError(400, "Provide a valid memory evidence kind and source event");
     }
     const source = this.store.getEvent(room.workspaceId, provenance.sourceEventId);
-    if (!source || source.roomId !== room.id ||
-      !["human_message", "agent_message", "test_result", "commit_created", "briefing", "technical_result"].includes(source.kind)) {
+    const meta = source?.payload as { externalHistory?: boolean; instanceId?: string; directAccess?: string; taskSourceEventId?: number; audience?: string } | undefined;
+    if (!source || source.roomId !== room.id || meta?.externalHistory || meta?.instanceId || source.kind === "agent_message" && meta?.audience === "progress" ||
+      !["human_message", "memory.confirmed", "agent_message", "test_result", "commit_created", "briefing", "technical_result"].includes(source.kind)) {
       throw new HttpError(400, "Memory evidence must reference a public event from this room");
     }
+    if (this.store.withdrawnSource(source.id) || meta?.directAccess === "readonly" ||
+        meta?.taskSourceEventId !== undefined && meta.taskSourceEventId !== room.taskState.taskSourceEventId) {
+      throw new HttpError(409, "Memory evidence is no longer applicable to this request");
+    }
     if (provenance.kind === "explicit") {
-      if (source.kind !== "human_message" || !provenance.quote?.trim() ||
+      if ((source.kind !== "human_message" && source.kind !== "memory.confirmed") || !provenance.quote?.trim() ||
         !source.contentText?.includes(provenance.quote) || input.action === "upsert" && input.content?.trim() !== provenance.quote.trim()) {
         throw new HttpError(400, "Explicit memory must retain an exact excerpt of the operator's source message");
       }
+      if (source.kind === "human_message" && !matchesStatement(source.contentText, provenance.quote, input.action === "remove", input.target === "preference", input.key)) {
+        throw new HttpError(400, "Cite a complete operator statement with an explicit and durable intent");
+      }
+    }
+    if (input.action === "remove" && (provenance.kind !== "explicit" || source.kind !== "human_message")) {
+      throw new HttpError(400, "Removing memory requires the operator's explicit instruction");
     }
     if (input.target === "preference" && provenance.kind !== "explicit") {
       throw new HttpError(400, "Global preferences require the operator's explicit statement; retain inferred routing advice as project knowledge");
     }
-    if (provenance.kind === "observed") {
-      const payload = source.payload as { code?: number; timedOut?: boolean; testExitCode?: number } | undefined;
-      const verified = source.kind === "test_result" && payload?.code === 0 && !payload.timedOut ||
-        source.kind === "commit_created" && payload?.testExitCode === 0;
-      if (!verified) throw new HttpError(400, "Observed memory requires a successful independent verification or verified commit event");
-    }
-    return { kind: provenance.kind, sourceEventId: provenance.sourceEventId,
-      ...(provenance.quote && { quote: provenance.quote }) };
+    return { source, provenance: { kind: provenance.kind, sourceEventId: provenance.sourceEventId,
+      ...(provenance.kind === "explicit" && { quote: provenance.quote }) } };
+  }
+
+  /** 删除来源时只移除仍与原件完全相同的托管条目，手工修订保留。 */
+  deleteRoom(room: RoomRecord): void {
+    const remove = (target: MemoryProfileTarget, next: () => void) => {
+      const location = this.location(target,room.workspaceId);
+      const entries = this.store.memoryProfileEvidence(location.docId).filter(entry => entry.sourceRoomId === room.id);
+      if (!entries.length) return next();
+      const current = this.disk(location);
+      let markdown = current.markdown;
+      for (const entry of entries) {
+        const parsed = parse(markdown);
+        if (equalEntry(parsed.entries.get(entry.key),entry)) markdown = changeEntry(parsed,entry.key);
+      }
+      if (markdown === current.markdown) return next();
+      this.commit(location,current,markdown,next);
+    };
+    remove("preference", () => remove("facts", () => this.store.deleteRoom(room.id)));
   }
 
   contextMarkdown(target: MemoryProfileTarget, workspaceId?: string): string {
@@ -245,7 +287,7 @@ export class MemoryProfiles {
     const source = this.store.getEvent(room.workspaceId, eventId);
     if (source?.roomId !== room.id || source.kind !== "memory.updated") throw new HttpError(404, "Memory update event not found in this room");
     if (this.store.hasMemoryUndo(room.id, eventId)) throw new HttpError(409, "This memory update has already been undone");
-    const { target, workspaceId, key, entryId, before, after, inverse } = source.payload as MemoryUpdateRecord;
+    const { target, workspaceId, key, entryId, before, beforeUpdateId, after, inverse } = source.payload as MemoryUpdateRecord;
     if (target === "facts" && workspaceId !== room.workspaceId) throw new HttpError(404, "Memory update event not found in this room");
     if (this.store.hasNewerMemoryUpdate(entryId, eventId)) {
       throw new HttpError(409, "This memory entry has a newer update that must be undone first");
@@ -255,9 +297,11 @@ export class MemoryProfiles {
     const parsed = parse(current.markdown);
     const actual = parsed.entries.get(key);
     if (!equalEntry(actual, after)) throw new HttpError(409, "This memory entry changed after the update and cannot be undone");
-    const exact = current.exists && inverse?.afterRevision === current.revision ? inverse : undefined;
+    // 同键上一个版本的来源房间可能已经删除。此时只移除本版，不能用逆向补丁复活它。
+    const canRestore = !beforeUpdateId || this.store.hasMemoryUpdate(beforeUpdateId,entryId);
+    const exact = canRestore && current.exists && inverse?.afterRevision === current.revision ? inverse : undefined;
     const markdown = exact ? current.markdown.slice(0, exact.start) + exact.previousText + current.markdown.slice(exact.end)
-      : changeEntry(parsed, key, before);
+      : changeEntry(parsed, key, canRestore ? before : undefined);
     const payload: MemoryUndonePayload = { eventId, target, workspaceId, entryId };
     return this.commit(location, current, markdown, () =>
       this.store.appendEvent(room, { kind: "memory.undone", actorType: "human", actorId: "operator", payload }),

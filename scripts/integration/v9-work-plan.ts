@@ -361,6 +361,16 @@ async function verify() {
     assert.deepEqual(JSON.parse(await readFile(join(root, "observed-c-inputs.json"), "utf8")), boundInputs);
     assert(done.taskState.finalCommitSha);
     assert.equal(done.taskState.baseCommitSha, targetHead);
+    type Milestones = { milestones: import("../../packages/shared/src/index.js").WorkMilestone[]; throughId: number };
+    const timeline = await api<Milestones>(path + "/milestones?taskId=" + source, 200);
+    assert(timeline.milestones.every(m => m.taskSourceEventId === source && m.summary.length <= 160));
+    assert.equal(timeline.milestones.filter(m => m.stage === "merged").length, 3);
+    assert(timeline.milestones.some(m => m.kind === "test_result" && m.exitCode === 0));
+    assert(timeline.milestones.some(m => m.kind === "work_audit" && m.verdict === "pass"));
+    assert(timeline.milestones.some(m => m.kind === "technical_result" && m.tree === done.taskState.lastAuditedTreeSha));
+    const last = await api<Milestones>(path + "/milestones?taskId=" + source + "&afterId=" + timeline.throughId, 200);
+    assert.deepEqual(last.milestones, []);
+    await api(path + "/milestones?taskId=-1", 400);
     const delivery = await api<{ defaultBranch: string; defaultHead: string; taskHead: string; mode: string }>(path + "/delivery/preflight", 200);
     assert.equal(delivery.defaultBranch, "feat/existing");
     assert.equal(delivery.defaultHead, targetHead);

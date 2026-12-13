@@ -190,8 +190,7 @@
   color: var(--muted);
   font-size: var(--fs-meta);
 }
-.mh-diff-mini-btn:hover { background: var(--elevated); color: var(--text); }
-.mh-diff-mini-btn[aria-expanded="true"] { background: var(--elevated); color: var(--text); }
+.mh-diff-mini-btn:hover, .mh-diff-mini-btn[aria-expanded="true"] { background: var(--elevated); color: var(--text); }
 .mh-diff-empty-state { display: grid; gap: 6px; justify-items: start; padding-top: 6px; }
 
 /* 文件跳转列表（多文件时折叠展开） */
@@ -230,8 +229,8 @@
 .mh-inspector-files button:hover { background: var(--elevated); }
 .mh-inspector-files svg { flex: none; color: var(--faint); }
 .mh-inspector-files code { flex: 1; min-width: 0; font-size: var(--fs-meta); }
-.mh-inspector-files code .mh-diff-dir { color: var(--faint); }
-.mh-inspector-files code .mh-diff-name { color: var(--text); }
+.mh-diff-dir { color: var(--faint); }
+.mh-diff-name { color: var(--text); }
 
 .mh-inspector-file-counts {
   display: inline-flex;
@@ -270,8 +269,6 @@
 .mh-inspector-patch-heading[aria-expanded="true"] > .mh-patch-chevron { transform: rotate(90deg); }
 .mh-inspector-patch-heading > span:not(.mh-inspector-file-counts) { display: grid; flex: 1; min-width: 0; gap: 2px; }
 .mh-inspector-patch-heading code { font-size: var(--fs-meta); }
-.mh-inspector-patch-heading code .mh-diff-dir { color: var(--faint); }
-.mh-inspector-patch-heading code .mh-diff-name { color: var(--text); }
 .mh-inspector-patch-heading small { color: var(--faint); font-size: var(--fs-meta); }
 .mh-inspector-patch-heading > .mh-inspector-binary { flex: none; white-space: nowrap; }
 .mh-inspector-patch-heading code,
@@ -306,12 +303,12 @@
   user-select: none;
 }
 .mh-inspector-patch-line[data-kind="metadata"] { color: var(--muted); }
-.mh-inspector-patch-line[data-kind="hunk"] { background: var(--diff-hunk); color: var(--accent-ink); }
-.mh-inspector-patch-line[data-kind="add"] { background: var(--diff-add-bg); color: var(--diff-add); }
-.mh-inspector-patch-line[data-kind="remove"] { background: var(--diff-remove-bg); color: var(--diff-remove); }
+.mh-inspector-patch-line[data-kind="hunk"], .mh-patch-split-meta[data-kind="hunk"] { background: var(--diff-hunk); color: var(--accent-ink); }
+.mh-inspector-patch-line[data-kind="add"], .mh-patch-split-code[data-kind="add"] { background: var(--diff-add-bg); color: var(--diff-add); }
+.mh-inspector-patch-line[data-kind="remove"], .mh-patch-split-code[data-kind="remove"] { background: var(--diff-remove-bg); color: var(--diff-remove); }
 
 /* Split patch */
-.mh-inspector-patch[data-view="split"] { display: block; padding: 4px 0; overflow-x: hidden; }
+.mh-inspector-patch[data-view="split"] { display: block; overflow-x: hidden; }
 .mh-patch-split-row {
   display: grid;
   grid-template-columns: 3.8ch minmax(0, 1fr) 3.8ch minmax(0, 1fr);
@@ -327,8 +324,6 @@
   overflow-wrap: anywhere;
 }
 .mh-patch-split-row[data-kind="context"] .mh-patch-split-code { color: var(--text); }
-.mh-patch-split-code[data-kind="remove"] { background: var(--diff-remove-bg); color: var(--diff-remove); }
-.mh-patch-split-code[data-kind="add"] { background: var(--diff-add-bg); color: var(--diff-add); }
 .mh-patch-split-code[data-kind="remove"] + .mh-inspector-line-number { border-inline-start: 1px solid var(--line); }
 .mh-patch-split-meta {
   display: block;
@@ -337,7 +332,6 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.mh-patch-split-meta[data-kind="hunk"] { background: var(--diff-hunk); color: var(--accent-ink); }
 .mh-patch-split-comment { padding: 2px 8px; }
 
 .mh-inspector-sources { margin-top: 14px; padding-top: 12px; border-block-start: 1px solid var(--line); }

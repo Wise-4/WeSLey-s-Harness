@@ -606,7 +606,7 @@ export class Organization {
         } : node),
         engineering: { ...org.engineering!, stage: "communicate", publishing: undefined, result },
       },
-    }, system("technical_result", result.summary, { ...result, taskSourceEventId: job.sourceEventId }), persist);
+    }, system("technical_result", result.summary, { ...result, acceptanceRevision: org.engineering!.acceptanceRevision, taskSourceEventId: job.sourceEventId }), persist);
   }
 
   private verificationEvent(job: Job, evidence: Evidence, acceptanceRevision: number) {
@@ -1212,13 +1212,18 @@ export class Organization {
 
   private finish(job: Job, summary: string) {
     const org = this.org(job);
+    const result = org.engineering?.result;
     const briefing = { summary, files: org.evidence?.files ?? [], verification: org.evidence?.verification ?? "" };
     const nodes = org.nodes.map((node) => node.tier === "neon" || node.status === "running"
       ? { ...node, status: "completed" as const, endedAt: Date.now(), summary } : node);
     const team = this.rooms.current(job).taskState.team!;
     this.update(job, { phase: "done", nodes, briefing }, "idle", undefined, system("briefing", summary, {
       ...briefing, taskSourceEventId: job.sourceEventId, authorRoleId: team.neonRoleId ?? team.astraRoleId,
-      ...(org.engineering?.result && !team.neonRoleId && { technical: true }),
+      ...(result && {
+        technicalResultEventId: this.store.acceptedEventId(job.roomId, job.sourceEventId!, result.acceptedAt),
+        limitations: result.limitations, evidenceEventIds: result.evidenceEventIds,
+        commit: result.commit, tree: result.snapshot?.worktreeTree, ...(!team.neonRoleId && { technical: true }),
+      }),
     }));
   }
 }

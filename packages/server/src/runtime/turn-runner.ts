@@ -12,13 +12,15 @@ import { ProcessExitUnconfirmedError, runCommand, type ProcessSupervisor } from 
 import type { AttachmentStore } from "../storage/attachments.js";
 import type { MemoryProfiles } from "../storage/memory-profiles.js";
 import { workerExecutionSnapshot } from "../storage/worker-attribution.js";
-import type { MemoryHit, RoomEvent, RoomRoleSessionRecord, Store } from "../storage/store.js";
-import { workerExperienceTool, type McpBridge, type DispatchReceipt, type OrganizationAction, type WorkerExperienceInput } from "../transport/mcp-bridge.js";
+import type { RoomRoleSessionRecord, Store } from "../storage/store.js";
+import { historySearchTool, workerExperienceTool, type McpBridge, type DispatchReceipt, type OrganizationAction, type WorkerExperienceInput } from "../transport/mcp-bridge.js";
 import { workspaceSetupCommand } from "./workspace-setup.js";
-import { HttpError, type OverrideInput } from "./inputs.js";
+import type { OverrideInput } from "./inputs.js";
 import { inspectToolPermission, prohibitedCommand } from "./permission-policy.js";
 import { memoryProfileContext, memoryWritingInstructions } from "./memory-context.js";
-import { encodeContext, prepareWorkContext, publicWorkSource } from "./work-context.js";
+import type { Recall } from "./recall.js";
+import { turnMemory } from "./turn-memory.js";
+import { encodeContext, prepareWorkContext } from "./work-context.js";
 import { system, type RoomStateOperations } from "./room-state.js";
 
 export interface LiveAgent {
@@ -131,8 +133,8 @@ const readOnlyContinuation =
 type SetupRetry = NonNullable<AcpProviderError["recovery"]> & { turnId: string; startedAt: number };
 
 interface TurnContext extends RoomStateOperations {
+  recall: Recall;
   seq(id: string): number;
-  getMemorySource(workspaceId: string, eventId: number): RoomEvent;
   backgroundFailure(roomId: string, error: unknown): void;
   jobForProcess(roomId: string, pid: number): Job | undefined;
 }
@@ -285,6 +287,8 @@ export class TurnRunner {
     const keepWriter = tier === "astra" && options.checkout !== "task" && roleSession?.acpSessionId &&
       roleSession.profileVersion === role.profileVersion && roleSession.cwd !== cwd;
     const persistentSession = !options.instanceId && !keepWriter;
+    // 读取外部原件的能力绑定这次职责，不能由角色昵称或同一模型继承。
+    const owner = role.id === state.team?.astraRoleId && (tier === "astra" || tier === "direct" && !!options.dialogueSession);
     const operator = this.store.operatorInstructions();
     const lead = tier === "neon" || tier === "astra" || tier === "direct" && (state.team
       ? role.id === state.team.neonRoleId || role.id === state.team.astraRoleId
@@ -294,11 +298,14 @@ export class TurnRunner {
     const route = options.dialogueSession ? JSON.stringify([model, effort, speedTier]) :
       options.astraRouting ? "astra-routing-v1" : undefined;
     // First-turn-only adapters keep the original prompt on load, even if the role is no longer a lead.
-    const contextKey = (identity?: string) => operator.revision
-      ? JSON.stringify([identity, operator.revision, personal ? mode : "off"]) : identity;
+    const instructionKey = (identity?: string) =>
+      operator.revision ? JSON.stringify([identity, operator.revision, personal ? mode : "off"]) : identity;
+    const contextKey = (identity?: string) => options.dialogueSession
+      ? JSON.stringify([owner ? "astra" : "local-only", instructionKey(identity), mode])
+      : instructionKey(identity);
     const routingContext = contextKey(route);
-    const dialogueContext = options.dialogueSession && model
-      ? contextKey(JSON.stringify(["codex-dialogue-v2", mode, !!effort, !!speedTier])) : undefined;
+    const dialogue = options.dialogueSession && model ? JSON.stringify(["codex-dialogue-v2", mode, !!effort, !!speedTier]) : undefined;
+    const dialogueContext = dialogue && contextKey(dialogue);
     const key = { roomId: room.id, roleId: role.id, instanceId: options.instanceId, tier, cwd, profileVersion: role.profileVersion,
       mode, model, effort, speedTier, routingContext, dialogueContext };
     let acquireSignal = job.controller.signal;
@@ -324,7 +331,9 @@ export class TurnRunner {
     const { client } = lease;
     const turnId = randomUUID();
     const attemptStarted = performance.now();
-    const permittedMcpTools = options.astraRouting ? [...options.actions ?? [], workerExperienceTool] : options.actions;
+    const permittedMcpTools: string[] = [...options.actions ?? []];
+    if (options.astraRouting) permittedMcpTools.push(workerExperienceTool);
+    if (owner) permittedMcpTools.push(historySearchTool);
     let finish!: () => void;
     const finished = new Promise<void>((resolve) => { finish = resolve; });
     const active: LiveAgent = {
@@ -375,7 +384,6 @@ export class TurnRunner {
     const deniedCallIds = new Set<string>();
     const settledTools = () => toolStatuses.size > 0 &&
       [...toolStatuses.values()].every(status => status === "failed" || status === "completed");
-    const sources = new Map<number, MemoryHit>();
     let binding: ReturnType<McpBridge["bind"]> | undefined;
     let dispatchPending: Promise<DispatchReceipt> | undefined;
     let prompting = false;
@@ -394,19 +402,9 @@ export class TurnRunner {
       if (!prompting) throw new Error("The MCP turn is no longer active");
       return currentTurn();
     };
-    const knowledgeContext = () => {
-      const current = currentToolTurn();
-      return { workspaceId: current.workspaceId, roomId: current.id };
-    };
-    const rememberSource = ({ id, roomId, sourceEventId, sourceKind, title, snippet, createdAt }: MemoryHit) => {
-      if (roomId !== undefined && sourceEventId !== undefined) {
-        sources.set(id, { id, roomId, sourceEventId, sourceKind, title, snippet, createdAt });
-      }
-    };
+    const { turn: memoryTurn, tools: memoryTools, checkHandoff } = turnMemory(this.store, this.room.recall, currentToolTurn, owner);
     let workerOutcome: WorkerOutcome = "failed";
     let workerFailure: WorkerFailure | undefined;
-    let contextThroughEventId = this.store.roomEventCursor(room.id);
-    const expandedEventIds = new Set<number>();
     let effectStarted = false;
     let lastToolFailed = false;
     let recovery: { reason: "tool_denied" | "tools_failed"; firstStopReason: string } | undefined;
@@ -433,15 +431,27 @@ export class TurnRunner {
       // Removing an explicit setting must still discard the host's previous value.
       const configurable = capabilities.closeBeforeLoad && dialogueContext;
       const sessionContext = configurable || routingContext;
+      const memoryPreview = memoryProfileContext(this.memoryProfiles, room.workspaceId,
+        tier === "neon" || lead && !!state.team && (tier === "astra" || !!options.dialogueSession));
+      const memoryDigest = options.dialogueSession ? createHash("sha256").update(memoryPreview).digest("hex") : undefined;
+      const inheritedHistory = owner && roleSession?.lastSeenEventId
+        ? this.store.historyReadAt(room.id, role.id, roleSession.lastSeenEventId) : [];
       const matchesSession = (saved: RoomRoleSessionRecord) => {
+        if (inheritedHistory.length && !this.store.visibleHistory(room.id,inheritedHistory,saved.lastSeenEventId!)) return false;
+        if (saved.lastSeenEventId && this.store.revokedSince(room.workspaceId, saved.lastSeenEventId)) return false;
+        if (saved.memoryDigest && saved.memoryDigest !== memoryDigest) return false;
         if (saved.routingContext === sessionContext) return true;
         // V9 used to key direct checkpoints by exact settings, omitting access without personal rules.
-        if (!configurable || !saved.routingContext || saved.sessionStatus !== "idle" || !saved.lastSeenEventId) return false;
+        if (!options.dialogueSession || !owner || !saved.routingContext || saved.sessionStatus !== "idle" || !saved.lastSeenEventId ||
+            this.store.dialogueAccessAt(room.id, role.id, saved.lastSeenEventId) !== mode) return false;
+        if (saved.routingContext === instructionKey(route)) return true;
+        if (!configurable) return false;
+        if (saved.routingContext === instructionKey(dialogue)) return true;
         const outer = JSON.parse(saved.routingContext);
+        if (outer[0] === "local-only" || outer[0] === "astra") return false;
         const prior = typeof outer[1] === "number" ? JSON.parse(outer[0]) : outer;
         return prior.length === 3 && !!prior[0] && !!prior[1] === !!effort && !!prior[2] === !!speedTier &&
-          contextKey(JSON.stringify(prior)) === saved.routingContext &&
-          this.store.dialogueAccessAt(room.id, role.id, saved.lastSeenEventId) === mode;
+          instructionKey(JSON.stringify(prior)) === saved.routingContext;
       };
       let resumed = persistentSession && (capabilities.supportsLoadSession || retry?.stage === "session/load") &&
         roleSession?.profileVersion === role.profileVersion && roleSession.cwd === cwd && matchesSession(roleSession)
@@ -453,8 +463,12 @@ export class TurnRunner {
           currentToolTurn();
           if (dispatched || dispatchPending) throw new Error("This turn has already dispatched an action");
           if (!options.onAction) throw new Error("No orchestration action is available");
+          checkHandoff(action);
           const ids = action.type === "report" ? action.evidenceEventIds : action.type === "propose_work" || action.type === "assign_astra" ? action.sourceEventIds : undefined;
-          if (ids?.some(id => id > contextThroughEventId || this.store.getEvent(room.workspaceId,id)?.roomId !== room.id)) throw new Error("Result evidence must reference an existing visible event in this room");
+          if (ids?.some(id => {
+            const source = this.store.getEvent(room.workspaceId,id);
+            return id > memoryTurn.through || source?.roomId !== room.id || (source.payload as {externalHistory?:boolean})?.externalHistory;
+          })) throw new Error("Result evidence must reference an existing visible event in this room");
           if (recovery && !recoveryReports.has(action.type)) throw new Error("Tool recovery can only report existing evidence");
           effectStarted = true;
           dispatchPending = Promise.resolve(options.onAction(action, currentToolTurn));
@@ -466,60 +480,40 @@ export class TurnRunner {
             dispatchPending = undefined;
           }
         },
-        source: (eventId) => {
-          currentToolTurn();
-          const event = this.room.getMemorySource(room.workspaceId, eventId);
-          if (event.id > contextThroughEventId) throw new HttpError(409, "Source is newer than this turn's context. Read it on a subsequent turn");
-          if (event.roomId !== room.id && ![...sources.values()].some(source => source.sourceEventId === event.id)) {
-            throw new HttpError(404, "Find this source through the visible memory tools before opening it");
-          }
-          expandedEventIds.add(event.id);
-          return publicWorkSource(event);
-        },
-        listKnowledge: (scope, limit) => this.store.listKnowledgeIndex(knowledgeContext(), scope, limit),
-        searchMemory: (query, scope, limit) => {
-          const hits = this.store.searchScopedMemory(knowledgeContext(), query, scope, limit, 0, contextThroughEventId);
-          hits.forEach(rememberSource);
-          return hits;
-        },
-        readMemorySection: (selector) => {
-          const result = this.store.readMemorySection(knowledgeContext(), selector);
-          if (result?.kind === "section") {
-            if (result.item.sourceEventId !== undefined && result.item.sourceEventId > contextThroughEventId) {
-              throw new HttpError(409, "Memory source is newer than this turn's context. Read it on a subsequent turn");
-            }
-            rememberSource(result.item);
-            if (result.item.sourceEventId !== undefined) expandedEventIds.add(result.item.sourceEventId);
-          }
-          return result;
-        },
+        ...memoryTools,
         upsertMemoryEntry: (entry) => {
           const current = currentToolTurn();
           if (options.checkout === "private") throw new Error("An inspection checkout cannot publish project memory");
           if (mode === "readonly") throw new Error("Read-only turns cannot change memory");
+          checkHandoff(entry);
+          if (entry.provenance && (entry.provenance.sourceEventId > memoryTurn.through ||
+              (entry.provenance.kind === "explicit" && entry.provenance.sourceEventId !== job.sourceEventId))) {
+            throw new Error("Cite the current operator request or verified evidence available on this turn");
+          }
           if (entry.target === "preference") {
             const team = current.taskState.team;
             const allowed = team && lead && options.personalDialogue && !options.instanceId;
             if (!allowed) throw new Error("Only a room lead in conversation with the operator may update global preferences");
-            if (entry.action === "remove" && entry.provenance?.sourceEventId !== job.sourceEventId) {
-              throw new Error("Removing a preference requires an explicit instruction from the current operator message");
-            }
           }
           if (recovery) throw new Error("Tool recovery cannot change memory");
           effectStarted = true;
-          const { changed, event } = this.memoryProfiles.upsert(current, role.id, entry);
+          const { event, ...receipt } = this.memoryProfiles.upsert(current, role.id, entry);
           if (event) this.room.emit(current.id, "event.appended", event);
-          return { changed };
+          return receipt;
         },
         saveWorkerExperience: options.astraRouting && ((input) => {
           currentToolTurn();
+          checkHandoff(input);
           if (recovery) throw new Error("Tool recovery cannot change worker experience");
           effectStarted = true;
           return options.astraRouting!.saveExperience(input);
         }),
       }, capabilities.supportsMcpHttp, uniqueMcpName);
       const mcpServer = binding.server;
-      const rolePrompt = composeRolePrompt(role.rolePrompt, role.handle, mode, personal) + (mode === "readonly"
+      const rolePrompt = composeRolePrompt(role.rolePrompt, role.handle, mode, personal) +
+        (owner ? " When local evidence is insufficient, search_history can find related public messages across projects. " +
+          "Use external cases as leads only. Cite the source, share only a short non-sensitive summary and validate in this workspace." : "") +
+        (mode === "readonly"
         ? " Use native read/search tools or standalone read-only commands. To check a configured remote branch, use git ls-remote <remote> refs/heads/<branch> without shell or SSH environment overrides. If a tool fails, continue with available evidence and identify what is unverified."
         : "");
       const override = settings?.override;
@@ -554,9 +548,11 @@ export class TurnRunner {
       const workContext = prepareWorkContext(this.store, this.room.getRoom(room.id), {
         throughEventId: checkpointCursor, requestEventId: job.sourceEventId, sourceEventIds: job.conversationEventIds,
         nodeId: options.worker?.taskKind === "implementation" ? options.worker.nodeId : undefined,
-        afterEventId: dialogueCursor, dialogueRoleId: role.id,
+        afterEventId: dialogueCursor, dialogueRoleId: role.id, externalReader: owner,
       });
-      contextThroughEventId = checkpointCursor;
+      memoryTurn.through = checkpointCursor;
+      if (resumed) for (const id of inheritedHistory) memoryTurn.historyIds.add(id);
+      for (const id of workContext.historyIds) memoryTurn.historyIds.add(id);
       const redact = options.astraRouting?.redact;
       const organization = state.organization;
       const planItems = options.dialogueSession ? organization?.nodes.filter(node => node.planItemKey) ?? [] : [];
@@ -615,9 +611,6 @@ export class TurnRunner {
       const mcpContext = uniqueMcpName ? `<active_mcp_server name="${mcpServer.name}">\n` +
         `Use only tools starting with mcp_${mcpServer.name}_ for this turn's myHarness work. Prior myharness-mcp tools and aliases are expired.\n` +
         "</active_mcp_server>\n\n" : "";
-      const memoryPreview = memoryProfileContext(this.memoryProfiles, room.workspaceId,
-        tier === "neon" || lead && !!state.team && (tier === "astra" || !!options.dialogueSession));
-      const memoryDigest = options.dialogueSession ? createHash("sha256").update(memoryPreview).digest("hex") : undefined;
       const memory = dialogueCursor && memoryDigest === roleSession?.memoryDigest ? "" :
         dialogueCursor && !memoryPreview ? "The previous saved memory preview was cleared. Use the current room evidence.\n\n" : memoryPreview;
       const retainedContext = redact ? redact(workContext.prompt) : workContext.prompt;
@@ -776,9 +769,10 @@ export class TurnRunner {
         payload: { turnId, nodeId: options.nodeId, instanceId: options.instanceId, stopReason, durationMs, profileVersion: role.profileVersion,
           timing: { acquiredMs, initializedMs, configuredMs, submittedMs, firstActivityMs, firstTextMs,
             hot: lease.hot, resumed: !!resumed },
-          requestEventId: job.sourceEventId, configOptions: created.configOptions, memorySources: [...sources.values()],
+          requestEventId: job.sourceEventId, configOptions: created.configOptions, memorySources: [...memoryTurn.sources.values()],
+          ...(memoryTurn.historyIds.size > 0 && { externalHistory: true, historyIds: [...memoryTurn.historyIds] }),
           contextDelivery: { ...workContext.delivery,
-            expandedEventIds: [...expandedEventIds],
+            expandedEventIds: [...memoryTurn.expanded],
             state: result || promptObserved ? "provided" : "unconfirmed" },
           ...(job.side && (tier === "subagent" || dispatched === "explore" && complete ? { audience: "progress" } : { sideDiscussion: true })),
           ...(mayHaveWritten !== undefined && { mayHaveWritten }),
@@ -810,7 +804,7 @@ export class TurnRunner {
       }
       retainProcess = persistentSession && capabilities.supportsLoadSession;
       workerOutcome = "completed";
-      return { text: finalText, turnId, throughEventId:contextThroughEventId };
+      return { text: finalText, turnId, throughEventId: memoryTurn.through };
     } catch (error) {
       if (options.dialogueSession && signal.reason instanceof TurnCancelledError && job.liveTurns.has(turnId)) {
         this.room.append(this.room.getRoom(room.id), system("stopped", `本轮已停止，尚未向 @${role.handle} 提交提示词。`, {

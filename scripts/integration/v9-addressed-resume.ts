@@ -14,7 +14,7 @@ import { promisify } from "node:util";
 import { agent, methods, ndJsonStream } from "@agentclientprotocol/sdk/unstable";
 import { startDaemon } from "../../packages/server/src/index.js";
 import { Store, type RoomEvent, type RoomRecord, type RoomRoleSessionRecord } from "../../packages/server/src/storage/store.js";
-import { conversationApproval, dialogueText, explicitWorktree, type RoomConversationRouting, type RoomDisplayState } from "../../packages/shared/src/index.js";
+import { conversationApproval, dialogueText, explicitWorktree, requestsReadOnly, type RoomConversationRouting, type RoomDisplayState } from "../../packages/shared/src/index.js";
 
 type Step = { name: string; outcome: "ok" | "cancel" | "hold" };
 type Attempt = Step & { handle: string; mode: string; prompt: string; cwd: string; sessionId: string };
@@ -56,15 +56,16 @@ async function peer(handle: string, control: string) {
       } else if (step.name === "functional-decision" && handle === "neon") {
         await call("escalate_functional",{question:"Which source should drive this report?",
           options:[{id:"first",label:"First sample"},{id:"second",label:"Second sample"}]});
-      } else if (step.name === "write-held" || step.name === "lost-write" || step.name === "reconcile-write") {
+      } else if (["write-held", "lost-write", "reconcile-write", "read-only"].includes(step.name)) {
         const path = join(cwd, markerFile);
         const approved = await client.request(methods.client.session.requestPermission,{sessionId:params.sessionId,
           toolCall:{toolCallId:"edit-marker",kind:"edit",title:"Edit the requested local marker",rawInput:{path}},
           options:[{kind:"allow_once",optionId:"yes",name:"Allow once"},{kind:"reject_once",optionId:"no",name:"Reject once"}]});
-        const reconciliation = step.name === "reconcile-write";
-        assert.equal(mode,reconciliation ? "readonly" : "edit");
-        assert.deepEqual(approved.outcome,{outcome:"selected",optionId:reconciliation ? "no" : "yes"});
-        if (reconciliation) body = (await readFile(path,"utf8")).trim();
+        const readOnly = step.name === "reconcile-write" || step.name === "read-only";
+        assert.equal(mode,readOnly ? "readonly" : "edit");
+        assert.deepEqual(approved.outcome,{outcome:"selected",optionId:readOnly ? "no" : "yes"});
+        if (step.name === "read-only") body = "Edit denied";
+        else if (step.name === "reconcile-write") body = (await readFile(path,"utf8")).trim();
         else if (step.name === "write-held") await writeFile(path,randomUUID()+"\n");
         else { await appendFile(path,"confirmed-on-disk\n"); process.exit(0); }
       } else if (step.name === "read-marker") {
@@ -108,6 +109,14 @@ async function subscribe(base: string, query: Record<string,string>) {
 }
 
 async function verify() {
+  for (const text of ["请只读调查", "@astra 请先只读核实", "请你务必先别改任何文件", "不做任何修改", "请不要改代码，只给出解释",
+    "@astra 请帮我只读检查这份 diff", "本次只读审阅", "Read-only review, do not edit files", "@astra Read only analysis",
+    "Please do not modify the project", "先看一下，暂时不要修改代码", "检查一下。不要进行任何改动", "@astra：仅做只读检查"]) {
+    assert(requestsReadOnly(text), text);
+  }
+  for (const text of ["请帮我修复只读模式", "Fix read-only mode", "给只读用户加权限", "请修复只读模式", "不需要只读，执行修改", "请修改代码"]) {
+    assert.equal(requestsReadOnly(text), false, text);
+  }
   for (const [text, handle, target] of [
     ["@Astra:go,目标分支:feat/example", "astra", "feat/example"],
     ["@阿星：按这个方案派人继续，目标工作树：示例", "阿星", "示例"],
@@ -170,7 +179,7 @@ async function verify() {
 
     const investigation = await createRoom("Read-only team conversation");
     await step("team-read-only", "ok");
-    await send(investigation.id, "只读调查这轮验收，不要改代码");
+    await send(investigation.id, "请只读调查这轮验收");
     const consulted = await settle(investigation.id);
     assert.equal((await roleAttempt("team-read-only", "neon")).mode, "readonly");
     assert.equal(consulted.taskState.organization, undefined);
@@ -178,7 +187,7 @@ async function verify() {
     try {
       assert.equal(inspect.prepare("SELECT count(*) AS n FROM memory_items WHERE room_id = ?").get(investigation.id)?.n, 0);
     } finally { inspect.close(); }
-    await api("/rooms/" + investigation.id + "/messages", "POST", {text:"只读调查，不要改代码",mode:"work"}, 409);
+    await api("/rooms/" + investigation.id + "/messages", "POST", {text:"请不要改代码，只给出解释",mode:"work"}, 409);
     assert.equal((await read(investigation.id)).events.length, consulted.events.length);
 
     const header = await createRoom("Header address");
@@ -187,18 +196,30 @@ async function verify() {
     const headerDone = await settle(header.id);
     assert.equal(headerDone.taskState.organization, undefined);
     assert.equal(headerDone.conversationRoleId, ids.astra);
-    assert.equal((await roleAttempt("header", "astra")).mode, "edit");
+    const editing = await roleAttempt("header", "astra");
+    assert.equal(editing.mode, "edit");
 
     await step("read-only", "hold");
-    await send(header.id, "@astra：只读调查 checks.md");
+    await send(header.id, "@astra：请只读调查 checks.md，不做任何修改");
     await until(attempts, turns => turns.some(t => t.name === "read-only"), "Read-only consultation did not start");
-    assert.equal((await roleAttempt("read-only", "astra")).mode, "readonly");
-    const queuedRead = await api<{queued: boolean}>("/rooms/" + header.id + "/messages", "POST", {text:"@astra:不要改代码，继续检查"}, 202);
+    const reading = await roleAttempt("read-only", "astra");
+    assert.equal(reading.mode, "readonly");
+    assert.notEqual(reading.sessionId, editing.sessionId);
+    const queuedRead = await api<{queued: boolean}>("/rooms/" + header.id + "/messages", "POST", {text:"@astra:请不要改代码，继续检查"}, 202);
     assert(queuedRead.queued);
     await step("queued-read", "ok");
     await writeFile(join(root, "release-read-only"), "continue");
-    await until(() => read(header.id), r => !r.hasActiveJob && r.events.some(e => e.contentText === "queued-read reply"), "Queued read did not finish");
-    assert.equal((await roleAttempt("queued-read", "astra")).mode, "readonly");
+    const readDone = await until(() => read(header.id), r => !r.hasActiveJob && r.events.some(e => e.contentText === "queued-read reply"), "Queued read did not finish");
+    assert(readDone.events.some(e => e.kind === "agent_message" && e.contentText === "Edit denied"));
+    const queuedReader = await roleAttempt("queued-read", "astra");
+    assert.equal(queuedReader.mode, "readonly");
+    assert.equal(queuedReader.sessionId, reading.sessionId);
+    await step("back-to-edit", "ok");
+    await send(header.id, "请修复只读模式");
+    await settle(header.id);
+    const nextWriter = await roleAttempt("back-to-edit", "astra");
+    assert.equal(nextWriter.mode, "edit");
+    assert.notEqual(nextWriter.sessionId, reading.sessionId);
     const picker = await createRoom("Recipient picker");
     const picked = { text: "原文保持不变", recipientRoleId: ids.astra, requestId: randomUUID() };
     await step("picker", "cancel");
@@ -223,7 +244,12 @@ async function verify() {
 
     // One actual primary session and a separate operator-directed writer in the same room.
     const personal = await createRoom("Personal workspace actions");
-    await step("prime-main","ok"); await send(personal.id, "@astra 根据本地材料说明现状", {mode:"work"});
+    await step("prime-main","hold"); await send(personal.id, "@astra 根据本地材料说明现状", {mode:"work"});
+    await until(attempts, turns => turns.some(t => t.name === "prime-main"), "Engineering turn did not start");
+    const activeEpoch = (await read(personal.id)).taskState.mandateEpoch;
+    await api("/rooms/" + personal.id + "/messages", "POST", { text:"@astra 只读检查", mode:"steer", expectedEpoch:activeEpoch }, 409);
+    assert.equal((await read(personal.id)).taskState.mandateEpoch, activeEpoch);
+    await writeFile(join(root, "release-prime-main"), "continue");
     const diagnosed = await settle(personal.id);
     assert.equal(diagnosed.taskState.organization?.engineering?.result?.kind,"diagnosis");
     const primary = diagnosed.sessions.find(s => s.roleId === ids.astra)?.acpSessionId; assert(primary);
@@ -356,7 +382,7 @@ async function verify() {
       assert.equal(resumed.taskState.organization?.phase, "neon");
     }
     await step("plain", "cancel");
-    const plain = await send(room.id, "还有哪条证据没有核实？");
+    const plain = await send(room.id, "只读：还有哪条证据没有核实？");
     const interruptedAgain = await settle(room.id);
     assert.deepEqual(interruptedAgain.resumeTarget, {kind:"conversation", roleId:ids.astra, requestEventId:plain.id});
     const plainAttempt = await roleAttempt("plain","astra");
@@ -435,14 +461,25 @@ async function verify() {
     assert.deepEqual(await checkout(), [initialCheckout[0],initialCheckout[1],"?? "+markerFile]);
     const saved = new Store(join(data,"data.sqlite"));
     try {
-      const text = "@astra Inspect the original evidence";
-      saved.enqueueMessage(oldQueueRoom.id, {id:randomUUID(),text,roleIds:[ids.astra!],createdAt:Date.now()},
-        JSON.stringify({text,queuedRoute:{kind:"direct",roleId:ids.astra},queuedConversation:{selected:null}}), 0);
+      for (const [text, kind, roleId, access] of [
+        ["@astra Inspect the original evidence", "direct", ids.astra!, undefined],
+        ["只读检查 checks.md", "neon", ids.neon!, undefined],
+        ["@astra 请只读检查", "direct", ids.astra!, "edit"],
+        ["@astra 修改说明", "direct", ids.astra!, "edit"],
+      ] as const) {
+        saved.enqueueMessage(oldQueueRoom.id, {id:randomUUID(),text,roleIds:[roleId],createdAt:Date.now()},
+          JSON.stringify({ text, mode:kind === "neon" || access ? "queue" : undefined, queuedRoute:{kind,roleId},
+            ...(kind === "direct" && {queuedConversation:{selected:null,access}}) }), 0);
+      }
     } finally { saved.close(); }
     await step("legacy-queued","ok");
     daemon = await startDaemon(data,0);
-    await until(()=>read(oldQueueRoom.id),r=>!r.hasActiveJob&&r.events.some(e=>e.contentText==="legacy-queued reply"),"Legacy queued question did not settle");
-    assert.equal((await roleAttempt("legacy-queued","astra")).mode,"readonly");
+    const upgraded = await until(()=>read(oldQueueRoom.id),r=>!r.hasActiveJob&&r.events.filter(e=>e.contentText==="legacy-queued reply").length===4,
+      "Legacy queued questions did not settle");
+    assert.equal(upgraded.taskState.organization, undefined);
+    assert.equal(upgraded.conversationRoleId, ids.astra, "A legacy Neon queue item must not reclaim dialogue focus");
+    assert.deepEqual((await attempts()).filter(a=>a.name==="legacy-queued").map(a=>[a.handle,a.mode]),
+      [["astra","readonly"],["neon","readonly"],["astra","readonly"],["astra","edit"]]);
     console.log("PASS V9 editable direct ACP, interrupted writer reconciliation, GET/list/WS foreground status, durable legacy resume, queued recipient and actual primary session isolation");
   } finally {
     for (const socket of opened) socket.close();

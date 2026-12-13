@@ -62,6 +62,9 @@ export const schema = `
     UNIQUE (room_id, id),
     FOREIGN KEY (room_id, workspace_id) REFERENCES rooms(id, workspace_id)
   );
+  CREATE INDEX IF NOT EXISTS work_timeline ON events(room_id, json_extract(payload_json,'$.taskSourceEventId'), id)
+    WHERE kind IN ('human_message','decision_requested','work_proposed','agent_assigned','work_inputs_bound','work_progress',
+      'agent_artifact','test_result','work_audit','technical_result','commit_created','briefing');
   CREATE INDEX IF NOT EXISTS work_plan_history ON events(room_id,json_extract(payload_json,'$.taskSourceEventId'),id)
     WHERE kind IN ('agent_assigned','work_inputs_bound') AND json_extract(payload_json,'$.planItemKey') IS NOT NULL;
   CREATE INDEX IF NOT EXISTS direct_context_request ON events(room_id,json_extract(payload_json,'$.requestEventId'),id)
@@ -70,10 +73,17 @@ export const schema = `
     WHERE kind='context_prepared' AND json_extract(payload_json,'$.tier')='direct' AND json_extract(payload_json,'$.access')='edit';
   CREATE INDEX IF NOT EXISTS direct_replies ON events(room_id,actor_id,json_extract(payload_json,'$.requestEventId'),id)
     WHERE kind='agent_message' AND json_extract(payload_json,'$.sideDiscussion')=1;
+  CREATE INDEX IF NOT EXISTS restricted_replies ON events(room_id,id)
+    WHERE kind='agent_message' AND json_extract(payload_json,'$.externalHistory')=1;
   CREATE INDEX IF NOT EXISTS stopped_dialogues ON events(room_id,id)
     WHERE kind='stopped' AND json_extract(payload_json,'$.beforePrompt')=1;
-  CREATE INDEX IF NOT EXISTS agent_history_by_role ON events(room_id, actor_id, id)
+  DROP INDEX IF EXISTS agent_history_by_role;
+  CREATE INDEX IF NOT EXISTS agent_history_cover ON events(room_id, actor_id, id, kind, created_at)
     WHERE kind IN ('agent_message', 'agent_assigned', 'agent_artifact', 'tool_denied');
+  CREATE INDEX IF NOT EXISTS room_proposals ON events(room_id, id) WHERE kind='work_proposed';
+  CREATE INDEX IF NOT EXISTS explicit_dialogue_replies ON events(room_id,actor_id,id)
+    WHERE kind='agent_message' AND json_extract(payload_json,'$.sideDiscussion')=1
+      AND json_extract(payload_json,'$.requestEventId') IS NOT NULL;
   CREATE INDEX IF NOT EXISTS latest_role_config ON events(actor_id, id DESC) WHERE kind='agent_message';
   CREATE INDEX IF NOT EXISTS agent_history_system ON events(room_id, kind, id)
     WHERE kind IN ('agent_silent', 'test_result');
@@ -81,6 +91,8 @@ export const schema = `
     WHERE kind = 'memory.updated';
   CREATE INDEX IF NOT EXISTS memory_undo_sources ON events(room_id, json_extract(payload_json, '$.eventId'))
     WHERE kind = 'memory.undone';
+  CREATE INDEX IF NOT EXISTS decision_answers ON events(room_id, json_extract(payload_json, '$.cardId'))
+    WHERE kind = 'human_message' AND json_extract(payload_json, '$.cardId') IS NOT NULL;
   CREATE TABLE IF NOT EXISTS room_requests (
     room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
     request_id TEXT NOT NULL,
@@ -88,6 +100,22 @@ export const schema = `
     response_json TEXT NOT NULL,
     PRIMARY KEY (room_id, request_id)
   ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS memory_candidates (
+    id INTEGER PRIMARY KEY,
+    target TEXT NOT NULL CHECK (target IN ('preference','facts')),
+    key TEXT NOT NULL,
+    workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
+    room_id TEXT REFERENCES rooms(id) ON DELETE CASCADE,
+    source_event_id INTEGER REFERENCES events(id) ON DELETE CASCADE,
+    content TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','accepted','dismissed'))
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS memory_candidate_origin ON memory_candidates(target,coalesce(workspace_id,''),key,content);
+  CREATE INDEX IF NOT EXISTS memory_candidates_pending ON memory_candidates(workspace_id, id) WHERE state='pending';
+  CREATE INDEX IF NOT EXISTS memory_updated_source ON events(json_extract(payload_json,'$.provenance.sourceEventId'))
+    WHERE kind='memory.updated';
   CREATE TABLE IF NOT EXISTS room_message_queue (
     position INTEGER PRIMARY KEY,
     room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
@@ -200,6 +228,32 @@ export const schema = `
     FOREIGN KEY (room_id, workspace_id) REFERENCES rooms(id, workspace_id),
     FOREIGN KEY (room_id, source_event_id) REFERENCES events(room_id, id)
   );
+  CREATE TABLE IF NOT EXISTS memory_vectors (
+    kind TEXT NOT NULL CHECK (kind IN ('item','event')),
+    source_id INTEGER NOT NULL,
+    model TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    dimensions INTEGER NOT NULL,
+    embedding BLOB NOT NULL,
+    PRIMARY KEY(kind,source_id)
+  ) WITHOUT ROWID;
+  CREATE TRIGGER IF NOT EXISTS memory_vector_remove AFTER DELETE ON memory_items BEGIN
+    DELETE FROM memory_vectors WHERE kind='item' AND source_id=old.id;
+  END;
+  CREATE TRIGGER IF NOT EXISTS memory_vector_change AFTER UPDATE OF title,raw_text ON memory_items
+    WHEN new.title IS NOT old.title OR new.raw_text IS NOT old.raw_text BEGIN
+    DELETE FROM memory_vectors WHERE kind='item' AND source_id=old.id;
+  END;
+  CREATE TRIGGER IF NOT EXISTS event_vector_remove AFTER DELETE ON events BEGIN
+    DELETE FROM memory_vectors WHERE kind='event' AND source_id=old.id;
+  END;
+  CREATE TRIGGER IF NOT EXISTS supersede_history AFTER INSERT ON events WHEN new.kind='memory.updated' BEGIN
+    DELETE FROM memory_vectors WHERE kind='event' AND source_id=json_extract(new.payload_json,'$.provenance.sourceEventId');
+    DELETE FROM memory_vectors WHERE kind='event' AND source_id IN (
+      SELECT id FROM events WHERE room_id=new.room_id AND kind='agent_message'
+        AND json_extract(payload_json,'$.requestEventId')=json_extract(new.payload_json,'$.provenance.sourceEventId')
+    );
+  END;
   CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
     indexed_text, content='memory_items', content_rowid='id', tokenize='unicode61'
   );

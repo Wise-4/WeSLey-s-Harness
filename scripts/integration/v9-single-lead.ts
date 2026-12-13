@@ -11,12 +11,15 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { agent, methods, ndJsonStream, type SessionConfigOption } from "@agentclientprotocol/sdk/unstable";
 import { startDaemon } from "../../packages/server/src/index.js";
+import { Store } from "../../packages/server/src/storage/store.js";
 import type { MemoryProfile, RoleProfile, RoomEvent, RoomRecord, WorkContextSource, WorkerFeedback } from "../../packages/shared/src/index.js";
 
 const quote = "以后答复请先给结论。";
 const rule = "LEAD_ONLY_872";
 const accepted = "改动已通过回归与独立审查，未测性能。";
-type Room = RoomRecord & { hasActiveJob: boolean; conversationRoleId?: string; events: RoomEvent[] };
+const original = "old-case-source-2197";
+const handoff = "Use the local file and repeat the check";
+type Room = RoomRecord & { hasActiveJob: boolean; hasProposal: boolean; conversationRoleId?: string; events: RoomEvent[] };
 type Trace = { stage: string; pid: number; sessionId: string; cwd: string };
 
 async function peer(root: string) {
@@ -36,6 +39,7 @@ async function peer(root: string) {
   async function call(name: string, args: object, allowed = true) {
     const result = await rpc("tools/call", { name, arguments: args });
     assert.equal(!result.isError, allowed, JSON.stringify({ name, result }));
+    return JSON.stringify(result);
   }
 
   await agent().onRequest(methods.agent.initialize, ({ params }) => ({
@@ -90,7 +94,7 @@ async function peer(root: string) {
         stage = "assign";
         await call("upsert_memory_entry", { ...preference, action: "remove", provenance: explicit }, false);
         await call("upsert_memory_entry", { ...preference, key: "task", provenance: explicit }, false);
-        await call("assign_workers", { tasks: [{ roleId: card.id, task: "Write ready to output.txt", planItemKey: "output",
+        await call("assign_workers", { tasks: [{ roleId: card.id, task: "Write ready to output.txt. " + handoff, planItemKey: "output",
           writeScope: ["output.txt"], rationale: "One isolated writer owns this file", test }] });
       } else {
         stage = "verify";
@@ -105,6 +109,9 @@ async function peer(root: string) {
     } else if (tools.includes("propose_work")) {
       stage = "dialogue";
       assert.equal(source?.eventId, packet.requestEventId);
+      assert(tools.includes("search_history"));
+      assert((await call("search_history",{query:"类似输出核验"})).includes("历史项目"));
+      assert((await call("get_memory_source",{event_id:1})).includes(original));
       await call("upsert_memory_entry", preference, false);
       await call("upsert_memory_entry", { ...preference, content: "Different content", provenance: explicit }, false);
       await call("upsert_memory_entry", { ...preference, provenance: explicit });
@@ -127,14 +134,19 @@ async function peer(root: string) {
       await call("accept_result", { summary: accepted });
     } else {
       stage = "worker";
-      assert(prompt.includes("Write ready to output.txt") && source);
+      assert(prompt.includes("Write ready to output.txt") && prompt.includes(handoff) && source);
       await call("upsert_memory_entry", { ...preference, key: "worker", provenance: explicit }, false);
       await writeFile(join(cwd, "output.txt"), "ready\n");
     }
     assert.equal(prompt.includes(rule), stage !== "audit" && stage !== "worker");
+    if (stage === "audit" || stage === "worker") {
+      assert(!tools.includes("search_history") && !prompt.includes(original));
+      await call("get_memory_source",{event_id:1},false);
+      await call("get_memory_source",{event_id:Number(await readFile(join(root,"restricted-id"),"utf8"))},false);
+    }
     await appendFile(join(root, "turns"), JSON.stringify({ stage, cwd, pid: process.pid, sessionId } satisfies Trace) + "\n");
     await client.notify(methods.client.session.update, { sessionId,
-      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: stage } } });
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: stage === "dialogue" ? original : stage } } });
     return { stopReason: "end_turn" };
   }).connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>)).closed;
 }
@@ -179,6 +191,14 @@ async function verify() {
     await git("add", "--all");
     await git("-c", "commit.gpgsign=false", "commit", "-m", "fixture");
     const initial = await git("rev-parse", "HEAD");
+    const seed = new Store(join(data,"data.sqlite"));
+    seed.putWorkspace({id:"other",name:"历史项目",repoRoot:join(root,"prior"),defaultBranch:"main",createdAt:1});
+    seed.createRoom({id:"prior",workspaceId:"other",title:"旧案",status:"idle",createdAt:1,updatedAt:1,
+      taskState:{roomId:"prior",mandateEpoch:0,inboxGroup:"idle"}});
+    const foreign = seed.appendEvent(seed.getRoom("prior")!,{kind:"human_message",actorId:"operator",actorType:"human",
+      contentText:"类似输出核验 " + original});
+    assert.equal(foreign.id,1);
+    seed.close();
     daemon = await startDaemon(data, 0);
     const ws = await api<{ id: string }>("workspaces", { name: "Solo", repoRoot: repo }, 201);
     const role = await api<RoleProfile>("roles", { handle: "astra", displayName: "Astra", rolePrompt: "", model: "model-a",
@@ -190,8 +210,13 @@ async function verify() {
     const team = { astraRoleId: role.id, subagentRoleIds: [], maxConcurrency: 10 };
     assert.deepEqual(room.taskState.team, team);
     const path = "rooms/" + room.id;
+    assert.equal((await api<Room>(path)).hasProposal,false);
     const source = await api<RoomEvent>(path + "/messages", { text: quote + "请记住这个偏好，并给出修改 output.txt 的方案。" }, 202);
     const discussion = await settle(room.id);
+    assert.equal(discussion.hasProposal,true);
+    const cited = discussion.events.find(e => e.kind === "agent_message" && e.contentText === original)!;
+    assert((cited.payload as { externalHistory: boolean }).externalHistory);
+    await writeFile(join(root,"restricted-id"),String(cited.id));
     assert.equal(discussion.conversationRoleId, role.id, JSON.stringify(discussion.events.at(-1)));
     assert.equal(discussion.taskState.organization, undefined);
     const proposal = discussion.events.find(event => event.kind === "work_proposed");
@@ -231,7 +256,16 @@ async function verify() {
     const briefings = done.events.filter(e => e.kind === "briefing");
     assert.equal(briefings.length, 1);
     assert.equal(briefings[0]!.contentText, accepted);
-    assert.deepEqual(briefings[0]!.payload, { ...org.briefing, technical: true, authorRoleId: role.id, taskSourceEventId: go.id });
+    const resultEvent = done.events.find(event => event.kind === "technical_result")!;
+    const commit = done.taskState.finalCommitSha!;
+    const tree = await git("rev-parse", commit + "^{tree}");
+    assert.deepEqual(briefings[0]!.payload, { ...org.briefing, technical: true, authorRoleId: role.id, taskSourceEventId: go.id,
+      technicalResultEventId: resultEvent.id, commit, tree, limitations: ["performance: No benchmark"],
+      evidenceEventIds: org.engineering!.result!.evidenceEventIds });
+    const saved = await api<MemoryProfile>("memory/profile?target=facts&workspaceId=" + ws.id);
+    const receipt = saved.evidence?.find(entry => entry.key === "last-verified");
+    assert.equal(receipt?.provenance.sourceEventId, done.events.find(event => event.kind === "commit_created")!.id);
+    assert(receipt!.content.includes(commit.slice(0,12)) && receipt!.content.includes(tree.slice(0,12)));
     assert.equal(await git("show", done.taskState.finalCommitSha + ":output.txt"), "ready");
     assert.equal(await git("rev-parse", "HEAD"), initial);
     assert.equal(await git("status", "--porcelain"), "");
