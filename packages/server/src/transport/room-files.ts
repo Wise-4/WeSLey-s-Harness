@@ -241,6 +241,24 @@ export async function searchRoomFiles(
   return { source, root, paths, truncated };
 }
 
+export async function searchRoomFilesAcross(
+  projects: ReadonlyArray<{ project: string; projectName: string; root: string }>, source: RoomFileSource, query: string, signal?: AbortSignal,
+): Promise<RoomFileSearch> {
+  if (!projects.length) throw new HttpError(404, "Workspace has no projects");
+  const hits: NonNullable<RoomFileSearch["hits"]> = [];
+  let truncated = false;
+  for (const project of projects) {
+    signal?.throwIfAborted();
+    const result = await searchRoomFiles(project.root, source, query, signal);
+    truncated ||= result.truncated;
+    for (const path of result.paths) {
+      if (hits.length >= roomFileLimits.matches) { truncated = true; break; }
+      hits.push({ project: project.project, projectName: project.projectName, path });
+    }
+  }
+  return { source, root: projects[0]!.root, paths: hits.map(({ path }) => path), hits, truncated };
+}
+
 export async function readRoomDirectory(root: string, source: RoomFileSource, path: string, signal?: AbortSignal): Promise<RoomFileDirectory> {
   const parts = roomFilePathParts(path);
   const before = await inspectPath(root, parts);

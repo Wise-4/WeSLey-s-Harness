@@ -127,11 +127,11 @@ export class Handoffs {
     return true;
   }
 
-  async list(workspaceId: string, before: number, limit: number) {
+  async list(workspaceId: string, before: number, limit: number, archive: "active" | "archived" | "all" = "active") {
     await this.memory.ready();
     const cases: TaskMemory[] = [];
     while (cases.length <= limit) {
-      const rows = this.store.tasks.list(workspaceId, before, limit + 1);
+      const rows = this.store.tasks.list(workspaceId, before, limit + 1, archive);
       cases.push(...rows.filter(t => this.usable(t)));
       if (rows.length <= limit) break;
       before = rows.at(-1)!.sourceEventId;
@@ -189,7 +189,9 @@ export class Handoffs {
   }
 
   private async resolve(room: RoomRecord, rows: TaskMemory[]) {
-    const cwd = this.store.getWorkspace(room.workspaceId)!.repoRoot;
+    const workspace = this.store.getWorkspace(room.workspaceId)!;
+    const cwd = workspace.projects?.find(project => project.repoRoot === (room.projectRoot ?? workspace.projects?.[0]?.repoRoot))?.repoRoot ??
+      workspace.repoRoot;
     const checked = await Promise.all(rows.map(t => versionOf(t, room, cwd)));
     return checked.filter(t => this.lookup(room, t.sourceEventId, t.sourceEventId));
   }
@@ -207,7 +209,13 @@ export class Handoffs {
   private search(room: RoomRecord, query: string, through: number, localOnly: boolean) {
     const tokens = topics(query);
     const match = tokens.map(t => '"' + t + '"').join(" OR ");
-    const rows = this.store.tasks.candidates(room.id, through, match, localOnly ? room.workspaceId : undefined).filter(t => this.usable(t));
+    // Handoff is an explicit request for earlier work, so archived tasks remain eligible and are labelled as archived.
+    const workspace = this.store.getWorkspace(room.workspaceId);
+    const multiProject = (workspace?.projects?.length ?? 0) > 1;
+    const explicitCrossProject = /跨(?:项目|工作区|仓库)|其他(?:项目|工作区|仓库)|其它(?:项目|工作区|仓库)|\ball projects\b/iu.test(query);
+    const projectOnly = multiProject && !explicitCrossProject ? room.projectRoot : undefined;
+    const rows = this.store.tasks.candidates(room.id, through, match, localOnly ? room.workspaceId : undefined, true, projectOnly)
+      .filter(t => this.usable(t));
     if (!tokens.length) {
       const local = rows.filter(t => t.workspaceId === room.workspaceId);
       return (local.length ? local : rows).slice(0, 3);

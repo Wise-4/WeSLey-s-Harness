@@ -145,6 +145,17 @@ export interface WorkspaceRecord {
   defaultBranch: string;
   createdAt: number;
   settings?: WorkspaceSettings;
+  projects?: WorkspaceProject[];
+  deletedAt?: number | null;
+}
+
+export interface WorkspaceProject {
+  repoRoot: string;
+  name: string;
+  defaultBranch: string;
+  createdAt: number;
+  settings?: WorkspaceSettings;
+  position: number;
 }
 
 export type WorkspaceSettingsUpdate = Omit<WorkspaceSettings, "setupCommand"> & { setupCommand?: CommandSpec | null };
@@ -277,6 +288,8 @@ export type RoomFileSource = "repo" | "task";
 export interface RoomFileDirectory {
   source: RoomFileSource;
   root: string;
+  project?: string;
+  projectName?: string;
   path: string;
   parent?: string;
   entries: Array<{ name: string; path: string; kind: "directory" | "file"; size?: number; previewable?: boolean }>;
@@ -286,6 +299,8 @@ export interface RoomFileDirectory {
 export interface RoomFileContent {
   source: RoomFileSource;
   root: string;
+  project?: string;
+  projectName?: string;
   path: string;
   size: number;
   text: string;
@@ -296,12 +311,14 @@ export interface RoomFileContent {
 export interface RoomFileReference {
   source: RoomFileSource;
   path: string;
+  project?: string;
 }
 
 export interface RoomFileSearch {
   source: RoomFileSource;
   root: string;
   paths: string[];
+  hits?: Array<{ project: string; projectName: string; path: string }>;
   truncated: boolean;
 }
 
@@ -430,6 +447,7 @@ export interface KnowledgeDocIndex {
   summary: string;
   tags: string[];
   updatedAt: number;
+  archivedAt?: number;
 }
 
 export interface KnowledgeDoc extends KnowledgeDocIndex {
@@ -675,6 +693,7 @@ export interface PreviousProcessAcknowledgement {
 export interface RoomRecord {
   id: string;
   workspaceId: string;
+  projectRoot?: string;
   title: string;
   status: RoomStatus;
   taskState: TaskState;
@@ -943,6 +962,7 @@ export interface WsEnvelope<T = unknown> {
     | "room.queue_changed"
     | "memory.candidates"
     | "workspace.room_activity"
+    | "workspace.removed"
     | "terminal.updated"
     | "event.appended"
     | "turn.progress"

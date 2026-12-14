@@ -25,6 +25,7 @@ export type KnowledgeDocRow = Omit<KnowledgeDocIndex, "tags"> & {
   sourcePath: string | null;
   importRoot: string | null;
   contentHash: string;
+  archivedAt: number | null;
 };
 
 export type ScopedMemoryRow = Omit<ScopedMemoryHit, "roomId" | "sourceEventId" | "docId" | "sectionId" | "sectionPath"> & {
@@ -57,8 +58,9 @@ export function visibleMemory(context: MemoryContext, scope: MemoryScopeFilter, 
   }
 }
 
-export function decodeKnowledgeIndex({ docId, scope, title, sectionCount, summary, tagsJson, updatedAt }: KnowledgeDocRow): KnowledgeDocIndex {
-  return { docId, scope, title, sectionCount, summary, tags: JSON.parse(tagsJson) as string[], updatedAt };
+export function decodeKnowledgeIndex({ docId, scope, title, sectionCount, summary, tagsJson, updatedAt, archivedAt }: KnowledgeDocRow): KnowledgeDocIndex {
+  return { docId, scope, title, sectionCount, summary, tags: JSON.parse(tagsJson) as string[], updatedAt,
+    ...(archivedAt !== null && { archivedAt }) };
 }
 
 export function decodeKnowledgeDoc(row: KnowledgeDocRow): KnowledgeDoc {

@@ -133,10 +133,16 @@ function command(value: unknown): CommandSpec | undefined {
 
 export function workspaceInput(value: unknown) {
   const data = object(value);
-  return { name: required(data.name, "name"), repoRoot: required(data.repoRoot, "repoRoot") };
+  const repoRoot = data.repoRoot === undefined ? undefined : required(data.repoRoot, "repoRoot");
+  const projectRoots = data.projectRoots === undefined ? undefined : strings(data.projectRoots, "projectRoots");
+  if (!repoRoot && !projectRoots?.length) throw new HttpError(400, "Select at least one Git project");
+  return { name: required(data.name, "name"), repoRoot, projectRoots,
+    primaryProjectRoot: optional(data.primaryProjectRoot, "primaryProjectRoot") };
 }
 
-export function workspaceSettingsInput(value: unknown): WorkspaceSettingsUpdate {
+export function workspaceSettingsInput(value: unknown): WorkspaceSettingsUpdate & {
+  name?: string; projectRoots?: string[]; primaryProjectRoot?: string;
+} {
   const data = object(value);
   const paths = data.symlinkFiles === undefined ? undefined : strings(data.symlinkFiles, "symlinkFiles");
   if (paths?.some((path) => !validMappedPath(path)) || paths && new Set(paths.map(mappedPathKey)).size !== paths.length) {
@@ -154,7 +160,9 @@ export function workspaceSettingsInput(value: unknown): WorkspaceSettingsUpdate 
   if (opener !== undefined && opener !== "system" && opener !== "code" && opener !== "agy") {
     throw new HttpError(400, "Workspace opener must be system, code or agy");
   }
-  return { symlinkFiles: paths, setupCommand, opener };
+  const projectRoots = data.projectRoots === undefined ? undefined : strings(data.projectRoots, "projectRoots");
+  return { symlinkFiles: paths, setupCommand, opener, name: optional(data.name, "name"), projectRoots,
+    primaryProjectRoot: optional(data.primaryProjectRoot, "primaryProjectRoot") };
 }
 
 export function roleInput(value: unknown): RoleInput {
@@ -184,8 +192,9 @@ export function roleInput(value: unknown): RoleInput {
   };
 }
 
-export function roomInput(value: unknown): RoomRenameInput {
-  return { title: required(object(value).title, "title") };
+export function roomInput(value: unknown): RoomRenameInput & { projectRoot?: string } {
+  const data = object(value);
+  return { title: required(data.title, "title"), ...(data.projectRoot !== undefined && { projectRoot: required(data.projectRoot, "projectRoot") }) };
 }
 
 export function roomUpdateInput(value: unknown): RoomUpdateInput {
@@ -290,7 +299,8 @@ export function messageInput(value: unknown): MessageInput {
   const fileReferences = mediaInputs(data.fileReferences, messageMediaLimits.fileReferences, "file references", (item): RoomFileReference => {
     const { source } = item;
     if (source !== "repo" && source !== "task") throw new HttpError(400, "Invalid file reference source");
-    return { source, path: required(item.path, "file reference path") };
+    const project = item.project === undefined ? undefined : required(item.project, "file reference project");
+    return { source, path: required(item.path, "file reference path"), ...(project && { project }) };
   });
   const text = typeof data.text === "string" && !data.text.trim() && attachments?.length ? "" : required(data.text, "text");
   if (Buffer.byteLength(text) > 1024 * 1024) throw new HttpError(413, "Message text exceeds 1 MiB");

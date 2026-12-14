@@ -1,9 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
+import { realpath } from "node:fs/promises";
+import { basename, join } from "node:path";
 import { conversationApproval, dialogueText, explicitWorktree, requestsReadOnly, findDiffAnchor, formatDiffReview, hasExplicitRecipient, parsePatch, resolveMessageRoutePreview,
   type DecisionCard, type DecisionInput, type RoomProposal, type RoomConversation, type RoomDisplayState, type RoomResumeInput,
   type RoomConversationRouting, type DeleteResult, type DiffReviewNote, type MessageMedia, type OrganizationState,
   type PreviousProcessAcknowledgement, type RoleProfile, type RoomStatus, type RoomUpdateInput, type RoomFileReference,
   type RoomQueueItem, type StopTurnResult, type TaskState, type RoomStateChanged, type WorkspaceSettingsUpdate, type WsEnvelope } from "@myharness/shared";
+import type { WorkspaceProject } from "@myharness/shared";
 import { AcpConfigurationError, AcpProviderError } from "../acp/acp-client.js";
 import { diff, GitConflictError, inspectRepository } from "../git/git-guard.js";
 import { isGitAncestor } from "../git/delivery.js";
@@ -14,7 +17,7 @@ import { Recall } from "./recall.js";
 import { Handoffs } from "./handoff.js";
 import { sensitive } from "../storage/memory-safety.js";
 import { Retention } from "./retention.js";
-import type { RoomEvent, RoomEventInput, RoomRecord, Store } from "../storage/store.js";
+import type { RoomEvent, RoomEventInput, RoomRecord, Store, WorkspaceRecord } from "../storage/store.js";
 import type { McpBridge } from "../transport/mcp-bridge.js";
 import { roomFileError, validateRoomFileReference } from "../transport/room-files.js";
 import { HttpError, type diffReviewCreateInput, type diffReviewDispatchInput, type diffReviewResolveInput,
@@ -83,6 +86,8 @@ export class RoomRuntime {
     const state = {
       getRoom: (id: string) => this.getRoom(id),
       workspace: (id: string) => this.workspace(id),
+      project: (room: RoomRecord) => this.project(room),
+      projectWorkspace: (room: RoomRecord) => this.projectWorkspace(room),
       job: (id: string) => this.roomJobs(id)[0],
       active: (job: Job) => this.active(job),
       current: (job: Job) => this.current(job),
@@ -120,9 +125,19 @@ export class RoomRuntime {
     return () => { this.listeners.delete(listener); };
   }
 
+  broadcast(type: WsEnvelope["type"], payload: unknown): void {
+    const envelope: WsEnvelope = { type, roomId: "", seq: 0, ts: Date.now(), payload };
+    for (const listener of this.listeners) listener(envelope);
+  }
+
+  archiveIndexPath(): string {
+    return join(this.dataDir, "archives", "v8.sqlite");
+  }
+
   getRoom(id: string): RoomRecord {
     const room = this.store.getRoom(id);
     if (!room) throw new HttpError(404, "Room not found");
+    if (!this.store.getWorkspace(room.workspaceId)) throw new HttpError(404, "Workspace not found");
     return room;
   }
 
@@ -145,6 +160,22 @@ export class RoomRuntime {
     return workspace;
   }
 
+  project(room: RoomRecord): WorkspaceProject {
+    const workspace = this.workspace(room.workspaceId);
+    const projects = workspace.projects ?? [];
+    const root = room.projectRoot ?? projects[0]?.repoRoot ?? workspace.repoRoot;
+    return projects.find(({ repoRoot }) => repoRoot === root) ??
+      projects[0] ?? { repoRoot: workspace.repoRoot, name: workspace.name, defaultBranch: workspace.defaultBranch,
+        createdAt: workspace.createdAt, position: 0, settings: workspace.settings };
+  }
+
+  projectWorkspace(room: RoomRecord): WorkspaceRecord {
+    const workspace = this.workspace(room.workspaceId);
+    const project = this.project(room);
+    return { ...workspace, name: project.name, repoRoot: project.repoRoot, defaultBranch: project.defaultBranch,
+      settings: project.settings, projects: workspace.projects ?? [project] };
+  }
+
   private role(id: string): RoleProfile {
     if (this.changingRoles.has(id)) conflict("This role is changing its ACP configuration");
     const role = this.store.getRole(id);
@@ -152,27 +183,182 @@ export class RoomRuntime {
     return role;
   }
 
-  async registerWorkspace(input: { name: string; repoRoot: string }) {
-    const repository = await inspectRepository(input.repoRoot).catch((error: unknown) => {
-      throw new HttpError(400, errorMessage(error));
-    });
-    const workspace = { ...repository, name: input.name, id: randomUUID(), createdAt: Date.now() };
-    if (this.store.listWorkspaces().some(({ repoRoot }) => repoRoot === workspace.repoRoot)) {
-      conflict("That Git repository is already registered");
+  async registerWorkspace(input: { name: string; repoRoot?: string; projectRoots?: string[]; primaryProjectRoot?: string }) {
+    const roots = input.projectRoots ?? (input.repoRoot ? [input.repoRoot] : []);
+    if (!roots.length) throw new HttpError(400, "Select at least one Git project");
+    const inspected = await Promise.all(roots.map(async (root) => {
+      try {
+        return await inspectRepository(root);
+      } catch (error) {
+        throw new HttpError(400, `${root}: ${errorMessage(error)}`);
+      }
+    }));
+    const canonical = [...new Map(inspected.map(item => [item.repoRoot, item])).values()];
+    const primaryRoot = input.primaryProjectRoot
+      ? await realpath(input.primaryProjectRoot).catch(() => input.primaryProjectRoot!)
+      : canonical[0]!.repoRoot;
+    const primary = canonical.find(({ repoRoot }) => repoRoot === primaryRoot);
+    if (!primary) throw new HttpError(400, "Primary project must be one of the selected projects");
+    if (canonical.length === 1) {
+      const existing = this.store.listWorkspaces().find(workspace => workspace.projects?.length === 1 &&
+        workspace.projects[0]!.repoRoot === primary.repoRoot);
+      if (existing) conflict("That Git repository is already registered as a single-project workspace");
     }
-    this.store.putWorkspace(workspace);
-    return workspace;
+    const id = randomUUID();
+    const now = Date.now();
+    const projects: WorkspaceProject[] = canonical.map((repository, position) => ({
+      ...repository, name: basename(repository.repoRoot), createdAt: now, position,
+    })).sort((left, right) => left.repoRoot === primary.repoRoot ? -1 : right.repoRoot === primary.repoRoot ? 1 : left.position - right.position)
+      .map((project, position) => ({ ...project, position }));
+    const taken = this.store.listWorkspaces(true).some(({ repoRoot }) => repoRoot === primary.repoRoot);
+    const workspace: WorkspaceRecord = {
+      id, name: input.name, repoRoot: primary.repoRoot, defaultBranch: primary.defaultBranch,
+      createdAt: now, projects,
+    };
+    this.store.putWorkspace(workspace, projects.length > 1 || taken ? "__workspace__:" + id : primary.repoRoot);
+    return this.workspace(id);
   }
 
-  updateWorkspace(id: string, patch: WorkspaceSettingsUpdate) {
+  async updateWorkspace(id: string, patch: WorkspaceSettingsUpdate & {
+    name?: string; projectRoots?: string[]; primaryProjectRoot?: string;
+  }) {
     const workspace = this.workspace(id);
-    const settings = { ...workspace.settings };
-    if (patch.symlinkFiles !== undefined) settings.symlinkFiles = patch.symlinkFiles;
-    if (patch.setupCommand !== undefined) settings.setupCommand = patch.setupCommand ?? undefined;
-    if (patch.opener !== undefined) settings.opener = patch.opener;
-    const updated = { ...workspace, settings };
+    const legacy = { repoRoot: workspace.repoRoot, name: workspace.name, defaultBranch: workspace.defaultBranch,
+      createdAt: workspace.createdAt, position: 0, settings: workspace.settings };
+    let projects = workspace.projects ?? [legacy];
+    if (patch.projectRoots) {
+      if (!patch.projectRoots.length) throw new HttpError(400, "Keep at least one project in the workspace");
+      const inspected = await Promise.all(patch.projectRoots.map(async (root) => {
+        try {
+          return await inspectRepository(root);
+        } catch (error) {
+          throw new HttpError(400, `${root}: ${errorMessage(error)}`);
+        }
+      }));
+      const canonical = [...new Map(inspected.map(item => [item.repoRoot, item])).values()];
+      const previous = new Map(projects.map(project => [project.repoRoot, project]));
+      const removed = projects.filter(project => !canonical.some(({ repoRoot }) => repoRoot === project.repoRoot));
+      if (removed.length) {
+        const rooms = this.store.listRooms(id, "all");
+        const bound = removed.flatMap(project => rooms.filter(room => (room.projectRoot ?? projects[0]?.repoRoot) === project.repoRoot)
+          .map(room => `${room.title}（${project.name}）`));
+        if (bound.length) conflict("这些项目仍有会话绑定，请先迁移或移除会话：" + bound.join("、"));
+      }
+      const requestedPrimary = patch.primaryProjectRoot
+        ? await realpath(patch.primaryProjectRoot).catch(() => patch.primaryProjectRoot!)
+        : projects[0]!.repoRoot;
+      if (!canonical.some(({ repoRoot }) => repoRoot === requestedPrimary)) {
+        throw new HttpError(400, "Primary project must be one of the workspace projects");
+      }
+      projects = canonical.map((repository, position) => ({
+        ...repository, defaultBranch: previous.get(repository.repoRoot)?.defaultBranch ?? repository.defaultBranch,
+        name: previous.get(repository.repoRoot)?.name ?? basename(repository.repoRoot),
+        createdAt: previous.get(repository.repoRoot)?.createdAt ?? Date.now(), position,
+        settings: previous.get(repository.repoRoot)?.settings,
+      })).sort((left, right) => left.repoRoot === requestedPrimary ? -1 : right.repoRoot === requestedPrimary ? 1 : left.position - right.position)
+        .map((project, position) => ({ ...project, position }));
+    } else if (patch.primaryProjectRoot) {
+      const primaryRoot = await realpath(patch.primaryProjectRoot).catch(() => patch.primaryProjectRoot!);
+      if (!projects.some(({ repoRoot }) => repoRoot === primaryRoot)) throw new HttpError(400, "Primary project must be one of the workspace projects");
+      projects = projects.map((project, position) => ({ ...project, position }))
+        .sort((left, right) => left.repoRoot === primaryRoot ? -1 : right.repoRoot === primaryRoot ? 1 : left.position - right.position)
+        .map((project, position) => ({ ...project, position }));
+    }
+    if (!this.store.getWorkspace(id)) throw new HttpError(404, "Workspace was removed while validating the change");
+    const primary = projects[0]!;
+    const previousPrimary = workspace.projects?.[0]?.repoRoot ?? workspace.repoRoot;
+    const primaryChanged = primary.repoRoot !== previousPrimary;
+    const settingsChanged = patch.symlinkFiles !== undefined || patch.setupCommand !== undefined || patch.opener !== undefined;
+    const settingsOwner = primaryChanged ? previousPrimary : primary.repoRoot;
+    const owner = projects.find(project => project.repoRoot === settingsOwner);
+    const settings = { ...(owner?.settings ?? (settingsOwner === previousPrimary ? workspace.settings : undefined)) };
+    if (settingsChanged) {
+      if (patch.symlinkFiles !== undefined) settings.symlinkFiles = patch.symlinkFiles;
+      if (patch.setupCommand !== undefined) settings.setupCommand = patch.setupCommand ?? undefined;
+      if (patch.opener !== undefined) settings.opener = patch.opener;
+    }
+    const nextProjects = projects.map(project => project.repoRoot === settingsOwner && (settingsChanged || project.settings)
+      ? { ...project, settings } : project);
+    const updated: WorkspaceRecord = { ...workspace, name: patch.name ?? workspace.name, repoRoot: primary.repoRoot,
+      defaultBranch: primary.defaultBranch, settings: primary.settings ?? {}, projects: nextProjects };
     this.store.putWorkspace(updated);
-    return updated;
+    return this.workspace(id);
+  }
+
+  deleteWorkspace(id: string) {
+    const workspace = this.workspace(id);
+    const busy = this.store.listRooms(id, "all").flatMap(room => this.roomBusy(room) ? [room.title] : []);
+    if (busy.length) conflict("请先停止这些会话的执行、队列或终端：" + busy.join("、"));
+    this.store.setWorkspaceDeleted(id, Date.now());
+    this.broadcast("workspace.removed", { workspaceId: id });
+    return { ...workspace, deletedAt: Date.now() };
+  }
+
+  restoreWorkspace(id: string) {
+    const workspace = this.store.getWorkspace(id, true);
+    if (!workspace) throw new HttpError(404, "Workspace not found");
+    this.store.setWorkspaceDeleted(id, null);
+    return this.workspace(id);
+  }
+
+  private roomBusy(room: RoomRecord): boolean {
+    return this.roomJobs(room.id).some(job => this.active(job, room.taskState.mandateEpoch)) ||
+      this.store.queueItems(room.id).length > 0 || this.terminal.state(room.id)?.status === "running" ||
+      this.maintenance.has(room.id) || this.turns.hasUnverifiedProcess(room.id);
+  }
+
+  private autoArchivable(room: RoomRecord, before: number): boolean {
+    return room.archivedAt == null && room.status === "idle" && room.createdAt < before && room.updatedAt < before &&
+      !hasUnfinishedTask(room.taskState) && !room.taskState.organization?.decision;
+  }
+
+  archivePreview(before: number, workspaceId?: string, roomIds?: string[], docIds?: string[]) {
+    if (!Number.isSafeInteger(before) || before <= 0) throw new HttpError(400, "before must be a positive timestamp");
+    const workspaces = workspaceId ? [this.workspace(workspaceId)] : this.store.listWorkspaces();
+    const rooms = workspaces.flatMap(workspace => this.store.listRooms(workspace.id, "all"));
+    if (roomIds?.some(id => !rooms.some(room => room.id === id))) conflict("Archive scope includes an unknown room");
+    const explicit = roomIds !== undefined || docIds !== undefined;
+    const roomCandidates = explicit
+      ? rooms.filter(room => roomIds?.includes(room.id))
+      : rooms.filter(room => this.autoArchivable(room, before));
+    const eligibleRooms = roomCandidates.filter(room => room.archivedAt == null && !this.roomBusy(room));
+    const docs = this.store.knowledgeArchivePool(workspaceId);
+    if (docIds?.some(id => !docs.some(doc => doc.docId === id))) conflict("Archive scope includes an unknown or managed document");
+    const docCandidates = explicit ? docs.filter(doc => docIds?.includes(doc.docId)) : docs.filter(doc => doc.updatedAt < before);
+    return {
+      before, ...(workspaceId && { workspaceId }), explicit,
+      rooms: { eligible: eligibleRooms.length, busy: roomCandidates.length - eligibleRooms.length,
+        alreadyArchived: rooms.filter(room => room.archivedAt != null).length,
+        sample: eligibleRooms.slice(0, 12).map(({ id, title, createdAt, updatedAt }) => ({ id, title, createdAt, updatedAt })) },
+      docs: { eligible: docCandidates.length, sample: docCandidates.slice(0, 12).map(({ docId, title, updatedAt }) => ({ docId, title, updatedAt })) },
+    };
+  }
+
+  archiveHistory(input: { before: number; workspaceId?: string; roomIds?: string[]; docIds?: string[] }) {
+    const explicit = input.roomIds !== undefined || input.docIds !== undefined;
+    const preview = this.archivePreview(input.before, input.workspaceId, input.roomIds, input.docIds);
+    const workspaces = input.workspaceId ? [this.workspace(input.workspaceId)] : this.store.listWorkspaces();
+    const rooms = workspaces.flatMap(workspace => this.store.listRooms(workspace.id, "all"));
+    if (input.roomIds?.some(id => !rooms.some(room => room.id === id))) conflict("Archive scope includes an unknown room");
+    const roomPool = explicit
+      ? rooms.filter(room => input.roomIds?.includes(room.id))
+      : rooms.filter(room => this.autoArchivable(room, input.before));
+    const eligibleRooms = roomPool.filter(room => room.archivedAt == null && !this.roomBusy(room));
+    if (roomPool.some(room => !eligibleRooms.includes(room))) conflict("Archive scope includes a busy or already archived room");
+    const docs = this.store.knowledgeArchivePool(input.workspaceId);
+    if (input.docIds?.some(id => !docs.some(doc => doc.docId === id))) conflict("Archive scope includes an unknown or managed document");
+    const docPool = explicit ? docs.filter(doc => input.docIds?.includes(doc.docId)) : docs.filter(doc => doc.updatedAt < input.before);
+    const now = Date.now();
+    const result = this.store.transaction(() => {
+      const archivedRooms = this.store.archiveRooms(eligibleRooms.map(room => room.id), now);
+      const archivedDocs = this.store.archiveKnowledgeDocs(docPool.map(doc => doc.docId), now);
+      return { archivedRooms, archivedDocs, preview };
+    });
+    for (const room of eligibleRooms) {
+      const current = this.store.getRoom(room.id);
+      if (current) this.emit(room.id, "room.state_changed", { ...this.roomState(current), archivedAt: current.archivedAt ?? null });
+    }
+    return result;
   }
 
   async putRole(input: RoleInput, roleId?: string): Promise<RoleProfile> {
@@ -215,12 +401,15 @@ export class RoomRuntime {
     }
   }
 
-  createRoom(workspaceId: string, title: string): RoomRecord {
-    this.workspace(workspaceId);
+  createRoom(workspaceId: string, title: string, projectRoot?: string): RoomRecord {
+    const workspace = this.workspace(workspaceId);
+    const projects = workspace.projects ?? [];
+    const project = projectRoot ? projects.find(({ repoRoot }) => repoRoot === projectRoot) : projects[0];
+    if (!project) throw new HttpError(400, "Select a project that belongs to this workspace");
     const id = randomUUID();
     const now = Date.now();
     const room: RoomRecord = {
-      id, workspaceId, title, status: "idle", createdAt: now, updatedAt: now, archivedAt: null,
+      id, workspaceId, projectRoot: project.repoRoot, title, status: "idle", createdAt: now, updatedAt: now, archivedAt: null,
       taskState: { roomId: id, mandateEpoch: 0, inboxGroup: "idle", team: this.store.defaultTeam() },
     };
     this.store.createRoom(room);
@@ -317,7 +506,7 @@ export class RoomRuntime {
 
   async validateFileReference(roomId: string, reference: RoomFileReference, signal?: AbortSignal): Promise<void> {
     try {
-      const root = await this.delivery.fileRoot(roomId, reference.source);
+      const root = await this.delivery.fileRoot(roomId, reference.source, reference.project);
       await validateRoomFileReference(root, reference.path, signal);
       signal?.throwIfAborted();
     } catch (error) {
@@ -502,7 +691,7 @@ export class RoomRuntime {
     // Choose the observed audited version, including any later audited changes on this task branch.
     this.maintenance.add(roomId);
     try {
-      const repo = this.workspace(room.workspaceId).repoRoot;
+      const repo = this.project(room).repoRoot;
       const head = room.taskState.finalCommitSha;
       if (!head || (head !== note.remediationHead && !await isGitAncestor(repo, note.remediationHead, head))) {
         conflict("当前提交未包含这条批注的整改产出");
@@ -542,8 +731,11 @@ export class RoomRuntime {
     const jobs = this.roomJobs(roomId).filter((job) => this.active(job, latest.taskState.mandateEpoch));
     const page = this.store.roomEventPage(roomId, undefined, 60);
     const hasProposal = !!latest.taskState.team && !!this.currentProposal(latest);
+    const workspace = this.workspace(latest.workspaceId);
     return {
-      ...latest, ...this.roomState(latest, jobs), ...page, hasProposal, agentParticipants: this.store.agentParticipants(roomId),
+      ...latest, projectRoot: this.project(latest).repoRoot,
+      projects: workspace.projects?.map(({ settings: _settings, ...project }) => project),
+      ...this.roomState(latest, jobs), ...page, hasProposal, agentParticipants: this.store.agentParticipants(roomId),
       sessions: this.store.listRoomRoleSessions(roomId), diff: currentDiff,
       queue: this.store.queueItems(roomId), pendingMemoryCount: this.store.candidateCount(latest.workspaceId),
       streamSeq: this.sequences.get(roomId) ?? 0,

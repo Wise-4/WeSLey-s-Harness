@@ -66,13 +66,13 @@ export class DeliveryService {
     private readonly maintenance: Pick<Set<string>, "add" | "has">, private readonly room: DeliveryContext) {}
 
   taskWorkspace(room: RoomRecord): WorkspaceRecord {
-    const workspace = this.room.workspace(room.workspaceId);
+    const workspace = this.room.projectWorkspace(room);
     const target = room.taskState.organization?.target;
     return target ? { ...workspace, ...target } : workspace;
   }
 
   async proposalTargets(room: RoomRecord, requested: string | undefined, hints: string) {
-    const workspace = this.room.workspace(room.workspaceId);
+    const workspace = this.room.projectWorkspace(room);
     const entries = await registeredWorktrees(workspace.repoRoot);
     const targets = entries.flatMap(({ path, head, ref, blocked }) =>
       head && !blocked && ref?.startsWith("refs/heads/") && !ref.startsWith("refs/heads/feat/myharness-")
@@ -118,7 +118,7 @@ export class DeliveryService {
 
   async validateTaskTarget(room: RoomRecord, target = room.taskState.organization?.target): Promise<void> {
     if (!target) return;
-    const { repoRoot } = this.room.workspace(room.workspaceId);
+    const { repoRoot } = this.room.project(room);
     const entries = await registeredWorktrees(repoRoot);
     const entry = entries.find(item => item.path === target.repoRoot);
     if (!entry || entry.blocked || entry.ref !== "refs/heads/" + target.defaultBranch) {
@@ -162,7 +162,7 @@ export class DeliveryService {
   }
 
   async removeWorktrees(room: RoomRecord) {
-    const workspace = this.room.workspace(room.workspaceId);
+    const workspace = this.room.projectWorkspace(room);
     await removeRoomWorktrees(workspace.repoRoot, this.dataDir, room.id);
     await removeRoomRefs(workspace, room.id);
   }
@@ -187,7 +187,7 @@ export class DeliveryService {
   }
 
   private async deliveryWorkspace(room: RoomRecord) {
-    const workspace = this.room.workspace(room.workspaceId);
+    const workspace = this.room.projectWorkspace(room);
     const target = room.taskState.deliveryTarget ?? room.taskState.organization?.target;
     if (!target) return workspace;
     const { repoRoot, defaultBranch } = target;
@@ -229,31 +229,48 @@ export class DeliveryService {
       (room.taskState.worktreePath !== target.path || !!room.taskState.finalCommitSha);
   }
 
+  private projectWorkspace(workspace: WorkspaceRecord, projectRoot: string): WorkspaceRecord {
+    const project = workspace.projects?.find(({ repoRoot }) => repoRoot === projectRoot);
+    return project ? { ...workspace, name: project.name, repoRoot: project.repoRoot, defaultBranch: project.defaultBranch,
+      settings: project.settings } : workspace;
+  }
+
   private async lookupWorktree(workspaceId: string, id: string): Promise<OwnedWorktree> {
     const workspace = this.room.workspace(workspaceId);
     if (!/^[a-z0-9_-]+-\d+$/iu.test(id)) throw new HttpError(400, "Invalid managed worktree ID");
-    const [target] = await ownedWorktrees(workspace.repoRoot, this.dataDir, id);
-    if (!target) throw new HttpError(404, "Managed worktree not found");
-    const room = this.store.getRoom(target.roomId);
-    if (room && room.workspaceId !== workspaceId) throw new HttpError(404, "Managed worktree not found");
-    return target;
+    const primary = workspace.projects?.[0]?.repoRoot ?? workspace.repoRoot;
+    for (const project of workspace.projects ?? [{ repoRoot: workspace.repoRoot }]) {
+      const [target] = await ownedWorktrees(project.repoRoot, this.dataDir, id).catch(() => []);
+      if (!target) continue;
+      const room = this.store.getRoom(target.roomId);
+      if (room && (room.workspaceId !== workspaceId || (room.projectRoot ?? primary) !== project.repoRoot)) {
+        throw new HttpError(404, "Managed worktree not found");
+      }
+      return target;
+    }
+    throw new HttpError(404, "Managed worktree not found");
   }
 
   async managedWorktrees(workspaceId: string): Promise<ManagedWorktree[]> {
     const workspace = this.room.workspace(workspaceId);
+    const primary = workspace.projects?.[0]?.repoRoot ?? workspace.repoRoot;
+    const projects = workspace.projects ?? [{ repoRoot: workspace.repoRoot, defaultBranch: workspace.defaultBranch }];
     try {
-      const [targets, defaultHead] = await Promise.all([ownedWorktrees(workspace.repoRoot, this.dataDir), registeredDefaultHead(workspace)]);
-      const verified = await Promise.all(targets.map(async (target): Promise<ManagedWorktree | undefined> => {
-        const room = this.store.getRoom(target.roomId);
-        if (room && room.workspaceId !== workspaceId) return;
-        const canClean = this.cleanableWorktree(target, room);
-        const category = !canClean ? "active" : target.dirty ? "dirty" :
-          !defaultHead || !await isGitAncestor(workspace.repoRoot, target.head, defaultHead) ? "unmerged" :
-          room?.taskState.finalCommitSha === target.head ? "merged" : "idle";
-        return { ...target, roomTitle: room?.title, roomStatus: room?.status, canClean, category,
-          canPrune: room?.status !== "paused" && (category === "merged" || category === "idle") };
+      const groups = await Promise.allSettled(projects.map(async (project) => {
+        const projectWorkspace = this.projectWorkspace(workspace, project.repoRoot);
+        const [targets, defaultHead] = await Promise.all([ownedWorktrees(project.repoRoot, this.dataDir), registeredDefaultHead(projectWorkspace)]);
+        return Promise.all(targets.map(async (target): Promise<ManagedWorktree | undefined> => {
+          const room = this.store.getRoom(target.roomId);
+          if (room && (room.workspaceId !== workspaceId || (room.projectRoot ?? primary) !== project.repoRoot)) return;
+          const canClean = this.cleanableWorktree(target, room);
+          const category = !canClean ? "active" : target.dirty ? "dirty" :
+            !defaultHead || !await isGitAncestor(project.repoRoot, target.head, defaultHead) ? "unmerged" :
+            room?.taskState.finalCommitSha === target.head ? "merged" : "idle";
+          return { ...target, roomTitle: room?.title, roomStatus: room?.status, canClean, category,
+            canPrune: room?.status !== "paused" && (category === "merged" || category === "idle") };
+        }));
       }));
-      return verified.filter((target) => target !== undefined);
+      return groups.flatMap((group) => group.status === "fulfilled" ? group.value.filter((target) => target !== undefined) : []);
     } catch (error) {
       if (error instanceof GitConflictError) conflict(error.message);
       throw error;
@@ -294,13 +311,14 @@ export class DeliveryService {
       if (current?.taskState.ownedProcessIds?.some(processTreeIsAlive)) {
         conflict("Room processes still need verification");
       }
+      const project = this.projectWorkspace(workspace, target.repoRoot);
       if (requireMerged) {
-        const defaultHead = await registeredDefaultHead(workspace);
-        if (!defaultHead || !await isGitAncestor(workspace.repoRoot, target.head, defaultHead)) {
+        const defaultHead = await registeredDefaultHead(project);
+        if (!defaultHead || !await isGitAncestor(target.repoRoot, target.head, defaultHead)) {
           conflict("The task tip is not reachable from the default branch");
         }
       }
-      const result = await cleanOwnedWorktree(workspace.repoRoot, this.dataDir, target, expectedHead, confirmDirty);
+      const result = await cleanOwnedWorktree(target.repoRoot, this.dataDir, target, expectedHead, confirmDirty);
       if (current && current.taskState.worktreePath === target.path) this.room.change(current, current.status, { worktreePath: undefined });
       return result;
     } catch (error) {
@@ -327,14 +345,16 @@ export class DeliveryService {
     }
   }
 
-  async fileRoot(roomId: string, source: RoomFileSource): Promise<string> {
+  async fileRoot(roomId: string, source: RoomFileSource, projectRoot?: string): Promise<string> {
     const room = this.room.getRoom(roomId);
     const workspace = this.room.workspace(room.workspaceId);
-    if (source === "repo") return workspace.repoRoot;
+    const project = projectRoot ? workspace.projects?.find(({ repoRoot }) => repoRoot === projectRoot) : this.room.project(room);
+    if (!project) throw new HttpError(400, "File project is not a member of this workspace");
+    if (source === "repo") return project.repoRoot;
     const { worktreePath, taskBranch } = room.taskState;
     if (!worktreePath || !taskBranch) throw new HttpError(404, "Room has no task worktree");
     try {
-      const root = await roomTaskFileRoot(workspace.repoRoot, this.dataDir, roomId, worktreePath, taskBranch);
+      const root = await roomTaskFileRoot(this.room.project(room).repoRoot, this.dataDir, roomId, worktreePath, taskBranch);
       const current = this.room.getRoom(roomId);
       if (current.workspaceId !== room.workspaceId || current.taskState.worktreePath !== worktreePath || current.taskState.taskBranch !== taskBranch) {
         throw new HttpError(409, "Room task root changed during verification");
@@ -352,18 +372,22 @@ export class DeliveryService {
     conflict(errorMessage(error));
   }
 
-  async listBranches(workspaceId: string): Promise<LocalBranches> {
+  async listBranches(workspaceId: string, projectRoot?: string): Promise<LocalBranches> {
     const workspace = this.room.workspace(workspaceId);
+    const project = projectRoot ? workspace.projects?.find(({ repoRoot }) => repoRoot === projectRoot) : workspace.projects?.[0];
+    if (!project) throw new HttpError(400, "Branch project is not a member of this workspace");
     try {
-      return { defaultBranch: workspace.defaultBranch, ...await listLocalBranches(workspace.repoRoot) };
+      return { defaultBranch: project.defaultBranch, ...await listLocalBranches(project.repoRoot) };
     } catch (error) {
       this.diffFailure(error);
     }
   }
 
-  async inspectDiff(roomId: string, source: DiffSourceKind, ref?: string): Promise<DiffSourceResult> {
+  async inspectDiff(roomId: string, source: DiffSourceKind, ref?: string, projectRoot?: string): Promise<DiffSourceResult> {
     const room = this.room.getRoom(roomId);
     const workspace = this.room.workspace(room.workspaceId);
+    const project = projectRoot ? workspace.projects?.find(({ repoRoot }) => repoRoot === projectRoot) : this.room.project(room);
+    if (!project) throw new HttpError(400, "Diff project is not a member of this workspace");
     try {
       if (source === "task") {
         const { worktreePath, baseCommitSha } = room.taskState;
@@ -372,10 +396,10 @@ export class DeliveryService {
         const change = await this.reviewDiff(room, root, baseCommitSha);
         return { source, base: baseCommitSha, target: "worktree", ...change, reviewable: true };
       }
-      if (source === "working_tree") return await inspectDiffSource(workspace.repoRoot, { source });
+      if (source === "working_tree") return await inspectDiffSource(project.repoRoot, { source });
       if (source === "branch") {
         if (!ref) throw new HttpError(400, "Choose a local branch to compare");
-        return await inspectDiffSource(workspace.repoRoot, { source, ref, baseRef: workspace.defaultBranch });
+        return await inspectDiffSource(project.repoRoot, { source, ref, baseRef: project.defaultBranch });
       }
       throw new HttpError(400, "Invalid diff source");
     } catch (error) {
@@ -514,7 +538,7 @@ export class DeliveryService {
     try {
       this.room.append(current(), { kind: "checkpoint.created", actorType: "agent", actorId: roleId, contentText: summary, mandateEpoch, payload });
     } catch (error) {
-      await updateCheckpointRefs(this.room.workspace(room.workspaceId).repoRoot, refId, after, true).catch(() => undefined);
+      await updateCheckpointRefs(this.room.project(room).repoRoot, refId, after, true).catch(() => undefined);
       throw error;
     }
   }

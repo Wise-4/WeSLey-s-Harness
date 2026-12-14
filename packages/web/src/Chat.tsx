@@ -23,7 +23,7 @@ import { errorText } from "./api.js";
 import { Answer, AnswerActions, HandoffActions, QuoteLink, matchBriefings, type AnswerControls } from "./Answer.js";
 import { MemorySourceBadges, memorySources } from "./MemorySourceBadges.js";
 import { MemoryWriteNotice } from "./MemoryWriteNotice.js";
-import { AddImagesButton, DraftMedia, StoredMessageMedia, encodeDraftImages, fileSourceLabel, useComposerMedia, useFileSuggestions } from "./MessageMedia.js";
+import { AddImagesButton, DraftMedia, StoredMessageMedia, encodeDraftImages, fileSourceLabel, projectRefLabel, useComposerMedia, useFileSuggestions } from "./MessageMedia.js";
 import { defaultOperatorProfile, type OperatorProfile } from "./preferences.js";
 import { RoomNavigator } from "./RoomNavigator.js";
 import { roomDraft, type DraftQuote } from "./room-drafts.js";
@@ -1471,11 +1471,12 @@ function RoomComposer({ room, roles, sending, onSend, ref, plan, showPlanLink, o
             </button>)}
             {fileOptions.files.map((file, offset) => {
               const position = matches.length + offset;
-              return <button type="button" role="option" key={`${file.source}:${file.path}`} id={`${listId}-${position}`}
+              return <button type="button" role="option" key={`${file.source}:${file.project ?? ""}:${file.path}`} id={`${listId}-${position}`}
                 aria-selected={position === highlight} className="mh-mention-option"
                 onMouseDown={(event) => event.preventDefault()} onClick={() => selectFile(file)}>
                 <span className="mh-file-suggestion-icon"><FileCode2 size={16} aria-hidden="true" /></span>
-                <span><strong className="mh-file-suggestion-path" title={file.path}>{file.path}</strong><small>{fileSourceLabel(file.source)}</small></span>
+                <span><strong className="mh-file-suggestion-path" title={file.path}>{file.path}</strong>
+                  <small>{fileSourceLabel(file.source)} · {projectRefLabel(file.project)}</small></span>
               </button>;
             })}
           </div>}

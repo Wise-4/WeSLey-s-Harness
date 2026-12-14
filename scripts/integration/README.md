@@ -13,6 +13,9 @@ pnpm p2:accept
 | 入口 | 验证内容 |
 | --- | --- |
 | `node --import tsx scripts/integration/ux-command-policy.ts` | 明确指令与否定/条件句、推送和发布授权作用域、Git 元数据与只读门禁。测试仅请求权限 |
+| `node --import tsx scripts/integration/ux-multi-project-workspace.ts` | 多项目工作区原子保存、规范根去重、同名跨目录文件身份、房间主项目绑定、软删除/恢复、归档白名单与 V8 独立索引 |
+| `node --import tsx scripts/integration/ux-multi-project-browser.ts` | 同名工作区菜单显示不同规范路径、会话项目来源、删除确认、主项目选择，以及 320/390px 无横向溢出 |
+| `node --import tsx scripts/integration/ux-multi-project-acp.ts` | 确定性 ACP 在授权直聊中修改成员项目、只读回合拒绝写入，成员改动不进入主项目提交状态，Diff 按项目隔离 |
 | `pnpm exec tsx scripts/integration/ux-v4-prism.ts` | 主题迁移、状态收件箱、空执行池可保存、简报与历史拍板、执行树与历史/直聊参与角色、Markdown 折叠、文件页的 SSR，以及角色创建、重启恢复与忽略提示的 HTTP 回归 |
 | `node --import tsx scripts/integration/ux-v3-files.ts` | 真实 Git 目录、文件搜索与预览接口，覆盖主仓库和任务工作区、过期根目录、路径隔离和搜索限额 |
 | `pnpm v4:memory:accept`、`pnpm v6:memory:accept` | 旧库迁移、FTS5、目录切片、作用域、上下文注入与撤销 |

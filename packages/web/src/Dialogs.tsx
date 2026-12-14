@@ -16,11 +16,15 @@ export type DialogRequest =
   | { kind: "workspace" | "room" | "reading" }
   | { kind: "detachProcesses"; roomId: string; title: string; acknowledgement: PreviousProcessAcknowledgement }
   | { kind: "workspaceSettings" | "worktrees"; workspace: Workspace }
+  | { kind: "deleteWorkspace"; workspace: Workspace }
+  | { kind: "removedWorkspaces" }
   | { kind: "delivery"; room: RoomSummary }
   | { kind: "roles"; roleId?: string }
   | { kind: "renameRoom" | "deleteRoom"; room: RoomSummary }
   | { kind: "team"; room?: RoomSummary; takeoverProposalId?: number }
   | { kind: "override" | "deleteRole"; roleId: string };
+
+type WorkspaceUpdateInput = WorkspaceSettingsUpdate & { name?: string; projectRoots?: string[]; primaryProjectRoot?: string };
 
 interface DialogsProps {
   dialog: DialogRequest;
@@ -30,13 +34,18 @@ interface DialogsProps {
   workspace?: Workspace;
   room?: RoomDetail;
   onClose(): void;
-  onRegisterWorkspace(input: { name: string; repoRoot: string }): Promise<"created" | "existing">;
-  onCreateRoom(title: string): Promise<void>;
+  onRegisterWorkspace(input: { name: string; projectRoots: string[]; primaryProjectRoot: string }): Promise<void>;
+  onCreateRoom(title: string, projectRoot?: string): Promise<void>;
   onRenameRoom(roomId: string, title: string): Promise<void>;
   onDeleteRoom(roomId: string): Promise<void>;
   onDetachProcesses(roomId: string, acknowledgement: PreviousProcessAcknowledgement): Promise<void>;
   onSaveTeam(roomId: string, team: TeamConfig, takeoverProposalId?: number): Promise<void>;
-  onSaveWorkspace(workspaceId: string, input: WorkspaceSettingsUpdate): Promise<void>;
+  onSaveWorkspace(workspaceId: string, input: WorkspaceUpdateInput): Promise<void>;
+  onHistoryArchived(): void;
+  onDeleteWorkspace(workspace: Workspace): Promise<void>;
+  onRestoreWorkspace(workspaceId: string): Promise<void>;
+  onLoadRemovedWorkspaces(): Promise<void>;
+  removedWorkspaces: Workspace[];
   onOpenDirectory(workspaceId: string, worktreeId?: string): Promise<void>;
   onWorktreeRemoved(): void;
   onManageWorktrees(workspace: Workspace): void;
@@ -178,6 +187,12 @@ function breadcrumbs(path: string) {
   return trail;
 }
 
+function projectPathTail(path: string): string {
+  const parts = path.split(/[\\/]/u).filter(Boolean);
+  if (parts.length <= 4) return path;
+  return "…/" + parts.slice(-3).join("/");
+}
+
 function WorkspacePicker({ actions, onSave, workspaces }: {
   actions: FormActions; onSave: DialogsProps["onRegisterWorkspace"]; workspaces: Workspace[];
 }) {
@@ -186,11 +201,16 @@ function WorkspacePicker({ actions, onSave, workspaces }: {
   const [loading, setLoading] = useState(true);
   const [browseError, setBrowseError] = useState("");
   const [name, setName] = useState("");
-  const [batch, setBatch] = useState(false);
-  const [selected, setSelected] = useState<Array<{ name: string; repoRoot: string }>>([]);
-  const registered = new Set(workspaces.map(({ repoRoot }) => repoRoot));
+  const [selected, setSelected] = useState<Array<{ repoRoot: string; name: string }>>([]);
+  const [primary, setPrimary] = useState("");
   const selectedPaths = new Set(selected.map(({ repoRoot }) => repoRoot));
   const pathNav = useRef<HTMLElement>(null);
+  const known = new Map<string, { repoRoot: string; name: string; workspaces: string[] }>();
+  for (const workspace of workspaces) for (const project of workspace.projects ?? []) {
+    const entry = known.get(project.repoRoot) ?? { repoRoot: project.repoRoot, name: project.name, workspaces: [] };
+    entry.workspaces.push(workspace.name);
+    known.set(project.repoRoot, entry);
+  }
 
   useLayoutEffect(() => {
     const nav = pathNav.current!;
@@ -203,7 +223,7 @@ function WorkspacePicker({ actions, onSave, workspaces }: {
     void api<DirectoryListing>("/workspaces/directories" + query, { signal: controller.signal }).then((listing) => {
       if (controller.signal.aborted) return;
       setDirectory(listing);
-      setName(listing.name);
+      setName((current) => current || listing.name);
     }).catch((cause: unknown) => {
       if (!controller.signal.aborted) setBrowseError(errorText(cause));
     }).finally(() => {
@@ -219,43 +239,30 @@ function WorkspacePicker({ actions, onSave, workspaces }: {
     setRequest({ path });
   }
 
-  const ready = directory?.isRepository && !loading && !browseError;
-  const currentRegistered = !!directory && registered.has(directory.path);
-  function choose(repoRoot: string, folder: string, checked: boolean) {
+  function toggle(repoRoot: string, folder: string, checked: boolean) {
     actions.clearError();
-    setSelected((previous) => checked
-      ? previous.some((item) => item.repoRoot === repoRoot) ? previous : [...previous, { name: folder, repoRoot }]
-      : previous.filter((item) => item.repoRoot !== repoRoot));
+    setSelected((previous) => {
+      const next = checked ? previous.some((item) => item.repoRoot === repoRoot) ? previous : [...previous, { repoRoot, name: folder }]
+        : previous.filter((item) => item.repoRoot !== repoRoot);
+      setPrimary((current) => next.some((item) => item.repoRoot === current) ? current : next[0]?.repoRoot ?? "");
+      return next;
+    });
   }
 
-  async function saveSelected() {
-    let added = 0;
-    let existing = 0;
-    const failures: string[] = [];
-    for (const item of selected) {
-      try {
-        if (await onSave(item) === "created") added++;
-        else existing++;
-        setSelected((previous) => previous.filter(({ repoRoot }) => repoRoot !== item.repoRoot));
-      } catch (cause) {
-        failures.push(item.name + "：" + errorText(cause));
-      }
-    }
-    if (failures.length) {
-      const already = existing ? `，${existing} 个已注册` : "";
-      throw new Error(`本次添加 ${added} 个工作区${already}。失败项已保留，可重试。\n` + failures.join("\n"));
-    }
-  }
-
+  const ready = directory?.isRepository && !loading && !browseError;
   return (
     <div className="harness-dialog-body harness-directory-picker">
-      <label className="harness-folder-multiselect">
-        <input type="checkbox" checked={batch} disabled={actions.pending} onChange={(event) => {
-          setBatch(event.currentTarget.checked);
-          actions.clearError();
-        }} />
-        多选仓库（可跨目录）
-      </label>
+      <p className="harness-dialog-hint">一个工作区可以包含多个 Git 项目。勾选可跨目录保留，保存时一次提交。</p>
+      {known.size > 0 && <section className="harness-folder-selected" aria-label="已注册项目">
+        <h3>复用已注册项目</h3>
+        <ul>{[...known.values()].map((project) => <li key={project.repoRoot}>
+          <label>
+            <input type="checkbox" checked={selectedPaths.has(project.repoRoot)} disabled={actions.pending}
+              onChange={(event) => toggle(project.repoRoot, project.name, event.currentTarget.checked)} />
+            <span title={project.repoRoot}><strong>{project.name}</strong><small title={project.repoRoot}>{projectPathTail(project.repoRoot)} · 已在 {project.workspaces.join("、")}</small></span>
+          </label>
+        </li>)}</ul>
+      </section>}
       {directory && directory.shortcuts.length > 0 && (
         <nav className="harness-folder-shortcuts" aria-label="快捷位置">
           {directory.shortcuts.map(({ label, path }) => (
@@ -287,13 +294,12 @@ function WorkspacePicker({ actions, onSave, workspaces }: {
             <ul>
               {directory.entries.map(({ name: folder, path, isRepository }) => (
                 <li key={path}>
-                  {batch && isRepository && <input type="checkbox" aria-label={`选择仓库 ${folder}`} disabled={actions.pending || registered.has(path)}
-                    checked={registered.has(path) || selectedPaths.has(path)}
-                    onChange={(event) => choose(path, folder, event.currentTarget.checked)} />}
+                  {isRepository && <input type="checkbox" aria-label={`选择仓库 ${folder}`} disabled={actions.pending}
+                    checked={selectedPaths.has(path)} onChange={(event) => toggle(path, folder, event.currentTarget.checked)} />}
                   <button type="button" aria-label={folder} onClick={() => browse(path)} disabled={actions.pending}>
                     {isRepository ? <FolderGit2 size={17} aria-hidden="true" /> : <Folder size={17} aria-hidden="true" />}
                     <span>{folder}</span>
-                    {isRepository && <small data-registered={registered.has(path) || undefined}>{registered.has(path) ? "已注册" : "Git 仓库"}</small>}
+                    {isRepository && <small data-registered={known.has(path) || undefined}>{known.has(path) ? "已注册 · 可复用" : "Git 仓库"}</small>}
                     <ChevronRight size={14} aria-hidden="true" />
                   </button>
                 </li>
@@ -323,39 +329,33 @@ function WorkspacePicker({ actions, onSave, workspaces }: {
       </details>
       <form className="harness-folder-confirm" onSubmit={(event) => {
         event.preventDefault();
-        if (batch && selected.length) actions.execute(saveSelected);
-        else if (!batch && ready && directory) actions.execute(async () => {
-          await onSave({ name: name.trim() || directory.name, repoRoot: directory.path });
+        if (!selected.length) return;
+        actions.execute(async () => {
+          await onSave({ name: name.trim() || "项目工作区", projectRoots: selected.map(({ repoRoot }) => repoRoot),
+            primaryProjectRoot: primary || selected[0]!.repoRoot });
         });
       }}>
-        {batch && ready && directory && <label className="harness-folder-multiselect">
-          <input type="checkbox" aria-label="选择当前仓库" disabled={actions.pending || currentRegistered}
-            checked={currentRegistered || selectedPaths.has(directory.path)}
-            onChange={(event) => choose(directory.path, name.trim() || directory.name, event.currentTarget.checked)} />
-          {currentRegistered ? "当前仓库已注册" : `选择当前仓库 ${directory.name}`}
+        {ready && directory && <label className="harness-folder-multiselect">
+          <input type="checkbox" aria-label="选择当前仓库" disabled={actions.pending}
+            checked={selectedPaths.has(directory.path)}
+            onChange={(event) => toggle(directory.path, directory.name, event.currentTarget.checked)} />
+          {known.has(directory.path) ? "复用当前仓库" : "选择当前仓库"} {directory.name}
         </label>}
-        {batch ? <ul className="harness-folder-selected" aria-label="已选择仓库">
+        <label className="harness-field">工作区名称<input value={name} disabled={actions.pending} onChange={(event) => setName(event.currentTarget.value)} /></label>
+        <ul className="harness-folder-selected" aria-label="工作区项目">
           {selected.map((item) => <li key={item.repoRoot}>
-            <span title={item.repoRoot}><strong>{item.name}</strong><small>{item.repoRoot}</small></span>
+            <label>
+              <input type="radio" name="primary" aria-label={`设为主项目 ${item.name}`} checked={primary === item.repoRoot}
+                disabled={actions.pending} onChange={() => setPrimary(item.repoRoot)} />
+              <span title={item.repoRoot}><strong>{item.name}{primary === item.repoRoot ? " · 主项目" : ""}</strong><small title={item.repoRoot}>{projectPathTail(item.repoRoot)}</small></span>
+            </label>
             <button type="button" className="icon-button" aria-label={`移除选择 ${item.name}`} disabled={actions.pending}
-              onClick={() => choose(item.repoRoot, item.name, false)}><X size={14} aria-hidden="true" /></button>
+              onClick={() => toggle(item.repoRoot, item.name, false)}><X size={14} aria-hidden="true" /></button>
           </li>)}
-          {!selected.length && <li className="harness-dialog-hint">勾选 Git 仓库后批量添加；每个房间仍属于一个仓库。</li>}
-        </ul> : <>
-          {ready && directory ? (
-            <div className="harness-folder-selection">
-              <p title={directory.path}><FolderGit2 size={15} aria-hidden="true" /> <span>{name.trim() || directory.name}</span>
-                {currentRegistered && <small data-registered>已注册</small>}
-              </p>
-              {!currentRegistered && <details className="harness-folder-details">
-                <summary>更改名称</summary>
-                <label className="harness-field">工作区名称<input value={name} disabled={actions.pending} onChange={(event) => setName(event.currentTarget.value)} /></label>
-              </details>}
-            </div>
-          ) : <p className="harness-dialog-hint">请选择包含 Git 仓库的目录。</p>}
-        </>}
-        <Footer actions={actions} label={batch ? `添加 ${selected.length} 个工作区` : currentRegistered ? "打开已注册工作区" : "添加工作区"}
-          disabled={batch ? !selected.length : !ready} />
+          {!selected.length && <li className="harness-dialog-hint">勾选一个或多个 Git 项目。主项目负责工作树与 Git 交付。</li>}
+        </ul>
+        <Footer actions={actions} label={selected.length > 1 ? `创建 ${selected.length} 项目工作区` : "创建工作区"}
+          disabled={!selected.length || !name.trim()} />
       </form>
     </div>
   );
@@ -883,20 +883,105 @@ function TeamForm({ saved, roles, actions, isDefault, locked, onSave }: {
   </form>;
 }
 
-function WorkspaceSettingsForm({ workspace, actions, onSave, onOpen, onManage }: {
+type ArchivePreview = {
+  before: number;
+  rooms: { eligible: number; busy: number; alreadyArchived: number };
+  docs: { eligible: number };
+};
+
+function WorkspaceSettingsForm({ workspace, actions, onSave, onOpen, onManage, onHistoryArchived }: {
   workspace: Workspace; actions: FormActions; onSave: DialogsProps["onSaveWorkspace"];
-  onOpen: DialogsProps["onOpenDirectory"]; onManage: DialogsProps["onManageWorktrees"];
+  onOpen: DialogsProps["onOpenDirectory"]; onManage: DialogsProps["onManageWorktrees"]; onHistoryArchived(): void;
 }) {
   const settings = workspace.settings;
+  const originalPrimary = workspace.projects?.[0]?.repoRoot ?? workspace.repoRoot;
   const commonFiles = [".env", ".env.local"];
   const [command, setCommand] = useState(settings?.setupCommand?.command ?? "");
   const [args, setArgs] = useState(settings?.setupCommand?.args.join("\n") ?? "");
+  const [members, setMembers] = useState(() => workspace.projects?.length ? workspace.projects : [{
+    repoRoot: workspace.repoRoot, name: workspace.name, defaultBranch: workspace.defaultBranch, createdAt: workspace.createdAt, position: 0,
+  }]);
+  const [primary, setPrimary] = useState(members[0]?.repoRoot ?? workspace.repoRoot);
+  const switchingPrimary = primary !== originalPrimary;
+  const [addedPath, setAddedPath] = useState("");
+  const [archiveBefore, setArchiveBefore] = useState(() => {
+    const date = new Date();
+    date.setDate(date.getDate() - 90);
+    return date.toISOString().slice(0, 10);
+  });
+  const [archivePreview, setArchivePreview] = useState<ArchivePreview>();
+  const [archiveNotice, setArchiveNotice] = useState("");
+  const [archiveError, setArchiveError] = useState("");
+  const archiveBoundary = () => new Date(archiveBefore + "T23:59:59").toISOString();
+  function addMember() {
+    const path = addedPath.trim();
+    if (!path || members.some(({ repoRoot }) => repoRoot === path)) return;
+    const name = path.split(/[\\/]/u).filter(Boolean).at(-1) ?? path;
+    setMembers([...members, { repoRoot: path, name, defaultBranch: "", createdAt: Date.now(), position: members.length }]);
+    setPrimary((current) => current || path);
+    setAddedPath("");
+  }
+  function removeMember(path: string) {
+    if (members.length <= 1) return;
+    const next = members.filter(({ repoRoot }) => repoRoot !== path);
+    setMembers(next);
+    if (primary === path) setPrimary(next[0]!.repoRoot);
+  }
+  async function previewArchive() {
+    setArchiveError(""); setArchiveNotice(""); setArchivePreview(undefined);
+    try {
+      const preview = await api<ArchivePreview>("/maintenance/archive-preview?" + new URLSearchParams({
+        before: archiveBoundary(), workspaceId: workspace.id,
+      }));
+      setArchivePreview(preview);
+    } catch (cause) { setArchiveError(errorText(cause)); }
+  }
+  async function confirmArchive() {
+    if (!archivePreview) return;
+    setArchiveError(""); setArchiveNotice("");
+    try {
+      const result = await api<{ archivedRooms: number; archivedDocs: number }>("/maintenance/archive", {
+        body: { before: archiveBoundary(), workspaceId: workspace.id, confirm: true },
+      });
+      setArchiveNotice(`已归档 ${result.archivedRooms} 个会话、${result.archivedDocs} 份历史资料。可在会话归档与记忆的「已归档资料」中恢复。`);
+      setArchivePreview(undefined);
+      onHistoryArchived();
+    } catch (cause) { setArchiveError(errorText(cause)); }
+  }
   return <form className="harness-dialog-body" onSubmit={actions.submit((data) => onSave(workspace.id, {
-    symlinkFiles: [...new Set([...data.getAll("commonFiles"), ...field(data, "extraFiles").split(/\r?\n/u).map((path) => path.trim())]
-      .filter((path): path is string => typeof path === "string" && !!path))],
-    setupCommand: command.trim() ? { command: command.trim(), args: argv(args), timeoutMs: settings?.setupCommand?.timeoutMs } : null,
-    opener: field(data, "opener") as WorkspaceSettingsUpdate["opener"],
+    name: field(data, "workspaceName").trim(),
+    projectRoots: members.map(({ repoRoot }) => repoRoot),
+    primaryProjectRoot: primary,
+    ...(switchingPrimary ? {} : {
+      symlinkFiles: [...new Set([...data.getAll("commonFiles"), ...field(data, "extraFiles").split(/\r?\n/u).map((path) => path.trim())]
+        .filter((path): path is string => typeof path === "string" && !!path))],
+      setupCommand: command.trim() ? { command: command.trim(), args: argv(args), timeoutMs: settings?.setupCommand?.timeoutMs } : null,
+      opener: field(data, "opener") as WorkspaceSettingsUpdate["opener"],
+    }),
   }))}>
+    <label className="harness-field">工作区名称<input name="workspaceName" defaultValue={workspace.name} required /></label>
+    <fieldset className="p2-settings-group">
+      <legend>项目成员与主项目</legend>
+      <p className="harness-dialog-hint">主项目负责任务工作树、预检、合并与提交。成员项目可在同一会话中检索、引用、编辑并查看 Diff。已有会话的 Git 落点保持不变。</p>
+      <ul className="harness-folder-selected" aria-label="项目成员">
+        {members.map((project) => <li key={project.repoRoot}>
+          <label>
+            <input type="radio" name="primaryProject" aria-label={`设为主项目 ${project.name}`} checked={primary === project.repoRoot}
+              disabled={actions.pending} onChange={() => setPrimary(project.repoRoot)} />
+            <span title={project.repoRoot}><strong>{project.name}{primary === project.repoRoot ? " · 主项目" : ""}</strong>
+              <small title={project.repoRoot}>{projectPathTail(project.repoRoot)}{project.defaultBranch ? " · " + project.defaultBranch : ""}</small></span>
+          </label>
+          <button type="button" className="icon-button" aria-label={`移除项目 ${project.name}`} disabled={actions.pending || members.length <= 1}
+            onClick={() => removeMember(project.repoRoot)}><X size={14} aria-hidden="true" /></button>
+        </li>)}
+      </ul>
+      <div className="p2-inline-actions">
+        <input className="field harness-mono" aria-label="添加项目路径" placeholder="Git 项目绝对路径" value={addedPath}
+          disabled={actions.pending} onChange={(event) => setAddedPath(event.currentTarget.value)} />
+        <button type="button" className="button secondary" disabled={actions.pending || !addedPath.trim()} onClick={addMember}>添加项目</button>
+      </div>
+    </fieldset>
+    {switchingPrimary ? <p className="harness-dialog-hint" role="status">默认主项目已切换。保存后重新打开设置，再编辑新主项目的初始化命令和环境文件；原主项目配置保持不变。</p> : <>
     <fieldset className="p2-settings-group">
       <legend>复制到新 Worktree 的环境文件</legend>
       <div className="p2-inline-actions">{commonFiles.map((path) => <label key={path}>
@@ -918,6 +1003,20 @@ function WorkspaceSettingsForm({ workspace, actions, onSave, onOpen, onManage }:
     <label className="harness-field">目录打开方式<select className="field" name="opener" defaultValue={settings?.opener ?? "system"}>
       <option value="system">系统文件管理器</option><option value="code">VS Code</option><option value="agy">Antigravity</option>
     </select></label>
+    </>}
+    <fieldset className="p2-settings-group">
+      <legend>一次性归档历史</legend>
+      <p className="harness-dialog-hint">只归档此工作区中早于截止日、尚未归档且没有执行、队列或终端的会话，以及知识库笔记和导入文档。偏好与项目事实不受影响。重复执行不会改动已归档项。</p>
+      <label className="harness-field">早于<input type="date" value={archiveBefore} onChange={(event) => { setArchiveBefore(event.currentTarget.value); setArchivePreview(undefined); }} /></label>
+      {archivePreview && <p className="mh-memory-status">会话 {archivePreview.rooms.eligible} 个可归档 · {archivePreview.rooms.busy} 个正在使用而跳过 · 资料 {archivePreview.docs.eligible} 份；已归档会话 {archivePreview.rooms.alreadyArchived} 个保持不变。</p>}
+      {archiveNotice && <p className="mh-memory-status" role="status">{archiveNotice}</p>}
+      {archiveError && <p className="harness-dialog-error" role="alert">{archiveError}</p>}
+      <div className="p2-inline-actions">
+        <button type="button" className="button secondary" disabled={actions.pending} onClick={() => void previewArchive()}>预览归档范围</button>
+        <button type="button" className="button danger" disabled={actions.pending || !archivePreview || archivePreview.rooms.eligible + archivePreview.docs.eligible === 0}
+          onClick={() => void confirmArchive()}>确认归档预览范围</button>
+      </div>
+    </fieldset>
     <div className="p2-inline-actions">
       <button type="button" className="button secondary" disabled={actions.pending} onClick={() => actions.execute(() => onOpen(workspace.id), true)}>
         在本地打开目录
@@ -1084,7 +1183,8 @@ function DeliveryForm({ roomId, actions, onConfirm }: {
 
 function DialogView({ dialog, roles, presets, workspaces, workspace, room, onClose, onRegisterWorkspace, onCreateRoom, onRenameRoom, onDeleteRoom, onDetachProcesses, onSaveTeam,
   onSaveWorkspace, onOpenDirectory, onWorktreeRemoved, onManageWorktrees, onConfirmDelivery,
-  onSaveRole, onDeleteRole, onRequestDeleteRole, onOverrideRole, onResetRoleSession }: DialogsProps) {
+  onSaveRole, onDeleteRole, onRequestDeleteRole, onOverrideRole, onResetRoleSession, onHistoryArchived,
+  onDeleteWorkspace, onRestoreWorkspace, onLoadRemovedWorkspaces, removedWorkspaces }: DialogsProps) {
   const [modelLoading, setModelLoading] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
@@ -1127,19 +1227,62 @@ function DialogView({ dialog, roles, presets, workspaces, workspace, room, onClo
   }
 
   if (dialog.kind === "room") {
+    const projects = workspace?.projects ?? [];
     return (
       <Modal title="新建房间" actions={actions}>
-        <form className="harness-dialog-body" onSubmit={actions.submit((data) => onCreateRoom(field(data, "title").trim()))}>
+        <form className="harness-dialog-body" onSubmit={actions.submit((data) => onCreateRoom(field(data, "title").trim(),
+          field(data, "projectRoot") || undefined))}>
           <label className="harness-field">房间名称<input name="title" placeholder="例如 导出空表修复" required data-dialog-focus /></label>
+          {projects.length > 1 && <label className="harness-field">主项目<select className="field" name="projectRoot" defaultValue={projects[0]!.repoRoot}>
+            {projects.map((project) => <option key={project.repoRoot} value={project.repoRoot}>{project.name} · {project.repoRoot}</option>)}
+          </select><small>主项目负责任务工作树与 Git 交付；其他成员项目可在同一会话中检索、引用和编辑。</small></label>}
           <Footer actions={actions} label="创建房间" />
         </form>
       </Modal>
     );
   }
 
+  if (dialog.kind === "deleteWorkspace") {
+    return <Modal title="移除工作区" context={dialog.workspace.name} actions={actions}>
+      <div className="harness-dialog-body">
+        <p>从侧栏移除「{dialog.workspace.name}」。不会删除本地项目目录、Git 数据、未提交文件、会话或记忆。</p>
+        <ul className="harness-folder-selected" aria-label="工作区成员">
+          {(dialog.workspace.projects ?? []).map((project) => <li key={project.repoRoot}>
+            <span><strong>{project.name}</strong><small>{project.repoRoot}</small></span>
+          </li>)}
+        </ul>
+        <p className="harness-dialog-hint">执行、队列或终端仍在运行时会被阻止。移除后可从「恢复已移除工作区」找回。</p>
+        <div className="p2-inline-actions">
+          <button type="button" className="button secondary" disabled={actions.pending} onClick={actions.close}>取消</button>
+          <button type="button" className="button danger" disabled={actions.pending}
+            onClick={() => actions.execute(() => onDeleteWorkspace(dialog.workspace))}>移除工作区</button>
+        </div>
+      </div>
+    </Modal>;
+  }
+
+  if (dialog.kind === "removedWorkspaces") {
+    return <Modal title="恢复已移除工作区" actions={actions}>
+      <div className="harness-dialog-body">
+        {removedWorkspaces.length ? <ul className="harness-folder-selected" aria-label="已移除工作区">
+          {removedWorkspaces.map((item) => <li key={item.id}>
+            <span title={item.repoRoot}><strong>{item.name}</strong><small>{item.repoRoot} · {item.projects?.length ?? 1} 个项目</small></span>
+            <button type="button" className="button secondary" disabled={actions.pending}
+              onClick={() => actions.execute(() => onRestoreWorkspace(item.id))}>恢复</button>
+          </li>)}
+        </ul> : <p className="harness-dialog-hint">没有已移除的工作区。</p>}
+        <div className="p2-inline-actions">
+          <button type="button" className="button secondary" disabled={actions.pending}
+            onClick={() => actions.execute(onLoadRemovedWorkspaces, true)}>刷新列表</button>
+          <button type="button" className="button secondary" disabled={actions.pending} onClick={actions.close}>关闭</button>
+        </div>
+      </div>
+    </Modal>;
+  }
+
   if (dialog.kind === "workspaceSettings") return <Modal title="工作区设置" context={dialog.workspace.name} actions={actions}>
     <WorkspaceSettingsForm workspace={dialog.workspace} actions={actions} onSave={onSaveWorkspace}
-      onOpen={onOpenDirectory} onManage={onManageWorktrees} />
+      onOpen={onOpenDirectory} onManage={onManageWorktrees} onHistoryArchived={onHistoryArchived} />
   </Modal>;
 
   if (dialog.kind === "worktrees") return <Modal title="Worktree 管理" context={dialog.workspace.name} actions={actions} wide>

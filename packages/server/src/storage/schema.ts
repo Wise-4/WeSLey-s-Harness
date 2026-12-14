@@ -53,8 +53,20 @@ export const schema = `
     repo_root TEXT NOT NULL UNIQUE,
     default_branch TEXT NOT NULL,
     created_at INTEGER NOT NULL,
-    settings_json TEXT
+    settings_json TEXT,
+    deleted_at INTEGER
   );
+  CREATE TABLE IF NOT EXISTS workspace_projects (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    repo_root TEXT NOT NULL,
+    name TEXT NOT NULL,
+    default_branch TEXT NOT NULL,
+    settings_json TEXT,
+    position INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (workspace_id, repo_root)
+  );
+  CREATE INDEX IF NOT EXISTS workspace_projects_order ON workspace_projects(workspace_id, position);
   CREATE TABLE IF NOT EXISTS roles (
     id TEXT PRIMARY KEY NOT NULL,
     handle TEXT NOT NULL UNIQUE,
@@ -75,6 +87,7 @@ export const schema = `
   CREATE TABLE IF NOT EXISTS rooms (
     id TEXT PRIMARY KEY NOT NULL,
     workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    project_root TEXT,
     title TEXT NOT NULL,
     status TEXT NOT NULL,
     mandate_epoch INTEGER NOT NULL,
@@ -269,6 +282,7 @@ export const schema = `
     import_root TEXT CHECK (import_root IS NULL OR source_path IS NOT NULL),
     content_hash TEXT NOT NULL,
     updated_at INTEGER NOT NULL,
+    archived_at INTEGER,
     UNIQUE (scope, workspace_id, source_path),
     FOREIGN KEY (room_id, workspace_id) REFERENCES rooms(id, workspace_id) ON DELETE CASCADE
   );

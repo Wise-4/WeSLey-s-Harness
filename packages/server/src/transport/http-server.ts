@@ -1,6 +1,9 @@
 import { createServer, STATUS_CODES, type IncomingMessage, type ServerResponse } from "node:http";
+import { existsSync } from "node:fs";
 import type { AddressInfo } from "node:net";
+import { isAbsolute, resolve } from "node:path";
 import type { Duplex } from "node:stream";
+import { DatabaseSync } from "node:sqlite";
 import { WebSocket, WebSocketServer } from "ws";
 import { isRoomActivity, type MemoryContext, type MemoryScopeFilter, type MemorySectionSelector,
   type RoomActivityUpdate, type RoomStateChanged, type WsEnvelope } from "@myharness/shared";
@@ -14,9 +17,11 @@ import type { RoomEvent, RoomRecord } from "../storage/store.js";
 import { readMemoryProfile } from "../runtime/memory-context.js";
 import { messageBodyLimit } from "../storage/attachments.js";
 import { importKnowledgePath, knowledgeImportLimits, resyncKnowledgeDoc, saveKnowledgeNote } from "../storage/knowledge-import.js";
+import { memoryProfileDocPrefix } from "../storage/knowledge.js";
 import { rolePresetOptions, rolePresets } from "./role-presets.js";
 import { workspaceDirectories } from "./workspace-directories.js";
-import { readRoomDirectory, readRoomFile, roomFileError, roomFileLimits, roomFileSource, searchRoomFiles } from "./room-files.js";
+import { buildSearchMatch } from "../storage/memory-tokenizer.js";
+import { readRoomDirectory, readRoomFile, roomFileError, roomFileLimits, roomFileSource, searchRoomFiles, searchRoomFilesAcross } from "./room-files.js";
 
 const bindAddress = "127.0.0.1";
 const loopbackHosts = [bindAddress, "localhost", "[::1]"];
@@ -176,7 +181,9 @@ async function handleKnowledgeMemory(runtime: RoomRuntime, request: IncomingMess
     const workspaceId = context("workspace").workspaceId!;
     const before = query.has("beforeId") ? memoryNumber(query.get("beforeId")!, "beforeId", 1) : Number.MAX_SAFE_INTEGER;
     const limit = memoryNumber(query.get("limit") ?? "12","limit",1,50);
-    return respond(response,200,await runtime.handoffs.list(workspaceId,before,limit));
+    const archive = query.get("archive") ?? "active";
+    if (archive !== "active" && archive !== "archived" && archive !== "all") throw new HttpError(400, "Invalid work experience archive filter");
+    return respond(response,200,await runtime.handoffs.list(workspaceId,before,limit,archive));
   }
   if (action === "cases" && method === "POST" && id && parts.length === 4) {
     const body = await readJsonBody(request,4096) as Record<string,unknown>;
@@ -218,10 +225,27 @@ async function handleKnowledgeMemory(runtime: RoomRuntime, request: IncomingMess
     const limit = memoryNumber(query.get("limit") ?? "20", "limit", 1, 100);
     const offset = memoryNumber(query.get("offset") ?? "0", "offset", 0);
     const search = query.get("query")?.trim();
+    const archive = query.get("archive") ?? "active";
+    if (archive !== "active" && archive !== "archived" && archive !== "all") throw new HttpError(400, "Invalid memory archive filter");
     sync(visible, scope);
     return respond(response, 200, search
-      ? { hits: await runtime.recall.search(visible, memoryString(search, "query", 4096), scope, limit, offset) }
-      : { docs: store.listKnowledge(visible, scope, limit, offset) });
+      ? { hits: await runtime.recall.search(visible, memoryString(search, "query", 4096), scope, limit, offset,
+        Number.MAX_SAFE_INTEGER, false, archive) }
+      : { docs: store.listKnowledge(visible, scope, limit, offset, archive) });
+  }
+  if (method === "POST" && action === "docs" && id && extra === "archive" && parts.length === 5) {
+    const visible = context();
+    const docId = memoryString(id, "docId", 128);
+    if (docId.startsWith(memoryProfileDocPrefix)) throw new HttpError(400, "Managed memory profiles cannot be archived");
+    if (!store.getKnowledgeDocSource(visible, docId)) throw new HttpError(404, "Memory document not found");
+    return respond(response, 200, { archived: store.setKnowledgeArchived(id, Date.now()) });
+  }
+  if (method === "POST" && action === "docs" && id && extra === "restore" && parts.length === 5) {
+    const visible = context();
+    const docId = memoryString(id, "docId", 128);
+    if (docId.startsWith(memoryProfileDocPrefix)) throw new HttpError(400, "Managed memory profiles cannot be archived");
+    if (!store.getKnowledgeDocSource(visible, docId)) throw new HttpError(404, "Memory document not found");
+    return respond(response, 200, { restored: store.setKnowledgeArchived(id, null) });
   }
   if (method === "GET" && action === "section" && parts.length === 3) {
     const itemId = query.get("itemId");
@@ -291,6 +315,58 @@ async function handleApi(
 
   if (resource === "memory") return handleKnowledgeMemory(runtime, request, response, url, parts);
 
+  if (resource === "maintenance" && id === "archive-preview" && get && parts.length === 3) {
+    const before = Date.parse(url.searchParams.get("before") ?? "");
+    if (!Number.isFinite(before)) throw new HttpError(400, "before must be an ISO timestamp");
+    const roomIds = url.searchParams.has("roomId") ? url.searchParams.getAll("roomId") : undefined;
+    const docIds = url.searchParams.has("docId") ? url.searchParams.getAll("docId") : undefined;
+    return respond(response, 200, runtime.archivePreview(before, url.searchParams.get("workspaceId") ?? undefined, roomIds, docIds));
+  }
+  if (resource === "maintenance" && id === "archive" && post && parts.length === 3) {
+    const body = await readJsonBody(request) as Record<string, unknown>;
+    if (body?.confirm !== true) throw new HttpError(400, "Set confirm=true to archive the previewed scope");
+    const before = typeof body.before === "string" ? Date.parse(body.before) : Number(body.before);
+    if (!Number.isFinite(before)) throw new HttpError(400, "before must be an ISO timestamp");
+    const workspaceId = typeof body.workspaceId === "string" ? body.workspaceId : undefined;
+    const whitelist = (value: unknown, field: string): string[] | undefined => {
+      if (value === undefined) return undefined;
+      if (!Array.isArray(value) || value.some(item => typeof item !== "string" || !item)) throw new HttpError(400, field + " must be an explicit array of IDs");
+      return value as string[];
+    };
+    const roomIds = whitelist(body.roomIds, "roomIds");
+    const docIds = whitelist(body.docIds, "docIds");
+    return respond(response, 200, runtime.archiveHistory({ before, workspaceId, roomIds, docIds }));
+  }
+  if (resource === "maintenance" && id === "archive-query" && post && parts.length === 3) {
+    const body = await readJsonBody(request) as Record<string, unknown>;
+    const path = typeof body.path === "string" && body.path.trim() ? body.path.trim() : runtime.archiveIndexPath();
+    const text = typeof body.query === "string" ? body.query.trim() : "";
+    if (!isAbsolute(path) || !/\.(?:sqlite|sqlite3|db)$/iu.test(path)) throw new HttpError(400, "Archive path must be an absolute SQLite file");
+    if (resolve(path) === resolve(runtime.store.dbPath)) throw new HttpError(400, "Query the independent archive, not the live database");
+    if (!text || Buffer.byteLength(text) > 512) throw new HttpError(400, "Archive query is required");
+    if (!existsSync(path)) throw new HttpError(404, "独立归档索引尚未生成：" + path);
+    const archive = new DatabaseSync(resolve(path), { readOnly: true });
+    try {
+      const tables = new Set(archive.prepare("SELECT name FROM sqlite_master WHERE type='table'").all()
+        .map((row) => String((row as { name: unknown }).name)));
+      if (!tables.has("archive_messages") || !tables.has("archive_rooms")) throw new HttpError(400, "Not a myHarness V8 archive index");
+      const match = buildSearchMatch(text);
+      const rows = match ? archive.prepare(`SELECT m.room_id AS roomId, r.title, m.actor_type AS actorType,
+        m.created_at AS createdAt, substr(m.content, 1, 4000) AS content
+        FROM archive_search JOIN archive_messages AS m ON m.id = archive_search.rowid
+        JOIN archive_rooms AS r ON r.room_id = m.room_id WHERE archive_search MATCH ? ORDER BY rank LIMIT 20`).all(match)
+        : archive.prepare(`SELECT m.room_id AS roomId, r.title, m.actor_type AS actorType, m.created_at AS createdAt,
+          substr(m.content, 1, 4000) AS content FROM archive_messages AS m JOIN archive_rooms AS r ON r.room_id = m.room_id
+          WHERE m.content LIKE ? ORDER BY m.created_at DESC LIMIT 20`).all(`%${text}%`);
+      return respond(response, 200, { query: text, hits: rows });
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      throw new HttpError(400, "Could not read the independent archive index");
+    } finally {
+      archive.close();
+    }
+  }
+
   if (resource === "instructions" && parts.length === 2) {
     if (get) return respond(response, 200, runtime.store.operatorInstructions());
     if (request.method === "PUT") {
@@ -303,7 +379,7 @@ async function handleApi(
 
   if (resource === "workspaces") {
     if (parts.length === 2) {
-      if (get) return respond(response, 200, runtime.store.listWorkspaces());
+      if (get) return respond(response, 200, runtime.store.listWorkspaces(url.searchParams.get("includeDeleted") === "1"));
       if (post) return respond(response, 201, await runtime.registerWorkspace(workspaceInput(await readJsonBody(request))));
     }
     if (get && id === "directories" && parts.length === 3) {
@@ -319,8 +395,10 @@ async function handleApi(
         return respond(response, 200, saved);
       }
       if (request.method === "PATCH" && parts.length === 3) {
-        return respond(response, 200, runtime.updateWorkspace(id, workspaceSettingsInput(await readJsonBody(request))));
+        return respond(response, 200, await runtime.updateWorkspace(id, workspaceSettingsInput(await readJsonBody(request))));
       }
+      if (request.method === "DELETE" && parts.length === 3) return respond(response, 200, runtime.deleteWorkspace(id));
+      if (post && action === "restore" && parts.length === 4) return respond(response, 200, runtime.restoreWorkspace(id));
       if (post && action === "open" && parts.length === 4) {
         return respond(response, 200, await runtime.delivery.openWorkspace(id, workspaceOpenInput(await readJsonBody(request)).worktreeId));
       }
@@ -334,7 +412,7 @@ async function handleApi(
           return respond(response, 200, await runtime.delivery.removeManagedWorktree(id, key, expectedHead, confirmDirty));
         }
       }
-      if (get && action === "branches" && parts.length === 4) return respond(response, 200, await runtime.delivery.listBranches(id));
+      if (get && action === "branches" && parts.length === 4) return respond(response, 200, await runtime.delivery.listBranches(id, url.searchParams.get("project") ?? undefined));
       if (action === "rooms" && parts.length === 4) {
         if (get) {
           if (!runtime.store.getWorkspace(id)) throw new HttpError(404, "Workspace not found");
@@ -342,7 +420,10 @@ async function handleApi(
           if (archive !== "active" && archive !== "archived" && archive !== "all") throw new HttpError(400, "Invalid archive filter");
           return respond(response, 200, runtime.store.listRooms(id, archive).map(room => runtime.roomSummary(room)));
         }
-        if (post) return respond(response, 201, await runtime.createRoom(id, roomInput(await readJsonBody(request)).title));
+        if (post) {
+          const input = roomInput(await readJsonBody(request));
+          return respond(response, 201, await runtime.createRoom(id, input.title, input.projectRoot));
+        }
       }
       if (get && action === "room-search" && parts.length === 4) {
         if (!runtime.store.getWorkspace(id)) throw new HttpError(404, "Workspace not found");
@@ -404,7 +485,7 @@ async function handleApi(
       if (source !== "task" && source !== "working_tree" && source !== "branch") throw new HttpError(400, "Invalid diff source");
       const ref = url.searchParams.get("ref");
       if (source !== "branch" && ref !== null) throw new HttpError(400, "ref is only supported for branch diffs");
-      return respond(response, 200, await runtime.delivery.inspectDiff(id, source, ref ?? undefined));
+      return respond(response, 200, await runtime.delivery.inspectDiff(id, source, ref ?? undefined, url.searchParams.get("project") ?? undefined));
     }
     if (action === "diff-review") {
       if (parts.length === 4) {
@@ -435,11 +516,24 @@ async function handleApi(
       const cancel = () => { if (!response.writableEnded) controller.abort(); };
       response.once("close", cancel);
       try {
-        const root = await runtime.delivery.fileRoot(id, source);
-        if (expected !== null && expected !== root) throw new HttpError(409, "Room file root changed; refresh the file browser");
-        const result = query !== null ? await searchRoomFiles(root, source, query, controller.signal)
-          : key === "content" ? await readRoomFile(root, source, path, controller.signal)
-          : await readRoomDirectory(root, source, path, controller.signal);
+        const projectParam = url.searchParams.get("project") ?? undefined;
+        const room = runtime.store.getRoom(id)!;
+        const workspace = runtime.store.getWorkspace(room.workspaceId)!;
+        let root: string;
+        let result;
+        if (query !== null && !projectParam && source === "repo") {
+          result = await searchRoomFilesAcross((workspace.projects ?? []).map(({ name: projectName, repoRoot: project }) => ({ project, projectName, root: project })),
+            source, query, controller.signal);
+          root = result.root;
+        } else {
+          root = await runtime.delivery.fileRoot(id, source, projectParam);
+          if (expected !== null && expected !== root) throw new HttpError(409, "Room file root changed; refresh the file browser");
+          result = query !== null ? await searchRoomFiles(root, source, query, controller.signal)
+            : key === "content" ? await readRoomFile(root, source, path, controller.signal)
+            : await readRoomDirectory(root, source, path, controller.signal);
+          const member = workspace.projects?.find(({ repoRoot }) => repoRoot === root);
+          result = { ...result, ...(member && { project: member.repoRoot, projectName: member.name }) };
+        }
         return respond(response, 200, result);
       } catch (error) {
         roomFileError(error);
@@ -636,6 +730,12 @@ export async function startHttpServer(runtime: RoomRuntime, onMcp: McpHandler, {
   };
   const unsubscribe = runtime.subscribe((envelope) => {
     let encoded: string | undefined;
+    if (envelope.type === "workspace.removed") {
+      const frame = JSON.stringify(envelope);
+      for (const client of subscriptions.keys()) if (client.readyState === WebSocket.OPEN) client.send(frame);
+      for (const client of workspaceSubscriptions.keys()) if (client.readyState === WebSocket.OPEN) client.send(frame);
+      return;
+    }
     for (const [client, roomId] of subscriptions) {
       if (roomId === envelope.roomId && client.readyState === WebSocket.OPEN) {
         client.send(encoded ??= JSON.stringify(envelope));

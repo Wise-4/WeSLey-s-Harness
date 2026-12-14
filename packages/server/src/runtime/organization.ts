@@ -132,7 +132,7 @@ export class Organization {
     const room = this.rooms.current(job);
     const team = room.taskState.team;
     const canLead = allowActions && (team?.astraRoleId === role.id || team?.neonRoleId === role.id);
-    const workspace = this.rooms.workspace(room.workspaceId);
+    const workspace = this.rooms.projectWorkspace(room);
     const cwd = workspace.repoRoot;
     const options: TurnOptions = { tier: "direct", conclusion: true, personalDialogue: true, dialogueSession: true };
     let action: OrganizationAction | undefined;
@@ -154,12 +154,19 @@ export class Organization {
     const investigators = canLead ? this.store.listRoles()
       .filter(entry => !team!.subagentRoleIds.length || team!.subagentRoleIds.includes(entry.id))
       .map(({ id, handle }) => ({ roleId: id, handle })) : [];
-    const guidance = canLead ?
+    const members = this.rooms.workspace(room.workspaceId).projects ?? [];
+    const projectContext = members.length > 1
+      ? "Workspace projects. The primary project owns the task worktree and every Git delivery operation (preflight, merge, commit): " +
+        cwd + ". Member projects are available for search, reference and, only in an authorized edit turn, direct edits by absolute path. " +
+        "Read-only turns must not modify any project. Projects: " +
+        members.map(project => `${project.repoRoot}${project.repoRoot === cwd ? " (primary)" : ""}`).join("; ") + ".\n\n"
+      : "";
+    const guidance = projectContext + (canLead ?
       "Work in the current conversation. A prior turn's tool limits do not describe this turn. " +
       "For a concrete implementation plan call propose_work with a concise actionable summary, sources and any exact linked checkout. " +
       "The operator can approve it here with go or the plan button. Astra then handles isolated implementation, assign_workers, regression and independent review. " +
       "For progress questions answer from the current work state and evidence. Do not ask the operator to enable dispatch. " +
-      "For independent investigation use explore with these available role IDs: " + JSON.stringify(investigators) + "\n\n" : "";
+      "For independent investigation use explore with these available role IDs: " + JSON.stringify(investigators) + "\n\n" : "");
     const reply = await this.turns.runRole(job, role, cwd, access, prompt, { ...options, ...addTools, instructions: guidance });
     if (action?.type === "explore") {
       const scene = await snapshot(cwd, workspace.settings?.symlinkFiles);
@@ -858,7 +865,7 @@ export class Organization {
   }
 
   private parentWorktree(room: RoomRecord) {
-    const repo = this.rooms.workspace(room.workspaceId).repoRoot;
+    const repo = this.rooms.project(room).repoRoot;
     return roomTaskFileRoot(repo, this.dataDir, room.id, room.taskState.worktreePath!, room.taskState.taskBranch!);
   }
 
@@ -874,7 +881,7 @@ export class Organization {
   async reconcileWorkers(room: RoomRecord, org: OrganizationState, inspectParent: boolean): Promise<OrganizationState> {
     const batch = org.workerBatch;
     if (!batch) return org;
-    const repo = this.rooms.workspace(room.workspaceId).repoRoot;
+    const repo = this.rooms.project(room).repoRoot;
     const updates = new Map<string, ExecutionNode>();
     for (const node of this.batchNodes(org, batch)) {
       if (node.workerStage === "merged" || node.workerStage === "conflict" || node.workerStage === "queued") continue;
@@ -906,7 +913,7 @@ export class Organization {
   }
 
   private async childOutput(room: RoomRecord, nodeId: string): Promise<string> {
-    const repo = this.rooms.workspace(room.workspaceId).repoRoot;
+    const repo = this.rooms.project(room).repoRoot;
     const ref = this.childRef(room.id, nodeId);
     return (await git(repo, ["rev-parse", "--quiet", "--verify", `${ref}^{commit}`], { isolated: true }).catch((error: unknown) => {
       if ((error as { code?: unknown }).code === 1) return "";
@@ -947,7 +954,7 @@ export class Organization {
   private async runWorker(job: Job, batch: WorkerBatch, node: ExecutionNode) {
     const { id } = node;
     const room = this.rooms.current(job);
-    const workspace = this.rooms.workspace(room.workspaceId);
+    const workspace = this.rooms.projectWorkspace(room);
     const { repoRoot } = workspace;
     const name = room.id + "-" + BigInt("0x" + id.replaceAll("-", "")).toString();
     const path = node.worktree ?? join(dirname(room.taskState.worktreePath!), name);
@@ -1006,7 +1013,7 @@ export class Organization {
 
   private async releaseMergedWorker(job: Job, node: ExecutionNode) {
     const room = this.rooms.current(job);
-    const { repoRoot } = this.rooms.workspace(room.workspaceId);
+    const { repoRoot } = this.rooms.project(room);
     const branch = "feat/myharness-" + basename(node.worktree!);
     const cwd = await roomTaskFileRoot(repoRoot, this.dataDir, room.id, node.worktree!, branch).catch(() => undefined);
     // Keep ignored products, concurrent edits and every unresolved worktree.
@@ -1110,7 +1117,7 @@ export class Organization {
 
   async childDiff(roomId: string, nodeId: string, dataDir: string) {
     const room = this.rooms.getRoom(roomId);
-    const repo = this.rooms.workspace(room.workspaceId).repoRoot;
+    const repo = this.rooms.project(room).repoRoot;
     if (!/^[a-f0-9-]{36}$/u.test(nodeId)) throw new HttpError(404, "Subtask not found");
     const retained = await this.retainedDiff(repo, roomId, nodeId);
     if (retained) return retained;
@@ -1132,7 +1139,7 @@ export class Organization {
 
   async verificationDiff(roomId: string, refId: string) {
     const room = this.rooms.getRoom(roomId);
-    const repo = this.rooms.workspace(room.workspaceId).repoRoot;
+    const repo = this.rooms.project(room).repoRoot;
     const result = await this.retainedDiff(repo, roomId, refId);
     if (!result) throw new HttpError(404, "Verified snapshot is unavailable");
     return result;
@@ -1140,7 +1147,7 @@ export class Organization {
 
   async retainedChildren(roomId: string) {
     const room = this.rooms.getRoom(roomId);
-    const repo = this.rooms.workspace(room.workspaceId).repoRoot;
+    const repo = this.rooms.project(room).repoRoot;
     const refs = (await git(repo, ["for-each-ref", "--format=%(refname) %(objectname)",
       this.childRef(roomId, ""), `refs/myharness/worker-batches/${roomId}/`, `refs/myharness/deliveries/${roomId}/`, `refs/myharness/resolutions/${roomId}/`])).trim();
     return async () => {

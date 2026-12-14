@@ -245,6 +245,7 @@ export function App() {
   const [archiveWorkspace, setArchiveWorkspace] = useState(selection.archived ? selection.workspaceId : undefined);
   const [theme, setTheme] = useState<Theme>(readTheme);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
+  const [removedWorkspaces, setRemovedWorkspaces] = useState<Workspace[]>([]);
   const [roles, setRoles] = useState<RoleProfile[]>([]);
   const [presets, setPresets] = useState<RolePreset[]>([]);
   const [roomLists, setRoomLists] = useState<{ workspaceId: string; includesArchive: boolean; rooms: RoomSummary[] }>();
@@ -301,7 +302,8 @@ export function App() {
   const [focusedSource, setFocusedSource] = useState<RoomEvent>();
   const [sourceReturn, setSourceReturn] = useState<{ workspaceId: string; roomId: string; archived: boolean; label: string; memory: boolean; records: boolean }>();
   const sourceRequest = useRef<AbortController | undefined>(undefined);
-  const workspace = workspaces.find(({ id }) => id === selection.workspaceId) ?? workspaces[0];
+  const workspace = selection.workspaceId ? workspaces.find(({ id }) => id === selection.workspaceId) : workspaces[0];
+  const missingWorkspace = catalogReady && !!selection.workspaceId && !workspace;
   const workspaceId = workspace?.id;
   const archivesOpen = !!workspaceId && archiveWorkspace === workspaceId;
   const roomList = roomLists?.workspaceId === workspaceId ? roomLists : undefined;
@@ -387,6 +389,11 @@ export function App() {
         try {
           envelope = JSON.parse(data) as WsEnvelope;
         } catch { return; }
+        if (envelope?.type === "workspace.removed") {
+          const removed = (envelope.payload as { workspaceId?: string } | undefined)?.workspaceId;
+          if (removed) setWorkspaces((current) => current.filter(({ id }) => id !== removed));
+          return;
+        }
         if (envelope?.type !== "workspace.room_activity") return;
         const { roomId, seq } = envelope;
         const payload = envelope.payload as RoomActivityUpdate;
@@ -460,10 +467,10 @@ export function App() {
     if (source && selectedArchived) setArchiveWorkspace(source.workspaceId);
   }, [source, selectedArchived]);
   useEffect(() => {
-    if (catalogReady && !archivedSelectionLoading && (!workspaceId || roomListReady)) {
+    if (catalogReady && !missingWorkspace && !archivedSelectionLoading && (!workspaceId || roomListReady)) {
       storeSelection({ workspaceId, roomId, archived: selectedArchived });
     }
-  }, [catalogReady, workspaceId, roomId, roomListReady, archivedSelectionLoading, selectedArchived]);
+  }, [catalogReady, missingWorkspace, workspaceId, roomId, roomListReady, archivedSelectionLoading, selectedArchived]);
 
   useEffect(() => {
     setAlert((current) => current?.roomId === roomId ? current : undefined);
@@ -576,6 +583,7 @@ export function App() {
       setMemoryOpen(false);
       setHistoryTarget(undefined);
       setFocusedSource(event);
+      if (target !== workspaceId) setArchiveWorkspace(target);
       setSelection({ workspaceId: target, roomId: event.roomId });
       if (target === workspaceId && !rooms.some(({ id }) => id === event.roomId)) setRoomsAttempt((value) => value + 1);
       setNav(false);
@@ -642,31 +650,24 @@ export function App() {
     }
   }, [roomId, refresh, connection]);
 
-  async function registerWorkspace(input: { name: string; repoRoot: string }): Promise<"created" | "existing"> {
-    const existing = workspaces.find(({ repoRoot }) => repoRoot === input.repoRoot);
-    if (existing) {
-      selectRoom({ workspaceId: existing.id });
-      return "existing";
-    }
+  async function registerWorkspace(input: { name: string; projectRoots: string[]; primaryProjectRoot: string }) {
     try {
       const created = await api<Workspace>("/workspaces", { body: input });
       setWorkspaces((current) => current.some(({ id }) => id === created.id) ? current : [...current, created]);
       selectRoom({ workspaceId: created.id });
-      return "created";
     } catch (error) {
-      if (!(error instanceof ApiError) || error.status !== 409) throw error;
-      const refreshed = await api<Workspace[]>("/workspaces").catch(() => undefined);
-      const existing = refreshed?.find(({ repoRoot }) => repoRoot === input.repoRoot);
-      if (!refreshed || !existing) throw error;
+      if (!(error instanceof ApiError) || error.status !== 409 || input.projectRoots.length !== 1) throw error;
+      const refreshed = await api<Workspace[]>("/workspaces");
       setWorkspaces(refreshed);
+      const existing = refreshed.find(({ projects }) => projects?.length === 1 && projects[0]!.repoRoot === input.projectRoots[0]);
+      if (!existing) throw error;
       selectRoom({ workspaceId: existing.id });
-      return "existing";
     }
   }
 
-  async function createRoom(title: string) {
+  async function createRoom(title: string, projectRoot?: string) {
     if (!workspaceId) return;
-    let created = await api<RoomSummary>(workspaceRooms(workspaceId), { body: { title } });
+    let created = await api<RoomSummary>(workspaceRooms(workspaceId), { body: { title, projectRoot } });
     const team = readDefaultTeam();
     if (team) {
       try {
@@ -722,9 +723,32 @@ export function App() {
     if (visibleRoom.current === id) refresh();
   }
 
-  async function saveWorkspaceSettings(id: string, input: WorkspaceSettingsUpdate) {
+  async function saveWorkspaceSettings(id: string, input: WorkspaceSettingsUpdate & {
+    name?: string; projectRoots?: string[]; primaryProjectRoot?: string;
+  }) {
     const updated = await api<Workspace>(workspacePath(id), { method: "PATCH", body: input });
     setWorkspaces((values) => values.map((item) => item.id === id ? updated : item));
+  }
+
+  async function removeWorkspace(target: Workspace) {
+    await api(workspacePath(target.id), { method: "DELETE" });
+    const remaining = workspaces.filter(({ id }) => id !== target.id);
+    setWorkspaces(remaining);
+    setRemovedWorkspaces((current) => [...current.filter(({ id }) => id !== target.id), { ...target, deletedAt: Date.now() }]);
+    if (workspaceId === target.id) selectRoom({ workspaceId: remaining[0]?.id });
+    setRoomsAttempt((value) => value + 1);
+  }
+
+  async function loadRemovedWorkspaces() {
+    const all = await api<Workspace[]>("/workspaces?includeDeleted=1");
+    setRemovedWorkspaces(all.filter(({ deletedAt }) => deletedAt != null));
+  }
+
+  async function restoreWorkspace(id: string) {
+    const restored = await api<Workspace>(workspacePath(id) + "/restore", { method: "POST" });
+    setRemovedWorkspaces((current) => current.filter((item) => item.id !== id));
+    setWorkspaces((current) => current.some((item) => item.id === id) ? current : [...current, restored]);
+    selectRoom({ workspaceId: restored.id });
   }
 
   async function openDirectory(id: string, worktreeId?: string) {
@@ -844,6 +868,7 @@ export function App() {
   const revert = (expected: GitSnapshot) => { void roomAction("/revert-turn", { expected }, "已退回本轮修改前。").catch(() => {}); };
   const decide = useCallback((input: DecisionInput) => roomAction("/decision", input), [roomAction]);
   const headerRoom = room ?? (selectedRoom?.id === roomId ? selectedRoom : undefined);
+  const headerProject = workspace?.projects?.find(({ repoRoot }) => repoRoot === (headerRoom?.projectRoot ?? room?.projectRoot ?? workspace.repoRoot));
   const running = room?.hasActiveJob || headerRoom?.status === "stopping";
   const headline = headerRoom && roomHeadline(headerRoom, roles);
   const sidebarRooms = room && !rooms.some(({ id }) => id === room.id)
@@ -866,6 +891,11 @@ export function App() {
   const navigation = {
     workspaces, workspaceId, roomId, roles, theme,
     onWorkspaceChange(id: string) { if (id !== workspaceId) selectRoom({ workspaceId: id }); },
+    onDeleteWorkspace: (target: Workspace) => setDialog({ kind: "deleteWorkspace", workspace: target }),
+    onOpenRemovedWorkspaces: () => {
+      void loadRemovedWorkspaces().then(() => setDialog({ kind: "removedWorkspaces" }))
+        .catch((error: unknown) => setAlert({ tone: "error", text: errorText(error) }));
+    },
     onRoomChange(id: string) { selectRoom({ workspaceId, roomId: id }); setNav(false); },
     onThemeChange: changeTheme,
     onReading: () => setDialog({ kind: "reading" }),
@@ -899,8 +929,8 @@ export function App() {
           <PanelLeftOpen size={18} />
         </button>}
         <div className="room-heading">
-          {workspace && <span className="room-path" title={`${workspace.repoRoot} · 默认分支 ${workspace.defaultBranch}`}>
-            {sidebarCollapsed ? workspace.name : <><GitBranch size={13} aria-hidden="true" /><code aria-label={`默认分支 ${workspace.defaultBranch}`}>{workspace.defaultBranch}</code></>}
+          {workspace && <span className="room-path" title={`${headerProject?.repoRoot ?? workspace.repoRoot} · ${headerProject?.name ?? workspace.name}`}>
+            {sidebarCollapsed ? workspace.name : <><GitBranch size={13} aria-hidden="true" /><code aria-label={`项目 ${headerProject?.name ?? workspace.name}`}>{(workspace.projects?.length ?? 0) > 1 ? (headerProject?.name ?? workspace.name) + " · " : ""}{headerProject?.defaultBranch ?? workspace.defaultBranch}</code></>}
           </span>}
           {workspace && headerRoom && <ChevronRight size={11} aria-hidden="true" />}
           <h1 title={headerRoom?.title}>{headerRoom?.title ?? "工作台"}</h1>
@@ -979,11 +1009,18 @@ export function App() {
         </> : (
           <div className="workspace-empty">
             <div className="empty-icon">{workspace ? <MessageSquare size={29} /> : <FolderGit2 size={29} />}</div>
-            <h2>{roomId ? "正在加载房间" : workspace ? "新建协作房间" : "添加本地工作区"}</h2>
-            {!roomId && <p>{workspace ? "一个房间讨论一件事，方案、执行和验证都会留在这里。" : "选择一个本地 Git 仓库，为任务建立独立的工作树。"}</p>}
-            {!roomId && <button type="button" className="button primary" onClick={() => setDialog({ kind: workspace ? "room" : "workspace" })}>
+            <h2>{roomId ? "正在加载房间" : missingWorkspace ? "工作区不可用" : workspace ? "新建协作房间" : "添加本地工作区"}</h2>
+            {!roomId && <p>{missingWorkspace ? "这个链接指向的工作区已被移除或不存在。请选择现有工作区，或恢复已移除的工作区。"
+              : workspace ? "一个房间讨论一件事，方案、执行和验证都会留在这里。" : "选择一个本地 Git 仓库，为任务建立独立的工作树。"}</p>}
+            {!roomId && (missingWorkspace ? <div className="p2-inline-actions">
+              {workspaces[0] && <button type="button" className="button primary" onClick={() => selectRoom({ workspaceId: workspaces[0]!.id })}>打开 {workspaces[0]!.name}</button>}
+              <button type="button" className="button secondary" onClick={() => {
+                void loadRemovedWorkspaces().then(() => setDialog({ kind: "removedWorkspaces" }))
+                  .catch((error: unknown) => setAlert({ tone: "error", text: errorText(error) }));
+              }}>恢复已移除工作区</button>
+            </div> : <button type="button" className="button primary" onClick={() => setDialog({ kind: workspace ? "room" : "workspace" })}>
               {workspace ? "新建房间" : "添加工作区"}
-            </button>}
+            </button>)}
           </div>
         )}
       </main>
@@ -997,7 +1034,7 @@ export function App() {
             onRecheck={() => { void roomAction("/recheck-processes", {}).catch(() => {}); }}
             onDetach={(acknowledgement) => setDialog({ kind: "detachProcesses", roomId: room.id, title: room.title, acknowledgement })} />}
           terminal={terminalOpen && <Suspense fallback={null}><TerminalDrawer key={room.id} roomId={room.id} connected={connection === "online"} update={terminalUpdate}
-            repoPath={workspace?.repoRoot} worktreePath={room.taskState.worktreePath} onClose={() => setTerminalOpen(false)} /></Suspense>}
+            repoPath={room.projectRoot ?? workspace?.repoRoot} worktreePath={room.taskState.worktreePath} onClose={() => setTerminalOpen(false)} /></Suspense>}
           onDelivery={!selectedArchived && room.taskState.inboxGroup === "merge" ? () => setDialog({ kind: "delivery", room }) : undefined}
           onDiffVisible={setDiffVisible} onLocateEvent={(id) => {
           sourceRequest.current?.abort();
@@ -1054,7 +1091,10 @@ export function App() {
             onSaveWorkspace={saveWorkspaceSettings} onOpenDirectory={openDirectory}
             onWorktreeRemoved={() => { refresh(); setRoomsAttempt((value) => value + 1); }}
             onManageWorktrees={(workspace) => setDialog({ kind: "worktrees", workspace })} onConfirmDelivery={confirmDelivery}
-            onRequestDeleteRole={(roleId) => setDialog({ kind: "deleteRole", roleId })} />}
+            onRequestDeleteRole={(roleId) => setDialog({ kind: "deleteRole", roleId })}
+            onHistoryArchived={() => { setRoomsAttempt((value) => value + 1); refresh(); }}
+            onDeleteWorkspace={removeWorkspace} onRestoreWorkspace={restoreWorkspace}
+            onLoadRemovedWorkspaces={loadRemovedWorkspaces} removedWorkspaces={removedWorkspaces} />}
       </Suspense>
     </div>
   );

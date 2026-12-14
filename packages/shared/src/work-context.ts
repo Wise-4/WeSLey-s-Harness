@@ -12,7 +12,7 @@ export interface WorkContextSource {
   stoppedBeforePrompt?: true;
   assignment?: Pick<ExecutionNode, "planItemKey" | "writeScope" | "dependsOn" | "rationale" | "inputs"> & { nodeId:string; base?:string };
   references?: {
-    fileReferences?: Array<{ source: "repo" | "task"; path: string }>;
+    fileReferences?: Array<{ source: "repo" | "task"; path: string; project?: string }>;
     attachments?: Array<{ id: string; name: string; mimeType: string }>;
     diffReview?: { noteIds: string[]; version: string; head: string };
     sourceEventIds?: number[];

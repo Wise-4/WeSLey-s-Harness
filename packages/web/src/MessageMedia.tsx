@@ -59,7 +59,7 @@ export function useComposerMedia(draft: RoomDraft) {
 
   function addReference(reference: RoomFileReference) {
     const { references } = draft.read();
-    if (references.some(({ source, path }) => source === reference.source && path === reference.path)) return true;
+    if (references.some(({ source, path, project }) => source === reference.source && path === reference.path && project === reference.project)) return true;
     if (references.length >= messageMediaLimits.fileReferences) {
       setWarning(`每条消息最多 ${messageMediaLimits.fileReferences} 个文件引用。`);
       return false;
@@ -82,6 +82,14 @@ export function fileSourceLabel(source: RoomFileReference["source"]): string {
   return source === "task" ? "任务工作区" : "注册仓库";
 }
 
+export function projectRefLabel(project?: string): string {
+  if (!project) return "主项目";
+  const parts = project.split(/[\\/]/u).filter(Boolean);
+  const name = parts.at(-1) ?? project;
+  const parent = parts.at(-2);
+  return parent ? `${name} · ${parent}` : name;
+}
+
 export function useFileSuggestions(roomId: string, query: string, taskRoot?: string) {
   const key = JSON.stringify([roomId, query, taskRoot]);
   const [result, setResult] = useState<{ key: string; files: RoomFileReference[]; error?: string; truncated: boolean }>();
@@ -97,7 +105,9 @@ export function useFileSuggestions(roomId: string, query: string, taskRoot?: str
         if (controller.signal.aborted) return;
         const supported = responses.flatMap((response) => response.status === "fulfilled" ? [response.value] : []);
         const failure = responses.find((response) => response.status === "rejected");
-        setResult({ key, files: supported.flatMap(({ source, paths }) => paths.slice(0, 10).map((path) => ({ source, path }))),
+        setResult({ key, files: supported.flatMap(({ source, paths, hits }) =>
+          (hits ?? paths.map((path) => ({ project: undefined, projectName: "", path })))
+            .slice(0, 10).map(({ project, path }) => ({ source, path, ...(project && { project }) }))),
           error: failure && errorText(failure.reason), truncated: supported.some(({ paths, truncated }) => truncated || paths.length > 10) });
       });
     }, 150);
@@ -147,9 +157,9 @@ function ImageGallery({ images, onRemove }: { images: ImageTile[]; onRemove?(id:
 function FileReferences({ references, onRemove }: { references: RoomFileReference[]; onRemove?(item: RoomFileReference): void }) {
   if (!references.length) return null;
   return <ul className="mh-file-references" aria-label="文件引用">
-    {references.map((item) => <li key={`${item.source}:${item.path}`} title={`${fileSourceLabel(item.source)} · ${item.path}`}>
-      <FileCode2 size={13} aria-hidden="true" /><code>{item.path}</code><small>{fileSourceLabel(item.source)}</small>
-      {onRemove && <button type="button" className="icon-button" aria-label={`移除文件引用 ${item.path}（${fileSourceLabel(item.source)}）`} onClick={() => onRemove(item)}>
+    {references.map((item) => <li key={`${item.source}:${item.project ?? ""}:${item.path}`} title={`${fileSourceLabel(item.source)} · ${projectRefLabel(item.project)} · ${item.path}`}>
+      <FileCode2 size={13} aria-hidden="true" /><code>{item.path}</code><small>{fileSourceLabel(item.source)} · {projectRefLabel(item.project)}</small>
+      {onRemove && <button type="button" className="icon-button" aria-label={`移除文件引用 ${item.path}（${fileSourceLabel(item.source)} · ${projectRefLabel(item.project)}）`} onClick={() => onRemove(item)}>
         <X size={13} aria-hidden="true" /></button>}
     </li>)}
   </ul>;

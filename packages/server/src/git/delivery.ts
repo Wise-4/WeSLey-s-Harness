@@ -33,7 +33,7 @@ export interface DeliveryHeads {
   expectedTaskHead: string;
 }
 
-export type OwnedWorktree = Pick<ManagedWorktree, "id" | "path" | "branch" | "head" | "dirty"> & { roomId: string };
+export type OwnedWorktree = Pick<ManagedWorktree, "id" | "path" | "branch" | "head" | "dirty"> & { roomId: string; repoRoot: string };
 
 function code(error: unknown): unknown {
   return (error as { code?: unknown }).code;
@@ -365,7 +365,7 @@ export async function ownedWorktrees(repoRoot: string, dataDir: string, onlyId?:
     const { id, roomId } = owner;
     const branch = "feat/myharness-" + id;
     const path = await roomTaskFileRoot(repoRoot, dataDir, roomId, entry.path, branch).catch(() => undefined);
-    if (path) result.push({ id, path, branch, head: await currentHead(path), dirty: await hasWorktreeChanges(path), roomId });
+    if (path) result.push({ id, path, branch, head: await currentHead(path), dirty: await hasWorktreeChanges(path), roomId, repoRoot });
   }
   return result;
 }

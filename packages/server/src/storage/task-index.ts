@@ -75,13 +75,15 @@ export class TaskIndex {
     return this.read("WHERE m.task_event_id=?", taskId)[0];
   }
 
-  list(workspaceId: string, before: number, limit: number) {
-    return this.read("WHERE m.workspace_id=? AND m.source_event_id<? ORDER BY m.source_event_id DESC LIMIT ?", workspaceId, before, limit);
+  list(workspaceId: string, before: number, limit: number, archive: "active" | "archived" | "all" = "active") {
+    const filter = archive === "active" ? " AND r.archived_at IS NULL" : archive === "archived" ? " AND r.archived_at IS NOT NULL" : "";
+    return this.read("WHERE m.workspace_id=? AND m.source_event_id<?" + filter + " ORDER BY m.source_event_id DESC LIMIT ?", workspaceId, before, limit);
   }
 
-  candidates(roomId: string, through: number, match?: string, workspaceId?: string) {
-    const filter = "m.room_id<>? AND m.source_event_id<=? AND m.excluded=0" + (workspaceId ? " AND m.workspace_id=?" : "");
-    const params = [roomId, through, ...workspaceId ? [workspaceId] : []];
+  candidates(roomId: string, through: number, match?: string, workspaceId?: string, includeArchived = false, projectRoot?: string) {
+    const filter = "m.room_id<>? AND m.source_event_id<=? AND m.excluded=0" + (includeArchived ? "" : " AND r.archived_at IS NULL") +
+      (workspaceId ? " AND m.workspace_id=?" : "") + (projectRoot ? " AND r.project_root=?" : "");
+    const params = [roomId, through, ...workspaceId ? [workspaceId] : [], ...projectRoot ? [projectRoot] : []];
     if (!match) return this.read("WHERE " + filter + " ORDER BY m.source_event_id DESC LIMIT 24", ...params);
     return this.read(`JOIN task_memory_fts ON task_memory_fts.rowid=m.task_event_id
       WHERE ${filter} AND task_memory_fts MATCH ?

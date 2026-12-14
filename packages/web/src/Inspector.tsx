@@ -60,10 +60,14 @@ const diffSources: Array<{ id: DiffSourceKind; label: string; title: string }> =
   { id: "branch", label: "分支", title: "本地分支三点对比（只读）" },
 ];
 
-function DiffSourcePicker({ source, onSourceChange, hasTask, branches, branch, onBranchChange, branchesError, onRefresh, loading }: {
+function DiffSourcePicker({ source, onSourceChange, hasTask, branches, branch, onBranchChange, branchesError, onRefresh, loading,
+  projects, projectRoot, onProjectChange }: {
   source: DiffSourceKind;
   onSourceChange(source: DiffSourceKind): void;
   hasTask: boolean;
+  projects: Array<{ name: string; repoRoot: string }>;
+  projectRoot?: string;
+  onProjectChange(project: string): void;
   branches?: LocalBranches;
   branch?: string;
   onBranchChange(branch: string): void;
@@ -86,6 +90,11 @@ function DiffSourcePicker({ source, onSourceChange, hasTask, branches, branch, o
         <RefreshCw size={14} aria-hidden="true" />
       </button>
     </div>
+    {source !== "task" && projects.length > 1 && <div className="mh-diff-branch-bar">
+      <select className="field" aria-label="Diff 项目" value={projectRoot ?? ""} onChange={(event) => onProjectChange(event.currentTarget.value)}>
+        {projects.map((project) => <option key={project.repoRoot} value={project.repoRoot}>{project.name} · {project.repoRoot}</option>)}
+      </select>
+    </div>}
     {source === "branch" && <div className="mh-diff-branch-bar">
       <GitBranch size={13} aria-hidden="true" />
       <select className="field" aria-label="目标分支" value={branch ?? ""} disabled={!branches?.branches.length}
@@ -411,22 +420,32 @@ function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, o
     return () => onDiffVisible(false);
   }, [tab, onDiffVisible]);
   const hasTask = !!(task.worktreePath && task.baseCommitSha);
+  const projects = room.projects ?? [];
   const [preferredSource, setSource] = useState<DiffSourceKind>();
   const source = preferredSource && (preferredSource !== "task" || hasTask) ? preferredSource : hasTask ? "task" : "working_tree";
+  const [projectRoot, setProjectRoot] = useState<string | undefined>(room.projectRoot ?? projects[0]?.repoRoot);
   const [branch, setBranch] = useState<string>();
   const [branches, setBranches] = useState<LocalBranches>();
   const [branchesError, setBranchesError] = useState("");
-  const [remote, setRemote] = useState<{ source: DiffSourceKind; ref?: string; taskStamp?: string; value: DiffSourceResult }>();
+  const [remote, setRemote] = useState<{ source: DiffSourceKind; ref?: string; taskStamp?: string; project?: string; value: DiffSourceResult }>();
   const [remoteError, setRemoteError] = useState("");
   const [remoteLoading, setRemoteLoading] = useState(false);
   const [remoteAttempt, setRemoteAttempt] = useState(0);
+  function changeProject(project: string) {
+    setProjectRoot(project);
+    setBranches(undefined);
+    setBranch(undefined);
+    setRemote(undefined);
+    setRemoteError("");
+  }
   const legacyReview = useDiffComments(room.id);
   const taskDiff = room.diff && "patch" in room.diff ? room.diff : undefined;
   const taskError = room.diff && "error" in room.diff ? room.diff.error : undefined;
   const taskVersionId = taskDiff?.review?.id;
   const taskStamp = [archived, task.taskBranch, task.mandateEpoch, task.finalCommitSha, room.status, room.hasActiveJob, taskVersionId].join(":");
   const requestTaskStamp = source === "task" ? taskStamp : undefined;
-  const remoteMatches = remote?.source === source && remote.taskStamp === requestTaskStamp && (source !== "branch" || remote.ref === branch);
+  const remoteMatches = remote?.source === source && remote.taskStamp === requestTaskStamp && (source !== "branch" || remote.ref === branch) &&
+    (source === "task" || remote.project === projectRoot);
   const activeDiff = remoteMatches ? remote.value : source === "task" ? taskDiff : undefined;
   const activeError = remoteError || (source === "task" && !remoteMatches ? taskError : undefined);
   const version = source === "task" && !activeError ? activeDiff?.review : undefined;
@@ -452,11 +471,11 @@ function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, o
     if (tab !== "diff" || source !== "branch" || branches) return;
     const controller = new AbortController();
     setBranchesError("");
-    void api<LocalBranches>(workspacePath(room.workspaceId) + "/branches", { signal: controller.signal })
+    void api<LocalBranches>(workspacePath(room.workspaceId) + "/branches" + (projectRoot ? "?" + new URLSearchParams({ project: projectRoot }) : ""), { signal: controller.signal })
       .then((value) => { if (!controller.signal.aborted) setBranches(value); })
       .catch((error: unknown) => { if (!controller.signal.aborted) setBranchesError(errorText(error)); });
     return () => controller.abort();
-  }, [tab, source, branches, room.workspaceId, remoteAttempt]);
+  }, [tab, source, branches, room.workspaceId, remoteAttempt, projectRoot]);
 
   useEffect(() => {
     if (source !== "branch" || branch || !branches) return;
@@ -478,9 +497,10 @@ function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, o
     setRemoteError("");
     const query = new URLSearchParams({ source });
     if (source === "branch" && branch) query.set("ref", branch);
+    if (source !== "task" && projectRoot) query.set("project", projectRoot);
     void api<DiffSourceResult>(roomPath(room.id) + "/diffs?" + query, { signal: controller.signal })
       .then((value) => {
-        if (!controller.signal.aborted) setRemote({ source, ref: branch, taskStamp: requestTaskStamp, value });
+        if (!controller.signal.aborted) setRemote({ source, ref: branch, taskStamp: requestTaskStamp, project: projectRoot, value });
       })
       .catch((error: unknown) => {
         if (!controller.signal.aborted) {
@@ -492,7 +512,7 @@ function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, o
         if (!controller.signal.aborted) setRemoteLoading(false);
       });
     return () => controller.abort();
-  }, [room.id, tab, source, branch, hasTask, taskVersionId, requestTaskStamp, remoteAttempt]);
+  }, [room.id, tab, source, branch, hasTask, taskVersionId, requestTaskStamp, remoteAttempt, projectRoot]);
 
   useLayoutEffect(() => {
     if (scroller.current) scroller.current.scrollTop = tab === "progress" ? positions.current[section] : 0;
@@ -561,7 +581,7 @@ function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, o
               onSelect={nodeId => setView({ nodeId })} onSelectParticipant={roleId => setView({ roleId })} />
           </details>}
         </>}
-        {tab === "diff" && value === "diff" && <DiffPanel key={source === "branch" ? "branch:" + (branch ?? "") : source}
+        {tab === "diff" && value === "diff" && <DiffPanel key={(source === "branch" ? "branch:" + (branch ?? "") : source) + ":" + (source === "task" ? "task" : projectRoot ?? "")}
           files={files} error={activeError} loading={remoteLoading && !activeDiff}
           empty={empty} meta={sourceMeta} scroller={scroller}
           actions={<>
@@ -572,6 +592,7 @@ function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, o
               showAll={!!persistentReview.draft} stale={!!version && (!version.dispatchable || version.head !== task.finalCommitSha)} />}
           </>}
           review={source === "task" && !archived ? persistentReview.draft ?? legacyReview : undefined} sourcePicker={<DiffSourcePicker source={source} onSourceChange={setSource} hasTask={hasTask}
+            projects={projects} projectRoot={projectRoot} onProjectChange={changeProject}
             branches={branches} branch={branch} onBranchChange={setBranch} branchesError={branchesError}
             loading={remoteLoading} onRefresh={() => {
               setRemoteAttempt((attempt) => attempt + 1);

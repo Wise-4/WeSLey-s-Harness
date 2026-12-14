@@ -1,17 +1,18 @@
 import { ArrowLeft, Braces, Check, ChevronRight, Copy, File, FileCode2, FileText, Folder, FolderOpen,
   RefreshCw, Search, Settings2, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import type { RoomFileContent, RoomFileDirectory, RoomFileSearch, RoomFileSource } from "@myharness/shared";
+import type { RoomFileContent, RoomFileDirectory, RoomFileSearch, RoomFileSource, WorkspaceProject } from "@myharness/shared";
 import { api, errorText, roomPath } from "./api.js";
 import { MessageMarkdown } from "./Chat.js";
 import { CodeBlock } from "./CodeBlock.js";
 import type { RoomDetail } from "./types.js";
 
-type FileContext = { roomId: string; source: RoomFileSource; root?: string };
-type SelectedFile = { path: string; root: string };
+type FileContext = { roomId: string; source: RoomFileSource; root?: string; project?: string };
+type SelectedFile = { path: string; root: string; project?: string };
 
-function fileUrl({ roomId, source, root }: FileContext, params: Record<string, string>, endpoint = "/files") {
-  return roomPath(roomId) + endpoint + "?" + new URLSearchParams({ source, ...params, ...(root !== undefined && { root }) });
+function fileUrl({ roomId, source, root, project }: FileContext, params: Record<string, string>, endpoint = "/files") {
+  return roomPath(roomId) + endpoint + "?" + new URLSearchParams({ source, ...params, ...(root !== undefined && { root }),
+    ...(project !== undefined && { project }) });
 }
 
 function useFileData<T>(url: string | undefined, revision: number, delay = 0) {
@@ -97,7 +98,7 @@ function Tree({ context, listing, revision, onFile, depth = 0 }: {
         const FolderIcon = open ? FolderOpen : Folder;
         return <li key={entry.path}>
           <button type="button" className="mh-file-entry" title={entry.path} aria-expanded={directory ? open : undefined}
-            onClick={() => directory ? toggle(entry.path) : onFile({ path: entry.path, root: listing.root })}>
+            onClick={() => directory ? toggle(entry.path) : onFile({ path: entry.path, root: listing.root, project: listing.project })}>
             {directory ? <><ChevronRight className="mh-file-chevron" size={13} aria-hidden="true" />
               <FolderIcon className="mh-file-glyph" data-kind="folder" size={15} aria-hidden="true" /></>
               : <><span className="mh-file-spacer" /><FileGlyph name={entry.name} /></>}
@@ -125,7 +126,7 @@ function Directory({ context, path, revision, onFile, depth }: {
 function FilePreview({ context, file, onBack }: { context: FileContext; file: SelectedFile; onBack(): void }) {
   const [revision, setRevision] = useState(0);
   const back = useRef<HTMLButtonElement>(null);
-  const result = useFileData<RoomFileContent>(fileUrl({ ...context, root: file.root }, { path: file.path }, "/files/content"), revision);
+  const result = useFileData<RoomFileContent>(fileUrl({ ...context, root: file.root, project: file.project ?? context.project }, { path: file.path }, "/files/content"), revision);
   useEffect(() => { back.current?.focus(); }, []);
   const separator = file.root.startsWith("/") ? "/" : "\\";
   const absolute = (file.root.endsWith(separator) ? file.root : file.root + separator) + file.path.replaceAll("/", separator);
@@ -156,8 +157,9 @@ function FilePreview({ context, file, onBack }: { context: FileContext; file: Se
   </section>;
 }
 
-function BrowserPane({ context, hasTask, onSource }: {
+function BrowserPane({ context, hasTask, onSource, projects, onProject }: {
   context: FileContext; hasTask: boolean; onSource(source: RoomFileSource): void;
+  projects: WorkspaceProject[]; onProject(project?: string): void;
 }) {
   const [input, setInput] = useState("");
   const [selected, setSelected] = useState<SelectedFile>();
@@ -189,6 +191,11 @@ function BrowserPane({ context, hasTask, onSource }: {
             <button type="button" aria-pressed={context.source === "repo"} onClick={() => onSource("repo")}>主仓库</button>
             <button type="button" aria-pressed={context.source === "task"} onClick={() => onSource("task")} disabled={!hasTask}>任务工作区</button>
           </div>
+          {context.source === "repo" && projects.length > 1 && <select className="field" aria-label="项目"
+            value={context.project ?? ""} onChange={(event) => onProject(event.currentTarget.value || undefined)}>
+            <option value="">全部项目（搜索）</option>
+            {projects.map((project) => <option key={project.repoRoot} value={project.repoRoot}>{project.name} · {project.repoRoot}</option>)}
+          </select>}
           <RefreshButton label="刷新文件树" onClick={() => setRevision((value) => value + 1)} />
         </div>
         {root && <div className="mh-file-root">
@@ -208,16 +215,19 @@ function BrowserPane({ context, hasTask, onSource }: {
       </div>
       {search && <div className="mh-file-scroll">
         {searchResult ? <>
-          <ul className="mh-file-tree" aria-label="搜索结果">{searchResult.paths.map((path) => {
+          <ul className="mh-file-tree" aria-label="搜索结果">{(searchResult.hits ?? searchResult.paths.map((path) => ({ project: context.project ?? "", projectName: "", path }))).map(({ project, projectName, path }) => {
             const split = path.lastIndexOf("/");
             const name = path.slice(split + 1);
-            return <li key={path}><button type="button" className="mh-file-entry" title={path}
-              onClick={() => openFile({ path, root: searchResult.root })}>
+            const root = project || searchResult.root;
+            const label = projectName || projects.find((item) => item.repoRoot === project)?.name || "";
+            const parent = project ? project.slice(0, project.lastIndexOf("/")) : "";
+            return <li key={project + ":" + path}><button type="button" className="mh-file-entry" title={project + " · " + path}
+              onClick={() => openFile({ path, root, project })}>
               <FileGlyph name={name} /><span className="mh-file-name">{name}</span>
-              {split >= 0 && <small className="mh-file-location">{path.slice(0, split)}</small>}
+              <small className="mh-file-location">{label && parent ? label + " · " + parent : label || path.slice(0, split)}</small>
             </button></li>;
           })}</ul>
-          {!searchResult.paths.length && <FileNotice>没有匹配的文件</FileNotice>}
+          {!(searchResult.hits ?? searchResult.paths).length && <FileNotice>没有匹配的文件</FileNotice>}
           {searchResult.truncated && <FileNotice>仅展示部分匹配项</FileNotice>}
         </> : <FileNotice error={matches?.error ?? directory?.error}>搜索文件中…</FileNotice>}
       </div>}
@@ -231,9 +241,12 @@ function BrowserPane({ context, hasTask, onSource }: {
 
 export function FileBrowser({ room }: { room: RoomDetail }) {
   const taskRoot = room.taskState.worktreePath;
+  const projects = room.projects ?? [];
   const [requestedSource, setSource] = useState<RoomFileSource>(taskRoot ? "task" : "repo");
   const source = requestedSource === "task" && taskRoot ? "task" : "repo";
+  const [project, setProject] = useState<string | undefined>(room.projectRoot ?? projects[0]?.repoRoot);
   const root = source === "task" ? taskRoot : undefined;
-  return <BrowserPane key={JSON.stringify([room.id, room.workspaceId, source, root])}
-    context={{ roomId: room.id, source, root }} hasTask={!!taskRoot} onSource={setSource} />;
+  return <BrowserPane key={JSON.stringify([room.id, room.workspaceId, source, root, project])}
+    context={{ roomId: room.id, source, root, project }} hasTask={!!taskRoot} onSource={setSource}
+    projects={projects} onProject={setProject} />;
 }

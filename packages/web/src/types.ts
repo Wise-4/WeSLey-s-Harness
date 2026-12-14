@@ -1,4 +1,4 @@
-import type { AcpConfigOptionView, AgentParticipant, DiffReviewVersion, LiveTurn, OverrideInput, RoomHistoryPage, RoomHistoryContext,
+import type { AcpConfigOptionView, AgentParticipant, DiffReviewVersion, LiveTurn, OverrideInput, RoomHistoryPage, RoomHistoryContext, WorkspaceProject,
   RoleProfile, RoomConversationRouting, RoomDisplayState, RoomEvent, RoomQueueItem, RoomRecord, RoomStatus } from "@myharness/shared";
 
 export type { LiveTurn, OverrideInput, RoomEvent, RoomHistoryPage };
@@ -47,6 +47,8 @@ export interface GitDiff {
 }
 
 export interface RoomDetail extends RoomSummary, RoomConversationRouting {
+  projectRoot?: string;
+  projects?: WorkspaceProject[];
   events: RoomEvent[];
   history?: RoomHistoryPage;
   historyContext?: RoomHistoryContext;

@@ -1,4 +1,4 @@
-import type { RoomStatus, TaskState, WsEnvelope } from "@myharness/shared";
+import type { RoomStatus, TaskState, WorkspaceProject, WsEnvelope } from "@myharness/shared";
 import type { RoomEvent, RoomEventInput, RoomRecord, WorkspaceRecord } from "../storage/store.js";
 import { HttpError } from "./inputs.js";
 import type { Job } from "./turn-runner.js";
@@ -6,6 +6,8 @@ import type { Job } from "./turn-runner.js";
 export interface RoomStateOperations {
   getRoom(id: string): RoomRecord;
   workspace(id: string): WorkspaceRecord;
+  project(room: RoomRecord): WorkspaceProject;
+  projectWorkspace(room: RoomRecord): WorkspaceRecord;
   job(id: string): Job | undefined;
   active(job: Job): boolean;
   current(job: Job): RoomRecord;

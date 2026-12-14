@@ -226,12 +226,13 @@ function WorkExperience({ workspaceId, disabled, onOpen }: {
   const [query, setQuery] = useState<{ beforeId?: number }>({});
   const [loading, setLoading] = useState(true);
   const [pending, setPending] = useState<number>();
+  const [archiveView, setArchiveView] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   useEffect(() => {
     const controller = new AbortController();
     const { beforeId } = query;
-    const params = new URLSearchParams({ workspaceId, limit: beforeId ? "6" : "2" });
+    const params = new URLSearchParams({ workspaceId, limit: beforeId ? "6" : "2", archive: archiveView ? "archived" : "active" });
     if (beforeId) params.set("beforeId", String(beforeId));
     setLoading(true);
     setError("");
@@ -246,7 +247,7 @@ function WorkExperience({ workspaceId, disabled, onOpen }: {
         else setError(errorText(cause));
       }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [workspaceId, query]);
+  }, [workspaceId, query, archiveView]);
 
   async function toggle(item: TaskMemory) {
     const excluded = !item.excluded;
@@ -270,7 +271,12 @@ function WorkExperience({ workspaceId, disabled, onOpen }: {
   }
 
   return <section aria-label="工作经验" className="mh-work-experience">
-    <h3>工作经验 <small>本项目</small></h3>
+    <h3>工作经验 <small>本项目</small>
+      <button type="button" className="mh-memory-link" aria-pressed={archiveView}
+        onClick={() => { setArchiveView(!archiveView); setQuery({}); }}>
+        {archiveView ? "返回在用经验" : "查看已归档经验"}
+      </button>
+    </h3>
     {error && <p role="alert">{error}</p>}
     {notice && <p role="status">{notice}</p>}
     {!error && !page?.cases.length && <p className="mh-memory-status">{page ? "暂时没有工作经验。" : "正在读取工作经验…"}</p>}
@@ -454,6 +460,49 @@ function formatImport(result: KnowledgeImportResult): string {
   return `新增 ${result.imported} · 更新 ${result.updated} · 未变 ${result.unchanged} · 清理 ${result.deleted}`;
 }
 
+function ArchiveIndexSearch() {
+  const [path, setPath] = useState(() => localStorage.getItem("myharness.v8.archive") ?? "");
+  const [query, setQuery] = useState("");
+  const [hits, setHits] = useState<Array<{ roomId: string; title: string; actorType: string; createdAt: number; content: string }>>();
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  async function search(event: FormEvent) {
+    event.preventDefault();
+    if (!query.trim()) return;
+    setBusy(true); setError(""); setHits(undefined);
+    try {
+      if (path.trim()) localStorage.setItem("myharness.v8.archive", path.trim());
+      const result = await api<{ hits: typeof hits }>("/maintenance/archive-query", {
+        body: { ...(path.trim() && { path: path.trim() }), query: query.trim() },
+      });
+      setHits(result.hits ?? []);
+    } catch (cause) { setError(errorText(cause)); }
+    finally { setBusy(false); }
+  }
+  return <details className="mh-memory-archive-index">
+    <summary>独立归档索引</summary>
+    <p className="harness-dialog-hint">只读查询 V8 离线索引。留空使用受控数据目录的 <code>archives/v8.sqlite</code>。原件不进入当前工作区记忆，也不会出现在默认目录。</p>
+    <form className="mh-memory-form" onSubmit={(event) => void search(event)}>
+      <input className="field harness-mono" aria-label="归档索引路径" placeholder="默认 archives/v8.sqlite" value={path}
+        onChange={(event) => setPath(event.currentTarget.value)} disabled={busy} />
+      <input className="field" aria-label="归档检索词" placeholder="按需检索旧会话" value={query}
+        onChange={(event) => setQuery(event.currentTarget.value)} disabled={busy} />
+      <button type="submit" className="button secondary" disabled={busy || !query.trim()}>
+        <Search size={15} aria-hidden="true" /> 查询
+      </button>
+    </form>
+    {error && <p className="harness-dialog-error" role="alert">{error}</p>}
+    {hits && <ul className="mh-memory-results" aria-label="独立归档结果">
+      {hits.map((hit, index) => <li key={hit.roomId + ":" + hit.createdAt + ":" + index}>
+        <div className="mh-memory-result-heading"><strong>{hit.title}</strong><time dateTime={new Date(hit.createdAt).toISOString()}>{dateFormat.format(hit.createdAt)}</time></div>
+        <p>{hit.content}</p>
+        <div className="mh-memory-result-footer"><span>{hit.actorType === "human" ? "操作者" : "Agent"} · 只读归档</span></div>
+      </li>)}
+      {!hits.length && <li className="mh-memory-status">没有匹配的归档记录。</li>}
+    </ul>}
+  </details>;
+}
+
 export function MemorySearch({ workspace, rooms, roomId, onClose, onOpen }: {
   workspace: Workspace;
   rooms: RoomSummary[];
@@ -471,6 +520,7 @@ export function MemorySearch({ workspace, rooms, roomId, onClose, onOpen }: {
   const detailRequest = useRef<AbortController | undefined>(undefined);
   const actionRequest = useRef<AbortController | undefined>(undefined);
   const [scope, setScope] = useState<MemoryScopeFilter>("workspace");
+  const [archiveView, setArchiveView] = useState(false);
   const [query, setQuery] = useState("");
   const [searched, setSearched] = useState("");
   const [offset, setOffset] = useState(0);
@@ -485,7 +535,8 @@ export function MemorySearch({ workspace, rooms, roomId, onClose, onOpen }: {
   const [notice, setNotice] = useState<{ text: string; error?: boolean }>();
   const roomNames = new Map(rooms.map(({ id, title }) => [id, title]));
   const context = { workspaceId: workspace.id, ...(roomId && { roomId }) };
-  const params = new URLSearchParams({ ...context, scope, limit: String(pageSize), offset: String(offset), ...(searched && { query: searched }) });
+  const params = new URLSearchParams({ ...context, scope, archive: archiveView ? "archived" : "active",
+    limit: String(pageSize), offset: String(offset), ...(searched && { query: searched }) });
   const listPath = `/memory?${params}`;
   const listKey = `${listPath}&revision=${revision}`;
   const list = listing?.key === listKey ? listing : undefined;
@@ -631,6 +682,13 @@ export function MemorySearch({ workspace, rooms, roomId, onClose, onOpen }: {
       `/memory/docs/${encodeURIComponent(docId)}/resync?${new URLSearchParams(context)}`, { method: "POST", signal })));
   }
 
+  function restoreDoc(docId: string) {
+    void mutate(async (signal) => {
+      await api(`/memory/docs/${encodeURIComponent(docId)}/restore?${new URLSearchParams(context)}`, { method: "POST", signal });
+      return "资料已恢复到默认目录。";
+    });
+  }
+
   function confirmRemoval() {
     if (!removal) return;
     const type = removal.kind === "doc" ? "docs" : "items";
@@ -648,6 +706,7 @@ export function MemorySearch({ workspace, rooms, roomId, onClose, onOpen }: {
     </header>
     <div className="mh-memory-body">
       <MemoryProfiles workspaceId={workspace.id} onSaved={refreshList} />
+      <ArchiveIndexSearch />
       <div className="mh-memory-tabs" role="tablist" aria-label="记忆范围">
         {scopes.map((item, index) => <button key={item} type="button" role="tab" id={`${viewId}-${item}`}
           aria-selected={scope === item} aria-controls={viewId} tabIndex={scope === item ? 0 : -1}
@@ -680,6 +739,10 @@ export function MemorySearch({ workspace, rooms, roomId, onClose, onOpen }: {
         {searched && <button type="button" className="button secondary" disabled={busy} onClick={() => {
           setQuery(""); setSearched(""); setOffset(0); closeDetail();
         }}>查看目录</button>}
+        <button type="button" className="button secondary" aria-pressed={archiveView} disabled={busy}
+          onClick={() => { setArchiveView(!archiveView); setOffset(0); setSearched(""); setQuery(""); closeDetail(); }}>
+          {archiveView ? "返回在用资料" : "已归档资料"}
+        </button>
       </div>
       {entry && <KnowledgeInput key={`${entry}:${scope}`} kind={entry} scope={scope} roomId={roomId} workspace={workspace}
         busy={busy} onSubmit={saveEntry} onClose={() => setEntry(undefined)} />}
@@ -696,7 +759,8 @@ export function MemorySearch({ workspace, rooms, roomId, onClose, onOpen }: {
           : !size ? <p className="mh-memory-status" role="status">{searched ? `未找到与「${searched}」相关的记录。` : "此范围暂无知识文档。"}</p>
           : page && "docs" in page ? <ul className="mh-memory-results" aria-label="知识文档目录">
             {page.docs.map((doc) => <li key={doc.docId}>
-              <div className="mh-memory-result-heading"><strong>{doc.title}</strong><time dateTime={new Date(doc.updatedAt).toISOString()}>{dateFormat.format(doc.updatedAt)}</time></div>
+              <div className="mh-memory-result-heading"><strong>{doc.title}</strong>{doc.archivedAt && <small>已归档</small>}
+                <time dateTime={new Date(doc.updatedAt).toISOString()}>{dateFormat.format(doc.updatedAt)}</time></div>
               {doc.summary && <p>{doc.summary}</p>}
               {doc.sourcePath && <code className="mh-memory-source-path">{doc.sourcePath}</code>}
               {doc.tags.length > 0 && <div className="mh-memory-tags">{doc.tags.map((tag) => <span key={tag}>{tag}</span>)}</div>}
@@ -705,7 +769,8 @@ export function MemorySearch({ workspace, rooms, roomId, onClose, onOpen }: {
                 <div className="mh-memory-actions">
                   <button type="button" className="button secondary" disabled={busy || detailPending}
                     onClick={() => { void readSection({ docId: doc.docId }); }}>查看章节</button>
-                  {!managedProfileDoc(doc.docId) && <>
+                  {doc.archivedAt ? <button type="button" className="button secondary" disabled={busy}
+                    onClick={() => restoreDoc(doc.docId)}>恢复资料</button> : !managedProfileDoc(doc.docId) && <>
                     {doc.sourcePath && <button type="button" className="button secondary" disabled={busy} onClick={() => resync(doc.docId)}>重新同步</button>}
                     <button type="button" className="button secondary" disabled={busy}
                       onClick={() => setRemoval({ kind: "doc", id: doc.docId, title: doc.title })}>删除文档</button>

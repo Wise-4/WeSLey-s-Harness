@@ -12,7 +12,7 @@
 
 ID 对应已注册角色。`neonRoleId` 可省略，指定时须与 `astraRoleId` 不同。`subagentRoleIds: []` 表示向调查与工程派单开放全部已注册角色。非空数组限定池内角色，允许包含主脑，ID 不重复。Neon 的花名册提供每个角色的 `id, handle, displayName, model, effort, rolePrompt` 和派单资格，未配置的模型或 effort 为 `null`。astra 可亲自实现，也可多次实例化同一角色。并发上限须为正安全整数，省略为 10。显式设置的进程级 `MYHARNESS_ACP_POOL_MAX` 仍约束所有房间。新房间默认由已注册的 Astra 接收，保留用户选择的默认团队。未配团队时仍支持单角色直聊。
 
-`POST /rooms/:id/messages` 接受 `{text, attachments?, fileReferences?, test?, reviewTaskHead?, mode?, expectedEpoch?}`，返回 202 和已记录的事件或排队项。显式收件人和点名优先，默认直接与 Astra 对话，详见下文。neon 主对话和直聊以注册仓库为工作目录，可执行本地编辑与命令。Diff 批注通过 `reviewTaskHead` 核对原审阅提交。用户提供的 `test` 优先于角色提出的回归命令，命令形状为 `{command,args,timeoutMs?}`。
+`POST /rooms/:id/messages` 接受 `{text, attachments?, fileReferences?, test?, reviewTaskHead?, mode?, expectedEpoch?}`，返回 202 和已记录的事件或排队项。文件引用为 `{source,path,project?}`；`project` 是成员项目的规范根，发送时按它重新校验并保留到 ACP 上下文，成员 B 独有的同名路径不会退回主项目。显式收件人和点名优先，默认直接与 Astra 对话，详见下文。neon 主对话和直聊以会话主项目为工作目录，可执行本地编辑与命令。Diff 批注通过 `reviewTaskHead` 核对原审阅提交。用户提供的 `test` 优先于角色提出的回归命令，命令形状为 `{command,args,timeoutMs?}`。
 
 运行中显式传 `mode: "queue"` 将独立消息排在当前工作之后，冻结收件人和访问模式，按 FIFO 消费。自动排队的追问绑定原任务，若委托已替换则停止派发。显式只读请求即使在双主脑房间也进入只读直聊，不更新长期记忆。同时指定 `mode:work`、`mode:steer` 或 `proposal` 返回 409。旧队列按原收件人投递，只读原话优先。缺少编辑授权的旧直聊按只读投递，不能抢走用户后来选择的焦点。普通组织消息传 `mode: "steer"` 时同时提交当前 `expectedEpoch`。服务端在同一事务保存操作者事件、媒体引用、验证命令与新的授权纪元，再撤销旧回合、核验进程退出并续跑。续跑从 `organization.steeringEventIds` 按顺序恢复纠偏内容，保留原任务来源、子任务产出、旁聊和队列。工作树初始化、待拍板、受管进程待核查、正在发布提交或纪元过期时，纠偏返回 409。
 
@@ -127,7 +127,7 @@ Astra 实现回合可调用 `save_worker_experience {nodeId,note,expectedRevisio
 
 ### 工作经验
 
-- `GET /memory/cases?workspaceId=…&beforeId=…&limit=…` 返回 `{cases:TaskMemory[],beforeId?}`，按最新来源事件倒序，仅一个工作区。默认 12，范围 1–50，`beforeId` 是排除式游标。字段以 [TaskMemory](packages/shared/src/task-memory.ts) 为准。`taskEventId` 绑定该次委托，`sourceEventId` 绑定当前原件，档案和任务分别管理。
+- `GET /memory/cases?workspaceId=…&beforeId=…&limit=…&archive=active|archived|all` 返回 `{cases:TaskMemory[],beforeId?}`，按最新来源事件倒序，仅一个工作区。`archive` 默认 `active`，已归档来源的工作经验不出现在默认列表，可切换查看；自动接手是显式历史请求，仍可检索已归档任务并标注。默认 12，范围 1–50，`beforeId` 是排除式游标。字段以 [TaskMemory](packages/shared/src/task-memory.ts) 为准。`taskEventId` 绑定该次委托，`sourceEventId` 绑定当前原件，档案和任务分别管理。
 - `POST /memory/cases/:sourceEventId` 仅接受 `{roomId,excluded:boolean}`，成功返回 `{changed:true}`。房间不匹配、归档或原件更新返回 409。排除只影响自动接手和接手详情，保留原始会话、普通检索及独立档案。
 - `task_memory_pending` 与原事件同时入库，`task_memories` 每次委托一行，`task_memory_fts` 可重建。`dependencies_json` 保存完整来源号用于撤销检查，展示的 `evidence` 最多 12 项。派工按来源事件截点还原。技术结果优先于后续简报暂停，修改必须有同委托、同验收修订和同树的成功测试与独立审核。讨论只记 `discussed`。历史回填依靠正式事件，普通直聊只接受当轮已标 `leadReply:true` 的成功可写答复。删房级联移除索引。
 
@@ -144,21 +144,22 @@ Astra 实现回合可调用 `save_worker_experience {nodeId,note,expectedRevisio
 - `memory_candidates` 按目标、工作区、键和正文去重。`memory_vectors` 是可重建的 BLOB 缓存，按来源类别和 ID 定位，记录模型、内容摘要和维数。推理与排序在后台执行，记录变更使旧向量失效，旧权限不能通过命中缓存恢复。删除房间会移除仍与来源一致的托管条目，保留人工改写。同键撤销时若上一版本依赖已删除的来源，只移除当前版本。
 - `memory.undone` 与条目更正使旧原生回合失效。经验证的新版本回执只适用于它自己的版本。新会话更改读写模式或从主脑调为普通角色时，不能接续先前权限下的原生会话。
 
-`workspaces,roles,rooms,events,room_role_sessions` 保存工作区、角色、房间和消息。`rooms.task_state_json` 保存团队槽位、组织阶段、节点、验证证据、Git 绑定及卡片。隔离子工作树沿用工作区的 `symlinkFiles` 副本和 `setupCommand`。节点可选 `workerSetup` 记录初始化状态、退出码及诊断。已完成初始化的节点沿原树恢复。重试未完成的初始化前核对冻结基线和暂存区。新波次复用目录时从主仓更新已核验的受保护副本。同一任务内，子树从主任务树复制这些文件，主仓其后的变化随下一波生效。子实例拥有独立 ACP 会话，避免覆盖同角色持久会话的游标。V7 数据原位迁移，保留事件、Git 绑定、角色覆盖、附件、已采纳方案的历史事件与记忆来源；旧工具信任和方案工作流表退役。
+`workspaces,workspace_projects,roles,rooms,events,room_role_sessions` 保存工作区、成员项目、角色、房间和消息。`workspace_projects` 以 `(workspace_id,repo_root)` 为主键保存规范成员根、显示名、默认分支、设置与顺序；`workspaces.repo_root` 对多项目工作区使用内部唯一键，公开记录由默认主项目回填 `repoRoot/defaultBranch/settings`。`workspaces.deleted_at` 是可恢复移除标记。`rooms.project_root` 持久化每个房间的主项目，旧库按原工作区根回填。`rooms.task_state_json` 保存团队槽位、组织阶段、节点、验证证据、Git 绑定及卡片。隔离子工作树沿用工作区的 `symlinkFiles` 副本和 `setupCommand`。节点可选 `workerSetup` 记录初始化状态、退出码及诊断。已完成初始化的节点沿原树恢复。重试未完成的初始化前核对冻结基线和暂存区。新波次复用目录时从主仓更新已核验的受保护副本。同一任务内，子树从主任务树复制这些文件，主仓其后的变化随下一波生效。子实例拥有独立 ACP 会话，避免覆盖同角色持久会话的游标。V7 数据原位迁移，保留事件、Git 绑定、角色覆盖、附件、已采纳方案的历史事件与记忆来源；旧工具信任和方案工作流表退役。
 
 `rooms.task_state_json` 中的 `organization.workerBatch` 保存冻结基线、派单节点 ID、父树起始快照及可选应用计划。批次和全部节点先于 MCP 派单回执持久化。隔离子提交与所属引用原子发布，恢复时核对引用、父提交与父树快照。若父树现场已变化，保留修改、标记冲突并交回 Astra。`worker_attempts` 以 turnId 去重，`worker_experience` 按 workspaceId 和 roleId 保存笔记与版本。
 
 `room_message_queue` 按房间和插入序号保存 FIFO。队列预览只返回 `id,text,roleIds,createdAt`，完整输入（含图片、文件引用、审阅提交与验证命令）留在 SQLite。每间上限 16 项，图片 Base64 累计上限 24 MiB。出队、写入 `human_message` 和更新房间任务状态在同一事务中完成。恢复检查结束并建立 MCP 入口后，可运行的队列继续消费；暂停、待拍板和进程复检中的房间等待恢复。显式房间 Stop 清空队列，单回合 Stop 和 daemon 关停保留队列。
 
-`knowledge_docs,memory_items,memory_fts` 保存可见域和 FTS5 检索索引。中文检索沿用一元、相邻二元词与英文标识符。个人偏好在 `<dataDir>/memory/preference.md`，项目事实在 `<dataDir>/memory/workspaces/<id>/facts.md`。读取档案使用 `GET /memory/profile`，facts 手动编辑要求 `expectedRevision`。偏好 PUT 返回 403。撤销用 `POST /memory/undo {roomId,eventId}`，同键冲突或重复撤销返回 409。
+`knowledge_docs,memory_items,memory_fts` 保存可见域和 FTS5 检索索引。`knowledge_docs.archived_at` 区分默认目录与已归档资料；托管偏好和项目事实不在知识文档目录中。中文检索沿用一元、相邻二元词与英文标识符。个人偏好在 `<dataDir>/memory/preference.md`，项目事实在 `<dataDir>/memory/workspaces/<id>/facts.md`。读取档案使用 `GET /memory/profile`，facts 手动编辑要求 `expectedRevision`。偏好 PUT 返回 403。撤销用 `POST /memory/undo {roomId,eventId}`，同键冲突或重复撤销返回 409。
 
 ## 其他工作台入口
 
-- `GET/POST /workspaces`：列出/注册本地 Git 仓库工作区
-- `PATCH /workspaces/:wsId`：更新 `WorkspaceSettings`，省略字段保留，`setupCommand: null` 清除命令。
+- `GET /workspaces` 默认列出未移除工作区；`?includeDeleted=1` 同时返回软删除项及其 `deletedAt`。`POST /workspaces` 接受 `{name,projectRoots,primaryProjectRoot}`，一次事务保存一个多项目工作区；单项目仍兼容 `{name,repoRoot}`。所有根先规范化、去重并验证，任一失败不写入任何工作区。
+- `PATCH /workspaces/:wsId` 接受 `{name?,projectRoots?,primaryProjectRoot?,symlinkFiles?,setupCommand?,opener?}`。成员增删在一次事务内完成；仍被房间绑定的成员不能移除；默认主项目只影响新房间，已有房间的 `projectRoot` 不变。项目设置按成员保存，切换默认主项目不会把原主项目的初始化命令或环境文件复制给新主项目。异步校验期间工作区被移除时返回 404，不复活。
+- `DELETE /workspaces/:wsId` 为可恢复软删除。存在执行、队列或运行中终端时返回 409。保留房间、事件、任务状态、Git 绑定、记忆与本地目录。`POST /workspaces/:wsId/restore` 恢复。已移除工作区的房间读取和写入统一返回 404。
 - `POST /workspaces/:wsId/open`：接收 `{worktreeId?}`，只打开该工作区的注册仓库或已验证的任务工作树，按工作区的 `opener` 选择系统打开器、`code` 或 `agy`。无需传入客户端路径或命令。
 - `GET /workspaces/:wsId/worktrees`：返回 `ManagedWorktree[]`，包含 ID、路径、分支、HEAD、状态与关联房间。只纳入 Git 注册、所有权和目录均一致的持久任务工作树。
-- `GET /workspaces/:wsId/branches`：只读列出主仓库本地分支，返回 `{defaultBranch, current?, branches: string[]}`。`current` 是当前检出的本地分支；命令使用隔离 Git 环境变量，不经过 shell。
+- `GET /workspaces/:wsId/branches?project=<绝对根>`：只读列出指定成员项目的本地分支，返回 `{defaultBranch, current?, branches: string[]}`。缺省使用默认主项目。`current` 是当前检出的本地分支；命令使用隔离 Git 环境变量，不经过 shell。
 - `DELETE /workspaces/:wsId/worktrees/:id`：接收 `{expectedHead, confirmDirty?}`，清理已完成或废弃且无活跃进程的工作树，保留分支与记录。脏工作树二次确认后移至 daemon 同卷归档，返回 `{id, removed, archivePath?}`。
 - `GET /workspaces/directories?path=<绝对路径>`：工作区选择器列出当前目录的可见子目录和 Git 标识，默认浏览用户主目录。返回 `{path, name, parent?, isRepository, entries:[{name,path,isRepository}], shortcuts:[{label,path}]}`，选择结果仍由注册接口验证。
 - `GET/POST /roles` 列出或创建角色。通过 `PUT /roles/:roleId` 更新配置。
@@ -166,20 +167,24 @@ Astra 实现回合可调用 `save_worker_experience {nodeId,note,expectedRevisio
 - `GET /roles/presets` 返回本机角色预设 `[{id,label,acpCommand,acpArgs,recent}]`。可用 ID 为 `agy`、`codex-acp`、`claude-agent-acp`，npm 适配器使用已安装的 Node 入口。`recent` 为同一启动命令和参数下各注册角色最近回复中的 `{roleId,profileVersion,configOptions}[]`，仅含匹配当前版本的模型、深度和速度。新回复、实时回合和首个流式分片带 `profileVersion`，缺版本的历史仅匹配初始版本 1。选项按型号匹配，HTTP 422 后该型号失去确认，直到重新探测成功或由用户显式改为手工设置。提交提示词之前按最终 ACP 回执校验实际生效的配置。
 - `GET /roles/presets/:presetId/options?model=<模型 ID>` 返回 `{configOptions}`。角色管理与房间覆盖共用预设探测。未指定型号时，支持 `session/options` 的适配器可直接返回默认型号、思考深度和速度。当前型号可复用同一份有效回执。切换到其他型号或缺少查询能力时，在临时会话应用后读取。成功结果按预设和模型缓存 60 秒，`refresh=1` 强制重拉。显式设置的无效值报错，房间切换至不同模型时仅沿用该模型支持的全局思考深度与速度。
 - Codex ACP 预设探测与运行共用宿主选择。优先使用 `CODEX_PATH`，其次为 `MYHARNESS_CODEX_EXECUTABLE`、绝对 PATH 条目中的 Codex 可执行文件，缺失时采用适配器内置版本。对已有角色同样生效。宿主负责加载个人及项目指令，myHarness 通过 ACP 传入角色 Prompt。
-- `GET/POST /workspaces/:wsId/rooms` 列出或新建房间。列表默认 `?archive=active`，另支持 `archived` 和 `all`。房间的 `archivedAt` 是毫秒时间戳或 null。
+- `GET/POST /workspaces/:wsId/rooms` 列出或新建房间。列表默认 `?archive=active`，另支持 `archived` 和 `all`。房间的 `archivedAt` 是毫秒时间戳或 null。新建房间接受 `{title,projectRoot?}`；`projectRoot` 必须是工作区成员，缺省为默认主项目。房间记录持久化 `projectRoot`，旧房间在迁移时回填。
 - `POST /rooms/:id/archive` 和 `/restore` 更新房间归档状态。归档要求房间空闲且没有待处理的任务、队列或进程核查。重复请求幂等。房间与工作区活动推送同步归档变更。归档房内对话与 Diff 批注只读。发送消息（含点名、排队和纠偏）、新增或修改批注、删除批注、交办整改和核销均返回 409，并提示先点击「恢复房间」。恢复后可继续原任务的交互。
 - `GET /workspaces/:wsId/room-search?query=…&beforeId=…&limit=…` 搜索本工作区房名和已落盘的 `human_message` / `agent_message` 正文，包含归档房。回应 `{hits,beforeId?}`，条目含 `roomId,title,archivedAt,eventId,snippet`。房名命中时 `eventId` 为 null。查询最多 512 个 UTF-8 字节，默认每页 20 条，上限 50。SQLite 在迁移事务中回填 `room_search_entries` 与 FTS5 索引，后续随写入、改名和删除更新。
 - `DELETE /rooms/:id` 删除房间时先核查受管工作树与进程，脏工作树仍返回 409。删除成功后回收该房间未被检出、且 tip 已可从工作区注册默认分支到达的任务分支。归档工作树和含未合入提交的分支保留。新 checkpoint 引用按 `refs/myharness/checkpoints/<roomId>/<uuid>/{index,worktree}` 归属房间；旧版匿名 UUID 引用缺少归属记录，自动回收跳过。普通工作树清理、批量 prune 与删房相互独立。
-- `GET /rooms/:roomId/diffs?source=task|working_tree|branch&ref=<本地分支>`：只读对比源。`task` 返回当前房间任务 Worktree 相对 `baseCommitSha` 的 Diff，支持行内批注；`working_tree` 返回主仓库工作目录（暂存与未暂存）相对 `HEAD` 的 Diff；`branch` 返回主仓库默认分支（或 `HEAD`）与所选本地分支的三点 Diff。响应为 `DiffSourceResult`：`{source, base, target, stat, files, patch, reviewable}`。`ref` 仅用于 `branch`，先经 `check-ref-format --branch` 与 `--end-of-options` 校验，只接受本地分支名，拒绝选项注入与任意 rev 表达式。非 `task` 源 `reviewable: false`。
+- `GET /rooms/:roomId/diffs?source=task|working_tree|branch&ref=<本地分支>&project=<绝对根>`：只读对比源。`task` 只返回当前房间主项目的任务 Worktree 相对 `baseCommitSha` 的 Diff，支持行内批注；`working_tree` 和 `branch` 使用 `project` 指定的成员项目根，缺省为房间主项目。响应为 `DiffSourceResult`：`{source, base, target, stat, files, patch, reviewable}`。`ref` 仅用于 `branch`，先经 `check-ref-format --branch` 与 `--end-of-options` 校验，只接受本地分支名，拒绝选项注入与任意 rev 表达式。非 `task` 源 `reviewable: false`。
 - 任务 Diff 附 `review: {id,head,tree,dispatchable}`。版本绑定房间、任务分支、基线、HEAD、暂存区、工作树和补丁。SQLite 表 `diff_review_notes` 保存经补丁核实的原始行、批注版本和整改归属。旧版浏览器草稿仍可在匹配原锚点时填入消息。
 - `GET /rooms/:id/diff-review` 返回 `{notes}`。`POST` 接受 `{version,anchor:{path,side,line},body}`，side 为 before 或 after，正文最多 2,000 字符。`PATCH /:noteId` 接受 `{revision,body}`，`DELETE /:noteId` 接受 `{revision}`，已交办批注冻结。
 - 在同一批注路径下，`POST /dispatch` 接受 `{version,notes:[{id,revision}]}`，单批最多 20 条。要求当前任务 Diff 已验收且快照一致。交办事件与任务在 SQLite 中一起提交。整改回合可在原受管任务分支上产生中间提交。检查点核验新 HEAD 是回合开始时 HEAD 的后代。终审核验被验收的 HEAD 包含原交办提交，两次检查都覆盖新增提交历史中的受保护路径。提交归因使用房间和交办事件，比较原批注树与验收树后写入结果。`POST /:noteId/resolve` 接受 `{version,revision}`，操作者在同任务、包含整改产出的已验收版本上核销。重复、陈旧或整批无内容变化时返回 409。
 - `POST /rooms/:roomId/task/reset`：无活跃任务时清空任务上下文并回到 `idle`。保留房间设置、聊天历史和记忆，递增 `mandateEpoch` 并广播空 `diff.updated`。若现存任务工作树包含未交付改动，或稳定目录中的任务提交尚未合入注册默认分支，返回 `409`。目录已从磁盘删除时允许解绑。
 - `GET /rooms/:roomId/delivery/preflight`：对已审计的 `finalCommitSha` 和工作区默认分支执行 `git merge-tree` 预检，返回 `DeliveryPreview`（两端提交、合并方式、冲突路径）。
 - `POST /rooms/:roomId/delivery/merge`：接收 `{expectedDefaultHead, expectedTaskHead}`，重复预检并核对两端 ref、索引、默认分支检出状态与主目录现场，只在条件仍满足时执行本地快进或普通合并。冲突或现场变化返回 `409`，保留未提交改动。
-- `GET /rooms/:roomId/files?source=repo|task&path=<相对目录>&root=<预期根目录>` 与 `/files/content`：只读目录与源码预览，返回共享 `RoomFileDirectory` 或 `RoomFileContent`。根只能是已注册仓库或受管任务 worktree。拒绝越界、Git 元数据、嵌套仓库、符号链接、硬链接和忽略路径。源码只读 UTF-8 文本，限制 256 KiB。
-- `GET /rooms/:roomId/files?source=repo|task&query=<子串>`：返回 `RoomFileSearch`，用同样的可见性边界查找仓库相对文件路径，结果有界。文件引用的 `{source, path}` 在发送时重新校验。
-- `GET /memory?scope=…&workspaceId=…&roomId=…&query=…&limit=…&offset=…`：无查询时返回 `{docs: KnowledgeDoc[]}`，搜索时返回 `{hits: ScopedMemoryHit[]}`。可选分页参数，默认 20 条，最多 100 条。
+- `GET /rooms/:roomId/files?source=repo|task&path=<相对目录>&root=<预期根目录>&project=<绝对根>` 与 `/files/content`：只读目录与源码预览，返回共享 `RoomFileDirectory` 或 `RoomFileContent`。`project` 必须是工作区成员，缺省为房间主项目；`task` 仍只读主项目任务 worktree。响应携带 `project`（规范根身份）与 `projectName`。拒绝越界、Git 元数据、嵌套仓库、符号链接、硬链接和忽略路径。源码只读 UTF-8 文本，限制 256 KiB。
+- `GET /rooms/:roomId/files?source=repo|task&query=<子串>&project=<绝对根>`：返回 `RoomFileSearch`。`source=repo` 且省略 `project` 时跨全部成员项目搜索，`hits` 每项携带规范根 `project`、显示名 `projectName` 和相对 `path`；同名目录不会合并。文件引用使用 `{source,path,project?}`，发送时按 `project` 重新校验并读取对应根。
+- `GET /memory?scope=…&workspaceId=…&roomId=…&query=…&limit=…&offset=…&archive=active|archived|all`：无查询时返回 `{docs: KnowledgeDoc[]}`，搜索时返回 `{hits: ScopedMemoryHit[]}`。`archive` 默认 `active`，归档资料不出现在默认目录，但可切换查看或用搜索按需检索。可选分页参数，默认 20 条，最多 100 条。
+- `POST /memory/docs/:docId/archive` 与 `/restore`：归档或恢复知识库笔记和导入文档。托管偏好与项目事实（`memory-profile:` 文档）明确拒绝单独归档，不能被这两个接口修改。
+- `GET /maintenance/archive-preview?before=<ISO>&workspaceId=…`：返回一次性归档范围计数。自动范围只纳入 `createdAt` 和 `updatedAt` 都早于截止时间、尚未归档且无执行/队列/终端的房间，以及截止前未归档的非托管知识文档。可追加重复 `roomId`/`docId` 查询参数预览显式白名单。
+- `POST /maintenance/archive`：接受 `{before,workspaceId?,roomIds?,docIds?,confirm:true}`。显式数组必须是字符串数组，空数组表示零项，绝不回退为全选；未知、已归档或忙碌项返回 409。归档只写 `archived_at`，不修改任务状态、Git 绑定、偏好或项目事实。归档完成后向房间和所有工作区订阅推送 `room.state_changed`，携带新的 `archivedAt`。
+- `POST /maintenance/archive-query`：接受 `{path?,query}`，只读查询独立 V8 索引。省略 `path` 时使用受控数据目录的 `archives/v8.sqlite`；文件不存在返回 404，不自动创建，也不读取原 V8 库。
 - `GET /memory/section`：接受相同的工作区/房间上下文和 `itemId` 或 `docId`（可加 `sectionPath`），返回受限的 `MemorySectionResult`。
 - `POST /memory/notes`：接收 `{scope,workspaceId?,roomId?,title,text,tags?}`，返回创建的 `KnowledgeDoc`。工作区和房间层须提供对应上下文，房间须归属于给定工作区。
 - `POST /memory/import-path`：接收 `{scope,workspaceId?,path,tags?}`，作用域限 `workspace` 或 `global`。`path` 为用户选定的绝对路径，返回 `{imported,updated,unchanged,deleted}`。支持 `.md`、`.markdown`、`.txt` 和递归目录。

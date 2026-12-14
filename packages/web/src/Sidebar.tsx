@@ -26,6 +26,8 @@ interface SidebarProps {
   onRoomChange(id: string): void;
   onAddWorkspace(): void;
   onWorkspaceSettings(workspace: Workspace): void;
+  onDeleteWorkspace(workspace: Workspace): void;
+  onOpenRemovedWorkspaces(): void;
   onAddRoom(): void;
   onConfigureTeam(): void;
   onManageRoles(): void;
@@ -146,6 +148,7 @@ export function Sidebar({
   workspaces, roles, rooms, readActivity, theme, profile, workspaceId, roomId, archivesOpen,
   onWorkspaceChange, onRoomChange, onAddWorkspace, onWorkspaceSettings, onAddRoom, onManageRoles, onRenameRoom, onDeleteRoom,
   onArchiveRoom, onToggleArchives, onSearchResult, onConfigureTeam, onOpenProfile, onInstructions, onThemeChange, onReading, onCollapseSidebar,
+  onDeleteWorkspace, onOpenRemovedWorkspaces,
 }: SidebarProps) {
   const [menu, setMenu] = useState<OpenMenu>();
   const [searchWorkspace, setSearchWorkspace] = useState<string>();
@@ -163,9 +166,13 @@ export function Sidebar({
   }
 
   const items: MenuItem[] = menu?.kind === "workspace" ? [
-    ...workspaces.map((item) => ({ key: item.id, label: item.name, detail: item.defaultBranch, Icon: FolderGit2,
+    ...workspaces.map((item) => ({ key: item.id, label: item.name,
+      detail: `${item.projects && item.projects.length > 1 ? item.projects.length + " 个项目 · " : ""}${item.repoRoot}`,
+      Icon: FolderGit2,
       selected: item.id === workspaceId, run: () => onWorkspaceChange(item.id) })),
     ...(workspace ? [{ key: "workspace-settings", label: "工作区设置", Icon: Settings2, run: () => onWorkspaceSettings(workspace) }] : []),
+    ...(workspace ? [{ key: "remove-workspace", label: "移除工作区", Icon: Trash2, danger: true, run: () => onDeleteWorkspace(workspace) }] : []),
+    { key: "restore-workspace", label: "恢复已移除工作区", Icon: ArchiveRestore, run: onOpenRemovedWorkspaces },
     { key: "add-workspace", label: "添加工作区", Icon: Plus, run: onAddWorkspace },
   ] : menu?.kind === "theme" ? [
     ...themes.map((item) => ({ key: item.id, label: item.label, swatch: item.swatch,
@@ -246,14 +253,18 @@ export function Sidebar({
                   const selected = item.id === roomId;
                   const unread = !selected && readActivity !== undefined && (item.lastActivityId ?? 0) > (readActivity[item.id] ?? 0);
                   const { label: status } = roomHeadline(item, roles);
+                  const project = workspace?.projects?.find(({ repoRoot }) => repoRoot === item.projectRoot);
+                  const multiProject = (workspace?.projects?.length ?? 0) > 1;
                   return <li key={item.id} className="harness-room-row" data-selected={selected || undefined}>
                     <button className="harness-room-link" type="button" aria-current={selected ? "page" : undefined}
-                      aria-label={`${item.title}，${status}${unread ? "，有未读消息" : ""}`} title={`${item.title} · ${status}`}
+                      aria-label={`${item.title}，${multiProject && project ? project.name + "，": ""}${status}${unread ? "，有未读消息" : ""}`}
+                      title={`${item.title} · ${project ? project.name + " · " + project.repoRoot + " · " : ""}${status}`}
                       onClick={() => onRoomChange(item.id)}>
                       <span className="harness-room-indicator" aria-hidden="true">
                         {id === "merge" ? <GitMerge size={13} /> : id === "archived" ? <Archive size={13} /> : <i />}
                       </span>
                       <strong>{item.title}</strong>
+                      {multiProject && project && <small className="harness-room-project">{project.name}</small>}
                       {unread && <i className="harness-room-unread" aria-hidden="true" />}
                     </button>
                     <button className="icon-button harness-room-menu" type="button" aria-label={`房间操作 ${item.title}`} aria-haspopup="menu"

@@ -100,6 +100,10 @@
   background: transparent; font-size: 13px;
 }
 .harness-room-link strong { flex: 1; font-weight: 425; }
+.harness-room-project {
+  flex: 0 1 auto; max-width: 84px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--muted); font: 500 var(--fs-meta)/1.2 var(--mono); opacity: .82;
+}
 .harness-room-indicator { display: grid; place-items: center; flex: 0 0 13px; color: var(--inbox-tone); }
 .harness-room-indicator i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 .harness-inbox-group[data-group="idle"] .harness-room-indicator i { width: 9px; height: 9px; border: 1.3px solid currentColor; background: transparent; opacity: .72; }
@@ -153,7 +157,7 @@
 .harness-navigation-item[data-danger="true"] > svg { color: var(--danger); }
 .harness-navigation-item > span { display: grid; gap: 1px; min-width: 0; flex: 1; }
 .harness-navigation-item strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 540; }
-.harness-navigation-item small { color: var(--faint); font: var(--fs-meta) var(--mono); }
+.harness-navigation-item small { color: var(--faint); font: var(--fs-meta) var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .harness-navigation-item .harness-menu-check { color: var(--accent-ink); }
 .harness-theme-swatch { width: 13px; height: 13px; flex: none; border: 1px solid var(--outline); border-radius: 4px; }
 
@@ -365,6 +369,10 @@
 .harness-folder-selected { display: grid; gap: 5px; max-height: 140px; margin: 0; padding: 0; overflow-y: auto; list-style: none; }
 .harness-folder-selected li { display: flex; align-items: center; justify-content: space-between; min-width: 0; gap: 8px; }
 .harness-folder-selected li > span { display: grid; min-width: 0; gap: 3px; font-size: var(--fs-control); }
+.harness-folder-selected li > label { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+.harness-folder-selected li > label > span { display: grid; min-width: 0; gap: 2px; font-size: var(--fs-control); }
+.harness-folder-selected li strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.harness-folder-selected li small { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .harness-folder-selected small { color: var(--muted); font-size: var(--fs-meta); overflow-wrap: anywhere; }
 
 .harness-folder-list li > button {
