@@ -129,18 +129,26 @@
 .mh-memory-workspace { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; padding: 8px 6px 0; }
 .mh-memory-workspace > header, .mh-candidate-notice { display: flex; justify-content: space-between; align-items: center; gap: 7px; }
 .mh-memory-workspace :is(h2, h4, p) { margin: 0; overflow-wrap: anywhere; }
-.mh-memory-workspace h2 { font-size: 16px; font-weight: 620; }
+.mh-memory-workspace h2 { font-size: 20px; line-height: 1.4; font-weight: 600; letter-spacing: -.02em; }
 .mh-memory-workspace :is(small, time) { font-size: 12px; color: var(--muted); }
 .mh-memory-workspace [data-semantic] { display: flex; align-items: center; gap: 6px; margin-top: 5px; }
 .mh-memory-workspace [data-semantic] > i { width: 6px; height: 6px; border-radius: 50%; background: var(--faint); }
 .mh-memory-workspace [data-semantic="ready"] > i { background: var(--good); }
 .mh-memory-workspace :is([data-semantic="indexing"], [data-semantic="unavailable"]) > i { background: var(--warning); }
 .mh-pending-memory, .mh-candidate-notice {
-  border-radius: 11px; background: var(--warning-soft); padding: 13px 14px; font-size: 13px; line-height: 1.65;
+  border-radius: var(--radius-md); background: var(--code-bg); padding: 13px 14px; font-size: 13px; line-height: 1.65;
 }
-.mh-pending-memory { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); }
+.mh-pending-memory { display: grid; gap: 7px; grid-template-columns: minmax(0, 1fr); border: 1px solid var(--line); }
+.mh-pending-memory .mh-memory-actions { margin-top: 3px; gap: 8px; }
+.mh-pending-memory .button.secondary, .mh-memory-workspace .mh-memory-profile > header .button {
+  background: none; box-shadow: none; color: var(--muted); border-color: transparent;
+}
+.mh-pending-memory .button.secondary:hover:not(:disabled), .mh-memory-workspace .mh-memory-profile > header .button:hover:not(:disabled) {
+  background: var(--hover); color: var(--text);
+}
 .mh-pending-memory h4 { font-size: 15px; font-weight: 600; text-wrap: pretty; }
-.mh-candidate-label { display: flex; align-items: center; gap: 6px; color: var(--warning); font-size: 12px; }
+.mh-candidate-label { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+.mh-candidate-label svg { color: var(--warning); }
 .mh-memory-link {
   display: inline-flex; align-items: center; gap: 5px; color: var(--accent-ink); font-size: 12px; border: 0;
   padding: 3px 0; background: none; line-height: 1.5; justify-self: start; text-align: start; overflow-wrap: anywhere;
@@ -160,13 +168,13 @@
 .mh-memory-workspace .mh-memory-profile {
   border: 0; border-radius: 0; background: none; padding: 14px 0 8px; border-top: 1px solid var(--line); gap: 8px;
 }
-.mh-memory-workspace .mh-memory-profile h3 { font-size: 14px; }
+.mh-memory-workspace .mh-memory-profile h3 { font-size: 15px; font-weight: 600; }
 .mh-memory-workspace .mh-memory-profile-text {
-  padding: 10px; border-radius: 8px; background: var(--elevated); max-height: 12rem; white-space: normal;
+  padding: 3px 0; border: none; border-radius: 0; background: transparent; max-height: 14rem; white-space: normal;
 }
 .mh-memory-workspace .mh-memory-profile pre { font-family: inherit; font-size: 13px; line-height: 1.7; }
-.mh-memory-workspace .mh-memory-profile-text .mh-message-markdown { margin: 0; color: var(--muted); font-size: 13px; }
-.mh-memory-workspace .mh-memory-profile-text .mh-message-markdown :is(h1,h2,h3) { font-size: 13px; color: var(--text); }
+.mh-memory-workspace .mh-memory-profile-text .mh-message-markdown { margin: 0; color: var(--muted); font: 14px/1.65 var(--sans); }
+.mh-memory-workspace .mh-memory-profile-text .mh-message-markdown :is(h1,h2,h3) { font-size: 14px; color: var(--text); }
 .mh-memory-workspace pre.mh-memory-profile-text { white-space: pre-wrap; }
 .mh-memory-evidence summary { cursor: pointer; color: var(--muted); font-size: 12px; }
 .mh-memory-evidence > div { display: grid; gap: 4px; padding: 10px 0 6px; font-size: 13px; }
@@ -174,6 +182,12 @@
 .mh-memory-evidence .mh-memory-actions { justify-content: space-between; }
 .mh-memory-evidence .mh-memory-actions button:last-child { color: var(--muted); }
 .mh-candidate-count {
-  background: var(--warning-soft); color: var(--warning); min-width: 17px; line-height: 17px;
+  background: var(--warning-soft); color: var(--warning); min-width: 16px; line-height: 16px;
   padding-inline: 3px; border-radius: 6px; font-size: 11px; font-weight: 600;
+}
+
+@container stage (min-width: 560px) {
+  .mh-memory-workspace { max-width: 840px; margin-inline: auto; padding: 12px 18px; }
+  .mh-memory-workspace h2 { font-size: 24px; }
+  .mh-pending-memory { padding: 16px 18px; }
 }

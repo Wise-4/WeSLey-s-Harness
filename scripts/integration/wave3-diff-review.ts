@@ -280,6 +280,17 @@ async function verify() {
         await refresh.click();
         await stage.getByRole("button", { name: "交办整改（1）" }).waitFor();
         assert(await compose.isEnabled());
+        const gitHeaders = page.getByRole("button", { name: "Git 文件头" });
+        const rawPath = page.locator(".mh-inspector-patch").getByText(/^diff --git /u);
+        await gitHeaders.waitFor();
+        assert.equal(await rawPath.count(), 0);
+        await gitHeaders.click();
+        await rawPath.first().waitFor();
+        await page.getByRole("button", { name: "Split", exact: true }).click();
+        await rawPath.first().waitFor();
+        await gitHeaders.click();
+        assert.equal(await rawPath.count(), 0);
+        await page.getByRole("button", { name: "Unified", exact: true }).click();
         await page.getByRole("button", { name: `添加批注 ${filename} 变更后第 1 行` }).click();
         await page.getByRole("textbox", { name: /行内批注/ }).fill(fixNote);
         const saved = page.waitForResponse((response) => response.url().endsWith(endpoint) && response.request().method() === "POST");

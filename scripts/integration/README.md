@@ -30,7 +30,7 @@ pnpm p2:accept
 | `wave2-composer-browser.ts` | Chromium 真实键盘、剪贴板和中文合成，验证列表、文件角色补全、附件、切房和 Diff 草稿 |
 | `wave3-steering.ts` | Chromium 两种发送方式、纠偏正文与附件的实际 ACP prompt、已完成节点保留、验证与独立审查中断、FIFO、并发纪元门禁及重启 |
 | `wave3-decision.ts` | HTTP / SQLite 单次消费、预设附补充与自定义答复，返工上限只读复审中纠偏和更新验证命令，Chromium 提交与刷新回显 |
-| `wave3-diff-review.ts` | Git 行锚点和版本核验、生产包交办、归档访问和恢复、整改中纠偏与中间提交归因、人工核销、旧草稿、验收树无变化或改写提交历史的拒绝路径、受保护路径历史核验、换端口重启 |
+| `wave3-diff-review.ts` | Git 文件头显示与隐藏、单双栏切换、行锚点和版本核验、生产包交办、归档访问和恢复、整改中纠偏与中间提交归因、人工核销、旧草稿、验收树无变化或改写提交历史的拒绝路径、受保护路径历史核验、换端口重启 |
 | `wave3-worker-setup.ts` | 两个并行 worker 的真实 pnpm 离线安装和局部测试、主仓配置在派单期间变化时的副本一致性、失败重试、Stop 恢复与人工暂存保护 |
 | `wave3-room-search.ts` | SQLite 旧库回填和增量索引、跨工作区隔离、归档写入 409、恢复输入、直达归档原文与相邻消息、二次跳转、Worker 按需启停、取消旧请求和失败后显式重试 |
 | `wave3-primary-sessions.ts` | 换端口跨波次的 ACP 会话 ID、只读终审隔离、稳定工作树切换、跨波次配置更新与旧目录保护、Chromium 手动重置 |
@@ -88,7 +88,8 @@ node --import tsx scripts/integration/history-jump-benchmark.ts --primary --size
 
 | 名称 | 核对的用户路径 |
 | --- | --- |
-| astra-workbench-browser | 短答、Markdown 长答、引用追问、同一委托两次 38/38、未测项和原文、并行进度、独立停止请求及窄屏显示。 |
+| astra-reading-browser | 生产构建中验证三种字体、字号与恢复默认，核对面板对齐、输入区高度、分段用时和总用时。鼠标与键盘双向换位，检查草稿、长对话锚点、独立宽度、刷新和 320 至 1051 像素下的目录与抽屉，核验没有额外写请求。 |
+| astra-workbench-browser | 短答、Markdown 长答、引用追问、候选文件与未测项、原文、并行进度、独立停止、窄屏显示和滚动回底。查看进展以及拖动换位不预取 Diff。 |
 | astra-memory-browser | 候选确认、改写、忽略和撤销。检查跨项目归档原话、返回锚点、编辑时的版本冲突与索引状态。 |
 | astra-recall | 可写直聊自动沉淀、临时与只读反例、撤销后重放、推断需确认、同一角色降级、跨项目只读、续接后不得把外部原件变成提案、删除后撤销不得复活。 |
 | astra-preferences | 分句长期偏好、临时与否定反例、同义重复、替换前版本核对、旧库迁移、跨房确认与删除后重放。 |

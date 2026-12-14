@@ -270,6 +270,8 @@ console.log("decision fixture passed");
           assert.deepEqual(response.request().postDataJSON(), expected);
         }
         async function checkHistory(page: Page, room: Room, payload: DecisionInput, label?: string) {
+          await page.getByRole("tab",{name:"记录"}).click();
+          assert.equal(await page.locator(".mh-timeline .mh-decision").count(),0);
           const id = room.events.find(event => event.kind === "decision_requested" && (event.payload as DecisionCard).id === payload.cardId)!.id;
           const card = page.locator(`.mh-decision#event-${id}`);
           await card.getByText("已拍板", { exact: true }).waitFor();

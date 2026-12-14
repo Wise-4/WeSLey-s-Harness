@@ -6,13 +6,14 @@ import { routingCapabilityLimit, speedTierValues, suggestedTeam, summarizeWorker
 import { api, ApiError, errorText, roomPath, workspacePath } from "./api.js";
 import { avatarGlyph, avatarPresets, RoleAvatar } from "./Avatar.js";
 import { readDefaultTeam, saveDefaultTeam } from "./preferences.js";
+import { applyReading, readingKeys, readingOptions, readingPreferences, type Reading } from "./themes.js";
 import { roleOptions, statusLabels, type ConfigOption, type DirectoryListing, type OverrideInput,
   type RoleInput, type RolePreset, type RoomDetail, type RoomSummary, type Workspace } from "./types.js";
 import "./navigation.css";
 import "./delivery.css";
 
 export type DialogRequest =
-  | { kind: "workspace" | "room" }
+  | { kind: "workspace" | "room" | "reading" }
   | { kind: "detachProcesses"; roomId: string; title: string; acknowledgement: PreviousProcessAcknowledgement }
   | { kind: "workspaceSettings" | "worktrees"; workspace: Workspace }
   | { kind: "delivery"; room: RoomSummary }
@@ -107,6 +108,35 @@ function Modal({ title, context, actions, wide, children }: {
       {children}
     </dialog>
   );
+}
+
+function ReadingSettings({ close }: { close(): void }) {
+  const [settings, setSettings] = useState(() => readingPreferences());
+  function choose(next: Reading) {
+    setSettings(next);
+    applyReading(next, true);
+  }
+  return <div className="harness-dialog-body harness-reading">
+    <div className="harness-type-sample">
+      <strong>从上次的进度继续</strong>
+      <p>已核对 60 条记录。时间相同时，按 <code>record_id</code> 排序。</p>
+    </div>
+    {readingKeys.map(key => {
+      const { label, choices } = readingOptions[key];
+      return <div className="harness-type-choice" role="group" aria-label={label} key={key}>
+        <span aria-hidden="true">{label}</span>
+        <div className="mh-display-switch">
+          {Object.entries(choices).map(([id, text]) => <button key={id} type="button" aria-pressed={settings[key] === id}
+            data-dialog-focus={key === "face" && settings[key] === id || undefined}
+            onClick={() => choose({ ...settings, [key]: id })}>{text}</button>)}
+        </div>
+      </div>;
+    })}
+    <footer>
+      <button className="button secondary" type="button" onClick={() => choose(readingPreferences({}))}>恢复默认</button>
+      <button className="button primary" type="button" onClick={close}>完成</button>
+    </footer>
+  </div>;
 }
 
 function Footer({ actions, label, disabled, reset, destructive, onDelete }: {
@@ -1083,6 +1113,10 @@ function DialogView({ dialog, roles, presets, workspaces, workspace, room, onClo
       void execute(() => action(data));
     },
   };
+
+  if (dialog.kind === "reading") return <Modal title="字体与阅读" context="即时预览，仅保存在当前浏览器。" actions={actions}>
+    <ReadingSettings close={actions.close} />
+  </Modal>;
 
   if (dialog.kind === "workspace") {
     return (

@@ -6,6 +6,7 @@ import type { DraftQuote } from "./room-drafts.js";
 import type { MemorySource, MessageDraft } from "./types.js";
 
 export interface AnswerControls {
+  onRecords?(eventId: number): void;
   onQuote?(quote: DraftQuote, explainWith?: string): void;
   onLocate(id: number): void;
   neonId?: string;
@@ -66,18 +67,19 @@ export function QuoteLink({ id }: { id: number }) {
   </button>;
 }
 
-export function Answer({ event, text, author, roles, resultEvent, focused, expanded }: {
+export function Answer({ event, text, author, roles, resultEvent, focused, expanded, report = false }: {
   event: RoomEvent; text: string; author?: RoleProfile;
   roles: ReadonlyMap<string, RoleProfile>; resultEvent?: RoomEvent;
-  focused?: boolean; expanded?: boolean;
+  focused?: boolean; expanded?: boolean; report?: boolean;
 }) {
   const controls = useContext(AnswerActions);
-  const key = event.roomId + ":" + event.id;
+  const key = event.roomId + ":" + event.id + (report ? ":sources" : "");
   const [detail, setDetail] = useState(() => openDetails.get(key));
   const brief = event.kind === "briefing" ? event.payload as Brief : undefined;
   const result = (event.kind === "technical_result" ? event : resultEvent)?.payload as Result | undefined;
   const summary = result?.summary ?? text;
-  const long = summary.length > 560 || summary.split("\n", 14).length >= 14;
+  // 短 SQL、表格和列表中的空行不应让完整解答被过早折叠。
+  const long = summary.length > 560 || summary.split("\n", 24).length >= 24;
   const compact = long && !expanded && !focused && detail !== "raw";
   const original = brief?.technicalResultEventId;
   const sources = result?.evidenceEventIds ?? brief?.evidenceEventIds ?? [];
@@ -102,8 +104,22 @@ export function Answer({ event, text, author, roles, resultEvent, focused, expan
     if (openDetails.size > 100) openDetails.delete(openDetails.keys().next().value!);
     setDetail(next);
   }
-  return <div className="mh-answer" data-result={result?.kind} data-compact={compact || undefined}>
+  if (!report) return <div className="mh-answer" data-result={result?.kind} data-compact={compact || undefined}>
     <MessageMarkdown text={summary} roles={roles} compact={compact} />
+    <div className="mh-answer-tools mh-reply-actions">
+      {long && !expanded && !focused && <button type="button" aria-expanded={detail === "raw"} onClick={() => toggle("raw")}>
+        <AlignLeft size={14} />{detail === "raw" ? "收起原文" : "完整答复"}</button>}
+      {controls?.onQuote && <>
+        <button type="button" title="引用追问" onClick={() => controls.onQuote?.(quote())}><Reply size={15}/>引用追问</button>
+        {controls.neonId && controls.neonId !== author?.id && <button type="button" className="mh-explain"
+          title="让 Neon 解释" onClick={() => controls.onQuote?.(quote(), controls.neonId)}><MessagesSquare size={15}/>让 Neon 解释</button>}
+      </>}
+      {controls?.onRecords && (hasProof || brief || result || !!(event.payload as {handoff?:unknown})?.handoff ||
+        !!(event.payload as {memorySources?:unknown[]})?.memorySources?.length) &&
+        <button type="button" title="查看记录" onClick={() => controls.onRecords?.(event.id)}><FileSearch size={15} />查看记录</button>}
+    </div>
+  </div>;
+  return <div className="mh-answer" data-result={result?.kind}>
     {experiment && <dl className="mh-experiment">
       <dt>预期</dt><dd>{experiment.expectation}</dd>
       <dt>实测</dt><dd>{experiment.observation}</dd>
@@ -127,13 +143,6 @@ export function Answer({ event, text, author, roles, resultEvent, focused, expan
       {(commit || files.length > 0) && <button type="button" title={files.length ? files.slice(0, 5).join("\n") : commit}
         aria-expanded={detail === "changes"} onClick={() => toggle("changes")}>
         <GitCompareArrows size={14} />{detail === "changes" ? "收起改动" : "看改动"}</button>}
-      {long && !expanded && !focused && <button type="button" aria-expanded={detail === "raw"} onClick={() => toggle("raw")}>
-        <AlignLeft size={14} />{detail === "raw" ? "收起原文" : "完整答复"}</button>}
-      {controls?.onQuote && <>
-        <button type="button" onClick={() => controls.onQuote?.(quote())}><Reply size={14}/>引用追问</button>
-        {controls.neonId && controls.neonId !== author?.id && <button type="button" className="mh-explain"
-          onClick={() => controls.onQuote?.(quote(), controls.neonId)}><MessagesSquare size={14}/>让 Neon 解释</button>}
-      </>}
     </div>
     {detail === "evidence" && <div className="mh-answer-detail">
       {tree && <code title={tree}>验证树 {tree.slice(0, 10)}{result?.acceptanceRevision !== undefined && " · 验收版本 " + result.acceptanceRevision}</code>}

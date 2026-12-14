@@ -96,12 +96,13 @@ async function verify() {
     page.on("request",req=>{ if(new URL(req.url()).pathname==="/api/"+path) snapshots++; });
     await page.goto(server.resolvedUrls.local[0]+"?workspace="+ws.id+"&room="+room.id,{waitUntil:"networkidle"});
     const input=page.getByRole("textbox",{name:"发消息"});
-    const live=page.locator("[data-turn-id] .mh-live-tag");
+    const live=page.locator(".mh-inspector [data-active-turn]");
     await input.fill("第一条消息");
     const before=snapshots;
     const started=performance.now();
     await input.press("Enter");
     await live.filter({hasText:"正在建立会话"}).waitFor();
+    assert.equal(await page.locator(".room-panel").getByText(/正在建立会话/).count(),0);
     const elapsed=Math.round(performance.now()-started);
     assert.equal(snapshots,before,"An online send must not refetch the room");
     assert.equal((await read()).events.filter(e=>e.kind==="agent_message").length,0);
@@ -162,6 +163,7 @@ async function verify() {
     assert.equal(receipts.length,1,"A setup error must not be reported as an operator stop");
     assert.equal((receipts[0]!.payload as {requestEventId:number}).requestEventId,request.id);
     await page.reload();
+    await page.getByRole("tab",{name:"记录"}).click();
     await page.getByText(/本轮已停止，尚未向 @astra/).waitFor();
     await release("connect");
     await api(path+"/messages",{text:"只回答新问题"});

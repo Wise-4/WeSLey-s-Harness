@@ -1,4 +1,4 @@
-import { BookOpen, ChevronRight, FileCode2, Files, GitBranch, GitCompareArrows, ListTree, PanelRightClose, RefreshCw, Search, Undo2 } from "lucide-react";
+import { BookOpen, ChevronRight, FileCode2, Files, GitBranch, GitCompareArrows, History, ListTree, PanelRightClose, RefreshCw, Search, Undo2 } from "lucide-react";
 import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
   type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
 import { parsePatch, type PatchFile, type DiffSourceKind, type DiffSourceResult, type ExecutionNode, type GitSnapshot, type LocalBranches, type RoleProfile, type TaskCheckpoint } from "@myharness/shared";
@@ -18,21 +18,23 @@ const FileBrowser = lazy(() => import("./FileBrowser.js").then(({ FileBrowser })
 
 const MemoryWorkspace = lazy(() => import("./Memory.js").then(({ MemoryWorkspace }) => ({ default: MemoryWorkspace })));
 
-export interface StageRequest { roomId: string; source?: DiffSourceKind; nodeId?: string; progress?: boolean; memory?: boolean }
+export interface StageRequest { roomId: string; source?: DiffSourceKind; nodeId?: string; progress?: boolean; memory?: boolean; records?: boolean }
 
 const widthStorageKey = "myharness.inspector.width";
+const chatWidthKey = "myharness.conversation.width";
 const viewStorageKey = "myharness.diff.view";
 const minimumWidth = 340;
 const tabs = [
   { id: "progress", label: "进展", Icon: ListTree },
+  { id: "records", label: "记录", Icon: History },
   { id: "diff", label: "变更", Icon: GitCompareArrows },
   { id: "files", label: "文件", Icon: Files },
   { id: "memory", label: "记忆", Icon: BookOpen },
 ] as const;
 type Tab = typeof tabs[number]["id"];
 
-function savedWidth(): number | undefined {
-  const width = Number(readPreference(widthStorageKey));
+function savedWidth(key: string): number | undefined {
+  const width = Number(readPreference(key));
   return Number.isFinite(width) && width > 0 ? width : undefined;
 }
 
@@ -111,6 +113,7 @@ function DiffPanel({ files, error, loading, empty, meta, scroller, actions, revi
   const [view, setView] = useState<DiffView>(() => readPreference(viewStorageKey) === "split" ? "split" : "unified");
   const [open, setOpen] = useState<Set<string>>();
   const [jumpOpen, setJumpOpen] = useState(false);
+  const [headers, setHeaders] = useState(false);
   const [focusFile, setFocusFile] = useState<{ path: string }>();
   const sections = useRef(new Map<string, HTMLElement>());
   const isOpen = (path: string) => open?.has(path) ?? files[0]?.path === path;
@@ -180,6 +183,8 @@ function DiffPanel({ files, error, loading, empty, meta, scroller, actions, revi
         </span>
       </div>
       <div className="mh-diff-summary-tools">
+        {totals.add + totals.del > 0 && <button type="button" className="mh-diff-mini-btn" aria-pressed={headers}
+          title="切换原始 Git 文件头" onClick={() => setHeaders(!headers)}>Git 文件头</button>}
         {files.length > 3 && <button type="button" className="mh-diff-mini-btn" aria-expanded={jumpOpen}
           onClick={() => setJumpOpen((value) => !value)}>
           <ListTree size={12} aria-hidden="true" />文件目录
@@ -223,7 +228,7 @@ function DiffPanel({ files, error, loading, empty, meta, scroller, actions, revi
             <FileCounts file={file} />
           </button>
           <div id={patchId} hidden={!expanded}>
-            {expanded && (file.lines.length ? <PatchView file={file} view={view} review={review} />
+            {expanded && (file.lines.length ? <PatchView file={file} view={view} headers={headers} review={review} />
               : <p className="mh-inspector-empty">暂无可显示的补丁。</p>)}
           </div>
         </section>;
@@ -341,6 +346,10 @@ function TaskCheckpoints({ room, roles, busy, onRestored }: {
 }
 
 interface StageProps {
+  onTop?(host: HTMLDivElement | null): void;
+  onRecords?(host: HTMLDivElement | null): void;
+  notices?: ReactNode;
+  terminal?: ReactNode;
   workspaces?: Workspace[];
   plan: ProposalView;
   onSend(draft: MessageDraft): Promise<void>;
@@ -365,11 +374,14 @@ interface StageProps {
 const noNodes: ExecutionNode[] = [];
 
 function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, onLocateEvent, onOpenSource, onOpenMemory, onModel, onClose, roles, onComposeReview,
-  deliveryActions, stageRequest, busy, onRestored, onSend, onResume, onDiffVisible, onDelivery, plan }: StageProps) {
+  deliveryActions, stageRequest, busy, onRestored, onSend, onResume, onDiffVisible, onDelivery, plan, notices, onTop, onRecords }: StageProps) {
   const id = useId();
   const scroller = useRef<HTMLDivElement>(null);
   const tabButtons = useRef<Array<HTMLButtonElement | null>>([]);
   const [view, setView] = useState<Tab | { nodeId: string; roleId?: string } | { roleId: string }>(tabs[0].id);
+  // 从记忆跳到本房间证据后仍可返回原来的编辑区和撤销回执。
+  const [memoryOpened, setMemoryOpened] = useState(false);
+  useEffect(() => { if (view === "memory") setMemoryOpened(true); }, [view]);
   const { taskState: task } = room;
   const organization = task.organization;
   const nodes = organization?.nodes ?? noNodes;
@@ -387,6 +399,10 @@ function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, o
   );
   const positions = useRef({ tasks: 0, timeline: 0 });
   const section = timeline ? "timeline" : "tasks";
+  const previewId = room.liveTurns.find(turn => turn.handoff)?.handoff?.preparedEventId;
+  useLayoutEffect(() => {
+    if (previewId && scroller.current) scroller.current.scrollTop = 0;
+  }, [previewId]);
   useLayoutEffect(() => {
     positions.current = { tasks: 0, timeline: 0 };
   }, [task.taskSourceEventId]);
@@ -422,7 +438,8 @@ function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, o
 
   useEffect(() => {
     if (stageRequest?.roomId !== room.id) return;
-    setView(stageRequest.nodeId ? { nodeId: stageRequest.nodeId } : stageRequest.progress ? "progress" : stageRequest.memory ? "memory" : "diff");
+    setView(stageRequest.nodeId ? { nodeId: stageRequest.nodeId } : stageRequest.records ? "records"
+      : stageRequest.progress ? "progress" : stageRequest.memory ? "memory" : "diff");
     if (stageRequest.progress) {
       setTimelineTask(undefined);
       positions.current.tasks = 0;
@@ -520,10 +537,14 @@ function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, o
       selectedParticipantId={selectedParticipant?.roleId} onSelectParticipant={(roleId) => setView({ roleId })} />}
     <div className="mh-inspector-scroll" data-tab={tab} ref={scroller} onScroll={tab === "progress"
       ? event => { positions.current[section] = event.currentTarget.scrollTop; } : undefined}>
+      <div className="mh-work-top" hidden={tab !== "progress" && !room.liveTurns.length && !room.queue?.length && !organization?.decision} ref={onTop} />
       {tabs.map(({ id: value }) => <div key={value} hidden={tab !== value} role="tabpanel"
         className="mh-inspector-content" data-panel={value} id={`${id}-panel-${value}`} aria-labelledby={`${id}-tab-${value}`}>
+        {value === "progress" && notices}
+        {tab === "records" && value === "records" && <div className="mh-work-records" ref={onRecords} />}
         {tab === "progress" && value === "progress" && <>
           <RoomProgress room={room} plan={plan} roles={roles} busy={busy} onSend={onSend} onResume={onResume}
+            onRecords={() => setView("records")}
             timeline={timeline} milestones={milestones} onTimeline={show => setTimelineTask(show ? task.taskSourceEventId : undefined)}
             onLocateEvent={onLocateEvent} onDiff={() => setView("diff")} onDelivery={onDelivery}
             onNode={node => setView({ nodeId: node.id, roleId: node.roleId })}
@@ -558,6 +579,7 @@ function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, o
             }} />}>
           <section className="mh-stage-delivery" aria-label="本地交付">
             {(task.taskBranch || task.finalCommitSha || task.setup) && <div className="mh-stage-delivery-meta">
+              <span>任务交付</span>
               {task.taskBranch && <code title={task.taskBranch}>{task.taskBranch}</code>}
               {task.finalCommitSha && <code title={task.finalCommitSha}>{task.finalCommitSha.slice(0, 12)}</code>}
               {task.setup && <span title={task.setup.detail}>
@@ -572,7 +594,7 @@ function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, o
         {value === "files" && tab === value && <Suspense fallback={<p className="mh-inspector-empty" role="status">正在打开文件浏览器…</p>}>
           <FileBrowser room={room} />
         </Suspense>}
-        {value === "memory" && tab === value && <>
+        {value === "memory" && (memoryOpened || tab === value) && <>
           <Suspense fallback={<p className="mh-inspector-empty" role="status">正在打开记忆档案…</p>}>
             <MemoryWorkspace workspaceId={room.workspaceId} roomId={room.id} workspaces={workspaces} archived={archived}
               activityId={memoryActivity} latestEventId={room.events.at(-1)?.id} onOpen={onOpenSource} candidateCount={candidateCount} />
@@ -604,19 +626,23 @@ function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, o
   </>;
 }
 
-export function Inspector({ onRevert, collapsedSidebar, ...props }: StageProps & {
+export function Inspector({ onRevert, collapsedSidebar, chatRight = false, ...props }: StageProps & {
+  chatRight?: boolean;
   onRevert(expected: GitSnapshot): void;
   collapsedSidebar: boolean;
 }) {
   const { room, busy } = props;
-  const [requestedWidth, setRequestedWidth] = useState(savedWidth);
+  const [requestedWidth, setRequestedWidth] = useState(() => savedWidth(widthStorageKey));
+  const [chatWidth, setChatWidth] = useState(() => savedWidth(chatWidthKey));
   const [viewport, setViewport] = useState(() => window.innerWidth);
   const [resizing, setResizing] = useState(false);
   const drag = useRef<{ pointerId: number; x: number; start: number; current: number } | undefined>(undefined);
-  const remaining = viewport - (collapsedSidebar ? 0 : 236) - 340;
+  const remaining = viewport - (collapsedSidebar ? 0 : 260) - 360;
   const maximumWidth = Math.max(minimumWidth, Math.min(remaining, Math.floor(viewport * 0.66)));
   const clamp = (value: number) => Math.max(minimumWidth, Math.min(maximumWidth, Math.round(value)));
-  const width = clamp(requestedWidth ?? Math.min(448, viewport * 0.29));
+  const width = clamp(chatRight ? chatWidth ?? Math.min(620, viewport * .345) : requestedWidth ?? Math.min(520, viewport * .32));
+  const resize = chatRight ? setChatWidth : setRequestedWidth;
+  const key = chatRight ? chatWidthKey : widthStorageKey;
   const stopped = !room.hasActiveJob && (room.status === "paused" || room.status === "idle")
     ? room.taskState.stoppedSnapshot : undefined;
 
@@ -639,7 +665,7 @@ export function Inspector({ onRevert, collapsedSidebar, ...props }: StageProps &
     const active = drag.current;
     if (active?.pointerId !== event.pointerId) return;
     active.current = clamp(active.start + active.x - event.clientX);
-    setRequestedWidth(active.current);
+    resize(active.current);
   }
 
   function endResize(event: PointerEvent<HTMLDivElement>) {
@@ -647,7 +673,7 @@ export function Inspector({ onRevert, collapsedSidebar, ...props }: StageProps &
     if (active?.pointerId !== event.pointerId) return;
     drag.current = undefined;
     setResizing(false);
-    savePreference(widthStorageKey, active.current);
+    savePreference(key, active.current);
   }
 
   function resizeWithKeys(event: KeyboardEvent<HTMLDivElement>) {
@@ -657,17 +683,18 @@ export function Inspector({ onRevert, collapsedSidebar, ...props }: StageProps &
     if (next === undefined) return;
     event.preventDefault();
     const value = clamp(next);
-    setRequestedWidth(value);
-    savePreference(widthStorageKey, value);
+    resize(value);
+    savePreference(key, value);
   }
 
   return <aside className="mh-inspector" aria-label="活体工作舞台" data-resizing={resizing}
     style={{ "--mh-inspector-width": `${width}px` } as CSSProperties}>
-    <div className="mh-inspector-resize" role="separator" tabIndex={0} aria-label="调整工作舞台宽度"
+    <div className="mh-inspector-resize" role="separator" tabIndex={0} aria-label={chatRight ? "调整对话宽度" : "调整工作舞台宽度"}
       aria-orientation="vertical" aria-valuemin={minimumWidth} aria-valuemax={maximumWidth} aria-valuenow={width}
       onPointerDown={beginResize} onPointerMove={moveResize} onPointerUp={endResize} onPointerCancel={endResize}
       onLostPointerCapture={endResize} onKeyDown={resizeWithKeys} />
     <InspectorTabs key={room.id} {...props} />
+    {props.terminal}
     {stopped && <div className="mh-inspector-footer">
       <button type="button" className="button secondary" disabled={busy} onClick={() => onRevert(stopped)}>
         <Undo2 size={16} aria-hidden="true" />退回本轮修改前

@@ -40,7 +40,15 @@ flowchart LR
 | [答复](../packages/web/src/Answer.tsx) · [进展](../packages/web/src/RoomProgress.tsx) · [目录](../packages/web/src/use-room-directory.ts) | 按技术结果 ID 对照简报与未测范围，目录和任务时间线复用增量查询 |
 | [沉淀](../packages/server/src/runtime/retention.ts) · [本轮记忆](../packages/server/src/runtime/turn-memory.ts) · [召回](../packages/server/src/runtime/recall.ts) | 证据与候选、来源权限、词法和语义候选的合并 |
 | [工作经验](../packages/server/src/runtime/task-memory.ts) · [索引](../packages/server/src/storage/task-index.ts) · [接手](../packages/server/src/runtime/handoff.ts) | 把原始委托和回执投影成可核查的任务。按意图发起只读查询，复核版本与权限 |
-| [接手卡](../packages/web/src/Handoff.tsx) · [任务详情](../packages/web/src/TaskNote.tsx) | 中栏按需加载来源，记忆面板按项目分页，沿用历史定位和阅读锚点 |
+| [接手卡](../packages/web/src/Handoff.tsx) · [任务详情](../packages/web/src/TaskNote.tsx) | 工作面板按需加载当前与历史来源，记忆面板按项目分页，沿用历史定位和阅读锚点 |
+
+## 对话和工作面板
+
+[Chat.tsx](../packages/web/src/Chat.tsx) 从同一个事件窗口生成对话消息和工作记录。对话复用虚拟列表与原始消息 ID，直接呈现正文。当前接手、决策、处理过程和记录通过 React Portal 放入 [Inspector.tsx](../packages/web/src/Inspector.tsx)。同一答复的附属回执使用独立 DOM 标识，点击工作原件会定位到相邻对话。两个滚动区分别保留阅读位置。
+
+[App.tsx](../packages/web/src/App.tsx) 通过网格换位，保持编辑器、未发送草稿和订阅身份。宽度不足时改用抽屉。[themes.ts](../packages/web/src/themes.ts) 在首次渲染前载入浏览器偏好。界面、正文、代码使用各自的字体设置，不请求远端字体。
+
+[虚拟列表](../packages/web/src/use-timeline-window.ts) 在滚动容器和正文挂载时注册尺寸监听。行高更新时沿用同一监听器，使用最新的定位逻辑，避免重新注册触发的首测覆盖用户滚动。[进展](../packages/web/src/RoomProgress.tsx) 复用房间已有的版本证据和回合计时，文件和耗时的展示条件见 [Web 客户端约定](../CONTRACTS.md#web-客户端)。
 
 ## 从搜索到原文
 

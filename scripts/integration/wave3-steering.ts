@@ -276,7 +276,13 @@ async function browserSends(daemonUrl: string, room: View) {
       const queuedResponse = await queued;
       assert.equal(queuedResponse.status(), 202, await queuedResponse.text());
       assert.deepEqual(queuedResponse.request().postDataJSON(), { text: "Queue first", mode: "queue", recipient: "team" });
-      await page.getByRole("region", { name: "消息队列" }).getByText("Queue first").waitFor();
+      const status = page.getByRole("button", { name: "查看房间状态" });
+      await status.getByText("排队 1").waitFor();
+      await status.click();
+      const stage = page.getByRole("complementary", { name: "活体工作舞台" });
+      await stage.getByRole("region", { name: "消息队列" }).getByText("Queue first").waitFor();
+      assert.equal(await page.locator(".room-panel .mh-queued-messages").count(), 0);
+      await stage.getByRole("button", { name: "收起工作舞台" }).click();
       const file = page.locator("input[type=file]");
       await file.setInputFiles({ name: "correction.png", mimeType: "image/png", buffer: Buffer.from(png, "base64") });
       await editor.fill(workerCorrection);

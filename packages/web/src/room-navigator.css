@@ -14,6 +14,26 @@
   z-index: 2;
 }
 .mh-room-navigator .icon-button { width: 25px; height: 25px; }
+.mh-talk-heading .mh-room-navigator {
+  position: relative; inset: auto; transform: none; display: flex; align-items: center;
+  border: 0; padding: 0 8px 0 0; background: transparent;
+}
+.mh-talk-heading .mh-room-navigator .icon-button { width: 29px; height: 29px; }
+.mh-talk-heading .mh-navigator-popover {
+  top: calc(100% + 7px); inset-inline-end: 0; transform: none;
+  width: min(312px, calc(100cqw - 78px));
+}
+.mh-talk-heading .mh-navigator-marks { display: flex; gap: 0; }
+.mh-talk-heading .mh-navigator-mark { height: 27px; width: 10px; }
+.mh-talk-heading .mh-navigator-mark::before { width: 2px; height: 7px; opacity: .55; }
+.mh-talk-heading .mh-navigator-mark[aria-current="location"]::before { width: 3px; height: 14px; opacity: 1; }
+.mh-talk-heading .mh-room-navigator:has([aria-expanded="false"]) .mh-navigator-mark:is(:hover,:focus-visible)::after {
+  top: calc(100% + 8px); inset-inline-end: -12px; max-width: min(220px, calc(100cqw - 160px));
+}
+@container (max-width: 570px) {
+  .mh-talk-heading .mh-navigator-mark:not([aria-current]) { display: none; }
+  .mh-talk-heading .mh-room-navigator { padding-inline-end: 0; }
+}
 .mh-navigator-marks { display: grid; justify-items: center; }
 .mh-navigator-mark {
   position: relative;

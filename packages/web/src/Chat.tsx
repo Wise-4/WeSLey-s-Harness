@@ -7,6 +7,7 @@ import {
   lazy, memo, Suspense, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
   type FormEvent, type ReactNode, type Ref, type UIEvent,
 } from "react";
+import { createPortal } from "react-dom";
 import type { EditorView } from "@codemirror/view";
 import {
   conversationApproval, decisionTextLimit, dialogueText, explicitWorktree, findRoleMentions, hasExplicitRecipient, maskRoleMentionCode, normalizeRoleHandle, resolveMessageRoutePreview, roleHandlePattern,
@@ -63,6 +64,8 @@ function CollapseToggle({ collapsed, onToggle }: { collapsed: boolean; onToggle:
 export interface CollapseAllSignal { collapsed: boolean; version: number }
 
 type MessageFolds = Map<number, CollapseAllSignal>;
+// 只记正在查阅的工作原件和行内偏移。对话位置仍由独立的虚拟列表管理。
+const recordPositions = new Map<string, { id: number; offset: number }>();
 
 function useMessageFold(folds: MessageFolds, id: number, signal?: CollapseAllSignal) {
   const [local, setLocal] = useState(() => folds.get(id));
@@ -152,7 +155,7 @@ function MessageHeading({ role, at, human, humanName, options, live, children }:
     <strong>{human ? humanName || "你" : role?.displayName ?? "角色"}</strong>
     {role && <span className="mh-handle">@{role.handle}</span>}
     <ConfigBadges options={options} />
-    {live && <span className="mh-live-tag"><i aria-hidden="true" />{turnLabel(live)} · <LiveElapsed startedAt={at} /></span>}
+    {live && <span className="mh-live-tag"><i aria-hidden="true" />正在回复</span>}
     <Timestamp at={at} />
     {children}
   </div>;
@@ -193,8 +196,8 @@ function AgentBody({ text, activity, display, roles, live, startedAt, durationMs
   return <>{hasActivity || live ? <>{rail}{steps}</> : <>{steps}{rail}</>}</>;
 }
 
-const LiveMessage = memo(function LiveMessage({ turn, role, rolesByHandle, display, stopping, onStop, collapseAllSignal }: {
-  turn: LiveTurn; role?: RoleProfile; display: ChatDisplay; rolesByHandle: ReadonlyMap<string, RoleProfile>; stopping: boolean; onStop: (turnId: string) => void;
+const LiveMessage = memo(function LiveMessage({ turn, role, rolesByHandle, stopping, onStop, collapseAllSignal }: {
+  turn: LiveTurn; role?: RoleProfile; rolesByHandle: ReadonlyMap<string, RoleProfile>; stopping: boolean; onStop: (turnId: string) => void;
   collapseAllSignal?: CollapseAllSignal;
 }) {
   const [collapsed, setCollapsed] = useState(false);
@@ -205,7 +208,7 @@ const LiveMessage = memo(function LiveMessage({ turn, role, rolesByHandle, displ
   return <article className="mh-message mh-message--agent" data-role-tone={roleTone(author)} data-turn-id={turn.turnId} data-collapsed={collapsed || undefined}>
     <RoleAvatar role={author} active />
     <div className="mh-message-content">
-      <MessageHeading role={role} at={turn.startedAt} options={display === "briefing" ? undefined : turn.configOptions} live={turn}>
+      <MessageHeading role={role} at={turn.startedAt} live={turn}>
         <CopyMarkdown text={turn.text} />
         <CollapseToggle collapsed={collapsed} onToggle={() => setCollapsed((value) => !value)} />
         <button className="mh-turn-stop" type="button" aria-label={role ? `停止 @${role.handle}` : "停止回合"}
@@ -213,14 +216,11 @@ const LiveMessage = memo(function LiveMessage({ turn, role, rolesByHandle, displ
           <Square size={11} aria-hidden="true" /> {stopping ? "停止中" : "停止"}
         </button>
       </MessageHeading>
-      {turn.handoff && <div hidden={collapsed}><Suspense fallback={null}>
-        <Handoff turnId={turn.turnId} receipt={turn.handoff} />
-      </Suspense></div>}
       {!turn.phase && (collapsed
         ? <button type="button" className="mh-message-collapsed" onClick={() => setCollapsed(false)}>
           {firstMessageLine(turn.text, "正在回复（点击展开）")}
         </button>
-        : <AgentBody text={turn.text} activity={turn} display={display} roles={rolesByHandle} live startedAt={turn.startedAt} />)}
+        : turn.text && <MessageMarkdown text={turn.text} roles={rolesByHandle} live />)}
     </div>
   </article>;
 });
@@ -254,7 +254,8 @@ function FailedReply({ failure, recovered }: { failure: EmptyFailure; recovered:
   </div>;
 }
 
-function ChatMessage({ event, role, recipient, rolesByHandle, display, operator, focused, onOpenSource, folds, collapseAllSignal }: {
+const ChatMessage = memo(function ChatMessage({ event, role, recipient, rolesByHandle, display, operator, focused, folds, collapseAllSignal, resultEvent }: {
+  resultEvent?: RoomEvent;
   event: RoomEvent;
   role?: RoleProfile;
   recipient?: RoleProfile;
@@ -262,60 +263,40 @@ function ChatMessage({ event, role, recipient, rolesByHandle, display, operator,
   display: ChatDisplay;
   operator: OperatorProfile;
   focused: boolean;
-  onOpenSource: (hit: MemoryHit) => void;
   folds: MessageFolds;
   collapseAllSignal?: CollapseAllSignal;
 }) {
   const human = event.kind === "human_message";
   const [collapsed, setCollapsed] = useMessageFold(folds, event.id, human ? undefined : collapseAllSignal);
-  const payload = event.payload as (MessageMedia & {
-    mode?: string; sourceEventIds?: number[]; handoff?: HandoffReceipt;
-    timing?: TurnTiming;
-    configOptions?: ConfigOption[]; stopReason?: string; activity?: TurnActivity; emptyFailure?: EmptyFailure; durationMs?: number; toolRecovery?: unknown;
-  }) | undefined;
-  const body = event.contentText;
-  const sources = memorySources(event);
-  const reason = payload?.stopReason;
-  const incomplete = !!reason && reason !== "end_turn";
+  const payload = event.payload as (MessageMedia & { sourceEventIds?: number[]; summary?: string }) | undefined;
+  const body = payload?.summary ?? event.contentText;
+  const actual = (resultEvent?.payload as {summary?:string} | undefined)?.summary ?? body;
   const hasMedia = human && (!!payload?.attachments?.length || !!payload?.fileReferences?.length);
-  const handoff = !human && payload?.handoff;
-  if (!body && !handoff && !hasMedia && !payload?.emptyFailure && !payload?.activity?.thought && !payload?.activity?.tool?.length && !payload?.activity?.toolActivity?.length && !sources.length && !focused && !incomplete) return null;
   const author = human ? undefined : role ?? { handle: event.actorId, displayName: "角色" };
-  const operatorRole = { handle: "operator", displayName: operator.name, avatar: operator.avatar };
   const folded = collapsed && !focused;
   return <article id={`event-${event.id}`} tabIndex={-1} data-memory-target={focused || undefined} data-kind={event.kind}
     data-role-tone={author ? roleTone(author) : undefined} data-operator={human || undefined} data-collapsed={folded || undefined}
     className={`mh-message mh-message--${human ? "human" : "agent"}`}>
-    <RoleAvatar role={human ? operatorRole : author} />
+    {author && <RoleAvatar role={author} />}
     <div className="mh-message-content">
-      <MessageHeading role={role} human={human} humanName={operator.name} at={event.createdAt} options={display === "briefing" ? undefined : payload?.configOptions}>
+      <MessageHeading role={role} human={human} humanName={operator.name} at={event.createdAt}>
         {recipient && !hasExplicitRecipient(body ?? "") && <span className="mh-handle" data-role-tone={roleTone(recipient)}>→ @{recipient.handle}</span>}
-        {human && payload?.mode === "supplement" && <span className="mh-model-tag">已补充给主任务</span>}
-        {human && payload?.mode === "steer" && <span className="mh-model-tag">已纠偏</span>}
-        <CopyMarkdown text={body} />
+        <CopyMarkdown text={actual} />
         <CollapseToggle collapsed={folded} onToggle={() => setCollapsed((value) => !value)} />
       </MessageHeading>
       {folded ? <button type="button" className="mh-message-collapsed" onClick={() => setCollapsed(false)}>
-        {firstMessageLine(body, hasMedia ? "包含附件或文件引用" : payload?.emptyFailure ? "回复失败（点击展开）" : "已收起消息")}
+        {firstMessageLine(actual, hasMedia ? "包含附件或文件引用" : "已收起消息")}
       </button> : <>
         {human && payload?.sourceEventIds?.map(id => <QuoteLink key={id} id={id} />)}
-        {handoff && <Suspense fallback={null}><Handoff reply={event} receipt={handoff} /></Suspense>}
         {human ? (body && <div className="mh-human-text">
           {body.includes("\n") || /(?:\*\*|`|\]\()/u.test(body) ? <MessageMarkdown text={body} roles={rolesByHandle} /> : <MentionText text={body} roles={rolesByHandle} />}
         </div>)
-          : display === "briefing" && body && !incomplete ? <Answer event={event} text={body} author={role} roles={rolesByHandle} focused={focused} />
-          : <AgentBody text={body} activity={payload?.activity} display={display} roles={rolesByHandle} durationMs={payload?.durationMs} />}
+          : body && <Answer event={event} text={body} author={role} resultEvent={resultEvent} roles={rolesByHandle} focused={focused} expanded={display !== "briefing"} />}
         {hasMedia && <StoredMessageMedia roomId={event.roomId} attachments={payload?.attachments ?? []} references={payload?.fileReferences ?? []} />}
-        {payload?.emptyFailure && <FailedReply failure={payload.emptyFailure} recovered={!!payload.toolRecovery} />}
-        <MemorySourceBadges hits={sources} onOpen={onOpenSource} />
-        {display !== "briefing" && payload?.timing && <ResponseTiming timing={payload.timing} />}
-        {!human && !payload?.emptyFailure && incomplete && <div className="mh-message-actions">
-          <span className="mh-message-note mh-incomplete" title={reason}><CircleAlert size={13} aria-hidden="true" /> {stopLabels[reason] ?? "回复未完成"}</span>
-        </div>}
       </>}
     </div>
   </article>;
-}
+});
 
 function CommandEvidence({ event, focused }: { event: RoomEvent; focused: boolean }) {
   const evidence = event.payload as {
@@ -336,7 +317,8 @@ function CommandEvidence({ event, focused }: { event: RoomEvent; focused: boolea
   </EvidenceCard>;
 }
 
-function EvidenceCard({ event, focused, Icon, title, author, result, tone, folded, controls, children }: {
+function EvidenceCard({ event, focused, Icon, title, author, result, tone, folded, controls, children, receipt }: {
+  receipt?: boolean;
   event: RoomEvent;
   focused: boolean;
   Icon: typeof Terminal;
@@ -348,7 +330,7 @@ function EvidenceCard({ event, focused, Icon, title, author, result, tone, folde
   controls?: ReactNode;
   children?: ReactNode;
 }) {
-  return <article id={`event-${event.id}`} tabIndex={-1} data-memory-target={focused || undefined}
+  return <article id={`${receipt ? "receipt" : "event"}-${event.id}`} tabIndex={-1} data-memory-target={focused || undefined}
     data-collapsed={folded || undefined} className={`mh-evidence${tone ? ` mh-evidence--${tone}` : ""}`}>
     <div className="mh-evidence-header">
       {author ? <RoleAvatar role={author} size="sm" /> : <Icon size={15} aria-hidden="true" />}
@@ -379,7 +361,7 @@ function BriefingCard({ event, focused, omitSummary, roles, folds, collapseAllSi
   const preview = omitSummary ? `${brief.files.length} 个改动文件` : technical?.summary ?? brief.summary;
   const [collapsed, setCollapsed] = useMessageFold(folds, event.id, collapseAllSignal);
   const folded = collapsed && !focused;
-  return <EvidenceCard event={event} focused={focused} Icon={ListChecks} title={title} tone="good" folded={folded}
+  return <EvidenceCard receipt event={event} focused={focused} Icon={ListChecks} title={title} tone="good" folded={folded}
     author={primary} result={technical && { change: "已验收", diagnosis: "诊断结论", poc: "实验结论" }[technical.kind]}
     controls={<>
       {brief.summary && <CopyMarkdown text={technical?.summary ?? brief.summary} />}
@@ -390,7 +372,7 @@ function BriefingCard({ event, focused, omitSummary, roles, folds, collapseAllSi
         {firstMessageLine(preview, `${title}（点击展开）`)}
       </button>
       : <>
-        {!omitSummary && <Answer event={event} text={brief.summary} roles={roles} author={author} resultEvent={resultEvent}
+        {!omitSummary && <Answer report event={event} text={brief.summary} roles={roles} author={author} resultEvent={resultEvent}
           focused={focused} expanded={display !== "briefing"} />}
         {omitSummary && (brief.verification || brief.files.length > 0) && <details className="mh-stream-detail mh-command-output" open={omitSummary || undefined}>
           <summary><ChevronDown size={13} aria-hidden="true" />{brief.verification ? "验证结果 · " : ""}{brief.files.length} 个改动文件</summary>
@@ -499,7 +481,8 @@ function BackgroundTurns({ turns, roles, organization, onShowPlan, onOpenStage, 
   </section>;
 }
 
-const TimelineEvent = memo(function TimelineEvent({ event, roles, rolesByHandle, display, operator, currentBranch, focused, onOpenSource, undoneMemory, decision, omitBriefingSummary, folds, collapseAllSignal, resultEvent }: {
+const TimelineEvent = memo(function TimelineEvent({ event, isReply, roles, rolesByHandle, display, operator, currentBranch, focused, onOpenSource, undoneMemory, decision, omitBriefingSummary, folds, collapseAllSignal, resultEvent }: {
+  isReply?: boolean;
   resultEvent?: RoomEvent;
   event: RoomEvent;
   roles: Map<string, RoleProfile>;
@@ -530,11 +513,22 @@ const TimelineEvent = memo(function TimelineEvent({ event, roles, rolesByHandle,
     case "memory.updated":
       return <MemoryWriteNotice event={event} actor={event.actorType === "human" ? operator.name : role?.handle} payload={event.payload as MemoryUpdatedPayload}
         undone={undoneMemory} focused={focused} />;
-    case "human_message":
-    case "agent_message":
-      return <ChatMessage event={event} role={role} rolesByHandle={rolesByHandle} display={display} operator={operator} focused={focused}
-        recipient={event.kind === "human_message" ? roles.get((event.payload as { recipientRoleId?: string })?.recipientRoleId ?? "") : undefined}
-        onOpenSource={onOpenSource} folds={folds} collapseAllSignal={collapseAllSignal} />;
+    case "agent_message": {
+      const info = event.payload as (ProcessPayload & { activity?: TurnActivity; durationMs?: number; timing?: TurnTiming;
+        configOptions?: ConfigOption[]; toolRecovery?: unknown }) | undefined;
+      const reason = info?.stopReason;
+      return <EvidenceCard receipt={isReply} event={event} title={role?.displayName ?? "执行记录"} Icon={BookOpen} author={role} focused={focused}>
+        <ConfigBadges options={info?.configOptions} />
+        {info?.handoff && <Suspense fallback={null}><Handoff reply={event} receipt={info.handoff} /></Suspense>}
+        {isReply ? <ActivityRail activity={info?.activity} durationMs={info?.durationMs} expanded={display === "full"} /> :
+          <AgentBody text={event.contentText} activity={info?.activity} display={display} roles={rolesByHandle} durationMs={info?.durationMs} />}
+        {info?.emptyFailure && <FailedReply failure={info.emptyFailure} recovered={!!info.toolRecovery} />}
+        <MemorySourceBadges hits={memorySources(event)} onOpen={onOpenSource} />
+        {info?.timing && <ResponseTiming timing={info.timing} />}
+        {!info?.emptyFailure && reason && reason !== "end_turn" && <span className="mh-message-note mh-incomplete">
+          <CircleAlert size={13} aria-hidden="true" /> {stopLabels[reason] ?? "回复未完成"}</span>}
+      </EvidenceCard>;
+    }
     case "test_result":
       return <CommandEvidence event={event} focused={focused} />;
     case "commit_created": {
@@ -587,9 +581,10 @@ const TimelineEvent = memo(function TimelineEvent({ event, roles, rolesByHandle,
     case "technical_result": {
       const result = event.payload as import("@myharness/shared").EngineeringResult;
       const title = { change: "改动已验收", diagnosis: "诊断结论", poc: "实验结论" }[result.kind];
-      return <EvidenceCard event={event} focused={focused} Icon={ListChecks} title={title} tone="good"
+      return <EvidenceCard receipt={isReply} event={event} focused={focused} Icon={ListChecks} title={title} tone="good"
         controls={<CopyMarkdown text={result.summary} />}>
-        <Answer event={event} text={result.summary} roles={rolesByHandle} author={role} focused={focused} expanded={display !== "briefing"} />
+        {!isReply && <MessageMarkdown text={result.summary} roles={rolesByHandle} />}
+        <Answer report event={event} text={result.summary} roles={rolesByHandle} author={role} focused={focused} expanded={display !== "briefing"} />
       </EvidenceCard>;
     }
     case "decision_requested":
@@ -636,6 +631,12 @@ const TimelineEvent = memo(function TimelineEvent({ event, roles, rolesByHandle,
 });
 
 interface ChatTimelineProps {
+  onCancelQueued?(id?: string): void;
+  toolbar?: ReactNode;
+  appearance?: ReactNode;
+  workTop?: HTMLDivElement | null;
+  workRecords?: HTMLDivElement | null;
+  onRecords?(): void;
   onQuote?: AnswerControls["onQuote"];
   onSend?(draft: MessageDraft): Promise<void>;
   onTaskDiff?(): void;
@@ -667,7 +668,7 @@ type ProcessPayload = {
   emptyFailure?: EmptyFailure; code?: number; timedOut?: boolean; signal?: string;
 };
 
-function RoomTimeline({ room, roles, proposalId, onShowPlan, onQuote, onSend, onTaskDiff, display = "briefing", operator = defaultOperatorProfile, focusedSource, historyTarget,
+function RoomTimeline({ room, roles, onCancelQueued, toolbar, appearance, workTop, workRecords, onRecords, proposalId, onShowPlan, onQuote, onSend, onTaskDiff, display = "briefing", operator = defaultOperatorProfile, focusedSource, historyTarget,
   onOpenSource, onStopTurn, stoppingTurnIds, busy, onLoadHistory, onDecide, onOpenStage, collapseAllSignal }: ChatTimelineProps) {
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [historyError, setHistoryError] = useState<{ message: string; until?: number | "after" }>();
@@ -677,6 +678,8 @@ function RoomTimeline({ room, roles, proposalId, onShowPlan, onQuote, onSend, on
   const [historyAttempt, setHistoryAttempt] = useState(0);
   const [folds] = useState<MessageFolds>(() => new Map());
   const [previews] = useState(() => new Map<string, HandoffView>());
+  const [recordFocus, setRecordFocus] = useState<{ id: number; offset?: number } | undefined>(() => recordPositions.get(room.id));
+  const inspected = recordFocus?.id;
   const slice = room.history ?? room;
   const [restored] = useState(() => timelinePosition(room.id));
   const source = focusedSource?.roomId === room.id ? focusedSource : undefined;
@@ -762,7 +765,7 @@ function RoomTimeline({ room, roles, proposalId, onShowPlan, onQuote, onSend, on
   }, [room.events, room.history, slice.events, slice.historyContext, target, activeCard]);
 
   const { linked, narrated } = useMemo(() => matchBriefings(events), [events]);
-  const { entries, omitBriefingIds } = useMemo(() => {
+  const { entries: recordEntries, omitBriefingIds } = useMemo(() => {
     const omitBriefingIds = new Set<number>();
     if (display !== "briefing") {
       const agentTexts = new Set(events
@@ -792,7 +795,7 @@ function RoomTimeline({ room, roles, proposalId, onShowPlan, onQuote, onSend, on
     let previousProcess: string | undefined;
     for (const event of events) {
       const payload = event.payload as ProcessPayload | undefined;
-      const focused = target?.id === event.id;
+      const focused = target?.id === event.id || inspected === event.id;
       if (!focused && (event.kind === "work_audit" || (event.payload as {audience?:string} | undefined)?.audience === "progress")) continue;
       if (!focused && event.kind === "technical_result" && narrated.has(event.id)) continue;
       if (target && event.kind === "briefing" && linked.get(event.id)?.id === target.id) continue;
@@ -822,9 +825,87 @@ function RoomTimeline({ room, roles, proposalId, onShowPlan, onQuote, onSend, on
       }
     }
     return { entries: result, omitBriefingIds };
-  }, [display, events, roleById, team, target, narrated, linked]);
+  }, [display, events, roleById, team, target, narrated, linked, inspected]);
 
-  const timeline = useTimelineWindow(room.id, display, entries, destinationId !== undefined ? target : undefined, navigation);
+  // 对话与工作记录共享事件窗口，原件只在所属面板定位。生成中的增量不重分历史消息。
+  const { entries, publicIds, work } = useMemo(() => {
+    const entries: RoomEvent[] = [];
+    const publicIds = new Set<number>();
+    const summaries = new Set<string>();
+    const delivered = new Set<number>();
+    for (const event of events) if (event.kind === "briefing") {
+      const data = event.payload as {summary:string; taskSourceEventId?: number};
+      summaries.add(event.mandateEpoch + ":" + data.summary.trim());
+      if (data.taskSourceEventId) delivered.add(data.taskSourceEventId);
+    }
+    const addressed = new Set(events.filter(e => e.kind === "human_message" &&
+      hasExplicitRecipient(e.contentText ?? "")).map(e => e.id));
+    for (const event of events) {
+      const info = event.payload as (ProcessPayload & {audience?: string}) | undefined;
+      if (event.kind === "human_message") {
+        if (info?.cardId && event.id !== target?.id) continue;
+      } else if (event.kind === "agent_message") {
+        if (!event.contentText?.trim() || info?.audience === "progress" || info?.instanceId) continue;
+        if (!info?.sideDiscussion && !info?.handoff &&
+            (info?.nodeId || info?.requestEventId && event.actorId === team?.astraRoleId && !addressed.has(info.requestEventId) ||
+             summaries.has(event.mandateEpoch + ":" + event.contentText.trim()))) continue;
+      } else if (event.kind === "technical_result") {
+        const task = (event.payload as {taskSourceEventId?:number}).taskSourceEventId;
+        if ((narrated.has(event.id) || task && delivered.has(task)) && target?.id !== event.id) continue;
+      } else if (event.kind === "briefing") {
+        if (target && linked.get(event.id)?.id === target.id) continue;
+      } else continue;
+      publicIds.add(event.id);
+      entries.push(event);
+    }
+    const work = recordEntries.filter(entry => {
+      if (Array.isArray(entry)) return true;
+      if (entry.kind === "human_message") return false;
+      if (entry.kind === "agent_message" && entry.id !== target?.id &&
+          summaries.has(entry.mandateEpoch + ":" + entry.contentText?.trim()) && !publicIds.has(entry.id)) return false;
+      if (entry.kind !== "agent_message" || !publicIds.has(entry.id)) return true;
+      const data = entry.payload as (ProcessPayload & {activity?:TurnActivity; timing?:TurnTiming; configOptions?:ConfigOption[]}) | undefined;
+      return data?.activity || data?.timing || data?.handoff || data?.configOptions?.length || memorySources(entry).length ||
+        data?.stopReason && data.stopReason !== "end_turn";
+    });
+    return { entries, publicIds, work };
+  }, [recordEntries, events, narrated, linked, target, team?.astraRoleId]);
+  const workTarget = target && !publicIds.has(target.id) ? target : undefined;
+  const [recordLimit, setRecordLimit] = useState(12);
+  const inspect = useCallback((id: number) => {
+    setRecordFocus({ id });
+    onRecords?.();
+  }, [onRecords]);
+  useLayoutEffect(() => {
+    if (!workTarget) return;
+    if (workTarget.kind === "decision_requested" && activeCardEvent?.id === workTarget.id) onShowPlan?.();
+    else inspect(workTarget.id);
+  }, [workTarget?.id, activeCardEvent?.id, inspect, onShowPlan, navigation]);
+  useLayoutEffect(() => {
+    if (workRecords === null || !inspected) return;
+    const root = workRecords ?? document;
+    const current = root.querySelector<HTMLElement>(`[data-work-id="${inspected}"] #event-${inspected}, [data-work-id="${inspected}"] #receipt-${inspected}`)
+      ?? root.querySelector<HTMLElement>(`[data-work-id="${inspected}"]`);
+    if (!current) return;
+    const scroller = current.closest<HTMLElement>(".mh-inspector-scroll");
+    if (recordFocus?.offset === undefined) current.scrollIntoView({ block: "nearest" });
+    if (!document.activeElement?.closest('[role="listbox"]') && recordFocus?.offset === undefined) current.focus({ preventScroll: true });
+    if (!scroller) return;
+    const offset = () => current.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+    if (recordFocus?.offset !== undefined) scroller.scrollTop += offset() - recordFocus.offset;
+    function save() {
+      recordPositions.delete(room.id);
+      recordPositions.set(room.id, { id: inspected!, offset: offset() });
+      if (recordPositions.size > 80) recordPositions.delete(recordPositions.keys().next().value!);
+    }
+    save();
+    scroller.addEventListener("scroll", save, { passive: true });
+    return () => scroller.removeEventListener("scroll", save);
+  }, [room.id, workRecords, recordFocus, inspected]);
+  // 定位工作原件时，对话窗口停在同一段对话，焦点则留在工作面板。
+  const focusMessage = workTarget ? entries.find(event => event.id > workTarget.id) ?? entries.at(-1) : target;
+  const timeline = useTimelineWindow(room.id, display, entries, destinationId !== undefined ? focusMessage : undefined,
+    navigation ?? workTarget);
   const destination = navigation ? navigation.id : destinationId ?? timeline.restoreEventId;
   const until = onLoadHistory && destination !== undefined && !target && (room.history || room.hasMoreEvents) &&
     !slice.events.some(event => event.id === destination) ? destination : undefined;
@@ -883,62 +964,120 @@ function RoomTimeline({ room, roles, proposalId, onShowPlan, onQuote, onSend, on
     if (!next.delete(id)) next.add(id);
     return next;
   }), []);
-  const historyRows = useMemo(() => entries.slice(start, end).map((entry) => {
-    const id = timelineEntryId(entry);
-    const renderEvent = (event: RoomEvent, mode = display) =>
-      <TimelineEvent key={event.id} event={event} roles={roleById} rolesByHandle={roleByHandle} display={mode}
-        operator={operator} focused={event.id === target?.id}
-        currentBranch={event.kind === "commit_created" && event.contentText === finalCommitSha ? taskBranch : undefined}
-        onOpenSource={onOpenSource} undoneMemory={undoneMemory.has(event.id)}
-        decision={event.kind === "decision_requested" ? decisionProps((event.payload as DecisionCard).id) : undefined}
-        resultEvent={mode === "briefing" ? linked.get(event.id) : undefined}
-        omitBriefingSummary={omitBriefingIds.has(event.id)} folds={folds} collapseAllSignal={collapseAllSignal} />;
-    if (Array.isArray(entry)) {
-      const agent = entry[0]!.kind === "agent_message" ? entry[0] : undefined;
-      const grouped = agent && entry.some(event => event.actorId !== agent.actorId ||
-        (event.payload as ProcessPayload)?.instanceId !== (agent.payload as ProcessPayload)?.instanceId);
-      const label = grouped ? "并行执行" : agent ? `@${roleById.get(agent.actorId)?.handle ?? agent.actorId}` : "验证与交付";
-      const last = entry.at(-1)!;
-      const payload = last.payload as ProcessPayload | undefined;
-      const currentTask = payload?.requestEventId !== undefined ? payload.requestEventId === taskSourceEventId : last.mandateEpoch === mandateEpoch;
-      const nodeId = payload?.nodeId ?? payload?.instanceId;
-      const node = currentTask ? organization?.nodes.find(({ id, tier, roleId }) => nodeId
-        ? id === nodeId : tier !== "subagent" && roleId === last.actorId) : undefined;
-      const stage = node || currentTask && !agent && organization ? onOpenStage : undefined;
-      const expanded = expandedProcesses.has(id);
-      return <div key={id} data-timeline-row={id} className="mh-timeline-row">
-        <ProcessCapsule label={`${label} · ${entry.length} 条执行记录`}
-          onOpenStage={grouped && currentTask ? onShowPlan : stage} nodeId={node?.id} expanded={expanded} onToggle={() => toggleProcess(id)} />
-        {expanded && <div className="mh-process-history">{entry.map((event) => renderEvent(event, "timeline"))}</div>}
-      </div>;
-    }
-    return <div key={id} data-timeline-row={id} className="mh-timeline-row">
-      {renderEvent(entry)}
-      {id === proposalId && onShowPlan && <button type="button" className="mh-review-plan" onClick={onShowPlan}>
-        <ListChecks size={15} /> 核对方案 #{entry.seq} 和执行目标 <ArrowRight size={14} />
-      </button>}
+  const historyRows = useMemo(() => entries.slice(start, end).map(event => {
+    const data = event.payload as { recipientRoleId?: string; authorRoleId?: string } | undefined;
+    const result = linked.get(event.id);
+    const author = event.kind === "technical_result" || result ? astraRole :
+      roleById.get(data?.authorRoleId ?? event.actorId);
+    return <div key={event.id} data-timeline-row={event.id} className="mh-timeline-row">
+      <ChatMessage event={event} role={author} recipient={data?.recipientRoleId ? roleById.get(data.recipientRoleId) : undefined}
+        rolesByHandle={roleByHandle} operator={operator} display={display} focused={event.id === target?.id}
+        folds={folds} resultEvent={result} collapseAllSignal={collapseAllSignal} />
     </div>;
-  }), [entries, start, end, roleById, roleByHandle, organization, mandateEpoch, taskSourceEventId, onOpenStage,
-    display, operator, target?.id, finalCommitSha, taskBranch, onOpenSource,
-    undoneMemory, decisionProps, omitBriefingIds, linked, folds, collapseAllSignal, expandedProcesses, toggleProcess, proposalId, onShowPlan]);
+  }), [entries, start, end, linked, astraRole, roleById, roleByHandle, operator, display, target?.id, folds, collapseAllSignal]);
+
+  const workRows = useMemo(() => {
+    if (workRecords === null) return [];
+    // 深跳后展示同一时段的相邻工作，避免把过去的决定和最新一轮混排。
+    const selected = inspected ? work.findIndex(entry => timelineEntryId(entry) === inspected) : -1;
+    const first = Math.max(0, Math.min(work.length - recordLimit, selected === -1 ? work.length : selected - Math.floor(recordLimit / 2)));
+    const latest = work.slice(first, first + recordLimit).reverse();
+    return latest.map(entry => {
+      const id = timelineEntryId(entry);
+      const renderEvent = (event: RoomEvent, mode = display) =>
+        <TimelineEvent key={event.id} event={event} roles={roleById} rolesByHandle={roleByHandle} display={mode}
+          operator={operator} isReply={publicIds.has(event.id)} focused={event.id === target?.id}
+          currentBranch={event.kind === "commit_created" && event.contentText === finalCommitSha ? taskBranch : undefined}
+          onOpenSource={onOpenSource} undoneMemory={undoneMemory.has(event.id)}
+          decision={event.kind === "decision_requested" ? decisionProps((event.payload as DecisionCard).id) : undefined}
+          resultEvent={linked.get(event.id)}
+          omitBriefingSummary={omitBriefingIds.has(event.id)} folds={folds} collapseAllSignal={collapseAllSignal} />;
+      if (Array.isArray(entry)) {
+        const agent = entry[0]!.kind === "agent_message" ? entry[0] : undefined;
+        const grouped = agent && entry.some(event => event.actorId !== agent.actorId ||
+          (event.payload as ProcessPayload)?.instanceId !== (agent.payload as ProcessPayload)?.instanceId);
+        const label = grouped ? "并行执行" : agent ? `@${roleById.get(agent.actorId)?.handle ?? agent.actorId}` : "验证与交付";
+        const last = entry.at(-1)!;
+        const payload = last.payload as ProcessPayload | undefined;
+        const currentTask = payload?.requestEventId !== undefined ? payload.requestEventId === taskSourceEventId : last.mandateEpoch === mandateEpoch;
+        const nodeId = payload?.nodeId ?? payload?.instanceId;
+        const node = currentTask ? organization?.nodes.find(({ id, tier, roleId }) => nodeId
+          ? id === nodeId : tier !== "subagent" && roleId === last.actorId) : undefined;
+        const stage = node || currentTask && !agent && organization ? onOpenStage : undefined;
+        const expanded = expandedProcesses.has(id);
+        return <div key={id} data-work-id={id} data-selected={id === inspected || undefined} tabIndex={-1} className="mh-work-row">
+          <ProcessCapsule label={`${label} · ${entry.length} 条执行记录`}
+            onOpenStage={grouped && currentTask ? onShowPlan : stage} nodeId={node?.id} expanded={expanded} onToggle={() => toggleProcess(id)} />
+          {expanded && <div className="mh-process-history">{entry.map((event) => renderEvent(event, "timeline"))}</div>}
+        </div>;
+      }
+      return <div key={id} data-work-id={id} data-selected={id === inspected || undefined} tabIndex={-1} className="mh-work-row">
+        {renderEvent(entry)}
+        {id === proposalId && onShowPlan && <button type="button" className="mh-review-plan" onClick={onShowPlan}>
+          <ListChecks size={15} /> 核对方案 #{entry.seq} 和执行目标 <ArrowRight size={14} />
+        </button>}
+      </div>;
+    });
+  }, [work, workRecords, recordLimit, inspected, publicIds, roleById, roleByHandle, organization, mandateEpoch, taskSourceEventId, onOpenStage,
+    display, operator, target?.id, finalCommitSha, taskBranch, onOpenSource, undoneMemory, decisionProps, omitBriefingIds,
+    linked, folds, collapseAllSignal, expandedProcesses, toggleProcess, proposalId, onShowPlan]);
   const historyBusy = loadingHistory || until !== undefined && autoHistory.current !== until;
   const background: LiveTurn[] = [];
   const foreground: LiveTurn[] = [];
   for (const turn of room.liveTurns) {
-    const inBackground = display === "briefing" && turn.nodeId &&
+    const inBackground = turn.nodeId &&
       !organization?.nodes.some(node => node.id === turn.nodeId && node.tier === "neon");
     (inBackground ? background : foreground).push(turn);
   }
   const controls = useMemo<AnswerControls>(() => ({
-    onQuote, onLocate: jump, onTaskDiff, taskSourceEventId, diffCommit: room.taskState.worktreePath ? finalCommitSha : undefined,
+    onQuote, onLocate: jump, onRecords: inspect, onTaskDiff, taskSourceEventId, diffCommit: room.taskState.worktreePath ? finalCommitSha : undefined,
     neonId: team?.neonRoleId ?? roleByHandle.get("neon")?.id,
-  }), [onQuote, jump, onTaskDiff, taskSourceEventId, room.taskState.worktreePath, finalCommitSha, team?.neonRoleId, roleByHandle]);
+  }), [onQuote, jump, inspect, onTaskDiff, taskSourceEventId, room.taskState.worktreePath, finalCommitSha, team?.neonRoleId, roleByHandle]);
   const blocked = room.archivedAt != null || !onSend ? "房间已归档，恢复后可接手。"
     : busy || room.hasActiveJob || room.liveTurns.length || room.queue?.length || room.status !== "idle" ||
       activeCard || room.taskState.processCheck ? "房间空闲后可选择接手。" : undefined;
-  return <section className="mh-timeline" aria-label="房间消息" data-display={display}>
-    <HandoffActions.Provider value={{ roomId: room.id, previews, astraId: astraRole?.id, onOpen: onOpenSource,
-      onSend, blocked, selections, holdPosition: timeline.holdPosition }}>
+  const liveHandoff = foreground.find(turn => turn.handoff);
+  const recent = room.events.findLast(event => event.kind === "human_message" || event.kind === "agent_message" &&
+    !(event.payload as ProcessPayload | undefined)?.instanceId);
+  const receipt = recent?.kind === "agent_message" && (recent.payload as ProcessPayload | undefined)?.handoff;
+  const current = <div className="mh-work-current">
+    {!!room.queue?.length && onCancelQueued && <section className="mh-queued-messages" aria-label="消息队列">
+      <div><strong>排队 {room.queue.length}</strong>
+        <button type="button" className="button secondary" disabled={busy} onClick={() => onCancelQueued()}>清空队列</button>
+      </div>
+      <ol>{room.queue.map((item) => <li key={item.id}>
+        <span title={item.text}>{item.text || "含附件的消息"}</span>
+        <small>{item.roleIds.map((id) => `@${roles.find((role) => role.id === id)?.handle ?? id}`).join("、")}</small>
+        <button type="button" className="icon-button" disabled={busy} aria-label={`取消排队消息 ${item.text || "含附件的消息"}`}
+          title="取消排队" onClick={() => onCancelQueued(item.id)}><X size={13} aria-hidden="true" /></button>
+      </li>)}</ol>
+    </section>}
+    {activeCard && <DecisionNotice key={activeCard.id} card={activeCard} event={activeCardEvent}
+      focused={!!activeCardEvent && activeCardEvent.id === target?.id} {...decisionProps(activeCard.id)} />}
+    {background.length > 0 && <BackgroundTurns turns={background} roles={roleById} organization={organization}
+      onShowPlan={onShowPlan} onOpenStage={onOpenStage} onStopTurn={onStopTurn} stoppingTurnIds={stoppingTurnIds} />}
+    {liveHandoff?.handoff ? <Suspense fallback={null}><Handoff turnId={liveHandoff.turnId} receipt={liveHandoff.handoff} /></Suspense> :
+      !workRecords && recent && receipt && <Suspense fallback={null}><Handoff reply={recent} receipt={receipt} /></Suspense>}
+    {foreground.map(turn => <div key={turn.turnId} className="mh-active-work">
+      <div className="mh-stage-state" data-active-turn={turn.turnId}><span>{turnLabel(turn)}</span><LiveElapsed startedAt={turn.startedAt} /></div>
+      {!turn.phase && <ActivityRail activity={turn} live startedAt={turn.startedAt} expanded={display === "full"} />}
+    </div>)}
+  </div>;
+  const records = <div className="mh-activity-log" aria-label="工作记录">
+    {workRows}
+    {work.length > recordLimit ? <button type="button" className="button secondary" onClick={() => setRecordLimit(n => n + 12)}>查看更多记录</button>
+      : slice.hasMoreEvents && onLoadHistory ? <button type="button" className="button secondary" disabled={historyBusy} onClick={() => void readMore()}>加载更早记录</button>
+      : !workRows.length && <p className="mh-inspector-empty">暂无执行记录。</p>}
+  </div>;
+  const navigator = <RoomNavigator roomId={room.id} latestEventId={room.events.at(-1)?.id} prefetch={room.hasMoreEvents && !room.history}
+    readingEventId={workTarget && timeline.readingEventId === focusMessage?.id ? workTarget.id : timeline.readingEventId}
+    onJump={jump} pendingId={navigation && !target ? until : undefined}
+    failure={navigation && !target ? historyError?.message : undefined} onRetry={retryHistory} />;
+  return <HandoffActions.Provider value={{ roomId: room.id, previews, astraId: astraRole?.id, onOpen: onOpenSource,
+    onSend, blocked, selections, holdPosition: timeline.holdPosition }}>
+    <AnswerActions.Provider value={controls}>
+    {toolbar && <div className="mh-talk-heading">{toolbar}{navigator}{appearance}</div>}
+    <section className="mh-timeline" aria-label="房间消息" data-display={display}>
     <div className="mh-timeline-scroll" ref={timeline.view} onScroll={trackScroll} tabIndex={0}>
       <div className="mh-timeline-content" ref={timeline.content}>
         {slice.hasMoreEvents && onLoadHistory && <div className="mh-history-start">
@@ -950,18 +1089,20 @@ function RoomTimeline({ room, roles, proposalId, onShowPlan, onQuote, onSend, on
         {room.openingHistory && !room.history && <p role="status">正在加载最新消息…</p>}
         {!room.openingHistory && entries.length === 0 && !activeCard && room.liveTurns.length === 0 && <div className="mh-chat-empty">
           <span><MessageSquare size={22} aria-hidden="true" /></span>
-          <strong>{partner ? "和 " + partner.displayName + " 聊聊这件事" : "发一条消息开始协作"}</strong>
-          <p>{partner ? "把你知道的情况和想解决的问题发过来。可以先讨论，再决定是否执行。" : "点名一个角色开始对话，或在团队配置里选定负责人。"}</p>
-          {astraRole && !room.archivedAt && <p>想接着上次的工作？试试「{partnerId !== astraRole.id && "@" + astraRole.handle + " "}继续昨天的报表排查，下一步做什么？」</p>}
-          <div className="mh-chat-empty-hints">
-            <span><kbd>@</kbd> 点名角色</span>
-            <span><kbd>Enter</kbd> 发送</span>
-            <span><kbd>Shift</kbd> + <kbd>Enter</kbd> 换行</span>
-          </div>
+          <strong>{room.archivedAt ? "已归档的会话" : partner ? "和 " + partner.displayName + " 开始对话" : "开始对话"}</strong>
+          {room.archivedAt ? <p>恢复会话后可以继续发送消息。</p> : <>
+            <p>{partner ? "说说这次的目标，或接着上次的工作。" : "输入 @ 点名角色，或在团队配置里选定负责人。"}</p>
+            {astraRole && <p>例如「{partnerId !== astraRole.id && "@" + astraRole.handle + " "}继续昨天的报表排查，下一步做什么？」</p>}
+            <div className="mh-chat-empty-hints">
+              <span><kbd>@</kbd> 点名角色</span>
+              <span><kbd>Enter</kbd> 发送</span>
+              <span><kbd>Shift</kbd> + <kbd>Enter</kbd> 换行</span>
+            </div>
+          </>}
         </div>}
         <div className="mh-timeline-history" ref={timeline.history}>
           {timeline.before > 0 && <div style={{ height: timeline.before }} aria-hidden="true" />}
-          <AnswerActions.Provider value={controls}>{historyRows}</AnswerActions.Provider>
+          {historyRows}
           {timeline.after > 0 && <div style={{ height: timeline.after }} aria-hidden="true" />}
         </div>
         {room.history?.hasNewerEvents && onLoadHistory && <div className="mh-history-start">
@@ -970,28 +1111,26 @@ function RoomTimeline({ room, roles, proposalId, onShowPlan, onQuote, onSend, on
           </button>
           {historyError?.until === "after" && <p role="alert">{historyError.message}</p>}
         </div>}
-        {activeCard && <DecisionNotice key={activeCard.id} card={activeCard} event={activeCardEvent}
-          focused={!!activeCardEvent && activeCardEvent.id === target?.id} {...decisionProps(activeCard.id)} />}
-        {background.length > 0 && <BackgroundTurns turns={background} roles={roleById} organization={organization}
-          onShowPlan={onShowPlan} onOpenStage={onOpenStage} onStopTurn={onStopTurn} stoppingTurnIds={stoppingTurnIds} />}
         {foreground.map(turn => <LiveMessage key={turn.turnId} turn={turn} role={roleById.get(turn.roleId)}
-          rolesByHandle={roleByHandle} display={display} stopping={stoppingTurnIds?.has(turn.turnId) ?? false}
+          rolesByHandle={roleByHandle} stopping={stoppingTurnIds?.has(turn.turnId) ?? false}
           onStop={onStopTurn} collapseAllSignal={collapseAllSignal} />)}
       </div>
     </div>
-    </HandoffActions.Provider>
-    <RoomNavigator roomId={room.id} latestEventId={room.events.at(-1)?.id} prefetch={room.hasMoreEvents && !room.history} readingEventId={timeline.readingEventId}
-      onJump={jump} pendingId={navigation && !target ? until : undefined}
-      failure={navigation && !target ? historyError?.message : undefined} onRetry={retryHistory} />
-    {(timeline.showLatest || room.history?.hasNewerEvents) && <button type="button" className="button secondary mh-latest-button" onClick={() => {
+    {!toolbar && navigator}
+    {(timeline.showLatest || room.history?.hasNewerEvents) && <button type="button" className="button secondary mh-latest-button" aria-label="滚动到底部" title="滚动到底部" onClick={() => {
       cancelHistory();
       setLocalNavigation({ external });
       if (room.history) void onLoadHistory?.("latest");
       timeline.jumpToLatest();
     }}>
-      <ArrowDown size={14} aria-hidden="true" /> 滚动到底部
+      <ArrowDown size={16} aria-hidden="true" />
     </button>}
-  </section>;
+  </section>
+    {workTop && createPortal(current, workTop)}
+    {workRecords && createPortal(records, workRecords)}
+    {workTop === undefined && workRecords === undefined && <aside aria-label="工作面板">{current}{records}</aside>}
+    </AnswerActions.Provider>
+  </HandoffActions.Provider>;
 }
 
 interface Mention {
@@ -1027,7 +1166,6 @@ interface ComposerProps {
   roles: RoleProfile[];
   sending: boolean;
   onSend: (draft: MessageDraft) => Promise<void>;
-  onCancelQueued?(id?: string): void;
   ref?: Ref<ComposerHandle>;
 }
 
@@ -1035,7 +1173,7 @@ export function Composer(props: ComposerProps) {
   return <RoomComposer key={props.room.id} {...props} />;
 }
 
-function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref, plan, showPlanLink, onShowPlan, onModel }: ComposerProps) {
+function RoomComposer({ room, roles, sending, onSend, ref, plan, showPlanLink, onShowPlan, onModel }: ComposerProps) {
   const [draftStore] = useState(() => roomDraft(room.id));
   const { content: { text, reviewTaskHead, recipient: draftRecipient, recipientRoleId, quote }, images, references, phase, error } =
     useSyncExternalStore(draftStore.subscribe, draftStore.read, draftStore.read);
@@ -1280,17 +1418,6 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref, plan,
   }
 
   return <div className="mh-composer-wrap">
-    {!!room.queue?.length && onCancelQueued && <section className="mh-queued-messages" aria-label="消息队列">
-      <div><strong>排队 {room.queue.length}</strong>
-        <button type="button" className="button secondary" disabled={sending} onClick={() => onCancelQueued()}>清空队列</button>
-      </div>
-      <ol>{room.queue.map((item) => <li key={item.id}>
-        <span title={item.text}>{item.text || "含附件的消息"}</span>
-        <small>{item.roleIds.map((id) => `@${roles.find((role) => role.id === id)?.handle ?? id}`).join("、")}</small>
-        <button type="button" className="icon-button" disabled={sending} aria-label={`取消排队消息 ${item.text || "含附件的消息"}`}
-          title="取消排队" onClick={() => onCancelQueued(item.id)}><X size={13} aria-hidden="true" /></button>
-      </li>)}</ol>
-    </section>}
     <form className="mh-composer" onSubmit={handleSubmit} data-image-drag={dragging || undefined}
       onPasteCapture={(event) => {
         const { clipboardData } = event;
@@ -1327,30 +1454,6 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref, plan,
             onClick={cancelReviewBase}><X size={13} aria-hidden="true" /></button>
         </div>
       </div>}
-      <div className="mh-composer-address">
-        <span className="mh-composer-route" role="status" aria-label="消息接收方" title={routeLabel}>
-          <ArrowRight size={13} aria-hidden="true" /><span>{routeLabel}</span>
-        </span>
-        {approval ? <small>{destination ? `${destination.branch} · ${destination.head.slice(0, 8)}` : "请选择执行分支"}</small>
-          : explicitRecipient ? <small>正文点名优先</small>
-          : !reviewTaskHead && <div className="mh-composer-recipients" role="group" aria-label="选择下一条消息的接收方">
-            {team && route.kind !== "neon" && (team.neonRoleId || recipient?.id !== team.astraRoleId) &&
-              <button type="button" disabled={sending || !!phase || composing} onClick={() => selectRecipient()}>切回团队</button>}
-            {leads.map(role => route.kind === "direct" && role.id === route.roleId ? null :
-              <button type="button" key={role.id} disabled={sending || !!phase || composing}
-                title={`与 ${role.displayName} 直聊`} aria-label={`${role.id === room.conversationRoleId ? "切回" : "发给"} @${role.handle}`}
-                onClick={() => selectRecipient(role.id)}>@{role.handle}</button>)}
-            {others.length > 0 && <select aria-label="其他直聊角色" value="" disabled={sending || !!phase || composing}
-              onChange={event => selectRecipient(event.target.value)}>
-              <option value="" disabled>{leads.length ? "其他角色" : "选择角色"}</option>
-              {others.map(role => <option key={role.id} value={role.id}>@{role.handle}</option>)}
-            </select>}
-          </div>}
-        {model && recipient && !approval && !reviewTaskHead && onModel && <button type="button" className="mh-recipient-model"
-          aria-label={`设置 @${recipient.handle} 的房间模型`} title={`房间配置 · ${model}`} onClick={() => onModel(recipient.id)}>
-          <span>{model}</span><ChevronDown size={13} />
-        </button>}
-      </div>
       {hint && <p className="mh-composer-error" role="status">{hint}</p>}
       <div className="mh-composer-field" data-composing={composing || undefined} onScrollCapture={positionMentions}>
         <Suspense fallback={<div className="mh-composer-input" aria-busy="true" />}>
@@ -1387,36 +1490,62 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref, plan,
       <DraftMedia images={images} references={references} warning={[error, media.warning].filter(Boolean).join("\n")}
         onRemoveImage={media.removeImage} onRemoveReference={media.removeReference} />
       <div className="mh-composer-bar">
-        <AddImagesButton onAdd={media.addImages} />
-        <button type="button" className="icon-button" onClick={() => insertAtCaret("@")}
-          aria-label={roles.length ? "点名角色" : "引用文件"} title="点名角色或查找文件">
-          <AtSign size={16} aria-hidden="true" />
-        </button>
-        <button type="button" className="icon-button mh-source-toggle" aria-pressed={source} disabled={composing}
-          onClick={() => { setSource(!source); editor.current?.focus(); }}
-          aria-label={source ? "返回 Markdown 排版" : "Markdown 源码"} title={source ? "返回 Markdown 排版" : "Markdown 源码"}>
-          <Code2 size={16} aria-hidden="true" />
-        </button>
-        <div className="mh-composer-actions">
-          {canSupplement && <button type="button" className="button" disabled={sendDisabled} aria-label="补充给任务"
-            title="把补充信息交给当前主任务，正在运行的工作继续" onClick={() => { void submit("supplement"); }}>
-            补充给任务<small>不中断执行</small>
+        <div className="mh-composer-address">
+          <span className="mh-composer-route" role="status" aria-label="消息接收方" title={routeLabel}>
+            <ArrowRight size={13} aria-hidden="true" /><span>{routeLabel}</span>
+          </span>
+          {approval ? <small>{destination ? `${destination.branch} · ${destination.head.slice(0, 8)}` : "请选择执行分支"}</small>
+            : explicitRecipient ? <small>正文点名优先</small>
+            : !reviewTaskHead && <div className="mh-composer-recipients" role="group" aria-label="选择下一条消息的接收方">
+              {team && route.kind !== "neon" && (team.neonRoleId || recipient?.id !== team.astraRoleId) &&
+                <button type="button" disabled={sending || !!phase || composing} onClick={() => selectRecipient()}>切回团队</button>}
+              {leads.map(role => route.kind === "direct" && role.id === route.roleId ? null :
+                <button type="button" key={role.id} disabled={sending || !!phase || composing}
+                  title={`与 ${role.displayName} 直聊`} aria-label={`${role.id === room.conversationRoleId ? "切回" : "发给"} @${role.handle}`}
+                  onClick={() => selectRecipient(role.id)}>@{role.handle}</button>)}
+              {others.length > 0 && <select aria-label="其他直聊角色" value="" disabled={sending || !!phase || composing}
+                onChange={event => selectRecipient(event.target.value)}>
+                <option value="" disabled>{leads.length ? "其他角色" : "选择角色"}</option>
+                {others.map(role => <option key={role.id} value={role.id}>@{role.handle}</option>)}
+              </select>}
+            </div>}
+          {model && recipient && !approval && !reviewTaskHead && onModel && <button type="button" className="mh-recipient-model"
+            aria-label={`设置 @${recipient.handle} 的房间模型`} title={`房间配置 · ${model}`} onClick={() => onModel(recipient.id)}>
+            <span>{model}</span><ChevronDown size={13} />
           </button>}
-          {canSteer && <button type="button" className="button mh-steer" aria-label="立即纠偏" title="中断当前执行并按新要求调整，保留已有产出"
-            disabled={sendDisabled} onClick={() => { void submit("steer"); }}>
-            立即纠偏<small>中断后调整</small>
-          </button>}
-          {showPlanLink && plan?.proposal && !approval && <button type="button" className="button"
-            onClick={onShowPlan}>查看方案</button>}
-          {workTarget && !plan?.proposal && (!org || org.phase === "done") && <button type="button" className="button"
-            title="从当前工作区发起工程委托，Astra 可派发子任务并组织验收"
-            disabled={sendDisabled || !canStartWork} onClick={() => { void submit("work"); }}>
-            交给 Astra 执行
-          </button>}
-          <button type="submit" className="button primary mh-send" disabled={sendDisabled || !!(waitingForPlan && plan?.loading)}
-            aria-keyshortcuts="Control+Enter Meta+Enter" title="⌘ / Ctrl + Enter 发送">
-            {encoding ? "读取图片中" : sending || phase ? "发送中" : waitingForPlan ? plan?.loading ? "核对中" : "核对方案" : approval ? destination ? "执行" : "选择目标" : queueSend ? "排在当前轮后" : "发送"} <ArrowUp size={15} aria-hidden="true" />
+        </div>
+        <div className="mh-composer-controls">
+          <AddImagesButton onAdd={media.addImages} />
+          <button type="button" className="icon-button" onClick={() => insertAtCaret("@")}
+            aria-label={roles.length ? "点名角色" : "引用文件"} title="点名角色或查找文件">
+            <AtSign size={16} aria-hidden="true" />
           </button>
+          <button type="button" className="icon-button mh-source-toggle" aria-pressed={source} disabled={composing}
+            onClick={() => { setSource(!source); editor.current?.focus(); }}
+            aria-label={source ? "返回 Markdown 排版" : "Markdown 源码"} title={source ? "返回 Markdown 排版" : "Markdown 源码"}>
+            <Code2 size={16} aria-hidden="true" />
+          </button>
+          <div className="mh-composer-actions">
+            {canSupplement && <button type="button" className="button" disabled={sendDisabled} aria-label="补充给任务"
+              title="把补充信息交给当前主任务，正在运行的工作继续" onClick={() => { void submit("supplement"); }}>
+              补充给任务<small>不中断执行</small>
+            </button>}
+            {canSteer && <button type="button" className="button mh-steer" aria-label="立即纠偏" title="中断当前执行并按新要求调整，保留已有产出"
+              disabled={sendDisabled} onClick={() => { void submit("steer"); }}>
+              立即纠偏<small>中断后调整</small>
+            </button>}
+            {showPlanLink && plan?.proposal && !approval && <button type="button" className="button"
+              onClick={onShowPlan}>查看方案</button>}
+            {workTarget && !plan?.proposal && (!org || org.phase === "done") && <button type="button" className="button"
+              title="从当前工作区发起工程委托，Astra 可派发子任务并组织验收"
+              disabled={sendDisabled || !canStartWork} onClick={() => { void submit("work"); }}>
+              交给 Astra 执行
+            </button>}
+            <button type="submit" className="button primary mh-send" disabled={sendDisabled || !!(waitingForPlan && plan?.loading)}
+              aria-keyshortcuts="Control+Enter Meta+Enter" title="⌘ / Ctrl + Enter 发送">
+              {encoding ? "读取图片中" : sending || phase ? "发送中" : waitingForPlan ? plan?.loading ? "核对中" : "核对方案" : approval ? destination ? "执行" : "选择目标" : queueSend ? "排在当前轮后" : <span className="mh-send-label">发送</span>} <ArrowUp size={17} aria-hidden="true" />
+            </button>
+          </div>
         </div>
       </div>
     </form>

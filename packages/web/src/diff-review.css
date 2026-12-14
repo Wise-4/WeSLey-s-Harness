@@ -19,7 +19,7 @@
   display: grid;
   gap: 6px;
   white-space: normal;
-  font: var(--fs-control)/1.5 inherit;
+  font: var(--fs-control)/1.5 var(--sans);
 }
 .mh-diff-comment {
   box-sizing: border-box;
@@ -34,7 +34,7 @@
   background: color-mix(in srgb, var(--elevated) 78%, transparent);
 }
 .mh-inspector-patch > .mh-diff-comment {
-  width: min(100%, calc(var(--mh-inspector-width, 408px) - 42px), calc(100vw - 42px));
+  width: min(100%, calc(100cqw - 42px));
   justify-self: start;
 }
 .mh-patch-split-comment .mh-diff-comment { width: 100%; justify-self: start; }

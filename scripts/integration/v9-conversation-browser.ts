@@ -351,6 +351,7 @@ try {
     await row("running","实际问题复现，正在实现").waitFor();
     assert.equal(await page.locator(".mh-timeline").getByText(/冲突/u).count(),0);
     await page.setViewportSize({width:390,height:844});
+    await page.locator(".mh-chat-dock").waitFor({ state: "hidden" });
     if (!await panel.isVisible()) await page.getByRole("button",{name:"打开工作舞台"}).click();
     await panel.getByText("核对映射",{exact:true}).waitFor();
     assert(await panel.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
@@ -395,7 +396,8 @@ try {
     const timeline = page.locator(".mh-timeline");
     assert.equal(await timeline.getByText(result.summary,{exact:true}).count(),1);
     assert.equal(await timeline.getByText(/neon 简报/).count(),0);
-    await timeline.locator(".mh-result-limit").filter({hasText:"尚未测试峰值负载"}).waitFor();
+    assert.equal(await timeline.locator(".mh-result-limit").count(),0);
+    await panel.locator(".mh-result-limit").filter({hasText:"尚未测试峰值负载"}).first().waitFor();
     assert.deepEqual(errors,[]);
     console.log("PASS V9 addressed routing, bound resume/reconciliation and foreground status across room/workspace sockets, real decisions and process checks");
   } finally { await browser.close(); }

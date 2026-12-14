@@ -21,6 +21,7 @@ export function TaskNote({ item, onOpen, onExpand, children }: {
 }) {
   const [expanded, setExpanded] = useState(false);
   const handoff = "version" in item;
+  const summary = item.summary.replace(/^[#]{1,6}\s+/u, "");
   function source(eventId: number, label: string, accessibleLabel = label) {
     return <button type="button" key={eventId} className="mh-note-link" aria-label={accessibleLabel + " #" + eventId} onClick={() => onOpen?.({
       workspaceId: item.workspaceId, roomId: item.roomId, sourceEventId: eventId,
@@ -34,7 +35,7 @@ export function TaskNote({ item, onOpen, onExpand, children }: {
       {item.excluded && <span>已排除</span>}
     </header>
     <h4>{item.goal}</h4>
-    {(!handoff || !onOpen) && item.summary !== item.goal && <p>{item.summary}</p>}
+    {(!handoff || !onOpen) && summary !== item.goal && <p>{summary}</p>}
     {handoff && onOpen && <p><b>下一步</b>{item.next}</p>}
     {onOpen && <div className="mh-note-controls">
       <button type="button" className="mh-note-link" aria-label={expanded ? "收起详情" : "查看详情"}
@@ -46,7 +47,7 @@ export function TaskNote({ item, onOpen, onExpand, children }: {
     </div>}
     {expanded && <>
       <dl>
-        {handoff && <><dt>上次结论</dt><dd>{item.summary}</dd></>}
+        {handoff && <><dt>上次结论</dt><dd>{summary}</dd></>}
         {!!item.progress?.length && <><dt>进展</dt><dd>{item.progress.join("\n")}</dd></>}
         {!!item.completed.length && <><dt>已完成</dt><dd>{item.completed.join("\n")}</dd></>}
         {!!item.remaining.length && <><dt>待完成</dt><dd>{item.remaining.join("\n")}</dd></>}

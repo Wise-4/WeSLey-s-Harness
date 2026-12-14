@@ -32,7 +32,7 @@
 .mh-terminal-cwd { padding: 2px 6px; background: var(--raised); border-radius: 4px; }
 .mh-terminal-output {
   overflow: auto; min-height: 0; margin: 0; padding: 6px 12px;
-  background: var(--bg); font: var(--fs-meta)/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere;
+  background: var(--bg); font: var(--code-size)/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .mh-terminal-command { color: var(--muted); }
 .mh-terminal-output [data-stream="stderr"], .mh-terminal-error { color: var(--danger); }

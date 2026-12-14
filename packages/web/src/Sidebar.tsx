@@ -1,6 +1,6 @@
 import {
-  Archive, ArchiveRestore, Check, ChevronDown, Ellipsis, FolderGit2, GitBranch, Network, Palette, PanelLeftClose, Pencil, Plus, Search, Settings2,
-  SlidersHorizontal, SquarePen, Trash2, type LucideIcon,
+  Archive, ArchiveRestore, Check, ChevronDown, Ellipsis, FolderGit2, GitMerge, Network, Palette, PanelLeftClose, Pencil, Plus, Search, Settings2,
+  SlidersHorizontal, SquarePen, Trash2, Type, type LucideIcon,
 } from "lucide-react";
 import { useCallback, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
@@ -37,6 +37,7 @@ interface SidebarProps {
   onOpenProfile(): void;
   onInstructions(): void;
   onThemeChange(theme: Theme): void;
+  onReading(): void;
   onCollapseSidebar?(): void;
 }
 
@@ -134,7 +135,7 @@ function NavigationMenu({ menu, label, items, onDismiss }: { menu: OpenMenu; lab
 }
 
 function StrataMark() {
-  return <svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+  return <svg viewBox="0 0 20 20" width="20" height="20" fill="none" aria-hidden="true">
     <path d="M10 2.4 17 6.1 10 9.8 3 6.1 10 2.4Z" fill="currentColor" />
     <path d="m3 9.4 7 3.7 7-3.7" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" opacity=".68" />
     <path d="m3 12.8 7 3.7 7-3.7" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" opacity=".4" />
@@ -144,7 +145,7 @@ function StrataMark() {
 export function Sidebar({
   workspaces, roles, rooms, readActivity, theme, profile, workspaceId, roomId, archivesOpen,
   onWorkspaceChange, onRoomChange, onAddWorkspace, onWorkspaceSettings, onAddRoom, onManageRoles, onRenameRoom, onDeleteRoom,
-  onArchiveRoom, onToggleArchives, onSearchResult, onConfigureTeam, onOpenProfile, onInstructions, onThemeChange, onCollapseSidebar,
+  onArchiveRoom, onToggleArchives, onSearchResult, onConfigureTeam, onOpenProfile, onInstructions, onThemeChange, onReading, onCollapseSidebar,
 }: SidebarProps) {
   const [menu, setMenu] = useState<OpenMenu>();
   const [searchWorkspace, setSearchWorkspace] = useState<string>();
@@ -166,8 +167,11 @@ export function Sidebar({
       selected: item.id === workspaceId, run: () => onWorkspaceChange(item.id) })),
     ...(workspace ? [{ key: "workspace-settings", label: "工作区设置", Icon: Settings2, run: () => onWorkspaceSettings(workspace) }] : []),
     { key: "add-workspace", label: "添加工作区", Icon: Plus, run: onAddWorkspace },
-  ] : menu?.kind === "theme" ? themes.map((item) => ({ key: item.id, label: item.label, swatch: item.swatch,
-    selected: item.id === theme, run: () => onThemeChange(item.id) })) : menuRoom ? [
+  ] : menu?.kind === "theme" ? [
+    ...themes.map((item) => ({ key: item.id, label: item.label, swatch: item.swatch,
+      selected: item.id === theme, run: () => onThemeChange(item.id) })),
+    { key: "reading", label: "字体与阅读", Icon: Type, run: onReading },
+  ] : menuRoom ? [
     { key: "rename", label: "重命名", Icon: Pencil, run: () => onRenameRoom(menuRoom) },
     { key: "archive", label: menuRoom.archivedAt != null ? "恢复房间" : "归档房间",
       Icon: menuRoom.archivedAt != null ? ArchiveRestore : Archive, run: () => onArchiveRoom(menuRoom) },
@@ -187,34 +191,44 @@ export function Sidebar({
         </button>}
       </div>
 
-      <div className="harness-workspaces">
-        <button className="harness-workspace-picker" type="button" aria-label="选择工作区" aria-haspopup="menu" aria-expanded={menu?.kind === "workspace"}
-          onClick={(event) => toggle({ kind: "workspace", anchor: event.currentTarget })}>
-          <span className="harness-workspace-symbol"><FolderGit2 size={15} aria-hidden="true" /></span>
-          <span className="harness-workspace-copy">
-            <strong>{workspace?.name ?? "选择工作区"}</strong>
-            {workspace && <small title={workspace.repoRoot}><GitBranch size={11} aria-hidden="true" /> {workspace.defaultBranch}</small>}
-          </span>
-          <ChevronDown size={14} aria-hidden="true" />
+      <nav className="harness-rail" aria-label="工作台工具">
+        <button ref={searchButton} type="button" aria-label="搜索房间与消息" title="搜索房间与消息"
+          aria-expanded={searchOpen} onClick={() => setSearchWorkspace(searchOpen ? undefined : workspaceId)} disabled={!workspaceId}>
+          <Search size={17} aria-hidden="true" />搜索
         </button>
-      </div>
-
-      <section className="harness-rooms" aria-labelledby="room-section-title">
+        <button type="button" aria-label="查看归档房间" title="查看归档房间"
+          aria-pressed={!!archivesOpen} onClick={() => { setSearchWorkspace(undefined); onToggleArchives(); }} disabled={!workspaceId}>
+          <Archive size={17} aria-hidden="true" />归档
+        </button>
+        <hr />
+        <button type="button" aria-label="个人指令" title="个人指令" onClick={onInstructions}>
+          <SquarePen size={17} aria-hidden="true" />指令
+        </button>
+        <button type="button" aria-label="团队配置" title="团队配置" onClick={onConfigureTeam}>
+          <Network size={17} aria-hidden="true" />团队
+        </button>
+        <button type="button" aria-label="角色管理" title="角色管理" onClick={onManageRoles}>
+          <SlidersHorizontal size={17} aria-hidden="true" />角色
+        </button>
+        <button className="harness-theme-button" type="button" aria-label="外观主题" title={`外观主题 · ${themeName}`}
+          aria-haspopup="menu" aria-expanded={menu?.kind === "theme"} onClick={(event) => toggle({ kind: "theme", anchor: event.currentTarget })}>
+          <Palette size={17} aria-hidden="true" />外观
+        </button>
+        <button type="button" onClick={onOpenProfile} aria-label="个人资料" title={`个人资料 · ${profile.name}`}>
+          <RoleAvatar role={{ handle: "operator", displayName: profile.name, avatar: profile.avatar }} size="sm" />
+        </button>
+      </nav>
+      <section className="harness-rooms" aria-label="会话">
         <header className="harness-nav-heading">
-          <h2 id="room-section-title">会话</h2>
-          <div className="harness-nav-actions">
-            <button ref={searchButton} className="icon-button harness-nav-icon" type="button" aria-label="搜索房间与消息" title="搜索房间与消息"
-              aria-expanded={searchOpen} onClick={() => setSearchWorkspace(searchOpen ? undefined : workspaceId)} disabled={!workspaceId}>
-              <Search size={15} aria-hidden="true" />
-            </button>
-            <button className="icon-button harness-nav-icon" type="button" aria-label="查看归档房间" title="查看归档房间"
-              aria-pressed={!!archivesOpen} onClick={() => { setSearchWorkspace(undefined); onToggleArchives(); }} disabled={!workspaceId}>
-              <Archive size={15} aria-hidden="true" />
-            </button>
-            <button className="icon-button harness-nav-icon" type="button" aria-label="新建房间" title="新建房间" onClick={onAddRoom} disabled={!workspaceId}>
-              <Plus size={16} aria-hidden="true" />
-            </button>
-          </div>
+          <button className="harness-workspace-picker" type="button" aria-label="选择工作区" aria-haspopup="menu"
+            aria-expanded={menu?.kind === "workspace"} title={workspace?.repoRoot}
+            onClick={(event) => toggle({ kind: "workspace", anchor: event.currentTarget })}>
+            <strong>{workspace?.name ?? "选择工作区"}</strong>
+            <ChevronDown size={13} aria-hidden="true" />
+          </button>
+          <button className="icon-button harness-new-room" type="button" aria-label="新建房间" title="新建房间" onClick={onAddRoom} disabled={!workspaceId}>
+            <Plus size={16} aria-hidden="true" />
+          </button>
         </header>
         {searchOpen ? <RoomSearch key={workspaceId} workspaceId={workspaceId} currentRoomId={roomId}
           onClose={() => { setSearchWorkspace(undefined); searchButton.current?.focus(); }} onSelect={(hit) => {
@@ -237,7 +251,7 @@ export function Sidebar({
                       aria-label={`${item.title}，${status}${unread ? "，有未读消息" : ""}`} title={`${item.title} · ${status}`}
                       onClick={() => onRoomChange(item.id)}>
                       <span className="harness-room-indicator" aria-hidden="true">
-                        {id === "merge" ? <Check size={13} strokeWidth={2.5} /> : id === "archived" ? <Archive size={13} /> : <i />}
+                        {id === "merge" ? <GitMerge size={13} /> : id === "archived" ? <Archive size={13} /> : <i />}
                       </span>
                       <strong>{item.title}</strong>
                       {unread && <i className="harness-room-unread" aria-hidden="true" />}
@@ -258,29 +272,6 @@ export function Sidebar({
         </div>}
       </section>
 
-      <div className="harness-sidebar-footer">
-        <button className="harness-role-button" type="button" aria-label="个人指令" onClick={onInstructions}>
-          <SquarePen size={15} aria-hidden="true" /> 个人指令
-        </button>
-        <div className="harness-footer-actions">
-          <button className="harness-role-button" type="button" onClick={onConfigureTeam}>
-            <Network size={15} aria-hidden="true" /> 团队配置
-          </button>
-          <button className="harness-role-button" type="button" onClick={onManageRoles}>
-            <SlidersHorizontal size={15} aria-hidden="true" /> 角色管理
-          </button>
-        </div>
-        <div className="harness-account">
-          <button className="harness-profile-button" type="button" onClick={onOpenProfile} aria-label="个人资料" title="个人资料">
-            <RoleAvatar role={{ handle: "operator", displayName: profile.name, avatar: profile.avatar }} size="sm" />
-            <strong>{profile.name}</strong>
-          </button>
-          <button className="harness-role-button harness-theme-button" type="button" aria-label="外观主题" aria-haspopup="menu"
-            aria-expanded={menu?.kind === "theme"} onClick={(event) => toggle({ kind: "theme", anchor: event.currentTarget })}>
-            <Palette size={16} aria-hidden="true" /> <span>{themeName}</span> <ChevronDown size={12} aria-hidden="true" />
-          </button>
-        </div>
-      </div>
       {menu && !!items.length && <NavigationMenu menu={menu} items={items}
         label={menu.kind === "workspace" ? "工作区选择" : menu.kind === "theme" ? "外观主题" : "房间操作"} onDismiss={closeMenu} />}
     </aside>

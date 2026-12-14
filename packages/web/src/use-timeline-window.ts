@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { RoomEvent } from "./types.js";
 
 export type TimelineEntry = RoomEvent | RoomEvent[];
@@ -214,13 +214,15 @@ export function useTimelineWindow(roomId: string, display: string, entries: Time
   useLayoutEffect(() => stopGlide, [request, stopGlide]);
   useLayoutEffect(restore, [restore, range.start, range.end]);
   useLayoutEffect(() => { mounted.current = true; }, []);
+  // 窗口换行时只更新恢复逻辑。反复注册会触发首测，抢在 scroll 事件前把用户拉回旧位置。
+  const restoreOnResize = useEffectEvent(restore);
   useLayoutEffect(() => {
     if (!view.current || !content.current) return;
-    const observer = new ResizeObserver(restore);
+    const observer = new ResizeObserver(restoreOnResize);
     observer.observe(view.current);
     observer.observe(content.current);
     return () => observer.disconnect();
-  }, [restore]);
+  }, []);
   useLayoutEffect(() => {
     const observer = new ResizeObserver((changed) => {
       let resized = false;

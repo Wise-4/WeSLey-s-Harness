@@ -1,21 +1,22 @@
 .mh-handoff, .mh-work-experience {
-  min-width: 0; overflow-wrap: anywhere; font-size: 13px; line-height: 1.6;
+  min-width: 0; overflow-wrap: anywhere; font-size: var(--fs-control); line-height: 1.65;
   display: grid; grid-template-columns: minmax(0, 1fr); gap: 7px;
 }
 .mh-handoff {
-  margin-block: 8px; padding: 8px 12px;
-  background: var(--elevated); border-inline-start: 2px solid var(--accent);
-  border-radius: 2px 9px 9px 2px;
+  margin-block: 10px; padding: 13px 15px;
+  background: var(--code-bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
 }
 .mh-handoff > p, .mh-work-experience > [role="status"] {
-  margin: 0; color: var(--accent-ink); font-size: 12px; font-weight: 550;
+  margin: 0; color: var(--muted); font-size: 12px; font-weight: 500;
 }
 .mh-handoff > [role="alert"], .mh-work-experience > [role="alert"] { color: var(--danger); }
 .mh-handoff small, .mh-task-note small { color: var(--muted); font-size: 12px; }
 .mh-work-experience { border-block-start: 1px solid var(--line); padding-block-start: 12px; gap: 10px; }
 .mh-work-experience > h3 { margin: 0; font-size: 14px; }
 .mh-work-experience > h3 small { margin-inline-start: 4px; font-weight: 400; }
-.mh-task-note { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; }
+.mh-task-note { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
 .mh-task-note + .mh-task-note { border-block-start: 1px solid var(--line); padding-block-start: 9px; }
 .mh-task-note header, .mh-note-controls, .mh-note-evidence {
   display: flex; flex-wrap: wrap; align-items: center; gap: 3px 10px;
@@ -27,7 +28,7 @@
 .mh-task-note [data-version="same"] { color: var(--good); }
 .mh-task-note [data-version]:not([data-version="same"]), .mh-task-note[data-excluded] header span:last-child { color: var(--warning); }
 .mh-task-note h4, .mh-task-note p { margin: 0; white-space: pre-wrap; }
-.mh-task-note h4 { color: var(--text); font-size: 14px; font-weight: 600; }
+.mh-task-note h4 { color: var(--text); font-size: 16px; line-height: 1.5; font-weight: 580; }
 .mh-task-note p { color: var(--muted); }
 .mh-task-note b { font-weight: 550; margin-inline-end: 8px; color: var(--text); }
 .mh-task-note:not([data-expanded]) :is(h4, p, header span:first-child) {
@@ -47,7 +48,7 @@
 .mh-note-link svg { flex: none; }
 .mh-note-link:hover { text-decoration: underline; text-underline-offset: 3px; }
 .mh-note-link[aria-expanded="true"] svg { transform: rotate(180deg); }
-.mh-note-action { margin-inline-start: auto; border-radius: 6px; padding: 4px 8px; background: var(--accent-soft); }
+.mh-note-action { margin-inline-start: auto; border-radius: 6px; padding: 4px 10px; background: var(--selected); color: var(--text); font-weight: 500; }
 .mh-work-experience .mh-note-action { background: var(--elevated); color: var(--muted); }
 .mh-note-action:hover:not(:disabled) { color: var(--accent-ink); background: var(--hover); }
 @media (max-width: 540px) {

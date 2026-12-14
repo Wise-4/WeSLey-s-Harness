@@ -1,7 +1,7 @@
-import { ArrowUpRight, Check, ChevronRight, Circle, CircleAlert, CircleCheck, GitBranch, GitCommitHorizontal, GitMerge,
-  History, ListChecks, LoaderCircle, MessageCircle, Play, RefreshCw } from "lucide-react";
+import { ArrowUpRight, Check, ChevronRight, Circle, CircleAlert, CircleCheck, FileCode2, GitBranch, GitCommitHorizontal, GitMerge,
+  History, ListChecks, LoaderCircle, MessageCircle, Play, RefreshCw, ShieldCheck } from "lucide-react";
 import { useMemo, useState } from "react";
-import type { ExecutionNode, RoleProfile, RoomProposal, WorkMilestone } from "@myharness/shared";
+import type { ExecutionNode, RoleProfile, RoomProposal, WorkMilestone, TurnTiming, WorkContextDelivery } from "@myharness/shared";
 import type { RoomDirectory } from "./use-room-directory.js";
 import { errorText } from "./api.js";
 import type { ProposalView } from "./use-proposal.js";
@@ -22,6 +22,7 @@ interface ProgressProps {
   onSend(draft: MessageDraft): Promise<void>;
   onResume(): void;
   onDiff(): void;
+  onRecords(): void;
   onDelivery?(): void;
   onNode(node: ExecutionNode): void;
   onParticipant(roleId: string): void;
@@ -181,6 +182,7 @@ function Work({ room, roles, busy, onResume, onDiff, onDelivery, onNode, onLocat
   const audit = engine?.audit && engine.audit.acceptanceRevision === engine.acceptanceRevision &&
     (!tree || engine.audit.snapshot.worktreeTree === tree && engine.audit.snapshot.head === (snapshot?.head ?? evidence?.head) &&
       engine.audit.snapshot.indexTree === (snapshot?.indexTree ?? evidence?.indexTree)) ? engine.audit : undefined;
+  const files = evidence?.files ?? [];
   const latestMaterial = org.materialEventIds?.at(-1);
   const reviewer = audit && org.nodes.find(node => node.id === audit.nodeId);
   const models = useMemo(() => {
@@ -203,7 +205,7 @@ function Work({ room, roles, busy, onResume, onDiff, onDelivery, onNode, onLocat
   const summary = result?.summary ?? org.briefing?.summary;
   const acceptance = engine?.acceptance ?? [];
   const stopReason = state.pauseReason;
-  const next = blocked ? undefined : decision ? "请在对话中选择方案，Astra 会沿用已有结果。" : paused ? undefined
+  const next = blocked ? undefined : decision ? "请在进展里选择方案，Astra 会沿用已有结果。" : paused ? undefined
     : done ? delivered ? "已合入目标分支。" : commit && state.finalCommitSha === commit ? "本地提交待合入，先核对下方的验证依据。"
       : result?.limitations[0] ? "未验证 · " + result.limitations[0] : undefined
     : conflicts.length ? `${conflicts.length} 项存在冲突。Astra 负责整合，完成后重新验证。`
@@ -214,9 +216,9 @@ function Work({ room, roles, busy, onResume, onDiff, onDelivery, onNode, onLocat
     : engine?.stage === "understand" ? "先核对问题和验收条件。" : undefined;
   return <section className="mh-current-work" aria-label="当前任务">
     <div className="mh-work-overview">
-    <header className="mh-progress-heading" data-tone={paused || decision || blocked ? "warning" : undefined}>
-      {done ? <CircleCheck size={18} /> : paused ? <CircleAlert size={18} /> : <ListChecks size={18} />}
-      <h2>{title}</h2>
+    <header className="mh-progress-heading" data-tone={paused || decision || blocked ? "warning" : done ? "done" : undefined}>
+      {paused || decision || blocked ? <CircleAlert size={16} /> : done ? <CircleCheck size={16} /> : <ListChecks size={16} />}
+      <span>{title}</span>
       {source && <button type="button" className="mh-progress-link" onClick={() => onLocateEvent(source)}>
         {org.conversationPlanEventId ? "查看方案" : "查看委托"} <ArrowUpRight size={14} /></button>}
     </header>
@@ -224,7 +226,11 @@ function Work({ room, roles, busy, onResume, onDiff, onDelivery, onNode, onLocat
       ? "你已停止上一轮。" : stopReason ?? current}</p>}
     {paused && !decision && !room.archivedAt && !state.processCheck && <button type="button" className="button secondary"
       disabled={busy || room.hasActiveJob} onClick={onResume}><Play size={14} />{result ? "只重试简报" : "继续主任务"}</button>}
-    <p className="mh-work-goal">{firstMessageLine(summary || acceptance[0] || org.assignment?.goal || org.request)}</p>
+    <h2 className="mh-work-goal">{firstMessageLine(summary || acceptance[0] || org.assignment?.goal || org.request)}</h2>
+    {(branch || base) && <div className="mh-work-branch" aria-label="任务基线">
+      <GitBranch size={14} /><span>{branch ?? "任务基线"}</span>
+      {base && <code title={base}>{base.slice(0, 8)}</code>}
+    </div>}
     {!done && workers.length > 0 && <progress value={integrated.size} max={workers.length} aria-label="子任务整合进度" />}
     {next && <p className="mh-work-next" data-warning={!!conflicts.length || !!decision || next.startsWith("未验证") || undefined}>{next}</p>}
     {state.taskSourceEventId && <div className="mh-work-switch" role="group" aria-label="进展明细">
@@ -236,8 +242,6 @@ function Work({ room, roles, busy, onResume, onDiff, onDelivery, onNode, onLocat
     {acceptance.length > 1 && <details><summary>查看 {acceptance.length} 项验收条件</summary>
       <ol>{acceptance.map((item, i) => <li key={i}>{item}</li>)}</ol>
     </details>}
-    {(branch || base) && <div className="mh-work-branch"><GitBranch size={14} /><span>{branch ?? "任务基线"}</span>
-      {base && <code title={base}>{base.slice(0, 8)}</code>}</div>}
     {latestMaterial && <button type="button" className="mh-progress-link" onClick={() => onLocateEvent(latestMaterial)}>
       查看最近补充 <ArrowUpRight size={14} /></button>}
     {!done && workers.length > 0 && <div className="mh-progress-section">
@@ -248,30 +252,82 @@ function Work({ room, roles, busy, onResume, onDiff, onDelivery, onNode, onLocat
       <div className="mh-progress-heading"><h3>{commit ? "验证与交付" : "验证依据"}</h3>
         {evidence && <button type="button" className="mh-progress-link" onClick={onDiff}>查看变更<ChevronRight size={14} /></button>}
       </div>
-      {evidence && <div><span>回归验证</span><strong data-passed={evidence.exitCode === 0}>{evidence.exitCode === 0 ? "通过" : "失败"}</strong></div>}
-      {tree && <div><span>验证树</span><code title={tree}>{tree.slice(0, 9)}</code></div>}
+      {files.length > 0 && <section className="mh-reviewed-files" aria-label="候选版本的改动文件">
+        <header>改动文件 <span>{files.length} 个文件</span></header>
+        <ul>{files.slice(0, 3).map(file => <li key={file}>
+          <FileCode2 size={14} aria-hidden="true" /><code title={file}>{file}</code>
+        </li>)}</ul>
+        {files.length > 3 && <button type="button" className="mh-progress-link" onClick={onDiff}>另有 {files.length - 3} 个文件<ChevronRight size={13} /></button>}
+      </section>}
+      {(evidence || tree || commit) && <dl className="mh-checks">
+        {evidence && <div><dt>回归验证</dt><dd><strong data-passed={evidence.exitCode === 0}>
+          {evidence.exitCode === 0 ? <CircleCheck size={14} /> : <CircleAlert size={14} />}
+          {evidence.exitCode === 0 ? "通过" : "失败"}</strong></dd></div>}
+        {tree && <div><dt>验证树</dt><dd><code title={tree}>{tree.slice(0, 9)}</code></dd></div>}
+        {commit && <div><dt>{delivered ? "已合入" : "本地提交"}</dt>
+          <dd><code title={commit}><GitCommitHorizontal size={14} /> {commit.slice(0, 9)}</code></dd></div>}
+      </dl>}
       {audit && <details className="mh-audit-record">
-        <summary>独立审查 · {audit.verdict === "pass" ? "通过" : "需修订"}{sameModel && " · " + sameModel}</summary>
+        <summary><ShieldCheck size={15} aria-hidden="true" />独立审查 · {audit.verdict === "pass" ? "通过" : "需修订"}{sameModel && " · " + sameModel}
+          <ChevronRight size={14} aria-hidden="true" /></summary>
         {reviewerHandle && <small>@{reviewerHandle} · 独立会话 </small>}{model && <code>{model}</code>}
         <p>{audit.summary}</p>
         {(["functional", "quality", "performance"] as const).map(key => <p key={key}>
           {coverage[key]} · {verdict[audit.coverage[key].status]}<br />{audit.coverage[key].detail}</p>)}
       </details>}
       {result?.limitations.map((item, index) => <p key={index} className="mh-pending-coverage">未验证 · {item}</p>)}
-      {result && <div className="mh-evidence-links">{result.evidenceEventIds.map((id, i) =>
-        <button type="button" className="mh-progress-link" key={id} onClick={() => onLocateEvent(id)}>
+      {result && <div className="mh-evidence-links">
+        {result.evidenceEventIds.map((id, i) => <button type="button" className="mh-progress-link" key={id} onClick={() => onLocateEvent(id)}>
           {commit && i < 2 ? i === 0 ? "回归原文" : "审查原文" : "证据 " + (i + 1)}<ArrowUpRight size={13} />
-        </button>)}</div>}
-      {commit && <div><span>{delivered ? "已合入" : "本地提交"}</span>
-        <code title={commit}><GitCommitHorizontal size={14} /> {commit.slice(0, 9)}</code></div>}
-      {!delivered && commit && commit === state.finalCommitSha && onDelivery && <button type="button" className="button primary"
-        onClick={onDelivery} disabled={busy || room.hasActiveJob}><GitMerge size={15} />预检合入目标分支</button>}
+        </button>)}
+        {!delivered && commit && commit === state.finalCommitSha && onDelivery && <button type="button" className="button primary"
+          onClick={onDelivery} disabled={busy || room.hasActiveJob}><GitMerge size={14} />预检合入目标分支</button>}
+      </div>}
     </div>}
     {done && workers.length > 0 && <details className="mh-work-history">
       <summary>任务分工 · 已整合 {integrated.size} / {workers.length}</summary>
       {assignments}
     </details>}
     </>}
+  </section>;
+}
+
+function RecentReply({ room, onRecords }: Pick<ProgressProps, "room" | "onRecords">) {
+  const reply = room.events.findLast(event => {
+    if (event.kind !== "agent_message") return false;
+    const data = event.payload as {sideDiscussion?:boolean;instanceId?:string;audience?:string}|undefined;
+    return data?.sideDiscussion && !data.instanceId && data.audience !== "progress";
+  });
+  const data = reply?.payload as { timing?:TurnTiming; durationMs?:number; configOptions?:ConfigOption[];
+    activity?:{toolCount?:number};contextDelivery?:WorkContextDelivery } | undefined;
+  if (!data?.timing || room.hasActiveJob) return null;
+  const selected = (key:string) => data.configOptions?.find(option=>option.key===key)?.currentValue;
+  const model = selected("model"), effort = selected("effort");
+  const { submittedMs, firstTextMs } = data.timing;
+  // 首段相对发起时刻，durationMs 从提交给宿主才开始计时。
+  const total = data.durationMs === undefined ? undefined : submittedMs + data.durationMs;
+  const duration = (ms:number) => ms<1000 ? ms + " ms" : (ms/1000).toFixed(1)+" 秒";
+  return <section className="mh-progress-section mh-reply-info" aria-label="最近一轮">
+    <header className="mh-progress-heading">
+      <h3>最近一轮</h3>
+      <button type="button" className="mh-progress-link" onClick={onRecords}>查看记录<ChevronRight size={14} /></button>
+    </header>
+    {total !== undefined && firstTextMs !== undefined && total > 0 && submittedMs <= firstTextMs && firstTextMs <= total &&
+      <div className="mh-reply-time" aria-label="最近一轮耗时分布">
+        <div aria-hidden="true">
+          <i style={{ flexGrow: submittedMs }} /><i style={{ flexGrow: firstTextMs - submittedMs }} /><i style={{ flexGrow: total - firstTextMs }} />
+        </div>
+        <span>准备 {duration(submittedMs)}</span><span>等待首段 {duration(firstTextMs - submittedMs)}</span>
+        <span>首段后 {duration(total - firstTextMs)}</span>
+      </div>}
+    <dl>
+      {model && <><dt>模型</dt><dd>{model}{effort && " · "+effort}</dd></>}
+      {firstTextMs !== undefined && <><dt>首段回复</dt><dd>{duration(firstTextMs)}</dd></>}
+      {total !== undefined && <><dt>本轮总用时</dt><dd>{duration(total)}</dd></>}
+      {!!data.activity?.toolCount && <><dt>工具调用</dt><dd>{data.activity.toolCount} 次</dd></>}
+      {data.contextDelivery?.state === "provided" && data.contextDelivery.eventIds.length > 0 &&
+        <><dt>对话上下文</dt><dd>{data.contextDelivery.eventIds.length} 条记录</dd></>}
+    </dl>
   </section>;
 }
 
@@ -289,9 +345,10 @@ export function RoomProgress(props: ProgressProps) {
       : proposal ? <Plan proposal={proposal} plan={props.plan} busy={busy || !!room.hasActiveJob || !!room.queue?.length} key={proposal.eventId}
         roles={roles} onSend={props.onSend} onLocateEvent={onLocateEvent} />
       : org && !(org.phase === "neon" && room.status === "paused" && room.displayState?.status === "discussing")
-        ? <Work {...props} /> : <div className="mh-progress-heading">
-        <MessageCircle size={17} /><h2>{room.hasActiveJob ? "正在对话" : "当前对话"}</h2>
-      </div>}
+        ? <Work {...props} /> : <header className="mh-conversation-overview">
+          <div className="mh-progress-heading"><MessageCircle size={15} /><span>{room.hasActiveJob ? "正在对话" : "当前对话"}</span></div>
+          <h2>{room.title}</h2>
+        </header>}
     {pendingDelivery && <section className="mh-progress-section" aria-label="之前的交付">
       <div className="mh-progress-heading"><h3>上次验收通过，待合入</h3>
         <button type="button" className="mh-progress-link" onClick={props.onDiff}>查看变更<ChevronRight size={14} /></button>
@@ -301,6 +358,7 @@ export function RoomProgress(props: ProgressProps) {
       {props.onDelivery && <button className="button secondary" type="button" disabled={busy || room.hasActiveJob}
         onClick={props.onDelivery}>预检上次交付</button>}
     </section>}
+    {!proposal && !org && <RecentReply room={room} onRecords={props.onRecords} />}
     {partners.length > 0 && <details className="mh-progress-roles" open={!proposal && !org || undefined}>
       <summary>角色与会话 <span>{partners.length}</span></summary>
       {partners.map(role => {

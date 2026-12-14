@@ -195,9 +195,10 @@ try {
   async function focused(id: number) {
     await article(id).and(page.locator('[data-memory-target="true"]')).waitFor();
     await page.waitForFunction((eventId: number) => {
-      const event = document.getElementById(`event-${eventId}`)?.getBoundingClientRect();
-      const view = document.querySelector(".mh-timeline-scroll")!.getBoundingClientRect();
-      return !!event && event.top < view.bottom && event.bottom > view.top;
+      const element = document.getElementById(`event-${eventId}`);
+      const event = element?.getBoundingClientRect();
+      const view = element?.closest(".mh-timeline-scroll, .mh-inspector-scroll")?.getBoundingClientRect();
+      return !!event && !!view && event.top < view.bottom && event.bottom > view.top;
     }, id);
   }
   async function offset(id: number): Promise<number> {
@@ -226,19 +227,24 @@ try {
   assert.equal(await operatorMessage(duplicate).count(), 1);
   await operatorMessage("同角色直聊应显示").waitFor();
   assert.equal(await operatorMessage("内部过程 worker-A").count(), 0);
-  const processLinks = timeline.getByRole("button", { name: /@worker · 1 条执行记录/ });
+  const stage = page.getByRole("complementary", {name:"活体工作舞台"});
+  const recordsTab = stage.getByRole("tab", {name:"记录"});
+  await recordsTab.click();
+  const processLinks = stage.getByRole("button", { name: /@worker · 1 条执行记录/ });
+  await processLinks.first().waitFor();
   assert.equal(await processLinks.count(), 2);
+  assert.equal(await timeline.locator(".mh-process").count(),0);
   const details = page.getByRole("region", { name: "执行节点详情" });
-  for (const [offset, name] of ["A", "B"].entries()) {
+  for (const [offset, name] of ["B", "A"].entries()) {
+    if (offset) await recordsTab.click();
     await processLinks.nth(offset).click();
     await details.getByText(`并行任务 ${name} 唯一摘要`, { exact: true }).waitFor();
   }
   await page.getByRole("button", { name: "隐藏工作舞台" }).click();
   await page.getByRole("button", { name: "完整", exact: true }).click();
-  // Full mode expands the preceding test output. Bring the two recent worker replies into the virtual window.
-  await timeline.locator(".mh-timeline-scroll").evaluate((view: HTMLElement) => view.scrollTo({ top: view.scrollHeight }));
-  await operatorMessage("内部过程 worker-A").waitFor();
-  await operatorMessage("内部过程 worker-B").waitFor();
+  await stage.getByText("内部过程 worker-A", { exact:true }).waitFor();
+  await stage.getByText("内部过程 worker-B", { exact:true }).waitFor();
+  assert.equal(await operatorMessage("内部过程 worker-A").count(),0);
   await page.getByRole("button", { name: "简报", exact: true }).click();
 
   assert.equal(historyCalls.length, 0, "Opening the index should not load older event bodies");
@@ -259,7 +265,7 @@ try {
   await article(update.id).getByText("已撤销", { exact: true }).waitFor();
   assert.equal(await article(update.id).getByRole("button", { name: "撤销", exact: true }).count(), 0);
   await list.press("Escape");
-  const oldProcess = timeline.getByRole("button", { name: /@worker · 1 条执行记录.*查看记录/ });
+  const oldProcess = stage.getByRole("button", { name: /@worker · 1 条执行记录.*查看记录/ });
   await oldProcess.click();
   await article(oldWorker.id).getByText("早期子任务历史正文").waitFor();
   await page.getByRole("button", { name: "加载较新消息" }).click();

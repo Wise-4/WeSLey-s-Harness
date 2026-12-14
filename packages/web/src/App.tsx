@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeftRight, GripVertical, Type } from "lucide-react";
 import { AlertTriangle, ArrowLeft, Check, ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleAlert, Command, Ellipsis, FolderGit2, FolderOpen, GitBranch, GitMerge, Menu, MessageSquare, Network, PanelLeftOpen, PanelRight, Play, RefreshCw, RotateCcw, Search, Square, Terminal, X } from "lucide-react";
 import { isRoomActivity, type DecisionInput, type DeleteResult, type GitSnapshot, type PreviousProcessAcknowledgement, type RoleProfile,
   type DeliveryPreview, type DeliveryResult, type RoomActivityUpdate, type RoomResumeInput, type RoomStatus, type StopTurnResult, type TeamConfig, type WorkspaceSettingsUpdate, type WsEnvelope } from "@myharness/shared";
@@ -21,8 +22,8 @@ import { useProposal } from "./use-proposal.js";
 const chatDisplayKey = "myharness.v8.chat-display";
 const chatDisplays: ReadonlyArray<{ id: ChatDisplay; label: string; title: string }> = [
   { id: "briefing", label: "简报", title: "只显示结论与交付摘要" },
-  { id: "timeline", label: "时间线", title: "按发生顺序展开执行记录" },
-  { id: "full", label: "完整", title: "显示全部思考、工具与执行细节" },
+  { id: "timeline", label: "时间线", title: "在工作面板按发生顺序查看执行记录" },
+  { id: "full", label: "完整", title: "展开回复全文，在工作面板查看执行细节" },
 ];
 function readChatDisplay(): ChatDisplay {
   const value = readPreference(chatDisplayKey);
@@ -201,6 +202,43 @@ function Notices({ room, roles, busy, hasProposal, onResume, onAsk, onTeam, onMo
   return null;
 }
 
+const dockKey = "myharness.conversation.side";
+
+function ConversationDock({ right, move }: { right: boolean; move(): void }) {
+  const gesture = useRef<{ start: number; moved: boolean; over: boolean } | null>(null);
+  const [hint, setHint] = useState<"dragging" | "over">();
+  const title = right ? "将对话移回中间" : "将对话移到右侧";
+  return <button className="mh-chat-dock" type="button" aria-label={title} title={title+" · 可拖动或点击"}
+    data-drag={hint} onPointerDown={event => {
+      if (!event.isPrimary || event.button !== 0) return;
+      gesture.current = { start: event.clientX, moved: false, over: false };
+      event.currentTarget.setPointerCapture(event.pointerId);
+    }} onPointerMove={event => {
+      const drag = gesture.current;
+      if (!drag || !event.currentTarget.hasPointerCapture(event.pointerId) || !drag.moved && Math.abs(event.clientX - drag.start) < 6) return;
+      drag.moved = true;
+      const stage = event.currentTarget.closest(".workspace-shell")!.querySelector(".mh-inspector");
+      const bounds = stage?.getBoundingClientRect();
+      drag.over = bounds ? event.clientX >= bounds.left && event.clientX <= bounds.right && event.clientY >= bounds.top &&
+        event.clientY <= bounds.bottom : event.clientX > window.innerWidth * .7;
+      setHint(drag.over ? "over" : "dragging");
+    }} onPointerUp={event => {
+      if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+      setHint(undefined);
+      if (gesture.current?.over) move();
+    }} onLostPointerCapture={() => setHint(undefined)}
+    onPointerCancel={() => { gesture.current = null; setHint(undefined); }}
+    onKeyDown={event => {
+      if (event.key === (right ? "ArrowLeft" : "ArrowRight")) { event.preventDefault(); move(); }
+    }} onClick={event => {
+      if (!event.detail || !gesture.current?.moved) move();
+      gesture.current = null;
+    }}>
+    <GripVertical size={16} aria-hidden="true" />
+    <span>对话</span><ArrowLeftRight size={14} aria-hidden="true" />
+  </button>;
+}
+
 export function App() {
   const [chatDisplay, setChatDisplay] = useState(readChatDisplay);
   const [selection, setSelection] = useState(savedSelection);
@@ -220,9 +258,22 @@ export function App() {
   const roomListRevision = useRef(0);
   const [readActivity, setReadActivity] = useState(readRoomActivity);
   const [dialog, setDialog] = useState<DialogRequest>();
-  const [stageOverride, setInspector] = useState<boolean>();
+  // 收窄时保留显式打开的工作面板。操作抽屉不改变桌面的开合状态。
+  const [desktopPanel, setDesktopPanel] = useState<boolean>();
+  const [drawer, setDrawer] = useState<boolean>();
   const [wide, setWide] = useState(() => window.matchMedia("(min-width: 1051px)").matches);
-  const inspector = stageOverride ?? wide;
+  const inspector = wide ? desktopPanel ?? true : drawer ?? desktopPanel ?? false;
+  const setInspector = wide ? setDesktopPanel : setDrawer;
+  const [docked, setDocked] = useState(() => readPreference(dockKey) === "right");
+  const chatRight = docked && wide && inspector;
+  const [workTop, setWorkTop] = useState<HTMLDivElement | null>(null);
+  const [workRecords, setWorkRecords] = useState<HTMLDivElement | null>(null);
+  function moveConversation() {
+    setDesktopPanel(undefined);
+    setDrawer(undefined);
+    setDocked(!chatRight);
+    savePreference(dockKey, chatRight ? "center" : "right");
+  }
   const [diffVisible, setDiffVisible] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(readSidebarCollapsed);
   const [collapseAll, setCollapseAll] = useState<CollapseAllSignal>({ collapsed: false, version: 0 });
@@ -231,6 +282,12 @@ export function App() {
   const [instructionsOpen, setInstructionsOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
+  const toggleTerminal = useCallback(() => {
+    setNav(false);
+    setInspector(true);
+    setTerminalOpen(current => !current);
+  }, [setInspector]);
+  useEffect(() => { if (!inspector) setTerminalOpen(false); }, [inspector]);
   const [stageRequest, setStageRequest] = useState<StageRequest>();
   const [nav, setNav] = useState(false);
   const [busyRooms, setBusyRooms] = useState<ReadonlySet<string>>(() => new Set());
@@ -242,7 +299,7 @@ export function App() {
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [historyTarget, setHistoryTarget] = useState<{ roomId: string; id: number; opening?: RoomDetail }>();
   const [focusedSource, setFocusedSource] = useState<RoomEvent>();
-  const [sourceReturn, setSourceReturn] = useState<{ workspaceId: string; roomId: string; archived: boolean; label: string; memory: boolean }>();
+  const [sourceReturn, setSourceReturn] = useState<{ workspaceId: string; roomId: string; archived: boolean; label: string; memory: boolean; records: boolean }>();
   const sourceRequest = useRef<AbortController | undefined>(undefined);
   const workspace = workspaces.find(({ id }) => id === selection.workspaceId) ?? workspaces[0];
   const workspaceId = workspace?.id;
@@ -271,7 +328,10 @@ export function App() {
   }, [roomId]);
   useEffect(() => {
     const query = window.matchMedia("(min-width: 1051px)");
-    const update = () => setWide(query.matches);
+    const update = () => {
+      setWide(query.matches);
+      if (query.matches) setNav(false);
+    };
     update();
     query.addEventListener("change", update);
     return () => query.removeEventListener("change", update);
@@ -438,7 +498,7 @@ export function App() {
       if (mod && !event.altKey && key === "j") {
         if (!roomId) return;
         event.preventDefault();
-        setTerminalOpen((open) => !open);
+        toggleTerminal();
         return;
       }
       if (mod && !event.altKey && (key === "i" || event.key === ".")) {
@@ -456,7 +516,7 @@ export function App() {
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [roomId, paletteOpen, nav, inspector, toggleSidebar]);
+  }, [roomId, paletteOpen, nav, inspector, setInspector, toggleSidebar, toggleTerminal]);
 
   useEffect(() => () => sourceRequest.current?.abort(), []);
 
@@ -510,7 +570,7 @@ export function App() {
         setWorkspaces(latest);
       }
       if (roomId && roomId !== event.roomId) setSourceReturn(previous => previous ?? {
-        workspaceId, roomId, archived: selectedArchived, memory,
+        workspaceId, roomId, archived: selectedArchived, memory, records: !!workRecords,
         label: [workspace?.name, documentTitle].filter(Boolean).join(" / "),
       });
       setMemoryOpen(false);
@@ -527,7 +587,7 @@ export function App() {
     } finally {
       if (sourceRequest.current === controller) sourceRequest.current = undefined;
     }
-  }, [workspaceId, workspace?.name, roomId, selectedArchived, documentTitle, workspaces, rooms, wide]);
+  }, [workspaceId, workspace?.name, roomId, selectedArchived, documentTitle, workspaces, rooms, wide, workRecords]);
 
   const openMemoryBadge = useCallback((hit: MemorySource, memory = false) => {
     setAlert(undefined);
@@ -536,12 +596,12 @@ export function App() {
 
   function returnFromSource() {
     if (!sourceReturn) return;
-    const { workspaceId, roomId, archived, memory } = sourceReturn;
+    const { workspaceId, roomId, archived, memory, records } = sourceReturn;
     if (archived) setArchiveWorkspace(workspaceId);
     selectRoom({ workspaceId, roomId, archived, searchResult: true });
-    if (memory) {
-      setStageRequest({ roomId, memory: true });
-      if (wide) setInspector(true);
+    if (memory || records) {
+      setStageRequest({ roomId, memory, records: !memory && records });
+      setInspector(true);
     }
   }
 
@@ -743,19 +803,22 @@ export function App() {
   const openTeam = () => setDialog({ kind: "team", room: room ?? selectedRoom,
     takeoverProposalId: plan.proposal?.canSwitchToAstra ? plan.proposal.eventId : undefined });
   const toggleCollapseAll = () => setCollapseAll((current) => ({ collapsed: !current.collapsed, version: current.version + 1 }));
-  const changeChatDisplay = (value: ChatDisplay) => {
-    setChatDisplay(value);
-    savePreference(chatDisplayKey, value);
-  };
   const changeTheme = (value: Theme) => { applyTheme(value); setTheme(value); };
   const openStage = useCallback((request: Omit<StageRequest, "roomId"> = {}) => {
     if (!roomId) return;
     setNav(false);
     setInspector(true);
     setStageRequest({ roomId, ...request });
-  }, [roomId]);
+  }, [roomId, setInspector]);
   const openTimelineStage = useCallback((nodeId?: string) => openStage({ nodeId }), [openStage]);
   const openPlan = useCallback(() => openStage({ progress: true }), [openStage]);
+  const openRecords = useCallback(() => openStage({ records: true }), [openStage]);
+  function changeChatDisplay(value: ChatDisplay) {
+    setChatDisplay(value);
+    savePreference(chatDisplayKey, value);
+    if (value !== "briefing") openRecords();
+    else if (inspector) openPlan();
+  }
   const openTaskDiff = useCallback(() => openStage({ source: "task" }), [openStage]);
   const quoteReply = useCallback<ComposerHandle["quoteReply"]>((quote, explainWith) => {
     composer.current?.quoteReply(quote, explainWith);
@@ -789,18 +852,31 @@ export function App() {
   const loadError = catalogError || roomsError || roomError;
   const connecting = roomId ? connection : catalogReady ? "online" : "connecting";
   const connectionText = { online: "本地已连接", connecting: "连接中", reconnecting: "重连中" }[connecting];
+  const displayControls = room && <>
+    <div className="mh-display-switch" role="group" aria-label="消息展示模式">
+      {chatDisplays.map(({ id, label, title }) => <button key={id} type="button" aria-pressed={chatDisplay === id}
+        title={title} onClick={() => changeChatDisplay(id)}>{label}</button>)}
+    </div>
+    <button type="button" className="mh-collapse-all" aria-pressed={collapseAll.collapsed}
+      aria-label={collapseAll.collapsed ? "展开全部 Agent 对话" : "收起全部 Agent 对话"}
+      title="一键收起/展开全部 Agent 对话" onClick={toggleCollapseAll}>
+      {collapseAll.collapsed ? <ChevronsUpDown size={15} aria-hidden="true" /> : <ChevronsDownUp size={15} aria-hidden="true" />}
+    </button>
+  </>;
   const navigation = {
     workspaces, workspaceId, roomId, roles, theme,
     onWorkspaceChange(id: string) { if (id !== workspaceId) selectRoom({ workspaceId: id }); },
     onRoomChange(id: string) { selectRoom({ workspaceId, roomId: id }); setNav(false); },
     onThemeChange: changeTheme,
+    onReading: () => setDialog({ kind: "reading" }),
     onConfigureTeam: openTeam,
     onOpenProfile: () => setProfileOpen(true),
     onManageRoles: () => setDialog({ kind: "roles" }),
   };
 
   return (
-    <div className={"workspace-shell" + (sidebarCollapsed ? " sidebar-collapsed" : "") + (inspector && room ? " inspector-open" : "") + (nav ? " nav-open" : "")}>
+    <div data-chat-right={chatRight && !!room || undefined}
+      className={"workspace-shell" + (sidebarCollapsed ? " sidebar-collapsed" : "") + (inspector && room ? " inspector-open" : "") + (nav ? " nav-open" : "")}>
       <Sidebar {...navigation} rooms={sidebarRooms} archivesOpen={archivesOpen} readActivity={readActivity} profile={profile}
         onAddWorkspace={() => setDialog({ kind: "workspace" })}
         onWorkspaceSettings={(workspace) => setDialog({ kind: "workspaceSettings", workspace })}
@@ -823,33 +899,30 @@ export function App() {
           <PanelLeftOpen size={18} />
         </button>}
         <div className="room-heading">
-          {workspace && <span className="room-path" title={workspace.repoRoot}>{workspace.name}</span>}
+          {workspace && <span className="room-path" title={`${workspace.repoRoot} · 默认分支 ${workspace.defaultBranch}`}>
+            {sidebarCollapsed ? workspace.name : <><GitBranch size={13} aria-hidden="true" /><code aria-label={`默认分支 ${workspace.defaultBranch}`}>{workspace.defaultBranch}</code></>}
+          </span>}
           {workspace && headerRoom && <ChevronRight size={11} aria-hidden="true" />}
-          <h1>{headerRoom?.title ?? "工作台"}</h1>
+          <h1 title={headerRoom?.title}>{headerRoom?.title ?? "工作台"}</h1>
           {selectedArchived && <span className="room-path">已归档</span>}
         </div>
         <div className="header-controls">
           <span className="connection" data-connected={connecting === "online"} role="status" title={connectionText}><i /><span>{connectionText}</span></span>
-          {headline && <span className="status-badge" role="status" aria-label="房间状态" data-status={headline.status}>
-            <i className="status-dot" />{headline.label}</span>}
+          {headline && <button className="status-badge" type="button" aria-label="查看房间状态" title="查看进展和待处理事项" onClick={openPlan} data-status={headline.status}>
+            <i className="status-dot" /><span role="status" aria-label="房间状态" data-status={headline.status}>{headline.label}</span>
+            {!!room?.queue?.length && <small>排队 {room.queue.length}</small>}</button>}
+          {!inspector && plan.proposal && <button type="button" className="button secondary mh-header-plan" onClick={openPlan}
+            aria-label={`核对方案 #${plan.proposal.seq} 和执行目标`}>核对方案</button>}
           {workspace && <button className="icon-button mh-memory-toggle" type="button" onClick={() => setMemoryOpen(true)}
             aria-label="搜索项目记忆" title="搜索项目记忆 (⌘K 可打开命令面板)"><Search size={17} aria-hidden="true" /></button>}
           {running && <button className="button stop-button" type="button" aria-label="全部停止" title="全部停止" onClick={stop} disabled={busy || headerRoom?.status === "stopping"}>
             <Square size={12} fill="currentColor" /><span>全部停止</span>
           </button>}
-          {room && <div className="mh-display-switch" role="group" aria-label="消息展示模式">
-            {chatDisplays.map(({ id, label, title }) => <button key={id} type="button" aria-pressed={chatDisplay === id}
-              title={title} onClick={() => changeChatDisplay(id)}>{label}</button>)}
-          </div>}
-          {room && <button type="button" className="mh-collapse-all" aria-pressed={collapseAll.collapsed}
-            aria-label={collapseAll.collapsed ? "展开全部 Agent 对话" : "收起全部 Agent 对话"}
-            title="一键收起/展开全部 Agent 对话" onClick={toggleCollapseAll}>
-            {collapseAll.collapsed ? <ChevronsUpDown size={15} aria-hidden="true" /> : <ChevronsDownUp size={15} aria-hidden="true" />}
-          </button>}
+          {wide && displayControls}
           {room ? <HeaderMenu onTeam={openTeam} onPalette={() => setPaletteOpen(true)} notifications={notifications} />
             : <RoomNotificationButtons controls={notifications} />}
           {room && <button className="icon-button" type="button" aria-label={terminalOpen ? "收起终端" : "打开终端"}
-            title="终端（⌘J / Ctrl+J）" aria-expanded={terminalOpen} onClick={() => setTerminalOpen((open) => !open)}>
+            title="终端（⌘J / Ctrl+J）" aria-expanded={terminalOpen} onClick={toggleTerminal}>
             <Terminal size={17} aria-hidden="true" />
           </button>}
           {room && <button className="icon-button" type="button" onClick={() => { setNav(false); setInspector(!inspector); }}
@@ -884,11 +957,12 @@ export function App() {
           </div>}
         </div>}
         {room ? <>
-          <Notices room={room} roles={roles} busy={busy} hasProposal={plan.loading || !!plan.proposal} onResume={resume} onAsk={() => composer.current?.focus()} onModel={openRoleModel} onTeam={openTeam} onDismiss={dismissNotice}
-            onRecheck={() => { void roomAction("/recheck-processes", {}).catch(() => {}); }}
-            onDetach={(acknowledgement) => setDialog({ kind: "detachProcesses", roomId: room.id, title: room.title, acknowledgement })} />
           <Suspense fallback={<div className="workspace-empty" role="status"><p>正在加载房间消息…</p></div>}>
             <ChatTimeline key={"timeline-" + room.id} room={room} roles={roles} display={chatDisplay} operator={profile} focusedSource={source} historyTarget={historyTarget} onOpenSource={openMemoryBadge}
+              onCancelQueued={cancelQueued} workTop={workTop} workRecords={workRecords} onRecords={openRecords}
+              toolbar={wide ? <ConversationDock right={chatRight} move={moveConversation} /> : displayControls}
+              appearance={<button type="button" className="icon-button" aria-label="字体与阅读" title="字体与阅读"
+                onClick={() => setDialog({kind: "reading"})}><Type size={16} /></button>}
               stoppingTurnIds={stoppingTurns} onStopTurn={stopTurn} busy={busy}
               onLoadHistory={loadHistory} onDecide={room.taskState.processCheck ? undefined : decide} onOpenStage={openTimelineStage} collapseAllSignal={collapseAll}
               proposalId={plan.proposal?.eventId} onShowPlan={openPlan} onTaskDiff={openTaskDiff}
@@ -900,8 +974,7 @@ export function App() {
                   onClick={() => { void archiveRoom(room, false); }}>恢复房间</button></div>
               </div>
             </div> : <Composer ref={composer} key={"composer-" + room.id} room={room} roles={roles} sending={busy} onSend={send}
-              plan={plan} onShowPlan={openPlan} showPlanLink={!inspector} onModel={openRoleModel}
-              onCancelQueued={cancelQueued} />}
+              plan={plan} onShowPlan={openPlan} showPlanLink={!inspector} onModel={openRoleModel} />}
           </Suspense>
         </> : (
           <div className="workspace-empty">
@@ -913,14 +986,18 @@ export function App() {
             </button>}
           </div>
         )}
-        {terminalOpen && room && <Suspense fallback={null}>
-          <TerminalDrawer key={room.id} roomId={room.id} connected={connection === "online"} update={terminalUpdate}
-            repoPath={workspace?.repoRoot} worktreePath={room.taskState.worktreePath} onClose={() => setTerminalOpen(false)} />
-        </Suspense>}
       </main>
 
       {inspector && room && <Suspense fallback={null}>
         <Inspector room={room} plan={plan} archived={selectedArchived} onSend={send} onResume={() => resume({ target: "organization" })}
+          chatRight={chatRight} onTop={setWorkTop} onRecords={setWorkRecords}
+          notices={<Notices room={room} roles={roles} busy={busy} hasProposal={plan.loading || !!plan.proposal}
+            onResume={resume} onAsk={() => { if (!wide) setInspector(false); composer.current?.focus(); }}
+            onModel={openRoleModel} onTeam={openTeam} onDismiss={dismissNotice}
+            onRecheck={() => { void roomAction("/recheck-processes", {}).catch(() => {}); }}
+            onDetach={(acknowledgement) => setDialog({ kind: "detachProcesses", roomId: room.id, title: room.title, acknowledgement })} />}
+          terminal={terminalOpen && <Suspense fallback={null}><TerminalDrawer key={room.id} roomId={room.id} connected={connection === "online"} update={terminalUpdate}
+            repoPath={workspace?.repoRoot} worktreePath={room.taskState.worktreePath} onClose={() => setTerminalOpen(false)} /></Suspense>}
           onDelivery={!selectedArchived && room.taskState.inboxGroup === "merge" ? () => setDialog({ kind: "delivery", room }) : undefined}
           onDiffVisible={setDiffVisible} onLocateEvent={(id) => {
           sourceRequest.current?.abort();

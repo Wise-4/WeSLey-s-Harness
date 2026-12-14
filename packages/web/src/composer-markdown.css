@@ -2,7 +2,7 @@
 .mh-composer-input .cm-scroller { max-height: 220px; font: inherit; scrollbar-gutter: stable; }
 .mh-composer-input .cm-content {
   min-height: var(--editor-height);
-  padding: 10px 13px;
+  padding: 12px 15px 6px;
   caret-color: var(--text);
 }
 .mh-composer-input .cm-line { padding: 0; overflow-wrap: anywhere; }

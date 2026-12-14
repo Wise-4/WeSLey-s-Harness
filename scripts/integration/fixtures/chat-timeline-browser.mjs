@@ -41,6 +41,12 @@ const room = (id, events, hasMoreEvents = false) => ({
   taskState: { roomId: id, mandateEpoch: 1, organization: id === "A" ? { nodes: [], decision: card } : undefined },
 });
 const root = createRoot(document.getElementById("root"));
+const workPanel = document.createElement("aside");
+workPanel.className = "mh-inspector-scroll";
+workPanel.style.cssText = "height: 450px; overflow-y: auto; width: 360px";
+const workTop = document.createElement("div"), workRecords = document.createElement("div");
+workPanel.append(workTop, workRecords);
+document.body.append(workPanel);
 let props;
 const calls = [];
 let releasePage;
@@ -62,6 +68,7 @@ async function loadEarlier(until, signal) {
   return true;
 }
 props = {
+  workTop, workRecords,
   room: room("A", history.slice(50), true), roles: [role], display: "timeline", onLoadHistory: loadEarlier,
   onOpenSource: () => {}, onStopTurn: () => {}, busy: false,
   onDecide: async (input) => { decision = input; },
@@ -207,11 +214,13 @@ async function run() {
   const hidden = { ...answer, id: 40001, seq: 40001, roomId: "D", payload: { audience: "progress" } };
   const resultRoom = room("D", [hidden, ...Array.from({ length: 40 }, (_, i) => event(40002 + i, "D"))]);
   await update({ room: resultRoom, historyTarget: { roomId: "D", id: hidden.id } });
-  view().scrollTop += topOf(row(hidden.id)) + 1100;
+  const workOffset = () => article(hidden.id).getBoundingClientRect().top - workPanel.getBoundingClientRect().top;
+  check(!view().contains(article(hidden.id)) && workPanel.contains(article(hidden.id)), "Worker output must be in the work panel");
+  workPanel.scrollTop += workOffset() + 1100;
   await settle();
   await update({ room: room("B", [event(20001, "B")]), historyTarget: undefined });
   await update({ room: resultRoom });
-  check(article(hidden.id) && near(topOf(row(hidden.id)), -1100),
+  check(article(hidden.id) && near(workOffset(), -1100),
     "Scrolling within a search result lost the revealed row on room switch");
 
   const oldTail = room("E", Array.from({ length: 5 }, (_, i) => event(50001 + i, "E")));

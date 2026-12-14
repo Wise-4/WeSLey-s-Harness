@@ -403,6 +403,9 @@ try {
       await blocked.locator(".harness-search-hit").click();
       await snapshot;
       await oldRow.waitFor();
+      if (!await blocked.getByRole("tab", { name: "记录" }).isVisible()) await blocked.getByRole("button", {name: "打开工作舞台"}).click();
+      await blocked.getByRole("tab", {name:"记录"}).click();
+      assert.equal(await blocked.locator(".mh-timeline #event-2").count(),0);
       await blocked.locator("#event-2").getByRole("button", { name: "撤销", exact: true }).waitFor();
       await blocked.waitForFunction(() => document.body.textContent?.includes("本地已连接"));
       await blocked.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -421,6 +424,7 @@ try {
     assert.deepEqual(contexts, [["1", "2"]]);
     assert.equal(windows.length, pageCount, "Reconnecting should only refresh outcomes, never the history bodies");
     assert(Math.abs(await top() - anchor) <= 2, "Refreshing outcomes changed the reading position");
+    await blocked.getByRole("button", {name:"收起工作舞台"}).click();
     const newerTail = Array.from({ length: 60 }, (_, i) => message("b", i + 300, "Beta new " + (i + 300)));
     rooms.set("b", { ...restartedBeta, events: newerTail });
     await roomSockets.get("b")!.close();
@@ -429,6 +433,7 @@ try {
     assert.equal(contexts.length, 1, "Settled history should never be requested again");
     // 补查很慢时，最新快照和实时帧仍可用；返回底部后迟到的结果不能抢回旧窗口。
     await reopenHistory();
+    await blocked.getByRole("button", {name:"收起工作舞台"}).click();
     const heldContext = deferred<void>(), releaseContext = deferred<void>();
     await blocked.route("**/rooms/b/history-context?*", async (route: Route) => {
       heldContext.resolve();

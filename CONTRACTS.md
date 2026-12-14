@@ -80,6 +80,13 @@ Astra 实现回合可调用 `save_worker_experience {nodeId,note,expectedRevisio
 
 ### Web 客户端
 
+对话窗口只呈现用户输入、公开答复、必要的附件与对话操作。历史提案、后台执行、回归、审批、记忆和错误记录归工作面板。技术结果有同一委托的最终简报时，优先展示对应答复，原始证据可从记录打开。当前回合、接手预览、待拍板和消息队列在工作面板呈现。切换布局不提交请求或修改事件顺序。
+
+- `myharness.conversation.side` 保存 `center` 或 `right`。并排布局从 1051 CSS 像素开始，右侧对话和右侧工作面板的宽度分别写入 `myharness.conversation.width` 和 `myharness.inspector.width`。
+- `myharness.reading` 包含 `face`、`size`、`code`、`width`。正文字体为 `mono|sans|serif`，默认 `mono`。正文和代码各使用 `small|normal|large`，阅读宽度为 `focus|normal|wide`。无效值逐项回退到默认值。均为本地外观偏好，不进入模型输入或共享记忆。
+- 「进展」的文件预览取自 `organization.evidence.files`，最多显示前三项。有验收快照时，HEAD、工作树和索引树均与快照匹配才展示。文件列表表示候选版本的改动范围，不能据此推断测试覆盖率。查看进展不读取 Diff。
+- 最近一轮的 `timing.submittedMs` 和 `timing.firstTextMs` 从请求发起计时，`durationMs` 从提交给宿主计时。总用时为 `timing.submittedMs + durationMs`。仅在时间点齐全且有序时展示准备、等待首段和首段后三段用时。明细沿用原始事件。
+
 执行树按节点 ID 区分同一角色的并行实例。新派单保留不可变的 `goal`。隔离编辑子任务的 `workerStage`、最近公开活动 `progress` 和产出 `commit` 随房间任务状态持久化；旧记录缺少字段时仍可读取。阶段包括 queued、running、committed、merged、conflict、interrupted 和 failed。committed 表示已有可核验的子任务产出，merged 表示改动已应用于主任务工作树。重连到同一数据目录时读取原房间；独立数据目录各自管理房间。
 
 工作台使用 `taskState.inboxGroup` 分组，在 Diff & 交付按 `organization.nodes[].parentId` 投影执行树。房间快照的 `agentParticipants` 按角色汇总发言数和最近活动时间，包含已翻出消息窗口的参与者。Web 结合实时回合与当前节点展示参与角色。节点详情渲染 Markdown 并折叠长文本。独立子任务 Diff 复用 `GET /rooms/:id/nodes/:nodeId/diff`。文件页复用目录、搜索和预览 API，支持主仓库与任务工作区切换及独立预览。当前拍板卡以快照为准，已选项从成功决策生成的 `human_message` 事件的 `cardId`、可选的 `optionId` 与 `text` 恢复。浏览器保存的新房间默认团队在创建成功后通过现有 `PATCH /rooms/:id` 应用。

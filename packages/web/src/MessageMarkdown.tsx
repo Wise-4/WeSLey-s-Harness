@@ -76,6 +76,7 @@ function remarkOverview(text: string) {
     include(Math.max(0, first));
     include(blocks.findIndex(block => block.type === "table"));
     include(blocks.findIndex(block => /^(?:依据|验证|复现|实测|回归|证据|对照|Evidence|Tests?)/iu.test(label(block))));
+    include(blocks.findIndex(block => /^(?:下一步|后续建议|待决定|需要你确认|Next steps?|Decision needed)/iu.test(label(block))));
     const limitation = /^(?:未验证|未覆盖|尚未|限制|边界|风险|待验证|未测试|未测|还[没未]|Limitations?|Unverified)/iu;
     blocks.forEach((block, i) => {
       if (limitation.test(label(block))) include(i);
@@ -89,7 +90,9 @@ function remarkOverview(text: string) {
       }
       if (block.type === "definition") select.add(i);
     });
-    root.children = [...select].flatMap(i => {
+    // 首段优先，其他保留原文顺序，避免把表格放到它所属的小标题之前。
+    const lead = Math.max(0, first);
+    root.children = [...select].sort((a, b) => Number(b === lead) - Number(a === lead) || a - b).flatMap(i => {
       const block = blocks[i];
       if (!block) return [];
       if (block.type === "table") return [{ ...block, children: block.children!.slice(0, 6) }];

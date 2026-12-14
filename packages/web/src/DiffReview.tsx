@@ -125,7 +125,7 @@ function splitRows(file: PatchFile): PatchRow[] {
   return rows;
 }
 
-export function PatchView({ file, view, review }: { file: PatchFile; view: DiffView; review?: ReviewDraft }) {
+export function PatchView({ file, view, headers, review }: { file: PatchFile; view: DiffView; headers: boolean; review?: ReviewDraft }) {
   const split = view === "split";
   const reviewable = !!review;
   const active = review?.editing && diffAnchorKey(review.editing.anchor);
@@ -157,6 +157,9 @@ export function PatchView({ file, view, review }: { file: PatchFile; view: DiffV
 
   return <div key={view} className="mh-inspector-patch" data-view={view} aria-label={`Git patch ${file.path}`} tabIndex={0} role="region">
     {rows.map(({ row, left, right, before, after }, index) => {
+      // 仅收起有正文的补丁中重复的路径和索引。保留权限、重命名、二进制和换行提示。
+      if (!headers && row.kind === "metadata" && file.additions + file.deletions > 0 &&
+        /^(?:diff --git |index |--- |\+\+\+ )/u.test(row.text)) return null;
       if (split && (row.kind === "metadata" || row.kind === "hunk")) return <div key={index}
         className="mh-patch-split-row mh-patch-split-meta" data-kind={row.kind}><span>{row.text || " "}</span></div>;
       const first = comment(before);

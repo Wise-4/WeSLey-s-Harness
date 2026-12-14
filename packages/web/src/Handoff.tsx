@@ -42,7 +42,7 @@ function LiveHandoff({ turnId, receipt }: Preview) {
     return clear;
   }, [roomId, turnId, preparedEventId, previews]);
   if (!view || !sameSources(view, receipt)) return null;
-  return <section className="mh-handoff" aria-label="接手预览">
+  return <section className="mh-handoff" aria-label="接手预览" data-preview-turn={turnId}>
     <p>{view.kind === "missing" ? "暂未找到匹配的历史任务" : view.kind === "ambiguous"
       ? "找到多项历史任务 · 答复后可选择" : "只读接手 · 上次记录"}</p>
     {view.cases.map(item => <TaskNote key={item.sourceEventId} item={item} />)}
@@ -112,7 +112,7 @@ function ReplyHandoff({ reply, receipt }: Reply) {
   }
 
   const ambiguous = view?.kind === "ambiguous";
-  return <section className="mh-handoff" aria-label="任务接手">
+  return <section className="mh-handoff" aria-label="任务接手" data-handoff-reply={reply.id}>
     {changedLead ? <p>本房间的 Astra 已更换，请重新询问。</p>
       : missing || view?.kind === "missing" ? <p>没有找到可接手的任务。可以补充房间名或任务关键词。</p>
       : view?.kind === "stale" ? <p>接手记录已过期，请重新询问 Astra。</p>

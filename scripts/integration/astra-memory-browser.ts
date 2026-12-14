@@ -113,7 +113,10 @@ try {
     return e.getBoundingClientRect().top - document.querySelector(".mh-timeline-scroll")!.getBoundingClientRect().top;
   });
   const top = await offset();
-  const badge = source.getByRole("button", { name: "查看原话 分页排序要求" });
+  assert.equal(await source.locator(".mh-memory-badge").count(), 0);
+  await source.getByRole("button", {name:"查看记录"}).click();
+  const badge = page.locator(".mh-inspector #receipt-" + message.id).getByRole("button", { name: "查看原话 分页排序要求" });
+  await badge.waitFor();
   assert.equal(await badge.count(), 1);
   await page.locator(".mh-candidate-count").filter({ hasText: "2" }).waitFor();
   const sibling = { ...origin, id: "sibling", taskState: { ...origin.taskState,roomId:"sibling" } };
@@ -176,6 +179,7 @@ try {
   await page.locator('[data-memory-target="true"]').getByText("你确认的个人偏好").waitFor();
   await page.getByRole("button", { name: "查看原话 建议所依据的原话" }).waitFor();
   await capture("memory-confirmed");
+  await memory.click();
   await undo.click();
   await page.getByText("已撤销这次更新。").waitFor();
   assert.equal(store.candidates(origin.workspaceId).length, 0);
@@ -219,6 +223,7 @@ try {
   await page.getByText("已保存。", { exact: true }).waitFor();
   assert.equal(runtime.memoryProfiles.read("facts", origin.workspaceId).markdown, newer.markdown + "\n本地草稿。\n");
   await page.setViewportSize({ width: 390, height: 844 });
+  await page.locator(".mh-chat-dock").waitFor({ state: "hidden" });
   await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
   if (!await memory.isVisible()) await page.getByRole("button", { name: "打开工作舞台" }).click();
   await memory.click();

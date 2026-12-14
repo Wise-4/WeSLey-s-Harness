@@ -166,7 +166,10 @@ try {
 
   const editor = page.getByRole("textbox", { name: "发消息" });
   const draft = "@retired 未发送的草稿，保留引用。";
-  const strip = (id: number) => page.locator("#event-" + id).getByRole("region", { name: "任务接手" });
+  const stage = page.getByRole("complementary",{ name:"活体工作舞台" });
+  const recordsTab = stage.getByRole("tab",{ name:"记录" });
+  const progressTab = stage.getByRole("tab",{name:"进展"});
+  const strip = (id: number) => stage.locator('[data-handoff-reply="' + id + '"]');
   const choose = strip(ambiguous).getByRole("button", { name: "只读接手 " + remote.goal });
   const memory = page.getByRole("tab", { name: /^记忆/ });
   const notes = page.getByRole("region", { name: "工作经验" });
@@ -181,7 +184,7 @@ try {
         const note = document.querySelector('[aria-label="接手预览"] .mh-task-note');
         if (note) {
           const box = note.getBoundingClientRect();
-          const scroll = note.closest(".mh-timeline-scroll")!.getBoundingClientRect();
+          const scroll = note.closest(".mh-inspector-scroll")!.getBoundingClientRect();
           if (box.height && box.top >= scroll.top - 1 && box.bottom <= scroll.bottom + 1) {
             performance.measure("preview-visible", { start });
             return;
@@ -197,8 +200,7 @@ try {
     assert.equal(await previewCard.getByRole("button").count(), 0);
     const before = await previewCard.evaluate(async element => {
       for (let i = 0; i < 3; i++) await new Promise(requestAnimationFrame);
-      const turn = element.closest<HTMLElement>("[data-turn-id]")!;
-      return { id: turn.dataset.turnId!, ms: performance.getEntriesByName("preview-visible").at(-1)?.duration };
+      return { id: (element as HTMLElement).dataset.previewTurn!, ms: performance.getEntriesByName("preview-visible").at(-1)?.duration };
     });
     assert(before.ms && !firstText.has(before.id), "The preview must be in the viewport before the first text frame");
     console.log(name + " click → visible handoff preview " + Math.round(before.ms) + " ms, before first text (peer delay 1800 ms)");
@@ -213,6 +215,8 @@ try {
   assert(!await page.evaluate(() => performance.getEntriesByType("resource").some(r => /\/(Handoff|TaskNote)-/.test(r.name))));
   await page.getByRole("button", { name: /^继续排查报表，/ }).click();
   await choose.waitFor();
+  assert.equal(await page.locator(".mh-timeline .mh-handoff").count(),0);
+  await recordsTab.click();
   const scroll = page.locator(".mh-timeline-scroll");
   await scroll.evaluate(el => { el.scrollTop = 0; });
   await strip(missing).getByText(/没有找到/).waitFor();
@@ -334,11 +338,15 @@ try {
   assert.equal(await notes.getByRole("article").count(), 3, "Preference changes must not reset the task list");
   assert.equal(requests.filter(path => path.includes("/memory/cases?")).length, 2);
   await notes.getByRole("button", { name: "排除接手" }).click();
+  await recordsTab.click();
   await strip(matched).getByText(/已过期/).waitFor();
   assert(store.tasks.bySource(source.id)?.excluded);
+  await memory.click();
   await notes.getByRole("button", { name: "恢复接手" }).click();
+  await recordsTab.click();
   await strip(matched).getByText("版本已变化").waitFor();
   assert(!store.tasks.bySource(source.id)?.excluded);
+  await memory.click();
   await notes.getByRole("button", { name: "排除接手" }).waitFor();
   assert.deepEqual(updates, [{ roomId: history.id, excluded: true }, { roomId: history.id, excluded: false }]);
   await notes.getByRole("button", { name: "回归 #" + evidence.id }).click();
@@ -352,19 +360,21 @@ try {
   await page.getByRole("button", { name: "返回 报表项目 / 继续排查报表" }).click();
   await notes.getByText(local.summary).waitFor();
   assert.equal(await draftValue(), saved);
+  await recordsTab.click();
   await strip(ambiguous).getByText(/已请 Astra 只读接手/).waitFor();
   assert(await choose.isDisabled(), "A prior selection must remain consumed after returning to the conversation");
 
   for (const width of [390, 320]) {
     await page.setViewportSize({ width, height: 844 });
+    await page.locator(".mh-chat-dock").waitFor({ state: "hidden" });
     await page.evaluate(() => { document.documentElement.dataset.theme = "dark"; });
     if (!await memory.isVisible()) await page.getByRole("button", { name: "打开工作舞台" }).click();
     await memory.click();
-    await localNote.getByRole("button", { name: "查看详情" }).click();
+    if (!await localNote.getByText(local.tree!).isVisible()) await localNote.getByRole("button", { name: "查看详情" }).click();
     await notes.getByText(local.tree!).waitFor();
     assert(await notes.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
     await capture("memory-" + width);
-    await page.getByRole("button", { name: "收起工作舞台" }).click();
+    await recordsTab.click();
     await strip(matched).getByRole("button", { name: "查看详情" }).click();
     await strip(matched).getByText(local.tree!).waitFor();
     assert(await strip(matched).evaluate(el => el.scrollWidth <= el.clientWidth + 1));
@@ -372,11 +382,14 @@ try {
     await strip(matched).getByRole("button", { name: "收起详情" }).click();
     await strip(ambiguous).evaluate(el => el.scrollIntoView({ block: "center" }));
     await capture("choices-" + width);
+    await page.getByRole("button", { name: "收起工作舞台" }).click();
   }
   await page.goto(url + archive.id + "&archive=1");
+  await page.getByRole("button", { name:"打开工作舞台" }).click();
   await strip(archived).getByText(/房间已归档/).waitFor();
   assert(await strip(archived).getByRole("button", { name: /^只读接手/ }).first().isDisabled());
   await page.goto(url + busy.id);
+  await page.getByRole("button", { name:"打开工作舞台" }).click();
   await strip(inProgress).getByText(/房间空闲后/).waitFor();
   assert(await strip(inProgress).getByRole("button", { name: /^只读接手/ }).first().isDisabled());
   assert.equal(sends.length, 2);
@@ -395,7 +408,7 @@ try {
     let blank = 0, duplicate = 0, drift = 0, settled = 0;
     while (settled < 5 && performance.now() < until) {
       await new Promise(requestAnimationFrame);
-      const headings = document.querySelectorAll(".mh-timeline .mh-task-note h4");
+      const headings = document.querySelectorAll(".mh-work-top .mh-task-note h4");
       if (!headings.length) blank++;
       if (headings.length > 1) duplicate++;
       if (headings[0]) drift = Math.max(drift, Math.abs(headings[0].getBoundingClientRect().top - initial));
@@ -425,8 +438,10 @@ try {
   await localNote.getByRole("button", { name: "排除接手" }).click();
   await previewCard.waitFor({ state: "hidden" });
   assert(await page.locator("article[data-turn-id]").isVisible());
+  await progressTab.click();
   await page.getByRole("region", { name: "任务接手" }).getByText(/已过期|没有找到/).waitFor({ timeout: 15_000 });
   assert.equal(await page.locator(".mh-timeline .mh-task-note").count(), 0);
+  await memory.click();
   await localNote.getByRole("button", { name: "恢复接手" }).click();
   await localNote.getByRole("button", { name: "排除接手" }).waitFor();
 
@@ -459,7 +474,7 @@ try {
     }
     await plan.getByText(proposalEvent.contentText!).waitFor();
     await plan.getByText(/这是本房间接手前的方案/).waitFor();
-    const previousCount = await handoffs.count();
+    const previousReply = await handoffs.count() ? await handoffs.first().getAttribute("data-handoff-reply") : null;
     await editor.fill(text);
     await page.getByText(/本房间的原方案需在/).waitFor();
     assert.equal(await send.innerText(), "发送");
@@ -470,12 +485,15 @@ try {
     assert.equal(posted.status(), 202, await posted.text());
     const event = await posted.json() as RoomEvent;
     assert.equal((event.payload as { directAccess: string }).directAccess, "readonly");
-    await handoffs.nth(previousCount).getByText(remote.goal).waitFor({ timeout: 15_000 });
+    await previewCard.getByText(remote.goal).waitFor();
+    await handoffs.first().getByText(remote.goal).waitFor({ timeout: 15_000 });
+    assert.notEqual(await handoffs.first().getAttribute("data-handoff-reply"), previousReply);
     assert.equal(store.getRoom(billing.id)!.taskState.organization, undefined);
   }
   await plan.getByText(proposalEvent.contentText!).waitFor();
   await plan.getByRole("button", { name: "查看原文" }).click();
   await page.locator("#event-" + proposalEvent.id + '[data-memory-target="true"]').getByText(proposalEvent.contentText!).waitFor();
+  await progressTab.click();
   const manual = page.waitForRequest(r => r.url().endsWith("/rooms/billing/messages"));
   await plan.getByRole("button", { name: "按方案执行" }).click();
   const approved = (await manual).postDataJSON() as MessageInput;
