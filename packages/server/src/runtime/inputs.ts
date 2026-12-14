@@ -277,7 +277,7 @@ export function processAcknowledgementInput(value: unknown): PreviousProcessAckn
 
 export function messageInput(value: unknown): MessageInput {
   const data = object(value);
-  if (Object.keys(data).some((key) => !["text", "attachments", "fileReferences", "test", "reviewTaskHead", "mode", "expectedEpoch", "requestId", "sourceEventIds", "recipient", "recipientRoleId", "proposal"].includes(key))) {
+  if (Object.keys(data).some((key) => !["text", "attachments", "fileReferences", "test", "reviewTaskHead", "mode", "expectedEpoch", "requestId", "sourceEventIds", "recipient", "recipientRoleId", "proposal", "handoff"].includes(key))) {
     throw new HttpError(400, "Unsupported message field");
   }
   const attachments = mediaInputs(data.attachments, messageMediaLimits.images, "attachments", (item): MessageImageInput => {
@@ -302,6 +302,16 @@ export function messageInput(value: unknown): MessageInput {
   if (data.recipient !== undefined && data.recipient !== "team") throw new HttpError(400, "Invalid recipient");
   const recipientRoleId = optional(data.recipientRoleId, "recipientRoleId");
   if (recipientRoleId && data.recipient) throw new HttpError(400, "Choose one recipient");
+  if (data.handoff !== undefined) {
+    const choice = object(data.handoff);
+    if (!recipientRoleId || !data.requestId || Object.keys(choice).length!==2 ||
+        Object.keys(data).some(key=>!["text","recipientRoleId","requestId","handoff"].includes(key))) {
+      throw new HttpError(400,"接手选择只接受原回执、目标任务和收件人。");
+    }
+    return {text,recipientRoleId,requestId:data.requestId as string,handoff:{
+      replyEventId:number(choice.replyEventId,"replyEventId"),sourceEventId:number(choice.sourceEventId,"sourceEventId"),
+    }};
+  }
   let proposal: MessageInput["proposal"];
   if (data.proposal !== undefined) {
     const bound = object(data.proposal);

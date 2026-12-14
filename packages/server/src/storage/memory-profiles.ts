@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { CommandSpec, MemoryEntryInput, MemoryProfile, MemoryProfileTarget, MemoryScope, MemoryUndonePayload, MemoryUpdatedPayload } from "@myharness/shared";
+import type { CommandSpec, MemoryCandidate, MemoryEntryInput, MemoryProfile, MemoryProfileTarget, MemoryScope, MemoryUndonePayload, MemoryUpdatedPayload } from "@myharness/shared";
 import { HttpError } from "../runtime/inputs.js";
-import { matchesStatement, sensitive } from "./memory-safety.js";
+import { matchesStatement, preferenceKind, preferenceStatements, samePreference, sensitive } from "./memory-safety.js";
 import { memoryProfileDocPrefix } from "./knowledge.js";
 import { chunkKnowledge, knowledgeSummary } from "./markdown-chunker.js";
 import type { RoomEvent, RoomRecord, Store } from "./store.js";
@@ -168,36 +168,82 @@ export class MemoryProfiles {
 
   save(target: MemoryProfileTarget, workspaceId: string | undefined, markdown: string, expectedRevision: string): MemoryProfile {
     bounded(markdown);
-    if (parse(markdown).malformed) throw new HttpError(400, "Memory keys must be unique and appear as keyed list entries below a section");
+    const updated = parse(markdown);
+    if (updated.malformed) throw new HttpError(400, "Memory keys must be unique and appear as keyed list entries below a section");
     const location = this.location(target, workspaceId);
     const current = this.disk(location);
     if (current.revision !== expectedRevision) throw new HttpError(409, "The memory profile has changed. Reopen it before saving");
     if (current.markdown === markdown) return this.syncIndex(location, current);
-    return this.commit(location, current, markdown, (profile) => profile);
+    return this.commit(location, current, markdown, profile => {
+      if (target === "facts") {
+        const prior = parse(current.markdown).entries;
+        for (const item of this.store.candidates(workspaceId!)) {
+          if (item.target === target && !equalEntry(prior.get(item.key), updated.entries.get(item.key))) {
+            this.store.retireCandidates(target, workspaceId, item.key);
+          }
+        }
+      }
+      return profile;
+    });
   }
 
-  upsert(room: RoomRecord, roleId: string, input: MemoryEntryInput): { changed: boolean; event?: RoomEvent; pending?: boolean } {
+  suggestPreference(source: RoomEvent, content: string) {
+    const { key, value } = preferenceKind(content);
+    const profile = this.read("preference");
+    const before = entryValue(parse(profile.markdown).entries.get(key));
+    if (before && (sensitive(before.section + " " + before.content) || preferenceKind(before.content).value === value)) return;
+    const updateEventId = profile.evidence?.find(entry => entry.key === key)?.updateEventId;
+    this.store.proposeMemory(key, content, "多次提出相同的表达要求", source, "preference", before && { ...before, updateEventId });
+  }
+
+  upsert(room: RoomRecord, roleId: string, input: MemoryEntryInput, candidate?: MemoryCandidate):
+    { changed: boolean; event?: RoomEvent; pending?: boolean } {
     const section = input.section.trim();
     const reason = input.reason.trim();
-    const { target, key, action } = input;
+    const { target, action } = input;
     const { source, provenance } = this.validateProvenance(room, input);
     const content = provenance.kind === "observed" ? observation(source) : input.content?.trim();
     if (sensitive([content, section, reason].join(" "))) throw new HttpError(400, "Sensitive information cannot be retained");
-    if (!section || /[\r\n]|[ \t]+#+$/u.test(section) || control.test(section) || !keyPattern.test(key) ||
+    if (!section || /[\r\n]|[ \t]+#+$/u.test(section) || control.test(section) || !keyPattern.test(input.key) ||
         !reason || /[\r\n]/u.test(reason) || control.test(reason) ||
         action === "upsert" && (!content || /[\r\n]/u.test(content) || control.test(content))) {
       throw new HttpError(400, "Provide a valid memory section, key, single-line content for an upsert, and reason");
     }
     const location = this.location(target, target === "facts" ? room.workspaceId : undefined);
-    if (provenance.kind === "inferred") {
-      this.store.proposeMemory(key, content!, reason, source, target);
-      return { changed: false, pending: true };
-    }
+    const direct = target === "preference" && action === "upsert" && source.kind === "human_message" &&
+      (source.payload as {directAccess?:string})?.directAccess === "edit";
+    const kind = direct ? preferenceKind(content!) : undefined;
+    const key = kind?.key.startsWith("reply-") ? kind.key : input.key;
     const current = this.disk(location);
     const parsed = parse(current.markdown);
     const before = entryValue(parsed.entries.get(key));
     const previous = before && this.syncIndex(location,current).evidence?.find(entry => entry.key === key);
     const after = action === "upsert" ? { section, content: content! } : undefined;
+    // 确认只授权覆盖用户看到的那一版。检查与写盘共用同一次读取，其他键的编辑不影响确认。
+    if (candidate && (!equalEntry(candidate.previous, before) || candidate.previous?.updateEventId !== previous?.updateEventId)) {
+      throw new HttpError(409, "同名条目已更改，请重新核对最新内容");
+    }
+    const suggest = (why: string) => {
+      if (before && sensitive(before.section + " " + before.content)) throw new HttpError(400, "Sensitive information cannot be retained");
+      const pending = this.store.proposeMemory(key, content!, why, source, target, before && { ...before, updateEventId: previous?.updateEventId });
+      return { changed: false, pending };
+    };
+    if (provenance.kind === "inferred") return suggest(reason);
+    if (kind) {
+      if (/或|也许|可能|考虑|视情况|有时|偶尔|尽量/u.test(content!)) return suggest("这条偏好的适用范围或含义需要确认");
+      if (before && samePreference(before.content, content!)) return { changed: false };
+      const conflicting = preferenceStatements(source.contentText!).some(statement => {
+        const other = preferenceKind(statement);
+        return other.key === key && (other.value !== kind.value || other.next !== kind.next);
+      });
+      if (conflicting) return suggest("这条消息提出了不同的偏好，请选择要保留的内容");
+      if (before) {
+        const original = previous && this.store.getEvent(previous.sourceWorkspaceId, previous.provenance.sourceEventId);
+        const correction = /改成|改为|改用|换成|更正|纠正/u.test(content!) ||
+          original?.kind === "human_message" && /^(?:以后|今后)所有项目/u.test(before.content) && /^(?:以后|今后)所有项目/u.test(content!);
+        if (!previous || !correction) return suggest("与已有偏好不同，请选择要保留的内容");
+      }
+    }
     if (!parsed.malformed && equalEntry(before, after)) {
       if (action === "remove") return { changed: false };
       if (JSON.stringify(previous?.provenance) === JSON.stringify(provenance)) return { changed: false };
@@ -211,10 +257,11 @@ export class MemoryProfiles {
       entryId: location.docId + ":" + key, before, after, inverse: changeSpan(current, markdown),
       beforeUpdateId: previous?.updateEventId, provenance,
     };
-    return this.commit(location, current, markdown, () => ({
-      changed: true,
-      event: this.store.appendEvent(room, { kind: "memory.updated", actorType: roleId === "operator" ? "human" : "agent", actorId: roleId, payload }),
-    }));
+    return this.commit(location, current, markdown, () => {
+      const event = this.store.appendEvent(room, { kind: "memory.updated", actorType: roleId === "operator" ? "human" : "agent", actorId: roleId, payload });
+      this.store.retireCandidates(target, location.workspaceId, key);
+      return { changed: true, event };
+    });
   }
 
   private validateProvenance(room: RoomRecord, input: MemoryEntryInput) {
@@ -266,7 +313,10 @@ export class MemoryProfiles {
         if (equalEntry(parsed.entries.get(entry.key),entry)) markdown = changeEntry(parsed,entry.key);
       }
       if (markdown === current.markdown) return next();
-      this.commit(location,current,markdown,next);
+      this.commit(location,current,markdown, () => {
+        for (const entry of entries) this.store.retireCandidates(target, location.workspaceId, entry.key);
+        next();
+      });
     };
     remove("preference", () => remove("facts", () => this.store.deleteRoom(room.id)));
   }
@@ -303,9 +353,11 @@ export class MemoryProfiles {
     const markdown = exact ? current.markdown.slice(0, exact.start) + exact.previousText + current.markdown.slice(exact.end)
       : changeEntry(parsed, key, canRestore ? before : undefined);
     const payload: MemoryUndonePayload = { eventId, target, workspaceId, entryId };
-    return this.commit(location, current, markdown, () =>
-      this.store.appendEvent(room, { kind: "memory.undone", actorType: "human", actorId: "operator", payload }),
-    !exact || exact.previouslyExisted);
+    return this.commit(location, current, markdown, () => {
+      const event = this.store.appendEvent(room, { kind: "memory.undone", actorType: "human", actorId: "operator", payload });
+      this.store.retireCandidates(target, workspaceId, key);
+      return event;
+    }, !exact || exact.previouslyExisted);
   }
 
   private location(target: MemoryProfileTarget, workspaceId?: string): ProfileLocation {

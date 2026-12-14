@@ -89,6 +89,10 @@ export const statusLabels: Record<RoomStatus, string> = {
   needs_check: "待核对",
 };
 
+export function progressLabel(stage?: string) {
+  return stage === "merged" ? "已整合" : stage === "conflict" ? "整合冲突" : "任务进展";
+}
+
 export function dialogueStatusLabel(state: RoomDisplayState, roles: readonly Pick<RoleProfile, "id" | "handle">[]): string {
   const handle = roles.find(role => role.id === state.conversationRoleId)?.handle;
   const name = handle ? "@" + handle : "角色";

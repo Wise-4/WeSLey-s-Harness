@@ -14,9 +14,10 @@ import { decodeKnowledgeDoc, decodeKnowledgeIndex, decodeKnowledgeSource, decode
   memoryOwner, memoryProfileDocPrefix, sectionResult, visibleMemory, type KnowledgeDocInput, type KnowledgeDocRow, type KnowledgeDocSource,
   type ScopedMemoryRow, type SectionIndexItem } from "./knowledge.js";
 import { buildSearchMatch, indexSearchText } from "./memory-tokenizer.js";
-import { sensitive, reusableHistory, unrecorded } from "./memory-safety.js";
-import { roomActivityKinds, roomMilestoneLabels, suggestedTeam, type AcpConfigOptionView, type OperatorInstructions } from "@myharness/shared";
-import { backfillRoomSearch, knowledgeIndexes, memoryItemColumns, roomSearchSchema, schema } from "./schema.js";
+import { preferenceKind, repeatedPreference, samePreference, sensitive, reusableHistory, unrecorded } from "./memory-safety.js";
+import { dialogueText, roomActivityKinds, roomMilestoneLabels, suggestedTeam, type AcpConfigOptionView, type OperatorInstructions } from "@myharness/shared";
+import { backfillRoomSearch, backfillTaskMemory, candidateSchema, knowledgeIndexes, memoryItemColumns, roomSearchSchema, schema } from "./schema.js";
+import { TaskIndex } from "./task-index.js";
 import type { WorkAttemptReceipt } from "../../../shared/src/work-context.js";
 
 export type { KnowledgeDocInput, KnowledgeDocSource } from "./knowledge.js";
@@ -53,6 +54,16 @@ export interface MemoryItemInput {
 }
 
 export type MemoryHit = Omit<ScopedMemoryHit, "scope" | "docId" | "sectionId" | "sectionPath">;
+
+const pendingCandidate = `state='pending' AND (workspace_id=? OR
+  target='preference' AND workspace_id IS NULL AND room_id IS NULL AND source_event_id IS NULL)`;
+const candidateColumns = `id,target,key,content,reason,created_at AS createdAt,
+  room_id AS roomId,source_event_id AS sourceEventId,previous_json AS previousJson`;
+type CandidateRow = MemoryCandidate & { previousJson: string | null };
+function decodeCandidate({ roomId, sourceEventId, previousJson, ...item }: CandidateRow): MemoryCandidate {
+  return { ...item, ...(roomId && { roomId, sourceEventId }),
+    ...(previousJson && { previous: JSON.parse(previousJson) as MemoryCandidate["previous"] }) };
+}
 
 const workspaceColumns = "id, name, repo_root AS repoRoot, default_branch AS defaultBranch, created_at AS createdAt, settings_json AS settingsJson";
 type WorkspaceRow = Omit<WorkspaceRecord, "settings"> & { settingsJson: string | null };
@@ -143,6 +154,7 @@ function decodeSession({ acpSessionId, cwd, overrideJson, lastSeenEventId, routi
 }
 
 export class Store {
+  readonly tasks: TaskIndex;
   private readonly db: DatabaseSync;
   private readonly statements = new Map<string, StatementSync>();
   private transactionDepth = 0;
@@ -153,11 +165,26 @@ export class Store {
   constructor(readonly dbPath: string) {
     if (dbPath !== ":memory:") mkdirSync(dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
+    this.tasks = new TaskIndex(sql => this.statement(sql));
     try {
       this.db.exec("PRAGMA busy_timeout = 3000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
       this.db.function("search_text", { deterministic: true }, (text) => indexSearchText(text as string));
       this.transaction(() => {
+        const needsTaskBackfill = !this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='task_memories'").get();
         this.db.exec(schema);
+        if (needsTaskBackfill) this.db.exec(backfillTaskMemory);
+        // 旧表可能在删房后复用末尾候选的 ID，旧页面的确认不能命中新记录。
+        if (this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='memory_candidates' AND sql NOT LIKE '%AUTOINCREMENT%'").get()) {
+          this.db.exec(`ALTER TABLE memory_candidates RENAME TO previous_candidates;
+            DROP INDEX memory_candidate_origin;
+            DROP INDEX memory_candidates_pending;
+            DROP INDEX memory_candidate_source;
+            ${candidateSchema}
+            INSERT INTO memory_candidates (id,target,key,workspace_id,room_id,source_event_id,content,reason,created_at,state)
+            SELECT id,target,key,workspace_id,room_id,source_event_id,content,reason,created_at,state FROM previous_candidates;
+            DROP TABLE previous_candidates;`);
+          this.retireLegacyCandidates();
+        }
         if (!this.db.prepare("PRAGMA table_info(workspaces)").all().some(({ name }) => name === "settings_json")) {
           this.db.exec("ALTER TABLE workspaces ADD COLUMN settings_json TEXT");
         }
@@ -562,6 +589,7 @@ export class Store {
       event.mandateEpoch ?? room.taskState.mandateEpoch, event.contentText ?? null, JSON.stringify(event.payload) ?? null,
       Date.now()) as EventRow;
     if (event.kind === "human_message" || event.kind === "agent_message") this.onKnowledgeChange?.();
+    if (event.kind!=="context_prepared" && event.kind!=="agent_silent") this.tasks.onPending?.();
     return decodeEvent(row);
   }
 
@@ -708,6 +736,7 @@ export class Store {
       substr(trim(COALESCE(json_extract(payload_json,'$.question'),json_extract(payload_json,'$.summary'),content_text,
         json_extract(payload_json,'$.commit'),'')),1,160) AS summary,
       json_extract(payload_json,'$.nodeId') AS nodeId,
+      json_extract(payload_json,'$.planItemKey') AS planItemKey,
       coalesce(json_extract(payload_json,'$.tree'),json_extract(payload_json,'$.snapshot.worktreeTree')) AS tree,
       CASE WHEN kind='test_result' THEN CASE WHEN json_extract(payload_json,'$.timedOut') THEN -1
         ELSE coalesce(json_extract(payload_json,'$.code'),-1) END END AS exitCode,
@@ -715,7 +744,7 @@ export class Store {
     FROM events WHERE room_id=$room AND id IN (SELECT id FROM ids) AND id>$after ORDER BY id`)
       .all({ room: roomId, task: taskId, after: afterId }) as unknown as WorkMilestone[];
     for (const entry of rows) {
-      for (const key of ["nodeId", "tree", "verdict", "stage", "exitCode"] as const) {
+      for (const key of ["nodeId", "planItemKey", "tree", "verdict", "stage", "exitCode"] as const) {
         if (entry[key] == null) delete entry[key];
       }
     }
@@ -1152,45 +1181,84 @@ export class Store {
     return this.get<{ revision: string }>("SELECT content_hash AS revision FROM knowledge_docs WHERE id = ?", docId)?.revision;
   }
 
-  proposeMemory(key: string, content: string, reason: string, source?: RoomEvent, target: MemoryCandidate["target"] = "preference") {
-    const { changes } = this.statement(`INSERT INTO memory_candidates(target,key,workspace_id,room_id,source_event_id,content,reason,created_at)
-      VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`).run(target, key, source?.workspaceId ?? null,
-      source?.roomId ?? null, source?.id ?? null, content, reason, Date.now());
+  proposeMemory(key: string, content: string, reason: string, source?: RoomEvent,
+    target: MemoryCandidate["target"] = "preference", previous?: MemoryCandidate["previous"]) {
+    const snapshot = previous ? JSON.stringify(previous) : null;
+    // 已经处理的旧请求不能换种说法再次弹出。原条目换版后的新请求仍可产生新选择。
+    const alternatives = this.all<{content:string; state:string}>(`SELECT content,state FROM memory_candidates
+      WHERE target=? AND coalesce(workspace_id,'')=? AND key=?
+        AND (state='pending' OR source_event_id=? OR previous_json IS ?)`,
+      target, source?.workspaceId ?? "", key, source?.id ?? null, snapshot);
+    const compare = target === "preference" && key.startsWith("reply-");
+    const prior = alternatives.find(item => item.content === content || compare && samePreference(item.content, content));
+    if (prior) return prior.state === "pending";
+    const { changes } = this.statement(`INSERT INTO memory_candidates(target,key,workspace_id,room_id,source_event_id,content,reason,created_at,previous_json)
+      VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`).run(target, key, source?.workspaceId ?? null,
+      source?.roomId ?? null, source?.id ?? null, content, reason, Date.now(), snapshot);
     if (changes) this.onCandidatesChanged?.();
+    return true;
+  }
+
+  // 候选只在来源项目展示。个人偏好一旦生效，各项目基于旧版本的建议一并失效。
+  retireCandidates(target: MemoryCandidate["target"], workspaceId: string | undefined, key: string) {
+    const { changes } = this.statement(`UPDATE memory_candidates SET state='dismissed'
+      WHERE state='pending' AND target=? AND key=? AND (target='preference' OR workspace_id=?)`)
+      .run(target, key, workspaceId ?? null);
+    if (changes) this.onCandidatesChanged?.();
+  }
+
+  private retireLegacyCandidates() {
+    // 旧建议没有原条目快照，不能用它替换随后生效或已经撤销的偏好。
+    this.statement(`UPDATE memory_candidates AS c SET state='dismissed'
+      WHERE c.state='pending' AND c.target='preference' AND c.previous_json IS NULL AND EXISTS (
+        SELECT 1 FROM events AS change WHERE change.kind='memory.updated'
+          AND json_extract(change.payload_json,'$.entryId')=? || c.key
+          AND (change.id > coalesce(c.source_event_id,0) OR
+            json_extract(change.payload_json,'$.action')='upsert' AND NOT EXISTS (
+              SELECT 1 FROM events AS undid WHERE undid.kind='memory.undone' AND undid.room_id=change.room_id
+                AND json_extract(undid.payload_json,'$.eventId')=change.id)))`).run(memoryProfileDocPrefix + "preference:");
   }
 
   candidateCount(workspaceId: string) {
     return this.get<{ count: number }>(`SELECT count(*) AS count FROM memory_candidates
-      WHERE state='pending' AND (workspace_id=? OR workspace_id IS NULL)`,workspaceId)!.count;
+      WHERE ${pendingCandidate}`,workspaceId)!.count;
   }
 
   candidates(workspaceId: string): MemoryCandidate[] {
-    return this.all<MemoryCandidate>(`SELECT id,target,key,content,reason,created_at AS createdAt,
-      room_id AS roomId,source_event_id AS sourceEventId
-      FROM memory_candidates WHERE state='pending' AND (workspace_id=? OR workspace_id IS NULL) ORDER BY id DESC`, workspaceId)
-      .map(({ roomId, sourceEventId, ...item }) => roomId ? { ...item, roomId, sourceEventId } : item);
+    return this.all<CandidateRow>(`SELECT ${candidateColumns} FROM memory_candidates
+      WHERE ${pendingCandidate} ORDER BY id DESC`, workspaceId)
+      .map(decodeCandidate);
   }
 
   decideCandidate(id: number, workspaceId: string, state: "accepted" | "dismissed") {
-    return this.get<MemoryCandidate>(`UPDATE memory_candidates SET state=?
-      WHERE id=? AND state='pending' AND (workspace_id=? OR workspace_id IS NULL)
-      RETURNING id, target, key, content, reason, created_at AS createdAt, room_id AS roomId, source_event_id AS sourceEventId`,
-      state, id, workspaceId);
+    const row = this.get<CandidateRow>(`UPDATE memory_candidates SET state=?
+      WHERE id=? AND ${pendingCandidate}
+      RETURNING ${candidateColumns}`, state, id, workspaceId);
+    return row && decodeCandidate(row);
   }
 
   memorySourceUsed(sourceId: number): boolean {
     // 包括已经撤销的写入，防止重启或重复投递使它再次生效。
     return !!this.get(`SELECT 1 FROM events WHERE kind='memory.updated'
-      AND json_extract(payload_json,'$.provenance.sourceEventId')=? LIMIT 1`, sourceId);
+      AND json_extract(payload_json,'$.provenance.sourceEventId')=? UNION ALL
+      SELECT 1 FROM memory_candidates WHERE source_event_id=? AND target='preference' AND state<>'pending' LIMIT 1`, sourceId, sourceId);
   }
 
   withdrawnSource(sourceId: number, wholeMessage = false): boolean {
     const writes = this.all<{ id: number; roomId: string; entryId: string }>(`SELECT id, room_id AS roomId,
       json_extract(payload_json,'$.entryId') AS entryId FROM events WHERE kind='memory.updated'
-      AND json_extract(payload_json,'$.provenance.sourceEventId')=?`, sourceId);
+      AND json_extract(payload_json,'$.provenance.sourceEventId') IN (
+        SELECT ? UNION ALL SELECT id FROM events WHERE kind='memory.confirmed'
+          AND json_extract(payload_json,'$.sourceEventId')=?)`, sourceId, sourceId);
     // 同一条原话可明确保存多项。整段交接须避开任一已撤销项，其余条目仍可按键生效。
     const withdrawn = (write: typeof writes[number]) => this.hasMemoryUndo(write.roomId, write.id) || this.hasNewerMemoryUpdate(write.entryId, write.id);
-    return wholeMessage ? writes.some(withdrawn) : writes.length > 0 && writes.every(withdrawn);
+    if (!wholeMessage) return writes.length > 0 && writes.every(withdrawn);
+    // 跨房确认后若确认房间已删除，候选仍保留在原房间，不能把原话重新当作未处理的历史。
+    return writes.some(withdrawn) || !!this.get(`SELECT 1 FROM memory_candidates c
+      WHERE c.source_event_id=? AND c.state='accepted' AND NOT EXISTS (
+        SELECT 1 FROM events confirmation WHERE confirmation.kind='memory.confirmed'
+          AND json_extract(confirmation.payload_json,'$.sourceEventId')=c.source_event_id
+          AND json_extract(confirmation.payload_json,'$.candidateId')=c.id) LIMIT 1`, sourceId);
   }
 
   revokedSince(workspaceId: string, after: number): boolean {
@@ -1201,16 +1269,38 @@ export class Store {
       AND (workspace_id=? OR json_extract(payload_json,'$.target')='preference') LIMIT 1`, after, workspaceId);
   }
 
+  preferenceRevision(key: string) {
+    // 撤销也划分版本。撤销前的一次要求不能和撤销后的新请求一起计为“反复提出”。
+    return this.get<{revision:number}>(`SELECT coalesce(max(coalesce(undone.id, saved.id)),0) AS revision
+      FROM events saved LEFT JOIN events undone ON undone.room_id=saved.room_id AND undone.kind='memory.undone'
+        AND json_extract(undone.payload_json,'$.eventId')=saved.id
+      WHERE saved.kind='memory.updated' AND json_extract(saved.payload_json,'$.entryId')=?`,
+      memoryProfileDocPrefix + "preference:" + key)!.revision;
+  }
+
   previousPreference(source: RoomEvent, phrase: string): boolean {
-    return !!this.get(`SELECT 1 FROM room_search_fts AS f
+    const { key, value } = preferenceKind(phrase);
+    const variants: Record<string,string[]> = { 结论:["结论","重点"], 依据:["依据","证据"], 中文:["中文","汉语"],
+      英文:["英文","英语"], 日文:["日文","日语"], 简短:["简短","简洁","简明","简要"], 详细:["详细","详尽"] };
+    const match = (variants[value] ?? [value]).map(buildSearchMatch).join(" OR ");
+    // FTS 仅用于缩小查询。回放原句，与本轮共用同一套临时、引述、疑问及凭据过滤。
+    const rows = this.statement(`SELECT e.content_text AS text, r.handle FROM room_search_fts AS f
       JOIN room_search_entries AS item ON item.id=f.rowid JOIN events AS e ON e.id=item.event_id
+      JOIN rooms AS room ON room.id=e.room_id
+      JOIN roles AS r ON r.id IN (json_extract(room.task_state_json,'$.team.astraRoleId'), json_extract(room.task_state_json,'$.team.neonRoleId'))
       WHERE room_search_fts MATCH ? AND e.workspace_id=? AND e.kind='human_message' AND e.id<?
-        AND instr(e.content_text,?)>0 AND json_extract(e.payload_json,'$.directAccess')='edit'
-        AND ${unrecorded}
-        AND EXISTS (SELECT 1 FROM events reply WHERE reply.room_id=e.room_id AND reply.kind='agent_message'
+        AND e.id>?
+        AND json_extract(e.payload_json,'$.directAccess')='edit' AND ${unrecorded}
+        AND EXISTS (SELECT 1 FROM events reply WHERE reply.room_id=e.room_id AND reply.actor_id=r.id AND reply.kind='agent_message'
           AND json_extract(reply.payload_json,'$.sideDiscussion')=1 AND json_extract(reply.payload_json,'$.requestEventId')=e.id
-          AND json_extract(reply.payload_json,'$.stopReason')='end_turn') LIMIT 1`,
-      buildSearchMatch(phrase), source.workspaceId, source.id, phrase);
+          AND json_extract(reply.payload_json,'$.toolRecovery') IS NULL AND json_extract(reply.payload_json,'$.instanceId') IS NULL
+          AND json_extract(reply.payload_json,'$.stopReason')='end_turn')`)
+      .iterate(match, source.workspaceId, source.id, this.preferenceRevision(key));
+    for (const row of rows) {
+      const previous = repeatedPreference(dialogueText(row.text as string, row.handle as string));
+      if (previous && preferenceKind(previous).value === value) return true;
+    }
+    return false;
   }
 
   memoryProfileEvidence(docId: string): MemoryProfileEvidence[] {

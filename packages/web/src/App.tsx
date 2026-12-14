@@ -892,7 +892,7 @@ export function App() {
               stoppingTurnIds={stoppingTurns} onStopTurn={stopTurn} busy={busy}
               onLoadHistory={loadHistory} onDecide={room.taskState.processCheck ? undefined : decide} onOpenStage={openTimelineStage} collapseAllSignal={collapseAll}
               proposalId={plan.proposal?.eventId} onShowPlan={openPlan} onTaskDiff={openTaskDiff}
-              onQuote={selectedArchived ? undefined : quoteReply} />
+              onSend={selectedArchived ? undefined : send} onQuote={selectedArchived ? undefined : quoteReply} />
             {selectedArchived ? <div className="mh-composer-wrap">
               <div className="mh-composer">
                 <textarea className="mh-composer-input" rows={1} aria-label="发消息" disabled placeholder="房间已归档，请先点击「恢复房间」。" />

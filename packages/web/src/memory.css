@@ -150,6 +150,8 @@
 .mh-candidate-source { color: var(--muted); display: flex; align-items: center; gap: 5px 8px; flex-wrap: wrap; }
 .mh-candidate-source p { width: 100%; }
 .mh-candidate-source time { margin-inline-start: auto; }
+.mh-candidate-original { background: var(--surface); border-radius: 7px; padding: 6px 9px; overflow-wrap: anywhere; }
+.mh-pending-memory > small { color: var(--warning); }
 .mh-pending-memory textarea.field { width: 100%; resize: vertical; min-height: 80px; margin-top: 3px; font-size: 14px; }
 .mh-pending-memory .button { padding: 5px 9px; min-height: 30px; font-size: 12px; }
 .mh-pending-memory .mh-memory-actions > .mh-memory-link:last-child { color: var(--muted); margin-inline-start: auto; }

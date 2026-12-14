@@ -1,4 +1,4 @@
-import type { AgentToolActivity, TurnActivity, TurnTiming } from "@myharness/shared";
+import type { AgentToolActivity, HandoffReceipt, HandoffSelection, HandoffView, TurnActivity, TurnTiming } from "@myharness/shared";
 import {
   AtSign, ArrowDown, ArrowRight, ArrowUp, BookOpen, Check, ChevronDown, ChevronUp, CircleAlert, Code2, Copy, FileCode2,
   GitCommitHorizontal, ListChecks, MessageSquare, PanelRight, RotateCcw, ShieldX, Square, Terminal, X,
@@ -19,7 +19,7 @@ import { firstMessageLine, MessageMarkdown } from "./MessageMarkdown.js";
 export { MessageMarkdown } from "./MessageMarkdown.js";
 import { errorText } from "./api.js";
 
-import { Answer, AnswerActions, QuoteLink, matchBriefings, type AnswerControls } from "./Answer.js";
+import { Answer, AnswerActions, HandoffActions, QuoteLink, matchBriefings, type AnswerControls } from "./Answer.js";
 import { MemorySourceBadges, memorySources } from "./MemorySourceBadges.js";
 import { MemoryWriteNotice } from "./MemoryWriteNotice.js";
 import { AddImagesButton, DraftMedia, StoredMessageMedia, encodeDraftImages, fileSourceLabel, useComposerMedia, useFileSuggestions } from "./MessageMedia.js";
@@ -27,10 +27,11 @@ import { defaultOperatorProfile, type OperatorProfile } from "./preferences.js";
 import { RoomNavigator } from "./RoomNavigator.js";
 import { roomDraft, type DraftQuote } from "./room-drafts.js";
 import type { ProposalView } from "./use-proposal.js";
-import type { ConfigOption, LiveTurn, MemoryHit, MessageDraft, RoomDetail, RoomEvent } from "./types.js";
+import { progressLabel, type ConfigOption, type LiveTurn, type MemoryHit, type MemorySource, type MessageDraft, type RoomDetail, type RoomEvent } from "./types.js";
 import { timelineEntryId, timelinePosition, useTimelineWindow, type TimelineEntry } from "./use-timeline-window.js";
 import "./chat.css";
 
+const Handoff = lazy(() => import("./Handoff.js"));
 const timeFormat = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
 const visibleEvents = new Set<RoomEvent["kind"]>([
   "human_message", "agent_message", "test_result", "commit_created", "technical_result", "work_proposed", "work_audit", "acp_setup_retry", "decision_requested", "briefing",
@@ -212,6 +213,9 @@ const LiveMessage = memo(function LiveMessage({ turn, role, rolesByHandle, displ
           <Square size={11} aria-hidden="true" /> {stopping ? "停止中" : "停止"}
         </button>
       </MessageHeading>
+      {turn.handoff && <div hidden={collapsed}><Suspense fallback={null}>
+        <Handoff turnId={turn.turnId} receipt={turn.handoff} />
+      </Suspense></div>}
       {!turn.phase && (collapsed
         ? <button type="button" className="mh-message-collapsed" onClick={() => setCollapsed(false)}>
           {firstMessageLine(turn.text, "正在回复（点击展开）")}
@@ -265,7 +269,7 @@ function ChatMessage({ event, role, recipient, rolesByHandle, display, operator,
   const human = event.kind === "human_message";
   const [collapsed, setCollapsed] = useMessageFold(folds, event.id, human ? undefined : collapseAllSignal);
   const payload = event.payload as (MessageMedia & {
-    mode?: string; sourceEventIds?: number[];
+    mode?: string; sourceEventIds?: number[]; handoff?: HandoffReceipt;
     timing?: TurnTiming;
     configOptions?: ConfigOption[]; stopReason?: string; activity?: TurnActivity; emptyFailure?: EmptyFailure; durationMs?: number; toolRecovery?: unknown;
   }) | undefined;
@@ -274,7 +278,8 @@ function ChatMessage({ event, role, recipient, rolesByHandle, display, operator,
   const reason = payload?.stopReason;
   const incomplete = !!reason && reason !== "end_turn";
   const hasMedia = human && (!!payload?.attachments?.length || !!payload?.fileReferences?.length);
-  if (!body && !hasMedia && !payload?.emptyFailure && !payload?.activity?.thought && !payload?.activity?.tool?.length && !payload?.activity?.toolActivity?.length && !sources.length && !focused && !incomplete) return null;
+  const handoff = !human && payload?.handoff;
+  if (!body && !handoff && !hasMedia && !payload?.emptyFailure && !payload?.activity?.thought && !payload?.activity?.tool?.length && !payload?.activity?.toolActivity?.length && !sources.length && !focused && !incomplete) return null;
   const author = human ? undefined : role ?? { handle: event.actorId, displayName: "角色" };
   const operatorRole = { handle: "operator", displayName: operator.name, avatar: operator.avatar };
   const folded = collapsed && !focused;
@@ -294,6 +299,7 @@ function ChatMessage({ event, role, recipient, rolesByHandle, display, operator,
         {firstMessageLine(body, hasMedia ? "包含附件或文件引用" : payload?.emptyFailure ? "回复失败（点击展开）" : "已收起消息")}
       </button> : <>
         {human && payload?.sourceEventIds?.map(id => <QuoteLink key={id} id={id} />)}
+        {handoff && <Suspense fallback={null}><Handoff reply={event} receipt={handoff} /></Suspense>}
         {human ? (body && <div className="mh-human-text">
           {body.includes("\n") || /(?:\*\*|`|\]\()/u.test(body) ? <MessageMarkdown text={body} roles={rolesByHandle} /> : <MentionText text={body} roles={rolesByHandle} />}
         </div>)
@@ -558,7 +564,7 @@ const TimelineEvent = memo(function TimelineEvent({ event, roles, rolesByHandle,
       const data = event.payload as { nodeId?: string; stage?: string; planItemKey?: string; commit?: string; tree?: string;
         rationale?: string; writeScope?: string[]; base?: string };
       const title = event.kind === "agent_assigned" ? "分派任务" : event.kind === "work_inputs_bound" ? "执行基线"
-        : event.kind === "agent_artifact" ? "子任务产出" : data.stage === "merged" ? "已整合" : "整合冲突";
+        : event.kind === "agent_artifact" ? "子任务产出" : progressLabel(data.stage);
       return <EvidenceCard event={event} focused={focused} Icon={BookOpen} title={title} result={data.planItemKey}>
         {event.contentText && <MessageMarkdown text={event.contentText} roles={rolesByHandle} />}
         {data.rationale && data.rationale !== event.contentText && <p>{data.rationale}</p>}
@@ -631,6 +637,7 @@ const TimelineEvent = memo(function TimelineEvent({ event, roles, rolesByHandle,
 
 interface ChatTimelineProps {
   onQuote?: AnswerControls["onQuote"];
+  onSend?(draft: MessageDraft): Promise<void>;
   onTaskDiff?(): void;
   proposalId?: number;
   onShowPlan?(): void;
@@ -640,7 +647,7 @@ interface ChatTimelineProps {
   operator?: OperatorProfile;
   focusedSource?: RoomEvent;
   historyTarget?: { roomId: string; id: number };
-  onOpenSource: (hit: MemoryHit) => void;
+  onOpenSource: (hit: MemorySource) => void;
   onStopTurn: (turnId: string) => void;
   stoppingTurnIds?: ReadonlySet<string>;
   busy: boolean;
@@ -655,11 +662,12 @@ export function ChatTimeline(props: ChatTimelineProps) {
 }
 
 type ProcessPayload = {
+  handoff?: HandoffReceipt;
   nodeId?: string; instanceId?: string; requestEventId?: number; cardId?: string; stopReason?: string; sideDiscussion?: boolean;
   emptyFailure?: EmptyFailure; code?: number; timedOut?: boolean; signal?: string;
 };
 
-function RoomTimeline({ room, roles, proposalId, onShowPlan, onQuote, onTaskDiff, display = "briefing", operator = defaultOperatorProfile, focusedSource, historyTarget,
+function RoomTimeline({ room, roles, proposalId, onShowPlan, onQuote, onSend, onTaskDiff, display = "briefing", operator = defaultOperatorProfile, focusedSource, historyTarget,
   onOpenSource, onStopTurn, stoppingTurnIds, busy, onLoadHistory, onDecide, onOpenStage, collapseAllSignal }: ChatTimelineProps) {
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [historyError, setHistoryError] = useState<{ message: string; until?: number | "after" }>();
@@ -668,6 +676,7 @@ function RoomTimeline({ room, roles, proposalId, onShowPlan, onQuote, onTaskDiff
   const autoHistory = useRef<number | undefined>(undefined);
   const [historyAttempt, setHistoryAttempt] = useState(0);
   const [folds] = useState<MessageFolds>(() => new Map());
+  const [previews] = useState(() => new Map<string, HandoffView>());
   const slice = room.history ?? room;
   const [restored] = useState(() => timelinePosition(room.id));
   const source = focusedSource?.roomId === room.id ? focusedSource : undefined;
@@ -701,6 +710,7 @@ function RoomTimeline({ room, roles, proposalId, onShowPlan, onQuote, onTaskDiff
   const roleByHandle = useMemo(() => new Map(roles.map((role) => [normalizeRoleHandle(role.handle), role])), [roles]);
   const { organization, team, mandateEpoch, taskSourceEventId, finalCommitSha, taskBranch } = room.taskState;
   const activeCard = organization?.decision;
+  const astraRole = team && roleById.get(team.astraRoleId);
   const partnerId = room.conversationRoleId ?? team?.neonRoleId ?? team?.astraRoleId;
   const partner = partnerId && roleById.get(partnerId);
   const [accepted, setAccepted] = useState<DecisionInput>();
@@ -720,15 +730,17 @@ function RoomTimeline({ room, roles, proposalId, onShowPlan, onQuote, onTaskDiff
     }
   }, [onDecide]);
 
-  const { events, undoneMemory, answers, activeCardEvent } = useMemo(() => {
+  const { events, undoneMemory, answers, selections, activeCardEvent } = useMemo(() => {
     const list: RoomEvent[] = [];
     const undoneMemory = new Set(slice.historyContext?.undone);
     const answers = new Map(slice.historyContext?.answers?.map(answer => [answer.cardId, answer]));
+    const selections = new Map<number, number>();
     let activeCardEvent: RoomEvent | undefined;
     function trackResult(event: RoomEvent) {
       if (event.kind === "memory.undone") undoneMemory.add((event.payload as MemoryUndonePayload).eventId);
       if (event.kind === "human_message") {
-        const answer = event.payload as DecisionInput | undefined;
+        const answer = event.payload as (DecisionInput & { handoff?: HandoffSelection | true }) | undefined;
+        if (answer?.handoff && answer.handoff !== true) selections.set(answer.handoff.replyEventId, answer.handoff.sourceEventId);
         if (answer?.cardId && (answer.optionId || answer.text)) answers.set(answer.cardId, answer);
       }
     }
@@ -746,7 +758,7 @@ function RoomTimeline({ room, roles, proposalId, onShowPlan, onQuote, onTaskDiff
         list.sort((left, right) => left.seq - right.seq);
       }
     }
-    return { events: list, undoneMemory, answers, activeCardEvent };
+    return { events: list, undoneMemory, answers, selections, activeCardEvent };
   }, [room.events, room.history, slice.events, slice.historyContext, target, activeCard]);
 
   const { linked, narrated } = useMemo(() => matchBriefings(events), [events]);
@@ -788,7 +800,7 @@ function RoomTimeline({ room, roles, proposalId, onShowPlan, onQuote, onTaskDiff
       const role = roleById.get(event.actorId);
       const neon = event.actorId === team?.neonRoleId || role?.handle === "neon";
       const astra = event.actorId === team?.astraRoleId || role?.handle === "astra";
-      const direct = payload?.sideDiscussion || !payload?.instanceId && payload?.requestEventId !== undefined && directRequests.has(payload.requestEventId);
+      const direct = payload?.sideDiscussion || payload?.handoff || !payload?.instanceId && payload?.requestEventId !== undefined && directRequests.has(payload.requestEventId);
       const agentError = payload?.emptyFailure || payload?.stopReason && payload.stopReason !== "end_turn";
       const brief = isAgent && neon && !direct && !agentError ? briefs.get(event.mandateEpoch) : undefined;
       if (!focused && (event.kind === "human_message" && payload?.cardId ||
@@ -921,7 +933,12 @@ function RoomTimeline({ room, roles, proposalId, onShowPlan, onQuote, onTaskDiff
     onQuote, onLocate: jump, onTaskDiff, taskSourceEventId, diffCommit: room.taskState.worktreePath ? finalCommitSha : undefined,
     neonId: team?.neonRoleId ?? roleByHandle.get("neon")?.id,
   }), [onQuote, jump, onTaskDiff, taskSourceEventId, room.taskState.worktreePath, finalCommitSha, team?.neonRoleId, roleByHandle]);
+  const blocked = room.archivedAt != null || !onSend ? "房间已归档，恢复后可接手。"
+    : busy || room.hasActiveJob || room.liveTurns.length || room.queue?.length || room.status !== "idle" ||
+      activeCard || room.taskState.processCheck ? "房间空闲后可选择接手。" : undefined;
   return <section className="mh-timeline" aria-label="房间消息" data-display={display}>
+    <HandoffActions.Provider value={{ roomId: room.id, previews, astraId: astraRole?.id, onOpen: onOpenSource,
+      onSend, blocked, selections, holdPosition: timeline.holdPosition }}>
     <div className="mh-timeline-scroll" ref={timeline.view} onScroll={trackScroll} tabIndex={0}>
       <div className="mh-timeline-content" ref={timeline.content}>
         {slice.hasMoreEvents && onLoadHistory && <div className="mh-history-start">
@@ -935,6 +952,7 @@ function RoomTimeline({ room, roles, proposalId, onShowPlan, onQuote, onTaskDiff
           <span><MessageSquare size={22} aria-hidden="true" /></span>
           <strong>{partner ? "和 " + partner.displayName + " 聊聊这件事" : "发一条消息开始协作"}</strong>
           <p>{partner ? "把你知道的情况和想解决的问题发过来。可以先讨论，再决定是否执行。" : "点名一个角色开始对话，或在团队配置里选定负责人。"}</p>
+          {astraRole && !room.archivedAt && <p>想接着上次的工作？试试「{partnerId !== astraRole.id && "@" + astraRole.handle + " "}继续昨天的报表排查，下一步做什么？」</p>}
           <div className="mh-chat-empty-hints">
             <span><kbd>@</kbd> 点名角色</span>
             <span><kbd>Enter</kbd> 发送</span>
@@ -961,6 +979,7 @@ function RoomTimeline({ room, roles, proposalId, onShowPlan, onQuote, onTaskDiff
           onStop={onStopTurn} collapseAllSignal={collapseAllSignal} />)}
       </div>
     </div>
+    </HandoffActions.Provider>
     <RoomNavigator roomId={room.id} latestEventId={room.events.at(-1)?.id} prefetch={room.hasMoreEvents && !room.history} readingEventId={timeline.readingEventId}
       onJump={jump} pendingId={navigation && !target ? until : undefined}
       failure={navigation && !target ? historyError?.message : undefined} onRetry={retryHistory} />
@@ -1074,7 +1093,8 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref, plan,
   const approving = !composing && !reviewTaskHead && recipient &&
     (recipient.id === astraRole?.id || recipient.id === team?.neonRoleId) &&
     conversationApproval(dialogueText(text, recipient.handle)) && !explicitWorktree(text);
-  const approval = approving ? plan?.proposal : undefined;
+  const reviewOriginal = approving && plan?.proposal?.requireExplicitReview;
+  const approval = approving && !reviewOriginal ? plan?.proposal : undefined;
   const waitingForPlan = approving && (plan?.loading || !!plan?.error);
   const destination = approval && plan?.selected;
   const routeLabel = approval ? "执行方案 · @" + astraRole?.handle
@@ -1083,7 +1103,8 @@ function RoomComposer({ room, roles, sending, onSend, onCancelQueued, ref, plan,
     : recipient ? `团队 · @${recipient.handle}` : "未选择接收方";
   const hint = staleReview ? "批注所基于的提交已变更，请核对后重新选择。"
     : directReview ? "任务批注由团队接收。请移除收件人点名，或取消沿用原提交。"
-    : route.kind === "invalid" ? route.message : "";
+    : route.kind === "invalid" ? route.message
+    : reviewOriginal ? "本房间的原方案需在「进展」中核对后手动执行。" : "";
   const lastHumanText = useMemo(() =>
     room.events.findLast((event) => event.kind === "human_message" && !(event.payload as DecisionInput | undefined)?.cardId && !!event.contentText?.trim())?.contentText ?? "", [room.events]);
 

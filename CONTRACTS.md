@@ -16,6 +16,16 @@ ID 对应已注册角色。`neonRoleId` 可省略，指定时须与 `astraRoleId
 
 运行中显式传 `mode: "queue"` 将独立消息排在当前工作之后，冻结收件人和访问模式，按 FIFO 消费。自动排队的追问绑定原任务，若委托已替换则停止派发。显式只读请求即使在双主脑房间也进入只读直聊，不更新长期记忆。同时指定 `mode:work`、`mode:steer` 或 `proposal` 返回 409。旧队列按原收件人投递，只读原话优先。缺少编辑授权的旧直聊按只读投递，不能抢走用户后来选择的焦点。普通组织消息传 `mode: "steer"` 时同时提交当前 `expectedEpoch`。服务端在同一事务保存操作者事件、媒体引用、验证命令与新的授权纪元，再撤销旧回合、核验进程退出并续跑。续跑从 `organization.steeringEventIds` 按顺序恢复纠偏内容，保留原任务来源、子任务产出、旁聊和队列。工作树初始化、待拍板、受管进程待核查、正在发布提交或纪元过期时，纠偏返回 409。
 
+### 只读接手
+
+发给 Astra 的新会话追问可按线索查找其他房间。`human_message.payload` 记 `directAccess:"readonly"` 和 `handoff:true` 或所选来源，限定本项目时记 `handoffWorkspaceOnly:true`。后续补关键词和选择沿用限制，用户明确放宽后才可跨项目。新执行、补充、纠偏、媒体和引用不作为自动接手选择。已有待恢复的本房间工作仍走原入口。
+
+- 选择同名任务使用 `POST /rooms/:id/messages`，正文仅含 `{text,recipientRoleId,requestId,handoff:{replyEventId,sourceEventId}}`。两个事件号均为正整数。原回复须属于当前房间、当前 Astra 的成功歧义回执，所选来源须仍可读。不能排队。参数组合错误返回 400，角色变更、来源失效、重复消费或同请求键不同内容返回 409。相同请求键和内容返回原接收结果。
+- 活动中的 `LiveTurn.handoff` 由 `{kind,sourceEventIds,preparedEventId}` 组成。`preparedEventId` 取这次请求的人类事件号。`GET /rooms/:id/handoff?preparedId=…` 仅供该房间当前 Astra 的活动回合预览。回合结束后返回 `stale`。不能同时指定 `replyId`。预览不可用于选择或执行。
+- `context_prepared` 和 `agent_message` 都带 `handoff:{kind,sourceEventIds}`。`kind` 取 `matched`、`ambiguous` 或 `missing`。`contextDelivery.handoffBytes` 记录编码后的历史 JSON 字节，计入 `inputBytes`。`promptTextBytes` 包含交接指令。交付以 8 KiB 为预算，超出时缩短字段并标记 `truncated`。模型只得到汇总的来源号和 `evidenceTypes`，子回执的链接由界面从原房间查询。答复记 `externalHistory:true`，无原文阅读凭据，不可成为本房间的可执行提案。
+- `GET /rooms/:id/handoff?replyId=…` 按当前来源与版本重新生成 `{kind,cases}`。来源被替换、排除、撤销、删除或主脑变更时返回 `{kind:"stale",cases:[]}`。版本 `same` 要求同一工作区的 HEAD、提交树和原验收匹配，且工作区干净。`changed`、`unverified`、`other-workspace` 均需重新核实。
+- 只读接手使用独立 ACP 会话，无 MCP、检查点复用、自动续跑或写档案。回执只引用原件。接手之后较早的本房提案附 `requireExplicitReview:true`，不能凭 `go` 等短句自动批准。手动核对后仍按原始事件、分支和 HEAD 校验。
+
 ## 当轮 MCP
 
 每个 ACP 回合绑定独立、可撤销的 MCP 令牌。服务按节点身份和阶段注册工具；每轮最多接受一项组织动作。执行者可并行运行的实例数由当次房间配置约束。
@@ -29,8 +39,8 @@ ID 对应已注册角色。`neonRoleId` 可省略，指定时须与 `astraRoleId
 | assign_workers | 工程派工 | `{tasks:[{roleId,task,planItemKey,writeScope,rationale,dependsOn?,test?,reworkOf?}]}` |
 | resolve_worker | Astra 处理冲突 | `{planItemKey,test}`，验证整合后的父任务树 |
 | submit_audit | 独立审查 | `{verdict,summary,findings,coverage}` |
-| accept_result | Astra 验收 | `{summary}`，重查验收版本和候选树 |
-| report | Astra 报告 | `{kind,summary,test?,evidenceEventIds?,limitations?,experiment?}`，代码变更必须运行验证命令 |
+| accept_result | Astra 验收 | `{summary,lesson?}`，重查验收版本和候选树 |
+| report | Astra 报告 | `{kind,summary,test?,evidenceEventIds?,limitations?,experiment?,lesson?}`，代码变更必须运行验证命令 |
 | escalate_functional | 确需操作者决定的回合 | `{question,options:[{id,label}]}`，至少两个不同选项 |
 
 Astra 名册包含 `id,handle,model,eligibleForAssignment,routing?`，可派角色另带 `performance,experience`。角色管理可设置 `routing.capabilityLabel`（最多 120 字符）及 `routing.cost`（included / metered）。交接中的 preferences 继续传给 Astra。角色自身的执行指令通过其 ACP 回合加载。
@@ -40,6 +50,8 @@ Astra 实现回合可调用 `save_worker_experience {nodeId,note,expectedRevisio
 主脑需要用户选择时可签发 `functional` 待决策卡。两次非功能返工后仍需修改时签发 `revision_limit` 卡。卡片带 `id,kind,question,options`。`POST /rooms/:id/decision` 接受 `{cardId,optionId}`、`{cardId,optionId,text}` 或 `{cardId,text}`。非空白答复最多 4,000 个 UTF-16 码元。答复事件与卡片消费在同一事务提交，重复提交、过期卡和无效选项返回 409。完整选项与原文进入续跑上下文。返工上限卡仅在显式选择 `revise` 时进入 Astra，其他答复进入独立复审。复审中纠偏沿用此权限，新指定的验证命令须重新执行。显式恢复其他中断任务使用 `POST /rooms/:id/resume`。
 
 `list_knowledge_index`、`search_memory`、`read_memory_section` 和 `get_memory_source` 在本轮可见的知识范围内读取。`upsert_memory_entry` 接受 `{target,section,key,action,content?,reason,provenance}`。写入和删除都需提供来源，返回 `{changed}`。推断仅登记候选，返回 `{changed:false,pending:true}`。权限与来源规则见[存储与知识](#存储与知识)。
+
+诊断、实验报告及最终代码验收可附 `lesson:{cause?,attempts?,reuse?,invalidWhen?,next?}`。单项最长 320 个字符，不允许控制字符或换行。`attempts` 与 `invalidWhen` 各最多四条。该对象只允许归纳，不接收提交、版本、验收状态或证据 ID。代码验收将归纳随发布意图持久化，提交成功才进入 `technical_result`。公开进展可用 `WorkMilestone.planItemKey` 关联同一派工项。
 
 ## 当前任务与阅读窗口
 
@@ -106,9 +118,18 @@ Astra 实现回合可调用 `save_worker_experience {nodeId,note,expectedRevisio
 
 ## 存储与知识
 
+### 工作经验
+
+- `GET /memory/cases?workspaceId=…&beforeId=…&limit=…` 返回 `{cases:TaskMemory[],beforeId?}`，按最新来源事件倒序，仅一个工作区。默认 12，范围 1–50，`beforeId` 是排除式游标。字段以 [TaskMemory](packages/shared/src/task-memory.ts) 为准。`taskEventId` 绑定该次委托，`sourceEventId` 绑定当前原件，档案和任务分别管理。
+- `POST /memory/cases/:sourceEventId` 仅接受 `{roomId,excluded:boolean}`，成功返回 `{changed:true}`。房间不匹配、归档或原件更新返回 409。排除只影响自动接手和接手详情，保留原始会话、普通检索及独立档案。
+- `task_memory_pending` 与原事件同时入库，`task_memories` 每次委托一行，`task_memory_fts` 可重建。`dependencies_json` 保存完整来源号用于撤销检查，展示的 `evidence` 最多 12 项。派工按来源事件截点还原。技术结果优先于后续简报暂停，修改必须有同委托、同验收修订和同树的成功测试与独立审核。讨论只记 `discussed`。历史回填依靠正式事件，普通直聊只接受当轮已标 `leadReply:true` 的成功可写答复。删房级联移除索引。
+
+### 长期偏好和项目事实
+
 **证据与候选。** 可写的主脑对话结束后，明确的长期偏好可由同房间用户原话自动记录。经过整体验证且已经接受的代码交付只记录可核对的版本与验证结果。临时要求、只读回合、私有检查和未验证推断不自动变成长期规则。反复出现的使用习惯可进入待确认区。旧版档案本身不接入检索。
 
-- `GET /memory/candidates?workspaceId=…` 返回 `{candidates,semantic}`。候选包含 `id,target,key,content,reason,createdAt`，有来源时附 `roomId,sourceEventId`。本地模型状态为 `off|standby|indexing|ready|unavailable`。只有待处理项需要用户确认。
+- `GET /memory/candidates?workspaceId=…` 返回 `{candidates,semantic}`。候选包含 `id,target,key,content,reason,createdAt`，有来源时附 `roomId,sourceEventId`，拟替换旧记录时附 `previous:{section,content,updateEventId?}`。本地模型状态为 `off|standby|indexing|ready|unavailable`。只有待处理项需要用户确认。
+- `memory_candidates.id` 单调分配，迁移保留既有编号。`previous_json` 保存提议时的原条目。唯一约束仅对待确认项生效。同义偏好和已过期的同键候选不反复展示。确认时校验原内容与更新号，跨房确认事件已删除也不得恢复已撤销的原话。
 - `POST /memory/candidates/:id` 接受 `{action:"accept"|"dismiss",roomId,content?}`。接受可带修正后的原文，保存可撤销的确认与来源。`target` 为 `preference` 或 `facts`。确认先追加 `memory.confirmed`，再写入同一事务下的档案更新。忽略不写档案。归档、候选已处理、越过工作区、更正时同键冲突返回 409。已生效的写入沿用 `POST /memory/undo`。
 - `search_memory` 保留房间、工作区、全局的可见范围。明确代码标识符和路径优先精确检索，材料不足时在首屏补查语义并合并排名。`expand:true` 可显式要求补查。后续分页保留全文检索顺序。检索重新核对可见范围和事件上界。冷查询最多等待 1.2 秒，热查询最多等待 300 毫秒。索引构建期间及不可用时继续全文检索。
 - `search_history` 仅向本次负责的 Astra 主脑开放，在工作台其他房间和工作区查找公开记录，命中项包含来源工作区、房间与事件 ID。跨工作区原文通过 `get_memory_source` 按本次命中读取，不能靠枚举 ID 获取。外部材料仅供参考，不得用作本次批准或验收。执行者与审查者只得到必要摘要。跨房命中为 `sourceKind:message`。记录来源时不保存外部正文片段，涉及外部资料的回复附 `externalHistory:true` 和 `historyIds`。续接前复核原始来源，失效时重建会话。相关回复不会进入其他角色的普通上下文、执行回执和原文展开路径。转交任务或写回前核对本轮和已续接的历史来源，拦截整段照搬。受限普通答复也不可回退为可批准的提案。助手负责按任务需要概括，程序无法判断任意改写是否足够精简。

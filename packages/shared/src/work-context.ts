@@ -72,6 +72,7 @@ export interface WorkContextDelivery {
   expandedEventIds?: number[];
   /** Retained work context only; full prompt text excludes binary media and provider-side framing. */
   inputBytes: number;
+  handoffBytes?: number;
   promptTextBytes?: number;
   state: "provided" | "unconfirmed";
 }

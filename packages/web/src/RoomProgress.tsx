@@ -7,7 +7,7 @@ import { errorText } from "./api.js";
 import type { ProposalView } from "./use-proposal.js";
 import { firstMessageLine, MessageMarkdown } from "./MessageMarkdown.js";
 import { RoleAvatar } from "./Avatar.js";
-import { statusLabels, type ConfigOption, type MessageDraft, type RoomDetail } from "./types.js";
+import { progressLabel, statusLabels, type ConfigOption, type MessageDraft, type RoomDetail } from "./types.js";
 import "./progress.css";
 
 interface ProgressProps {
@@ -58,6 +58,9 @@ function Plan({ proposal, plan, busy, roles, onSend, onLocateEvent }: Pick<Progr
       <button type="button" className="mh-progress-link" onClick={() => onLocateEvent(proposal.eventId)}>查看原文 <ArrowUpRight size={14} /></button>
     </header>
     <div className="mh-plan-content">
+    {proposal.requireExplicitReview && <p className="mh-work-next" data-warning role="status">
+      这是本房间接手前的方案。请核对原文和执行基线，再决定是否执行。
+    </p>}
     {outline ? <>
       <p className="mh-plan-headline">{headline}</p>
       <ol className="mh-plan-steps">{steps.map((label, i) => <li key={i}>{label.replace(/[。；]$/u, "")}</li>)}</ol>
@@ -103,7 +106,7 @@ function milestoneTitle(item: WorkMilestone) {
     case "work_proposed": return "确认的方案";
     case "agent_assigned": return "分派任务";
     case "work_inputs_bound": return "确定执行基线";
-    case "work_progress": return item.stage === "merged" ? "已整合" : "整合冲突";
+    case "work_progress": return progressLabel(item.stage);
     case "agent_artifact": return "子任务产出";
     case "test_result": return item.exitCode === 0 ? "验证通过" : "验证未通过";
     case "work_audit": return item.verdict === "pass" ? "审查通过" : "审查要求修订";

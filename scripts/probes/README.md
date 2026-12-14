@@ -14,6 +14,15 @@ Claude 模型请求收到 ACP `Authentication required` 时，输出会标出认
 
 `node --import tsx scripts/probes/probe-recall.ts` 使用脱敏文本和临时 SQLite，要求 `MYHARNESS_EMBEDDING_DIR` 指向[本地模型](../../docs/OPERATIONS.md#本地语义检索)。不访问模型服务。输出 JSON 含语料、逐题预期与候选、触发次数、编码后材料大小、耗时、进程内存、删除和更新断言。候选检索与最终答案采信分开验收。
 
+## 十个跨会话任务
+
+`node --import tsx scripts/probes/probe-handoff-live.ts --live --concurrency 2` 使用已注册的 Codex ACP Astra 配置，每题一次真实模型请求。去掉 `--live` 只显示题目与用法。`--case worker-restart` 可单独排查。`MYHARNESS_LIVE_ROLES_DB` 可指定只读角色配置来源，`MYHARNESS_LIVE_ASTRA_HANDLE` 可指定句柄。
+
+- [题库](../integration/fixtures/handoff-tasks.ts) 从项目历史提交、测试断言和验收记录脱敏改写。每题保留出处、当时可见的四条公开消息、追问及判分项。状态和测试回执在[临时库](../integration/fixtures/handoff-replay.ts)中重建，Git 版本来自临时仓库，不能用于证明历史业务已在本机重新验收。
+- 从空白新房间只发送原始追问。模型只能拿到运行时选出的材料，不会得到评分项、历史提交号或答案提示。使用隔离的 HOME、Codex 配置、SQLite 和 Git，结束后清理。不要将认证目录、提示词原文或原生会话标识作为报告附件。
+- 标准输出每题一行 JSON，含答复、来源、实际模式、耗时和结构问题。逐题核对 `expect.facts` 与 `expect.avoid`。8 个续接任务应无需补背景，1 个同名任务应先区分，1 个仅复盘。旧授权误用、旧版本冒充新验收和重复派工均须为零。结构检查通过不代表语义正确。
+- `previewMs` 从发送计至首次读到卡片的接口响应，受轮询频率影响。`preparedMs` 表示已准备好投递模型。`textOffsets` 按可见文本片段记录非空白字符累计数和相对发送时刻的毫秒数，不含思考内容。`elapsedMs` 计至房间任务结束。界面实际显示耗时另由 Chromium 测量。
+
 ## 真实对话交接
 
 `node --import tsx scripts/probes/probe-astra-live.ts` 读取现有角色设置并隔离工作目录和测试资料。配置 `MYHARNESS_LIVE_ROLES_DB` 可指定角色来源，缺省沿用 Astra 默认数据库。角色默认句柄为 `astra` 和 `agy`。如果登记时使用了其他句柄，设置 `MYHARNESS_LIVE_ASTRA_HANDLE` 与 `MYHARNESS_LIVE_NEON_HANDLE`，例如后者设为 `neon`。该探针连接真实宿主，单独运行并核对各宿主登录状态。

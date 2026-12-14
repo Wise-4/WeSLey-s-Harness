@@ -1,4 +1,5 @@
 import type { GitSnapshot, CommandSpec } from "./index.js";
+import type { TaskLesson } from "./task-memory.js";
 
 export interface EngineeringCoverageItem {
   status: "passed" | "not_applicable" | "unverified";
@@ -24,6 +25,7 @@ export interface EngineeringAudit {
 
 export interface EngineeringResult {
   kind: "diagnosis" | "poc" | "change";
+  lesson?: TaskLesson;
   summary: string;
   evidenceEventIds: number[];
   limitations: string[];
@@ -41,6 +43,6 @@ export interface EngineeringState {
   verificationIntent?: {test: CommandSpec; summary: string};
   audit?: EngineeringAudit;
   /** Written before the Git ref transaction; recovery reconciles the room-owned ref before any model call. */
-  publishing?: { summary: string; snapshot: GitSnapshot; verificationEventId: number; auditEventId: number; acceptanceRevision: number };
+  publishing?: { summary: string; lesson?: TaskLesson; snapshot: GitSnapshot; verificationEventId: number; auditEventId: number; acceptanceRevision: number };
   result?: EngineeringResult;
 }

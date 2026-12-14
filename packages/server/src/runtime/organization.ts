@@ -513,6 +513,7 @@ export class Organization {
         instructions,
         "Choose eligible workers by task fit, cost preferences and independent tests for the same task kind and configuration. Unknown or missing results are not failures. Only delegate work that serves this request. Give the reason, dependencies, write ownership and regression check for each assignment. A separate instance of the same role can review or implement. If the operator requires a different model and none is available, surface that choice before proceeding.",
         !neon && "You also own the final answer. In the operator's language, summarize outcome, cause, evidence and remaining uncertainty in report or accept_result.",
+        "For reusable findings include a concise lesson in the final diagnosis or POC report. Distinguish demonstrated causes from hypotheses.",
         await this.astraRoster(job, redact), org.request,
         org.assignment && encodeContext({
           background: redact(org.assignment.background), goal: redact(org.assignment.goal),
@@ -590,7 +591,7 @@ export class Organization {
     const result: EngineeringResult = {
       kind: action.kind, summary: action.summary,
       evidenceEventIds: this.sources(job, action.evidenceEventIds), limitations: action.limitations,
-      experiment: action.experiment, acceptedAt: Date.now(),
+      experiment: action.experiment, lesson: action.lesson, acceptedAt: Date.now(),
     };
     this.accepted(job, result);
   }
@@ -704,6 +705,7 @@ export class Organization {
     const prompt = [
       "You are Astra, responsible for the final engineering decision. The daemon ran the regression command and an independent session reviewed this exact candidate. Inspect their evidence and limitations. Accept using accept_result only when the original goal is met. Use escalate_functional for an unresolved product decision. Run any additional checks in your private checkout and leave the candidate tree intact for acceptance.",
       "In the operator's language give the outcome, cause, verified behavior and remaining uncertainties in the acceptance summary. The operator may read it directly.",
+      "Include an evidence-based lesson in accept_result when useful, especially failed approaches, when the result stops applying and the next check.",
       org.request, encodeContext({ acceptance: engine.acceptance, acceptanceRevision: engine.acceptanceRevision }), encodeContext(evidence), encodeContext(audit),
     ].join("\n\n");
     const { action, throughEventId } = await this.turn(job, astra, prompt, ["accept_result", "escalate_functional"], undefined, { candidate: current });
@@ -729,7 +731,7 @@ export class Organization {
       this.setEngineering(job,{stage:"audit",audit:undefined});
       return;
     }
-    this.setEngineering(job, { publishing: { summary: action.summary, snapshot: current, verificationEventId: verification.id,
+    this.setEngineering(job, { publishing: { summary: action.summary, lesson: action.lesson, snapshot: current, verificationEventId: verification.id,
       auditEventId: auditEvent.id, acceptanceRevision: engine.acceptanceRevision } });
     await this.publishAcceptedChange(job);
   }
@@ -758,7 +760,7 @@ export class Organization {
       }, ref);
     }
     const limitations = Object.entries(engine.audit!.coverage).filter(([, v]) => v.status === "unverified").map(([k,v]) => k + ": " + v.detail);
-    const result: EngineeringResult = { kind: "change", summary: intent.summary,
+    const result: EngineeringResult = { kind: "change", summary: intent.summary, lesson: intent.lesson,
       evidenceEventIds: [intent.verificationEventId,intent.auditEventId], limitations, acceptedAt: Date.now(), snapshot: intent.snapshot, commit: sha };
     const dispatched = org.diffReview?.eventId;
     const { repoRoot, defaultBranch } = this.delivery.taskWorkspace(this.rooms.current(job));

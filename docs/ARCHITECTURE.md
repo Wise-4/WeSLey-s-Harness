@@ -39,6 +39,8 @@ flowchart LR
 | [Web](../packages/web/src/App.tsx) · [房间连接](../packages/web/src/use-room.ts) | 阅读位置、草稿、快照、增量帧与按需加载 |
 | [答复](../packages/web/src/Answer.tsx) · [进展](../packages/web/src/RoomProgress.tsx) · [目录](../packages/web/src/use-room-directory.ts) | 按技术结果 ID 对照简报与未测范围，目录和任务时间线复用增量查询 |
 | [沉淀](../packages/server/src/runtime/retention.ts) · [本轮记忆](../packages/server/src/runtime/turn-memory.ts) · [召回](../packages/server/src/runtime/recall.ts) | 证据与候选、来源权限、词法和语义候选的合并 |
+| [工作经验](../packages/server/src/runtime/task-memory.ts) · [索引](../packages/server/src/storage/task-index.ts) · [接手](../packages/server/src/runtime/handoff.ts) | 把原始委托和回执投影成可核查的任务。按意图发起只读查询，复核版本与权限 |
+| [接手卡](../packages/web/src/Handoff.tsx) · [任务详情](../packages/web/src/TaskNote.tsx) | 中栏按需加载来源，记忆面板按项目分页，沿用历史定位和阅读锚点 |
 
 ## 从搜索到原文
 
@@ -53,6 +55,12 @@ flowchart LR
 兼容的宿主可以加载已有会话。上次交付确认后只补充新增材料。无法续接时按可见截止点组装有限的公开原话、约束和验证回执。个人指令按生效修订和当轮职责加载。见 [记忆与检索](MEMORY-RETRIEVAL.md)。
 
 主动停止先撤销当轮 MCP 令牌，再取消并核查进程。旧 PID 归属不明时保留现场。只有明确在发送前发生的临时连接故障才尝试自动重连。可能产生写入的请求中断后，先检查已有产出。
+
+### 从历史委托到新会话
+
+1. 相关事件与待整理的事件号在同一 SQLite 事务落库。服务每批最多处理 12 项，出错或重启保留未消费的引用。材料来自公开事件和对应的测试、独立审核回执。已验收后即使简报中断，仍保留验收结论。普通发送不等待整理或语义推理。
+2. 用户要求接手时，由当前 Astra 在可见事件上界内查找其他会话。索引中的任务按主题、原始目标和证据匹配，时间只辅助排序。用户限定当前项目时在查询前限制范围。检索与原件撤销检查分离，详情只展示部分原件，撤销核验覆盖全部依赖。
+3. 检索与 ACP 握手并行，界面按活动回合读取一次预览。正式投递前重新核对原件、Git 提交、树与未提交修改。只向临时只读会话交付有限摘要，不加载或保存原生检查点，不提供 MCP。回执只保存来源号。用户选择、继续追问、重新打开卡片时再查来源与版本。执行需在原房间恢复，或在本房间另行审阅并批准具体方案。
 
 ## 从计划到验收
 

@@ -172,6 +172,22 @@ async function handleKnowledgeMemory(runtime: RoomRuntime, request: IncomingMess
     if (scope === "all" || scope === "global") readMemoryProfile(runtime.memoryProfiles, "preference");
     if (workspaceId && (scope === "all" || scope === "workspace")) readMemoryProfile(runtime.memoryProfiles, "facts", workspaceId);
   };
+  if (action === "cases" && method === "GET" && parts.length === 3) {
+    const workspaceId = context("workspace").workspaceId!;
+    const before = query.has("beforeId") ? memoryNumber(query.get("beforeId")!, "beforeId", 1) : Number.MAX_SAFE_INTEGER;
+    const limit = memoryNumber(query.get("limit") ?? "12","limit",1,50);
+    return respond(response,200,await runtime.handoffs.list(workspaceId,before,limit));
+  }
+  if (action === "cases" && method === "POST" && id && parts.length === 4) {
+    const body = await readJsonBody(request,4096) as Record<string,unknown>;
+    if (!body || typeof body.excluded!=="boolean" || Object.keys(body).length!==2) throw new HttpError(400,"Invalid task selection");
+    await runtime.handoffs.memory.ready();
+    const room = runtime.getRoom(memoryString(body.roomId,"roomId",128));
+    if (room.archivedAt!=null || !store.tasks.setExcluded(room.id,memoryNumber(id,"id",1),body.excluded)) {
+      throw new HttpError(409,"原任务已变化或房间已归档，请重新核对。");
+    }
+    return respond(response,200,{changed:true});
+  }
   if (action === "candidates" && method === "GET" && parts.length === 3) {
     const workspaceId = context("workspace").workspaceId!;
     return respond(response, 200, { candidates: store.candidates(workspaceId), semantic: runtime.recall.state });
@@ -430,6 +446,15 @@ async function handleApi(
       } finally {
         response.off("close", cancel);
       }
+    }
+    if (get && action === "handoff" && parts.length === 4) {
+      if (url.searchParams.has("preparedId")) {
+        if (url.searchParams.has("replyId")) throw new HttpError(400,"Expected one handoff cursor");
+        const preparedId = memoryNumber(url.searchParams.get("preparedId")!,"preparedId",1);
+        return respond(response,200,await runtime.handoffPreview(id,preparedId));
+      }
+      const replyId = memoryNumber(url.searchParams.get("replyId")??"","replyId",1);
+      return respond(response,200,await runtime.handoffs.view(runtime.getRoom(id),replyId));
     }
     if (get && action === "history-context" && parts.length === 4) {
       const ids = url.searchParams.getAll("eventId").map(value => memoryNumber(value, "eventId", 1));

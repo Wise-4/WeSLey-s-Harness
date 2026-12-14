@@ -1,10 +1,11 @@
 import { ArrowUpRight, Check, CircleHelp, FolderOpen, Pencil, Plus, Quote, RefreshCw, Search, Undo2, Upload, X } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import type { KnowledgeDoc, KnowledgeImportResult, MemoryCandidate, MemoryProfile, MemoryProfileTarget, MemoryScope, MemoryScopeFilter, SemanticState,
-  MemorySectionResult, MemorySectionSelector, ScopedMemoryHit } from "@myharness/shared";
+  MemorySectionResult, MemorySectionSelector, ScopedMemoryHit, TaskMemory } from "@myharness/shared";
 import { api, ApiError, errorText, memoryProfilePath } from "./api.js";
 import type { DirectoryListing, MemoryHit, MemorySource, RoomSummary, Workspace } from "./types.js";
 import { MessageMarkdown } from "./MessageMarkdown.js";
+import { TaskNote, taskChanges } from "./TaskNote.js";
 import "./memory.css";
 
 const dateFormat = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" });
@@ -184,6 +185,13 @@ function PendingMemory({ item, workspaceId, disabled, onOpen, onResolve }: {
   const invalid = draft !== undefined && (/\p{Cc}/u.test(content.trim()) || new TextEncoder().encode(content.trim()).byteLength > 512);
   return <article className="mh-pending-memory">
     <div className="mh-candidate-label"><CircleHelp size={14}/>{item.target === "facts" ? "本项目" : "个人偏好"} · 待确认 · 暂未使用</div>
+    {item.previous && <>
+      <div className="mh-candidate-original">
+        <small>原条目 · {item.previous.section}</small>
+        <p>{item.previous.content}</p>
+      </div>
+      <small>更新建议 · 确认后替换原条目</small>
+    </>}
     {draft === undefined ? <h4>{item.content}</h4> : <label>修正{item.target === "facts" ? "项目事实" : "个人偏好"}
       <textarea className="field" rows={3} value={draft} disabled={disabled} onChange={event => setDraft(event.target.value)} />
     </label>}
@@ -200,7 +208,7 @@ function PendingMemory({ item, workspaceId, disabled, onOpen, onResolve }: {
     </div>}
     <div className="mh-memory-actions">
       <button type="button" className="button primary" disabled={disabled || !content.trim() || invalid}
-        onClick={() => onResolve("accept", draft?.trim())}><Check size={14}/>确认记住</button>
+        onClick={() => onResolve("accept", draft?.trim())}><Check size={14}/>{item.previous ? "确认替换" : "确认记住"}</button>
       {draft === undefined
         ? <button type="button" className="button secondary" disabled={disabled} onClick={() => setDraft(item.content)}><Pencil size={13}/>改写</button>
         : <button type="button" className="button secondary" disabled={disabled} onClick={() => setDraft(undefined)}>取消改写</button>}
@@ -209,12 +217,80 @@ function PendingMemory({ item, workspaceId, disabled, onOpen, onResolve }: {
   </article>;
 }
 
+interface CasePage { cases: TaskMemory[]; beforeId?: number }
+
+function WorkExperience({ workspaceId, disabled, onOpen }: {
+  workspaceId: string; disabled: boolean; onOpen(hit: MemorySource): void;
+}) {
+  const [page, setPage] = useState<CasePage>();
+  const [query, setQuery] = useState<{ beforeId?: number }>({});
+  const [loading, setLoading] = useState(true);
+  const [pending, setPending] = useState<number>();
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  useEffect(() => {
+    const controller = new AbortController();
+    const { beforeId } = query;
+    const params = new URLSearchParams({ workspaceId, limit: beforeId ? "6" : "2" });
+    if (beforeId) params.set("beforeId", String(beforeId));
+    setLoading(true);
+    setError("");
+    void api<CasePage>("/memory/cases?" + params, { signal: controller.signal })
+      .then(value => {
+        if (!controller.signal.aborted) setPage(current => beforeId && current
+          ? { ...value, cases: current.cases.concat(value.cases) } : value);
+      })
+      .catch(cause => {
+        if (controller.signal.aborted) return;
+        if (cause instanceof ApiError && cause.status === 404) setPage({ cases: [] });
+        else setError(errorText(cause));
+      }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [workspaceId, query]);
+
+  async function toggle(item: TaskMemory) {
+    const excluded = !item.excluded;
+    setPending(item.sourceEventId);
+    setNotice("");
+    setError("");
+    try {
+      await api("/memory/cases/" + item.sourceEventId, { body: { roomId: item.roomId, excluded } });
+      setPage(current => current && { ...current, cases: current.cases.map(row =>
+        row.sourceEventId === item.sourceEventId ? { ...row, excluded } : row) });
+      setNotice(excluded ? "已从接手候选中排除，原件保留。" : "已恢复为接手候选。");
+      taskChanges.dispatchEvent(new Event(String(item.sourceEventId)));
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 409) {
+        setNotice("来源记录已变化，请核对最新内容。");
+        setQuery({});
+      } else setError(errorText(cause));
+    } finally {
+      setPending(undefined);
+    }
+  }
+
+  return <section aria-label="工作经验" className="mh-work-experience">
+    <h3>工作经验 <small>本项目</small></h3>
+    {error && <p role="alert">{error}</p>}
+    {notice && <p role="status">{notice}</p>}
+    {!error && !page?.cases.length && <p className="mh-memory-status">{page ? "暂时没有工作经验。" : "正在读取工作经验…"}</p>}
+    {page?.cases.map(item => <TaskNote key={item.sourceEventId} item={item} onOpen={onOpen}>
+      {item.archived ? <small>恢复来源房间后可更改</small>
+        : <button type="button" className="mh-note-action" disabled={disabled || !!pending || loading}
+          onClick={() => void toggle(item)}>{pending === item.sourceEventId ? "更新中…" : item.excluded ? "恢复接手" : "排除接手"}</button>}
+    </TaskNote>)}
+    {page?.beforeId && <button type="button" className="mh-memory-link" disabled={loading || !!pending}
+      onClick={() => setQuery({ beforeId: page.beforeId })}>{loading ? "正在读取…" : "查看更多工作经验"}</button>}
+  </section>;
+}
+
 export function MemoryWorkspace({ workspaceId, roomId, workspaces, archived, activityId, latestEventId, onOpen, candidateCount }: {
   workspaceId: string; roomId: string; workspaces?: Workspace[]; archived: boolean;
   activityId?: number; latestEventId?: number; onOpen(hit: MemorySource): void; candidateCount: number;
 }) {
   const [page, setPage] = useState<CandidatePage>();
   const [reload, setReload] = useState(0);
+  const [caseRefresh, setCaseRefresh] = useState(0);
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
   const [notice, setNotice] = useState<{ text: string; receipt?: MemoryReceipt; error?: boolean }>();
@@ -262,7 +338,8 @@ export function MemoryWorkspace({ workspaceId, roomId, workspaces, archived, act
       <div><h2>记忆与来源</h2>
         {page && <small data-semantic={page.semantic}><i/>{semanticLabels[page.semantic]}</small>}
       </div>
-      <button type="button" className="icon-button" aria-label="刷新记忆" title="刷新记忆" disabled={pending} onClick={refresh}>
+      <button type="button" className="icon-button" aria-label="刷新记忆" title="刷新记忆" disabled={pending}
+        onClick={() => { refresh(); setCaseRefresh(value => value + 1); }}>
         <RefreshCw size={15}/>
       </button>
     </header>
@@ -275,6 +352,7 @@ export function MemoryWorkspace({ workspaceId, roomId, workspaces, archived, act
     </div>}
     {page?.candidates.map(item => <PendingMemory key={item.id} item={item} workspaceId={workspaceId} disabled={disabled} onOpen={onOpen}
       onResolve={(action, content) => { void update("/memory/candidates/" + item.id, { roomId, action, content }, action, item); }} />)}
+    <WorkExperience key={caseRefresh} workspaceId={workspaceId} disabled={disabled} onOpen={onOpen} />
     <MemoryProfiles workspaceId={workspaceId} activityId={String(activityId) + ":" + reload}
       controls={{ onOpen, workspaces, onUndo: undo, disabled }} />
   </div>;

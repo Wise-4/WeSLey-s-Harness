@@ -12,11 +12,28 @@ import { promisify } from "node:util";
 import { agent, methods, ndJsonStream, type SessionConfigOption } from "@agentclientprotocol/sdk/unstable";
 import { startDaemon } from "../../packages/server/src/index.js";
 import { Store } from "../../packages/server/src/storage/store.js";
-import type { MemoryProfile, RoleProfile, RoomEvent, RoomRecord, WorkContextSource, WorkerFeedback } from "../../packages/shared/src/index.js";
+import type { MemoryProfile, RoleProfile, RoomEvent, RoomRecord, TaskLesson, TaskMemory, WorkContextSource, WorkerFeedback } from "../../packages/shared/src/index.js";
 
 const quote = "以后答复请先给结论。";
 const rule = "LEAD_ONLY_872";
 const accepted = "改动已通过回归与独立审查，未测性能。";
+const changeLesson = {
+  cause: "output.txt 的初始值是 before，校验脚本要求 ready。",
+  attempts: ["初始内容运行 verify.mjs，退出码为 1。", "隔离修改后，子任务和整体验证均通过。"],
+  reuse: "用相同的校验脚本检查候选树，再独立复核文件内容。",
+  invalidWhen: ["输出格式变化时重新核对期望值。", "校验脚本变化时必须重新验证。"],
+  next: "另做性能基准测试。",
+} satisfies TaskLesson;
+const diagnosisLesson = {
+  cause: "两次历史执行都属于另一型号，本次组合没有样本。",
+  attempts: ["按本次型号检查角色的历史成绩。"],
+  reuse: "先核对执行型号和排除的样本数。",
+  invalidWhen: ["本组合有新样本时重新统计。"],
+  next: "等待本型号的独立执行样本。",
+} satisfies TaskLesson;
+const pocRequest = "检查已验收的 output.txt 是否已经出现在默认分支";
+const experiment = { expectation: "默认分支保留原值。", observation: "output.txt 仍为 before。", scope: "临时仓库的 main 分支。" };
+const pocLesson = { reuse: "分别读取任务提交和默认分支的输出。", invalidWhen: ["合入默认分支后重新检查。"] } satisfies TaskLesson;
 const original = "old-case-source-2197";
 const handoff = "Use the local file and repeat the check";
 type Room = RoomRecord & { hasActiveJob: boolean; hasProposal: boolean; conversationRoleId?: string; events: RoomEvent[] };
@@ -85,13 +102,24 @@ async function peer(root: string) {
         stage = "different-model";
         assert.equal(card.excludedTurns, 2);
         assert.deepEqual(card.combinations, []);
-        await call("report", { kind: "diagnosis", summary: "No matching prior executions", evidenceEventIds: [packet.requestEventId], limitations: [] });
+        const evidenceEventIds = [packet.requestEventId];
+        if (prompt.includes(pocRequest)) {
+          stage = "poc";
+          assert.equal(await readFile(join(cwd, "output.txt"), "utf8"), "before\n");
+          await call("report", { kind: "poc", summary: experiment.observation, evidenceEventIds, experiment,
+            limitations: ["仅检查默认分支。"], lesson: pocLesson });
+        } else {
+          const report = { kind: "diagnosis", summary: "No matching prior executions", evidenceEventIds, limitations: [] };
+          await call("report", { ...report, lesson: { ...diagnosisLesson, evidenceEventIds: [1] } }, false);
+          await call("report", { ...report, lesson: diagnosisLesson });
+        }
       } else if (tools.includes("begin_engineering")) {
         stage = "begin";
         assert(source && prompt.includes("<preference>") && prompt.includes("output.txt"));
         await call("begin_engineering", { acceptance: ["output.txt contains ready"], reviewerRoleId: card.id });
       } else if ((await readFile(join(cwd, "output.txt"), "utf8")) === "before\n") {
         stage = "assign";
+        await assert.rejects(promisify(execFile)(test.command, test.args, { cwd, windowsHide: true }), { code: 1 });
         await call("upsert_memory_entry", { ...preference, action: "remove", provenance: explicit }, false);
         await call("upsert_memory_entry", { ...preference, key: "task", provenance: explicit }, false);
         await call("assign_workers", { tasks: [{ roleId: card.id, task: "Write ready to output.txt. " + handoff, planItemKey: "output",
@@ -131,7 +159,8 @@ async function peer(root: string) {
     } else if (tools.includes("accept_result")) {
       stage = "accept";
       assert(prompt.includes("Audited isolated candidate"));
-      await call("accept_result", { summary: accepted });
+      await call("accept_result", { summary: accepted, lesson: { ...changeLesson, commit: "forged" } }, false);
+      await call("accept_result", { summary: accepted, lesson: changeLesson });
     } else {
       stage = "worker";
       assert(prompt.includes("Write ready to output.txt") && prompt.includes(handoff) && source);
@@ -232,6 +261,7 @@ async function verify() {
       go = await api<RoomEvent>(path + "/messages", { text: "go" }, 202);
       const pending = await settle(room.id, "paused");
       assert.equal(pending.taskState.organization?.engineering?.result?.kind, "change");
+      assert.deepEqual(pending.taskState.organization?.engineering?.result?.lesson, changeLesson);
       assert(!pending.events.some(event => event.kind === "briefing"));
       db.exec("DROP TRIGGER stop_before_brief");
     } finally { db.close(); }
@@ -259,6 +289,21 @@ async function verify() {
     const resultEvent = done.events.find(event => event.kind === "technical_result")!;
     const commit = done.taskState.finalCommitSha!;
     const tree = await git("rev-parse", commit + "^{tree}");
+    const delivered = org.engineering!.result!;
+    const verification = done.events.filter(event => event.kind === "test_result").at(-1)!;
+    const audit = done.events.find(event => event.kind === "work_audit")!;
+    assert.deepEqual(delivered.lesson, changeLesson);
+    assert.equal(delivered.commit, commit);
+    assert.equal(delivered.snapshot?.worktreeTree, tree);
+    assert.deepEqual(delivered.evidenceEventIds, [verification.id, audit.id]);
+    const check = verification.payload as { code: number; tree: string; acceptanceRevision: number; taskSourceEventId: number };
+    assert.equal(check.code, 0);
+    assert.equal(check.tree, tree);
+    assert.equal(check.acceptanceRevision, org.engineering!.acceptanceRevision);
+    assert.equal(check.taskSourceEventId, go.id);
+    assert.deepEqual(audit.payload, { ...org.engineering!.audit, taskSourceEventId: go.id });
+    assert.deepEqual(org.engineering!.audit!.snapshot, delivered.snapshot);
+    assert.deepEqual(resultEvent.payload, { ...delivered, taskSourceEventId: go.id, acceptanceRevision: org.engineering!.acceptanceRevision });
     assert.deepEqual(briefings[0]!.payload, { ...org.briefing, technical: true, authorRoleId: role.id, taskSourceEventId: go.id,
       technicalResultEventId: resultEvent.id, commit, tree, limitations: ["performance: No benchmark"],
       evidenceEventIds: org.engineering!.result!.evidenceEventIds });
@@ -266,6 +311,7 @@ async function verify() {
     const receipt = saved.evidence?.find(entry => entry.key === "last-verified");
     assert.equal(receipt?.provenance.sourceEventId, done.events.find(event => event.kind === "commit_created")!.id);
     assert(receipt!.content.includes(commit.slice(0,12)) && receipt!.content.includes(tree.slice(0,12)));
+    assert(!saved.markdown.includes(changeLesson.reuse), "Task lessons must not become workspace rules");
     assert.equal(await git("show", done.taskState.finalCommitSha + ":output.txt"), "ready");
     assert.equal(await git("rev-parse", "HEAD"), initial);
     assert.equal(await git("status", "--porcelain"), "");
@@ -281,17 +327,80 @@ async function verify() {
 
     const other = await create("Different model");
     await api("rooms/" + other.id + "/roles/" + role.id + "/override", { model: "model-b" });
-    await api("rooms/" + other.id + "/messages", { text: "检查当前模型可用的历史成绩", mode: "work" }, 202);
-    const result = (await settle(other.id)).taskState.organization?.engineering?.result;
+    const diagnosis = await api<RoomEvent>("rooms/" + other.id + "/messages", { text: "检查当前模型可用的历史成绩", mode: "work" }, 202);
+    const diagnosed = await settle(other.id);
+    const result = diagnosed.taskState.organization?.engineering?.result;
     assert.equal(result?.kind, "diagnosis");
     assert.equal(result.summary, "No matching prior executions");
+    assert.deepEqual(result.lesson, diagnosisLesson);
+    assert.deepEqual(result.evidenceEventIds, [diagnosis.id]);
+    const diagnosisEvent = diagnosed.events.find(event => event.kind === "technical_result")!;
+    assert.deepEqual(diagnosisEvent.payload, { ...result, taskSourceEventId: diagnosis.id,
+      acceptanceRevision: diagnosed.taskState.organization!.engineering!.acceptanceRevision });
 
+    const probe = await create("Default branch POC");
+    await api("rooms/" + probe.id + "/roles/" + role.id + "/override", { model: "model-b" });
+    const request = await api<RoomEvent>("rooms/" + probe.id + "/messages", { text: pocRequest, mode: "work" }, 202);
+    const observed = await settle(probe.id);
+    const poc = observed.taskState.organization!.engineering!.result!;
+    assert.equal(poc.kind, "poc");
+    assert.deepEqual(poc.experiment, experiment);
+    assert.deepEqual(poc.lesson, pocLesson);
+    assert.deepEqual(poc.evidenceEventIds, [request.id]);
+    const pocEvent = observed.events.find(event => event.kind === "technical_result")!;
+    assert.deepEqual(pocEvent.payload, { ...poc, taskSourceEventId: request.id,
+      acceptanceRevision: observed.taskState.organization!.engineering!.acceptanceRevision });
+
+    const readCases = async (workspaceId: string) =>
+      (await api<{ cases: TaskMemory[] }>("memory/cases?workspaceId=" + workspaceId)).cases;
+    const beforeRestart = await readCases(ws.id);
     await daemon.close();
     daemon = await startDaemon(data, 0);
     const reopened = await api<Room>(path);
     assert.deepEqual(reopened.taskState.team, team);
     assert.equal(reopened.taskState.organization?.engineering?.result?.summary, accepted);
-    console.log("PASS single Astra, explicit preference, go, same-role worker and independent audit, technical briefing, model-specific evidence, durable acceptance");
+    assert.deepEqual(reopened.taskState.organization?.engineering?.result?.lesson, changeLesson);
+    const cases = await readCases(ws.id);
+    assert.deepEqual(cases, beforeRestart);
+    assert.deepEqual(await readCases("other"), [], "Task lessons must stay in their project");
+    assert.equal(cases.length, 3);
+    function checkCase(task: RoomEvent, event: RoomEvent, status: TaskMemory["status"], lesson: TaskLesson) {
+      const item = cases.find(entry => entry.taskEventId === task.id);
+      assert(item, "Missing case for task #" + task.id);
+      assert.equal(item.workspaceId, ws.id);
+      assert.equal(item.roomId, task.roomId);
+      assert.equal(item.sourceEventId, event.id, "Later briefing errors must not replace the accepted technical result");
+      assert.equal(item.status, status);
+      assert.equal(item.summary, event.contentText);
+      assert.equal(item.cause, lesson.cause);
+      assert.equal(item.reuse, lesson.reuse);
+      assert.deepEqual(item.attempts, lesson.attempts ?? []);
+      if (lesson.next) assert.equal(item.next, lesson.next);
+      for (const limit of lesson.invalidWhen ?? []) assert(item.limitations.includes(limit));
+      assert.equal(item.acceptanceRevision, (event.payload as { acceptanceRevision: number }).acceptanceRevision);
+      assert(!JSON.stringify(item).includes(original));
+      return item;
+    }
+    const verified = checkCase(go, resultEvent, "verified", changeLesson);
+    assert.equal(verified.goal, proposal.contentText);
+    assert.equal(verified.commit, commit);
+    assert.equal(verified.tree, tree);
+    assert(verified.limitations.includes("performance: No benchmark"));
+    assert(verified.evidence.every(item => done.events.some(event => event.id === item.eventId && event.id < resultEvent.id)));
+    for (const evidence of [proposal, verification, audit]) {
+      assert(verified.evidence.some(item => item.eventId === evidence.id), "Missing " + evidence.kind);
+    }
+    const investigation = checkCase(diagnosis, diagnosisEvent, "diagnosis", diagnosisLesson);
+    assert.equal(investigation.goal, diagnosis.contentText);
+    const experimentCase = checkCase(request, pocEvent, "poc", pocLesson);
+    assert.equal(experimentCase.goal, pocRequest);
+    assert(experimentCase.limitations.includes(experiment.scope));
+    assert(experimentCase.limitations.includes("仅检查默认分支。"));
+    for (const item of [investigation, experimentCase]) {
+      assert.equal(item.commit, undefined);
+      assert.equal(item.tree, undefined);
+    }
+    console.log("PASS single Astra, explicit preference, go, same-role worker and independent audit, technical briefing, model-specific evidence, durable acceptance and task lessons");
   } finally {
     try { await daemon?.close(); } finally {
       await rm(root, { recursive: true, force: true, maxRetries: 3 });

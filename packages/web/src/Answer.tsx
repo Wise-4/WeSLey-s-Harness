@@ -1,8 +1,9 @@
-import type { EngineeringResult, OrganizationState, RoleProfile, RoomEvent } from "@myharness/shared";
+import type { EngineeringResult, HandoffView, OrganizationState, RoleProfile, RoomEvent } from "@myharness/shared";
 import { AlignLeft, ArrowUpRight, FileSearch, GitCompareArrows, Info, MessagesSquare, Reply } from "lucide-react";
 import { createContext, useContext, useState } from "react";
 import { firstMessageLine, MessageMarkdown } from "./MessageMarkdown.js";
 import type { DraftQuote } from "./room-drafts.js";
+import type { MemorySource, MessageDraft } from "./types.js";
 
 export interface AnswerControls {
   onQuote?(quote: DraftQuote, explainWith?: string): void;
@@ -14,6 +15,12 @@ export interface AnswerControls {
 }
 
 export const AnswerActions = createContext<AnswerControls | null>(null);
+// 房间忙闲只影响接手选项，避免每次状态变化都重绘普通答复。
+export const HandoffActions = createContext<{
+  astraId?: string; blocked?: string; selections: ReadonlyMap<number, number>;
+  roomId: string; previews: Map<string, HandoffView>;
+  onOpen(hit: MemorySource): void; onSend?(draft: MessageDraft): Promise<void>; holdPosition(): void;
+} | null>(null);
 
 type AnswerDetail = "raw" | "evidence" | "changes";
 // 虚拟滚动和切房都会卸载消息行。仅保留最近展开的面板，正文仍来自事件窗口。

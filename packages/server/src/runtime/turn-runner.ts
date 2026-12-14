@@ -19,6 +19,7 @@ import type { OverrideInput } from "./inputs.js";
 import { inspectToolPermission, prohibitedCommand } from "./permission-policy.js";
 import { memoryProfileContext, memoryWritingInstructions } from "./memory-context.js";
 import type { Recall } from "./recall.js";
+import { historyScope, type HandoffRequest, type Handoffs } from "./handoff.js";
 import { turnMemory } from "./turn-memory.js";
 import { encodeContext, prepareWorkContext } from "./work-context.js";
 import { system, type RoomStateOperations } from "./room-state.js";
@@ -37,6 +38,7 @@ export interface LiveAgent {
 
 export interface Job {
   conversationEventIds?: number[];
+  handoff?: HandoffRequest;
   roomId: string;
   sourceEventId?: number;
   side?: boolean;
@@ -134,6 +136,7 @@ type SetupRetry = NonNullable<AcpProviderError["recovery"]> & { turnId: string; 
 
 interface TurnContext extends RoomStateOperations {
   recall: Recall;
+  handoffs: Handoffs;
   seq(id: string): number;
   backgroundFailure(roomId: string, error: unknown): void;
   jobForProcess(roomId: string, pid: number): Job | undefined;
@@ -286,9 +289,12 @@ export class TurnRunner {
     // 首次诊断可以续接主仓会话，但不能覆盖其他目录中仍有效的工程写者检查点。
     const keepWriter = tier === "astra" && options.checkout !== "task" && roleSession?.acpSessionId &&
       roleSession.profileVersion === role.profileVersion && roleSession.cwd !== cwd;
-    const persistentSession = !options.instanceId && !keepWriter;
+    const scopedTask = tier==="astra" && !this.room.handoffs.allowExternal(room,job.sourceEventId);
+    const persistentSession = !job.handoff && !scopedTask && !options.instanceId && !keepWriter;
     // 读取外部原件的能力绑定这次职责，不能由角色昵称或同一模型继承。
-    const owner = role.id === state.team?.astraRoleId && (tier === "astra" || tier === "direct" && !!options.dialogueSession);
+    const owner = role.id === state.team?.astraRoleId && (tier === "astra" && !scopedTask ||
+      tier === "direct" && !!options.dialogueSession && (!!job.handoff || historyScope(text)==="all"));
+    if (job.handoff && (!owner || mode!=="readonly" || tier!=="direct")) throw new Error("Only the current lead can read task history");
     const operator = this.store.operatorInstructions();
     const lead = tier === "neon" || tier === "astra" || tier === "direct" && (state.team
       ? role.id === state.team.neonRoleId || role.id === state.team.astraRoleId
@@ -421,7 +427,12 @@ export class TurnRunner {
       this.room.emit(room.id, "turn.progress", frame);
     };
     try {
-      if (!lease.hot) progress("connecting");
+      // ACP 已开始握手。先给界面可复核的出处，真正投递时再检查撤销、版本和事件上界。
+      const selection = job.handoff && await Promise.race([
+        this.room.handoffs.select(currentTurn(),job.handoff,job.sourceEventId!),interrupted,
+      ]);
+      if (selection) turn.handoff = {...selection,preparedEventId:job.sourceEventId!};
+      if (selection || !lease.hot) progress("connecting");
       if (options.worker) this.store.startWorkerAttempt(room, role.id, { ...options.worker, turnId, startedAt: Date.now() }, job.sourceEventId);
       const capabilities = await Promise.race([lease.ready, interrupted]);
       const initializedMs = elapsed();
@@ -457,7 +468,7 @@ export class TurnRunner {
         roleSession?.profileVersion === role.profileVersion && roleSession.cwd === cwd && matchesSession(roleSession)
         ? roleSession.acpSessionId : undefined;
       let dispatched: OrganizationAction["type"] | undefined;
-      binding = this.mcp.bind({
+      if (!job.handoff) binding = this.mcp.bind({
         actions: options.actions ?? [],
         dispatch: async action => {
           currentToolTurn();
@@ -509,18 +520,18 @@ export class TurnRunner {
           return options.astraRouting!.saveExperience(input);
         }),
       }, capabilities.supportsMcpHttp, uniqueMcpName);
-      const mcpServer = binding.server;
+      const mcpServer = binding?.server;
       const rolePrompt = composeRolePrompt(role.rolePrompt, role.handle, mode, personal) +
-        (owner ? " When local evidence is insufficient, search_history can find related public messages across projects. " +
+        (owner && !job.handoff ? " When local evidence is insufficient, search_history can find related public messages across projects. " +
           "Use external cases as leads only. Cite the source, share only a short non-sensitive summary and validate in this workspace." : "") +
-        (mode === "readonly"
+        (job.handoff ? " Use only the supplied task handoff. No tools, delegation or changes are authorized." : mode === "readonly"
         ? " Use native read/search tools or standalone read-only commands. To check a configured remote branch, use git ls-remote <remote> refs/heads/<branch> without shell or SSH environment overrides. If a tool fails, continue with available evidence and identify what is unverified."
         : "");
       const override = settings?.override;
       const inherited = override?.model && override.model !== role.model
         ? { effort: !override.effort, speed: !override.speedTier } : undefined;
       const create = (sessionId?: string) => client.createOrLoadSession({
-        sessionId, cwd, rolePrompt, mode, model, effort, speedTier, inherited, mcpServers: [mcpServer],
+        sessionId, cwd, rolePrompt, mode, model, effort, speedTier, inherited, mcpServers: mcpServer?[mcpServer]:[],
       });
       progress(resumed ? "restoring" : "opening");
       const created = await Promise.race([create(resumed).catch((error: unknown) => {
@@ -548,7 +559,7 @@ export class TurnRunner {
       const workContext = prepareWorkContext(this.store, this.room.getRoom(room.id), {
         throughEventId: checkpointCursor, requestEventId: job.sourceEventId, sourceEventIds: job.conversationEventIds,
         nodeId: options.worker?.taskKind === "implementation" ? options.worker.nodeId : undefined,
-        afterEventId: dialogueCursor, dialogueRoleId: role.id, externalReader: owner,
+        afterEventId: dialogueCursor, dialogueRoleId: role.id, externalReader: owner && !job.handoff,
       });
       memoryTurn.through = checkpointCursor;
       if (resumed) for (const id of inheritedHistory) memoryTurn.historyIds.add(id);
@@ -608,7 +619,7 @@ export class TurnRunner {
       ]) : undefined;
       currentTurn();
       const mediaContext = context.length ? "<message_context>\n" + context.join("\n\n") + "\n</message_context>\n\n" : "";
-      const mcpContext = uniqueMcpName ? `<active_mcp_server name="${mcpServer.name}">\n` +
+      const mcpContext = uniqueMcpName && mcpServer ? `<active_mcp_server name="${mcpServer.name}">\n` +
         `Use only tools starting with mcp_${mcpServer.name}_ for this turn's myHarness work. Prior myharness-mcp tools and aliases are expired.\n` +
         "</active_mcp_server>\n\n" : "";
       const memory = dialogueCursor && memoryDigest === roleSession?.memoryDigest ? "" :
@@ -617,14 +628,19 @@ export class TurnRunner {
       const dialogueAccess = !options.personalDialogue ? "" : mode === "readonly"
         ? "This turn is read-only. Do not modify files or execute mutating commands.\n\n"
         : "This conversation has edit access to the registered project. Use its files and tools for the local changes or investigation requested by the operator. If the operator requests analysis or a plan, explain your findings and wait for authorization before changing project files.\n\n";
+      const handoff = selection && await Promise.race([
+        this.room.handoffs.prepare(currentTurn(),selection,job.sourceEventId!),interrupted,
+      ]);
       const prompt = "<pinned_task_state>\n" + taskHeader + "\n</pinned_task_state>\n\n" + mcpContext +
-        retainedContext + (redact ? redact(memory) : memory) + mediaContext + dialogueAccess + (options.instructions ?? "") + text;
-      workContext.delivery.inputBytes = Buffer.byteLength(retainedContext);
+        retainedContext + (redact ? redact(memory) : memory) + mediaContext + dialogueAccess + (handoff?.prompt ?? options.instructions ?? "") + text;
+      if (handoff) workContext.delivery.handoffBytes = handoff.bytes;
+      workContext.delivery.inputBytes = Buffer.byteLength(retainedContext) + (handoff?.bytes??0);
       workContext.delivery.promptTextBytes = Buffer.byteLength(prompt);
       workContext.delivery.acceptanceRevision = state.organization?.engineering?.acceptanceRevision;
       this.room.append(currentTurn(), system("context_prepared", undefined, {
         turnId, roleId: role.id, nodeId: options.nodeId, requestEventId: job.sourceEventId, mandateEpoch: job.epoch,
         operatorInstructions: { revision: operator.revision, scope: operator.scope, applied: !!personal },
+        handoff: handoff?.receipt,
         taskSourceEventId: state.taskSourceEventId, ...workContext.delivery, access: mode, checkout: options.checkout ?? "project", tier,
       }));
       const checkpoint: RoomRoleSessionRecord = {
@@ -632,6 +648,7 @@ export class TurnRunner {
         acpSessionId: created.sessionId, cwd, routingContext: sessionContext, memoryDigest, sessionStatus: "running", updatedAt: Date.now(),
       };
       if (persistentSession) saveSession(checkpoint);
+      if (handoff) turn.handoff = {...handoff.receipt,preparedEventId:job.sourceEventId!};
       turn.configOptions = created.configOptions;
       progress("waiting");
       prompting = true;
@@ -681,7 +698,7 @@ export class TurnRunner {
         },
         onPermissionRequest: async (request) => {
           checkDeadline();
-          if (request.sessionId !== created.sessionId || !turnActive()) return "deny";
+          if (!mcpServer || request.sessionId !== created.sessionId || !turnActive()) return "deny";
           const checked = await inspectToolPermission(request.toolCall, cwd, mode, mcpServer.name, permittedMcpTools,
             join(this.dataDir, "memory"));
           checkDeadline();
@@ -712,7 +729,7 @@ export class TurnRunner {
         const statuses = [...toolStatuses.values()];
         const emptyAfterTool = result.stopReason === "end_turn" && !result.finalText.trim() &&
           (deniedTools.size > 0 || statuses.includes("failed"));
-        if ((mode === "readonly" || options.personalDialogue) && !effectStarted && settledTools() &&
+        if (!job.handoff && (mode === "readonly" || options.personalDialogue) && !effectStarted && settledTools() &&
           (emptyAfterTool || (result.stopReason === "cancelled" && lastToolFailed))) {
           currentTurn();
           if (mode === "edit") {
@@ -771,6 +788,8 @@ export class TurnRunner {
             hot: lease.hot, resumed: !!resumed },
           requestEventId: job.sourceEventId, configOptions: created.configOptions, memorySources: [...memoryTurn.sources.values()],
           ...(memoryTurn.historyIds.size > 0 && { externalHistory: true, historyIds: [...memoryTurn.historyIds] }),
+          ...(handoff && { externalHistory:true, handoff:handoff.receipt }),
+          ...(job.side && tier==="direct" && lead && !!state.team && mode==="edit" && complete && {leadReply:true}),
           contextDelivery: { ...workContext.delivery,
             expandedEventIds: [...memoryTurn.expanded],
             state: result || promptObserved ? "provided" : "unconfirmed" },

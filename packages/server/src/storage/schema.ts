@@ -1,3 +1,44 @@
+export const candidateSchema = `
+  CREATE TABLE IF NOT EXISTS memory_candidates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    previous_json TEXT,
+    target TEXT NOT NULL CHECK (target IN ('preference','facts')),
+    key TEXT NOT NULL,
+    workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
+    room_id TEXT REFERENCES rooms(id) ON DELETE CASCADE,
+    source_event_id INTEGER REFERENCES events(id) ON DELETE CASCADE,
+    content TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','accepted','dismissed'))
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS memory_candidate_origin ON memory_candidates(target,coalesce(workspace_id,''),key,content) WHERE state='pending';
+  CREATE INDEX IF NOT EXISTS memory_candidates_pending ON memory_candidates(workspace_id, id) WHERE state='pending';
+  CREATE INDEX IF NOT EXISTS memory_candidate_source ON memory_candidates(source_event_id);
+`;
+
+// 原始事件与待整理的事件号同一事务落库。只存引用，异常退出后从已提交的事件继续。
+const taskSource = (e: string) => `CASE
+  WHEN ${e}.kind IN ('work_proposed','technical_result','decision_requested','work_progress')
+    THEN coalesce(json_extract(${e}.payload_json,'$.requestEventId'),json_extract(${e}.payload_json,'$.taskSourceEventId'))
+  WHEN ${e}.kind='agent_assigned' AND json_extract(${e}.payload_json,'$.planItemKey') IS NOT NULL
+    THEN json_extract(${e}.payload_json,'$.taskSourceEventId')
+  WHEN ${e}.kind='agent_message' AND json_extract(${e}.payload_json,'$.sideDiscussion')=1
+    AND json_extract(${e}.payload_json,'$.leadReply')=1
+    AND json_extract(${e}.payload_json,'$.stopReason')='end_turn'
+    AND json_extract(${e}.payload_json,'$.externalHistory') IS NULL
+    THEN json_extract(${e}.payload_json,'$.requestEventId')
+  WHEN ${e}.kind='human_message' AND (json_extract(${e}.payload_json,'$.cardId') IS NOT NULL
+    OR json_extract(${e}.payload_json,'$.mode') IN ('steer','supplement'))
+    THEN json_extract(${e}.payload_json,'$.taskSourceEventId')
+  WHEN ${e}.kind IN ('paused','restart_detected','quota_exhausted') AND json_extract(${e}.payload_json,'$.sideDiscussion') IS NULL
+    THEN coalesce(json_extract(${e}.payload_json,'$.taskSourceEventId'),
+      (SELECT json_extract(task_state_json,'$.taskSourceEventId') FROM rooms WHERE id=${e}.room_id))
+  END`;
+
+export const backfillTaskMemory = `INSERT INTO task_memory_pending (event_id,task_event_id)
+  SELECT e.id,${taskSource("e")} AS task FROM events e WHERE task IS NOT NULL AND task < e.id`;
+
 export const schema = `
   CREATE TABLE IF NOT EXISTS operator_instructions (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -75,6 +116,35 @@ export const schema = `
     WHERE kind='agent_message' AND json_extract(payload_json,'$.sideDiscussion')=1;
   CREATE INDEX IF NOT EXISTS restricted_replies ON events(room_id,id)
     WHERE kind='agent_message' AND json_extract(payload_json,'$.externalHistory')=1;
+  CREATE INDEX IF NOT EXISTS handoff_selections ON events(room_id,json_extract(payload_json,'$.handoff.replyEventId'))
+    WHERE kind='human_message' AND json_extract(payload_json,'$.handoff.replyEventId') IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS handoff_requests ON events(room_id,id)
+    WHERE kind='human_message' AND json_extract(payload_json,'$.handoff') IS NOT NULL;
+  CREATE TABLE IF NOT EXISTS task_memory_pending (
+    event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+    task_event_id INTEGER NOT NULL
+  );
+  CREATE TRIGGER IF NOT EXISTS task_memory_event AFTER INSERT ON events BEGIN
+    INSERT INTO task_memory_pending (event_id,task_event_id)
+      SELECT new.id,task FROM (SELECT ${taskSource("new")} AS task) WHERE task IS NOT NULL AND task < new.id;
+  END;
+  CREATE TABLE IF NOT EXISTS task_memories (
+    task_event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+    source_event_id INTEGER NOT NULL UNIQUE REFERENCES events(id) ON DELETE CASCADE,
+    room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    detail_json TEXT NOT NULL,
+    dependencies_json TEXT NOT NULL,
+    excluded INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX IF NOT EXISTS task_memory_recent ON task_memories(workspace_id,source_event_id DESC);
+  CREATE VIRTUAL TABLE IF NOT EXISTS task_memory_fts USING fts5(title,indexed_text,tokenize='unicode61');
+  CREATE TRIGGER IF NOT EXISTS task_memory_title AFTER UPDATE OF title ON rooms WHEN old.title<>new.title BEGIN
+    UPDATE task_memory_fts SET title=search_text(new.title) WHERE rowid IN (SELECT task_event_id FROM task_memories WHERE room_id=new.id);
+  END;
+  CREATE TRIGGER IF NOT EXISTS task_memory_delete AFTER DELETE ON task_memories BEGIN
+    DELETE FROM task_memory_fts WHERE rowid=old.task_event_id;
+  END;
   CREATE INDEX IF NOT EXISTS stopped_dialogues ON events(room_id,id)
     WHERE kind='stopped' AND json_extract(payload_json,'$.beforePrompt')=1;
   DROP INDEX IF EXISTS agent_history_by_role;
@@ -100,20 +170,9 @@ export const schema = `
     response_json TEXT NOT NULL,
     PRIMARY KEY (room_id, request_id)
   ) WITHOUT ROWID;
-  CREATE TABLE IF NOT EXISTS memory_candidates (
-    id INTEGER PRIMARY KEY,
-    target TEXT NOT NULL CHECK (target IN ('preference','facts')),
-    key TEXT NOT NULL,
-    workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
-    room_id TEXT REFERENCES rooms(id) ON DELETE CASCADE,
-    source_event_id INTEGER REFERENCES events(id) ON DELETE CASCADE,
-    content TEXT NOT NULL,
-    reason TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','accepted','dismissed'))
-  );
-  CREATE UNIQUE INDEX IF NOT EXISTS memory_candidate_origin ON memory_candidates(target,coalesce(workspace_id,''),key,content);
-  CREATE INDEX IF NOT EXISTS memory_candidates_pending ON memory_candidates(workspace_id, id) WHERE state='pending';
+  ${candidateSchema}
+  CREATE INDEX IF NOT EXISTS memory_confirmed_source ON events(json_extract(payload_json,'$.sourceEventId'))
+    WHERE kind='memory.confirmed';
   CREATE INDEX IF NOT EXISTS memory_updated_source ON events(json_extract(payload_json,'$.provenance.sourceEventId'))
     WHERE kind='memory.updated';
   CREATE TABLE IF NOT EXISTS room_message_queue (

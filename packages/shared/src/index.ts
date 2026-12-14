@@ -316,6 +316,7 @@ export type MessageDelivery =
 
 export type MessageInput = MessageRouteInput & MessageDelivery & {
   proposal?: ProposalApproval;
+  handoff?: import("./task-memory.js").HandoffSelection;
   requestId?: string;
   sourceEventIds?: number[];
   attachments?: MessageImageInput[];
@@ -336,6 +337,7 @@ export interface RoomProposal {
   summary: string;
   roleId: string;
   canSwitchToAstra?: true;
+  requireExplicitReview?: boolean;
   branches: Array<{ branch: string; head: string }>;
   suggestedBranch?: string;
   targetIssue?: string;
@@ -368,6 +370,7 @@ export type SemanticState = "off" | "standby" | "indexing" | "ready" | "unavaila
 
 export interface MemoryCandidate {
   id: number;
+  previous?: { section: string; content: string; updateEventId?: number };
   target: MemoryProfileTarget;
   key: string;
   content: string;
@@ -786,6 +789,7 @@ export interface WorkMilestone extends Omit<RoomMilestone, "kind"> {
   kind: RoomEventKind;
   taskSourceEventId: number;
   nodeId?: string;
+  planItemKey?: string;
   tree?: string;
   exitCode?: number;
   verdict?: string;
@@ -850,6 +854,7 @@ export interface TurnTiming {
 }
 
 export interface LiveTurn extends TurnActivity {
+  handoff?: import("./task-memory.js").HandoffReceipt & { preparedEventId: number };
   roleId: string;
   profileVersion?: number;
   phase?: "connecting" | "opening" | "restoring" | "waiting";
@@ -959,6 +964,7 @@ export * from "./diff-review.js";
 export * from "./work-context.js";
 export * from "./worker-evidence.js";
 export * from "./memory-evidence.js";
+export * from "./task-memory.js";
 
 export const operatorInstructionsLimit = 8192;
 export interface OperatorInstructions {

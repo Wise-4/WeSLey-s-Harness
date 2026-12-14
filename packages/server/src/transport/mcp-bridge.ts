@@ -32,6 +32,12 @@ export type WorkerExperienceInput = z.infer<typeof workerExperience>;
 export const historySearchTool = "search_history";
 export const workerExperienceTool = "save_worker_experience";
 
+const point = z.string().trim().min(1).max(320).refine(text => !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(text));
+const lesson = z.object({
+  cause: point.optional(), attempts: z.array(point).max(4).optional(), reuse: point.optional(),
+  invalidWhen: z.array(point).max(4).optional(), next: point.optional(),
+}).strict().optional().describe("When useful, distill the evidenced cause, failed attempts, reusable method, invalidation conditions and next check. Omit unknowns, credentials and permissions.");
+
 const actionSchemas = {
   explore: taskBatch,
   assign_workers: z.object({ tasks: z.array(workerAssignment).min(1).max(100) }).strict(),
@@ -48,7 +54,7 @@ const actionSchemas = {
     worktree: textField.optional(),
   }).strict(),
   report: z.object({
-    summary: textField, test: testCommand.optional(),
+    summary: textField, test: testCommand.optional(), lesson,
     kind: z.enum(["diagnosis", "poc", "change"]).optional(),
     evidenceEventIds: z.array(z.number().int().positive()).max(100).optional(),
     limitations: z.array(textField).max(30).optional(),
@@ -64,7 +70,7 @@ const actionSchemas = {
       performance: z.object({ status: z.enum(["passed", "not_applicable", "unverified"]), detail: textField }).strict(),
     }).strict(),
   }).strict(),
-  accept_result: z.object({ summary: textField }).strict(),
+  accept_result: z.object({ summary: textField, lesson }).strict(),
 };
 const actionDescriptions = {
   explore: "Assign parallel investigations. Specify role IDs and the question each should investigate.",
