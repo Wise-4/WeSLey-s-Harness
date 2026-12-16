@@ -1,3 +1,4 @@
+export { delegationIntent, branchNameIssue, type Delegation } from "./delegation.js";
 import type { MessageRouteInput, RoomConversationRouting } from "./message-route.js";
 export { conversationApproval, dialogueText, explicitWorktree, requestsReadOnly } from "./conversation-work.js";
 import type { EngineeringState } from "./engineering.js";
@@ -343,6 +344,8 @@ export type MessageInput = MessageRouteInput & MessageDelivery & {
 };
 
 export interface ProposalApproval {
+  useExisting?: true;
+  newBranch?: string;
   eventId: number;
   branch: string;
   head: string;
@@ -356,6 +359,10 @@ export interface RoomProposal {
   canSwitchToAstra?: true;
   requireExplicitReview?: boolean;
   branches: Array<{ branch: string; head: string }>;
+  bases?: Array<{ branch: string; head: string }>;
+  newBranch?: string;
+  baseBranch?: string;
+  delegation?: import("./delegation.js").Delegation;
   suggestedBranch?: string;
   targetIssue?: string;
 }
@@ -610,7 +617,8 @@ export interface OrganizationState {
   /** Stored with the task so an incompatible database can be rejected before recovery. */
   flowVersion?: 9;
   conversationPlanEventId?: number;
-  target?: { repoRoot: string; defaultBranch: string; head?: string };
+  delegation?: import("./delegation.js").Delegation;
+  target?: { repoRoot: string; defaultBranch: string; head?: string; createdFrom?: string; pendingCreation?: boolean };
   sourceEventIds?: number[];
   materialEventIds?: number[];
   reconciledThroughEventId?: number;
@@ -651,8 +659,15 @@ export interface RoomConversation {
   anchorEventId: number;
 }
 
+export type EndTaskInput = { expectedEpoch: number } & (
+  | { taskSourceEventId: number; proposalEventId?: never }
+  | { proposalEventId: number; taskSourceEventId?: never }
+);
+
 export interface TaskState {
   proposalsClearedThrough?: number;
+  /** 结束任务时保留旧目录，此后为新委托分配独立目录。 */
+  separateTaskPath?: true;
   /** Absent on older rooms; null means the operator returned to the team. */
   conversation?: RoomConversation | null;
   roomId: string;

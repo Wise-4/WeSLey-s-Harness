@@ -331,7 +331,7 @@ export class TurnRunner {
       acquireSignal = AbortSignal.any([acquireSignal, wait.signal]);
     }
     const lease = await this.pool.acquire(key, () => new AcpClient({ command: role.acpCommand,
-      args: roleLaunchArgs(role, join(this.dataDir, "agy-isolation", role.id)), cwd, setupTimeoutMs: null,
+      args: roleLaunchArgs(role, join(this.dataDir, "agy-isolation", role.id)), cwd, model, setupTimeoutMs: null,
       onProcessStart: (id) => this.ownProcess(job, id),
     }), acquireSignal, state.team?.maxConcurrency, options.dialogueSession).finally(() => clearTimeout(waitTimer));
     const { client } = lease;
@@ -374,10 +374,12 @@ export class TurnRunner {
         scheduleDeadline();
       }, Math.ceil(next - performance.now())).unref();
     };
+    // 子任务首次取得执行能力前允许在宿主排队，不重复发送。工具开始后恢复常规空闲限制。
+    let waitingForWorker = false;
     const recordActivity = (toolInProgress: boolean) => {
       checkDeadline();
       if (signal.aborted) return;
-      idleDeadline = toolInProgress ? Infinity : performance.now() + this.idleTimeoutMs;
+      idleDeadline = toolInProgress || waitingForWorker ? Infinity : performance.now() + this.idleTimeoutMs;
       scheduleDeadline();
     };
     const currentTurn = () => {
@@ -676,6 +678,10 @@ export class TurnRunner {
             delta = "\n\n" + delta;
             separateContinuation = false;
           }
+          if (waitingForWorker && (toolUpdate || channel === "thought")) {
+            waitingForWorker = false;
+            recordActivity(toolUpdate?.status === "in_progress");
+          }
           if (toolUpdate && (toolUpdate.status || !toolStatuses.has(toolUpdate.id))) {
             toolStatuses.set(toolUpdate.id, toolUpdate.status);
             lastToolFailed = toolUpdate.status === "failed";
@@ -725,6 +731,10 @@ export class TurnRunner {
         Promise.race([client.prompt({ ...callbacks, sessionId: created.sessionId, text, images: media }), interrupted]);
       let result: Awaited<ReturnType<typeof ask>> | undefined;
       try {
+        if (options.worker) {
+          waitingForWorker = true;
+          recordActivity(false);
+        }
         result = await ask(prompt, images);
         const statuses = [...toolStatuses.values()];
         const emptyAfterTool = result.stopReason === "end_turn" && !result.finalText.trim() &&

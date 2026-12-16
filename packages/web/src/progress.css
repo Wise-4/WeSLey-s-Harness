@@ -303,3 +303,30 @@
   .mh-progress .mh-message-markdown { font-size: 15px; }
 }
 .mh-pending-coverage { color: var(--warning); }
+
+.mh-target-tabs { display:grid; grid-template-columns:1fr 1fr; gap:4px; padding:3px; background:var(--control); border-radius:9px; }
+.mh-target-tabs button {
+  display:flex; justify-content:center; align-items:center; gap:6px; color:var(--muted);
+  border:0; background:none; padding:7px 3px; border-radius:7px; font-size:13px;
+}
+.mh-target-tabs button[aria-pressed="true"] { background:var(--surface); color:var(--text); box-shadow:0 1px 3px #0002; font-weight:550; }
+.mh-plan-picker input { width:100%; border:0; outline:none; min-width:0; padding:10px 0; font:12px var(--mono); background:none; color:var(--text); }
+.mh-progress .mh-target-warning { display:flex; align-items:start; gap:6px; color:var(--warning); }
+.mh-target-warning input { flex:none; margin-top:4px; }
+.mh-target-summary, .mh-worker-wait {
+  display:grid; gap:5px; padding:11px 13px; border-radius:9px; border:1px solid var(--line);
+  color:var(--muted); background:var(--canvas); font-size:12px; overflow-wrap:anywhere;
+}
+.mh-target-summary strong { display:flex; align-items:center; gap:6px; font-weight:550; color:var(--text); }
+.mh-target-summary code { color:var(--accent-ink); white-space:normal; }
+.mh-assignees { display:flex; flex-wrap:wrap; gap:6px 14px; color:var(--role-violet); font-size:13px; }
+
+.mh-task-actions { display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-end; gap:8px; }
+.mh-task-actions .button { flex:1; }
+.mh-end-task {
+  display:inline-flex; align-items:center; justify-content:center; padding:6px 12px;
+  font:inherit; font-size:13px; background:transparent; color:var(--muted);
+  border:1px solid var(--line); border-radius:8px;
+}
+.mh-end-task:hover:not(:disabled) { background:var(--hover); color:var(--danger); }
+.mh-plan-start .mh-end-task { border:0; justify-self:center; padding:2px 10px; }

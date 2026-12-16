@@ -125,8 +125,8 @@ function storeSelection(selection: Selection) {
   savePreference(selectionKey, selection);
 }
 
-function Notices({ room, roles, busy, hasProposal, onResume, onAsk, onTeam, onModel, onDismiss, onRecheck, onDetach }: {
-  room: RoomDetail; roles: RoleProfile[]; busy: boolean; hasProposal: boolean; onResume(input?: RoomResumeInput): void; onAsk(): void; onTeam(): void; onModel(roleId: string): void; onDismiss(): void; onRecheck(): void;
+function Notices({ room, roles, busy, hasProposal, onResume, onEndTask, onAsk, onTeam, onModel, onDismiss, onRecheck, onDetach }: {
+  room: RoomDetail; roles: RoleProfile[]; busy: boolean; hasProposal: boolean; onResume(input?: RoomResumeInput): void; onEndTask(): void; onAsk(): void; onTeam(): void; onModel(roleId: string): void; onDismiss(): void; onRecheck(): void;
   onDetach(acknowledgement: PreviousProcessAcknowledgement): void;
 }) {
   const { taskState, status } = room;
@@ -154,7 +154,7 @@ function Notices({ room, roles, busy, hasProposal, onResume, onAsk, onTeam, onMo
     const separateTitle = status === "awaiting_approval" ? "主任务等待处理" : "主任务已暂停";
     const mainLabel = ownerHandle ? `恢复 @${ownerHandle} 的主任务` : "恢复主任务";
     const reason = taskState.pauseReason === "Stopped by operator" ? "你已停止任务。"
-      : taskState.pauseReason === "Turn stopped by operator" ? "你已停止上一回合。" : taskState.pauseReason;
+      : taskState.pauseReason === "Turn stopped by operator" ? "你已停止上一回合。" : taskState.pauseReason?.split("\nACP stderr:")[0];
     const restartDetails = restart && <dl className="restart-summary">
       {restart.previousStatus && <div><dt>中断前阶段</dt><dd>{statusLabels[restart.previousStatus]}</dd></div>}
       {restart.diff?.files && <div><dt>已改文件</dt><dd>{restart.diff.files.length}</dd></div>}
@@ -173,7 +173,9 @@ function Notices({ room, roles, busy, hasProposal, onResume, onAsk, onTeam, onMo
         {continueDialogue}{askAgain}
         {canResume && <details>
           <summary>后台主任务{ownerHandle && ` · @${ownerHandle}`}</summary>
-          <div><span>{separateTitle}{reason && `：${reason}`}</span>{restartDetails}{switchModel}{resumeMain}</div>
+          <div><span>{separateTitle}{reason && `：${reason}`}</span>{restartDetails}{switchModel}{resumeMain}
+            {taskState.taskSourceEventId && <button type="button" className="button secondary" disabled={busy}
+              onClick={onEndTask}>结束后台任务</button>}</div>
         </details>}
       </section>;
     }
@@ -469,6 +471,7 @@ export function App() {
   useEffect(() => {
     if (catalogReady && !missingWorkspace && !archivedSelectionLoading && (!workspaceId || roomListReady)) {
       storeSelection({ workspaceId, roomId, archived: selectedArchived });
+      if (workspaceId && roomId && !selectedArchived) savePreference("myharness.last-room." + workspaceId, roomId);
     }
   }, [catalogReady, missingWorkspace, workspaceId, roomId, roomListReady, archivedSelectionLoading, selectedArchived]);
 
@@ -764,6 +767,22 @@ export function App() {
       action: { label: "开始新任务", run: () => { void resetTask(id); } } });
   }
 
+  function openEndTask() {
+    if (!room) return;
+    const {taskSourceEventId, mandateEpoch:expectedEpoch, organization} = room.taskState;
+    if (organization && organization.phase !== "done" && taskSourceEventId) {
+      setDialog({kind:"endTask", room, input:{expectedEpoch,taskSourceEventId}});
+    } else if (plan.proposal) {
+      setDialog({kind:"endTask", room, input:{expectedEpoch,proposalEventId:plan.proposal.eventId}});
+    }
+  }
+
+  async function endTask(id: string, input: import("@myharness/shared").EndTaskInput) {
+    if (roomId !== id) throw new Error("会话已切换，请回到原会话核对。");
+    await roomAction("/task/end", input, input.proposalEventId ? "方案已撤回，原文保留。" : "主任务已结束，聊天和改动已保留。");
+    setRoomsAttempt(value=>value+1);
+  }
+
   async function resetTask(id: string) {
     if (!beginRoomAction(id)) return;
     setAlert(undefined);
@@ -815,8 +834,9 @@ export function App() {
     }
   }, [roomId, refresh]);
 
-  async function overrideRole(roleId: string, input: OverrideInput) {
+  async function overrideRole(roleId: string, input: OverrideInput, resumeEpoch?: number) {
     await roomAction("/roles/" + encodeURIComponent(roleId) + "/override", input, "已更新当前聊天的模型设置。");
+    if (resumeEpoch !== undefined) await roomAction("/resume", {target:"organization",expectedEpoch:resumeEpoch});
   }
 
   async function resetRoleSession(roleId: string) {
@@ -869,6 +889,21 @@ export function App() {
   const decide = useCallback((input: DecisionInput) => roomAction("/decision", input), [roomAction]);
   const headerRoom = room ?? (selectedRoom?.id === roomId ? selectedRoom : undefined);
   const headerProject = workspace?.projects?.find(({ repoRoot }) => repoRoot === (headerRoom?.projectRoot ?? room?.projectRoot ?? workspace.repoRoot));
+  const root = headerProject?.repoRoot ?? workspace?.repoRoot;
+  const [checkout,setCheckout] = useState<{root:string;branch:string}>();
+  useEffect(()=>{
+    if (!workspaceId || !root) return;
+    const controller = new AbortController();
+    const refreshBranch = () => {
+      void api<{current?:string}>(workspacePath(workspaceId) + "/branches?" + new URLSearchParams({project:root}),
+        {signal:controller.signal}).then(info=>{
+          if (!controller.signal.aborted) setCheckout({root,branch:info.current ?? "HEAD"});
+        }).catch(()=>{ if (!controller.signal.aborted) setCheckout(undefined); });
+    };
+    refreshBranch();
+    window.addEventListener("focus",refreshBranch);
+    return ()=>{controller.abort();window.removeEventListener("focus",refreshBranch)};
+  },[workspaceId,root]);
   const running = room?.hasActiveJob || headerRoom?.status === "stopping";
   const headline = headerRoom && roomHeadline(headerRoom, roles);
   const sidebarRooms = room && !rooms.some(({ id }) => id === room.id)
@@ -890,7 +925,9 @@ export function App() {
   </>;
   const navigation = {
     workspaces, workspaceId, roomId, roles, theme,
-    onWorkspaceChange(id: string) { if (id !== workspaceId) selectRoom({ workspaceId: id }); },
+    onWorkspaceChange(id: string) {
+      if (id !== workspaceId) selectRoom({workspaceId:id,roomId:readPreference("myharness.last-room." + id) ?? undefined});
+    },
     onDeleteWorkspace: (target: Workspace) => setDialog({ kind: "deleteWorkspace", workspace: target }),
     onOpenRemovedWorkspaces: () => {
       void loadRemovedWorkspaces().then(() => setDialog({ kind: "removedWorkspaces" }))
@@ -930,7 +967,7 @@ export function App() {
         </button>}
         <div className="room-heading">
           {workspace && <span className="room-path" title={`${headerProject?.repoRoot ?? workspace.repoRoot} · ${headerProject?.name ?? workspace.name}`}>
-            {sidebarCollapsed ? workspace.name : <><GitBranch size={13} aria-hidden="true" /><code aria-label={`项目 ${headerProject?.name ?? workspace.name}`}>{(workspace.projects?.length ?? 0) > 1 ? (headerProject?.name ?? workspace.name) + " · " : ""}{headerProject?.defaultBranch ?? workspace.defaultBranch}</code></>}
+            {sidebarCollapsed ? workspace.name : <><GitBranch size={13} aria-hidden="true" /><code aria-label={`项目 ${headerProject?.name ?? workspace.name}`}>{(workspace.projects?.length ?? 0) > 1 ? (headerProject?.name ?? workspace.name) + " · " : ""}{checkout && checkout.root === root ? checkout.branch : headerProject?.defaultBranch ?? workspace.defaultBranch}</code></>}
           </span>}
           {workspace && headerRoom && <ChevronRight size={11} aria-hidden="true" />}
           <h1 title={headerRoom?.title}>{headerRoom?.title ?? "工作台"}</h1>
@@ -1026,9 +1063,9 @@ export function App() {
       </main>
 
       {inspector && room && <Suspense fallback={null}>
-        <Inspector room={room} plan={plan} archived={selectedArchived} onSend={send} onResume={() => resume({ target: "organization" })}
+        <Inspector room={room} plan={plan} onEndTask={openEndTask} archived={selectedArchived} onSend={send} onResume={() => resume({ target: "organization" })}
           chatRight={chatRight} onTop={setWorkTop} onRecords={setWorkRecords}
-          notices={<Notices room={room} roles={roles} busy={busy} hasProposal={plan.loading || !!plan.proposal}
+          notices={<Notices room={room} roles={roles} onEndTask={openEndTask} busy={busy} hasProposal={plan.loading || !!plan.proposal}
             onResume={resume} onAsk={() => { if (!wide) setInspector(false); composer.current?.focus(); }}
             onModel={openRoleModel} onTeam={openTeam} onDismiss={dismissNotice}
             onRecheck={() => { void roomAction("/recheck-processes", {}).catch(() => {}); }}
@@ -1058,7 +1095,7 @@ export function App() {
             }}><FolderOpen size={13} aria-hidden="true" />打开目录</button>
             <button type="button" className="mh-stage-ghost-btn" title="管理任务 Worktree"
               onClick={() => setDialog({ kind: "worktrees", workspace })}><GitBranch size={13} aria-hidden="true" />Worktree</button>
-            {(room.taskState.taskBranch || room.taskState.organization) &&
+            {(!room.taskState.organization || room.taskState.organization.phase === "done") && (room.taskState.taskBranch || room.taskState.organization) &&
               <button type="button" className="mh-stage-ghost-btn" title="清空当前任务状态" disabled={busy || room.hasActiveJob ||
                 (room.status !== "idle" && room.status !== "paused" && room.status !== "awaiting_approval" && room.status !== "interrupted_on_restart")}
                 onClick={() => { void resetTask(room.id); }}><RotateCcw size={13} aria-hidden="true" />清空任务</button>}
@@ -1090,7 +1127,7 @@ export function App() {
             onSaveTeam={saveTeam}
             onSaveWorkspace={saveWorkspaceSettings} onOpenDirectory={openDirectory}
             onWorktreeRemoved={() => { refresh(); setRoomsAttempt((value) => value + 1); }}
-            onManageWorktrees={(workspace) => setDialog({ kind: "worktrees", workspace })} onConfirmDelivery={confirmDelivery}
+            onManageWorktrees={(workspace) => setDialog({ kind: "worktrees", workspace })} onConfirmDelivery={confirmDelivery} onEndTask={endTask}
             onRequestDeleteRole={(roleId) => setDialog({ kind: "deleteRole", roleId })}
             onHistoryArchived={() => { setRoomsAttempt((value) => value + 1); refresh(); }}
             onDeleteWorkspace={removeWorkspace} onRestoreWorkspace={restoreWorkspace}

@@ -239,3 +239,16 @@ macOS 运行 Node.js 24.10.0、pnpm 11.9.0。类型检查通过，Web 主入口 
 - 工作区设置按成员保存初始化命令和环境文件，切换默认主项目不会把旧主项目配置复制给新主项目。已有项目保留登记分支，新项目按注册时的 Git checkout 记录。
 - V8 历史改为独立只读 SQLite 索引，不写入主库、全局记忆或可执行会话。只收录公开 `human_message`、公开 answer/briefing，排除进度、旁聊、instanceId/nodeId 节点、外部引用、审批/回执载荷、已撤销来源和敏感文本。支持中文子串检索与重复运行去重；工作台记忆页可按受控数据目录的 `archives/v8.sqlite` 缺省查询。
 - macOS arm64、Node.js 24.10.0。`pnpm typecheck` 通过，生产 Web 主入口 392.66 kB（gzip 123.35 kB），四并发 `pnpm p2:accept` 66/66 通过，用时 314.38 秒。新增多项目真实 Git/SQLite、确定性 ACP 跨项目编辑和 Chromium 320/390px 回归。Windows、真实商业模型和手机真机未测。
+
+## 2026-12-16 · 独立工作区试用、明确委派与模型等待
+
+- 复现两种“你派小鲸鱼”原话并核对自然语言判定，真实 HTTP / SQLite / ACP 测试进程覆盖普通 Neon 焦点下发起工程、错误实现与审查人拒绝、配置失败、房间型号覆盖、过期恢复拒绝和原节点恢复。隔离等待超过 2.2 秒空闲阈值后成功继续。等待仍有总时限和 Stop。
+- 临时 Git 仓库测试从未检出的 main 新建命名分支，拒绝重名、旧 SHA、无效名称及错误交付方式。独立审核后仅快进新分支。原分支、主干和本机未提交样本未变。未修改既有房间已绑定的交付目标。
+- 浏览器验证同名目录搜索、切换会话保留分支草稿、按钮与 go 共用起点及提交、重名和切换基线提示、委派收件人及审查提示。320、390 像素宽度下选择菜单没有水平溢出。
+- 实机 macOS、Node 24.10.0、pnpm 11.9.0。pnpm typecheck 通过，Web 入口 406.23 kB。按影响串行专项通过 15 项（按入口去重），未执行全量回归。覆盖 astra-delegation、ux-multi-project-browser、v9-conversation-browser、v9-work-plan、v9-single-lead、v9-addressed-resume、v9-acp-recovery、acp-turn-deadline、v9-engineering-ownership、v9-operator-messages、p2-git-delivery、ux-command-policy、astra-recall、v9-model-picker-browser、wave3-worker-setup。
+- 真实 Claude ACP 0.114.0 通过进程级型号指定启动 1214 版，约 2.06 秒完成配置，读取宿主排队消息。短答探测在提交 22 秒后主动终止，已核验进程退出。没有声称该次排队最终出字、真实商业模型完整交付或 Windows 实机结果。
+
+## 2026-12-16 · 结束任务与撤回方案
+
+- 真实临时 Git、SQLite、确定性 ACP 验证退出主任务、保留活动直聊、拒绝过期请求、旧任务无法恢复、原目录未提交文件保留，以及新任务使用另一目录，重启后不会重现旧方案。
+- 类型检查和 Web 构建通过，主入口 408.27 kB。串行专项通过 astra-delegation、v9-conversation-browser、v5-diff-decouple、wave3-primary-sessions。预览房间实测打开确认框并取消，写请求数为 0。未结束真实用户任务，未跑全量。

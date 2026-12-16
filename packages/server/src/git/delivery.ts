@@ -80,7 +80,7 @@ export async function registeredDefaultHead(workspace: DeliveryRepository): Prom
 }
 
 export async function prepareRoomTaskWorktree(workspace: DeliveryRepository, dataDir: string, roomId: string, epoch: number,
-  protectedPaths: readonly string[], checkTurn: () => void, expectedHead?: string) {
+  protectedPaths: readonly string[], checkTurn: () => void, expectedHead?: string, separatePath = false) {
   const { repoRoot } = workspace;
   await checkedRoot(repoRoot);
   const parent = join(await realpath(dataDir), "worktrees");
@@ -88,7 +88,7 @@ export async function prepareRoomTaskWorktree(workspace: DeliveryRepository, dat
   if (!(await lstat(parent)).isDirectory() || await realpath(parent) !== parent) {
     throw new GitConflictError("Task worktree directory is not a real directory");
   }
-  const path = join(parent, roomId);
+  const path = join(parent, separatePath ? roomId + "-" + epoch : roomId);
   const branch = `feat/myharness-${roomId}-${epoch}`;
   const [baseCommitSha, entries, present] = await Promise.all([
     readCommit(repoRoot, "HEAD"),

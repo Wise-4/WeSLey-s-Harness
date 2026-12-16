@@ -19,6 +19,7 @@ export type DialogRequest =
   | { kind: "deleteWorkspace"; workspace: Workspace }
   | { kind: "removedWorkspaces" }
   | { kind: "delivery"; room: RoomSummary }
+  | { kind: "endTask"; room: RoomSummary; input: import("@myharness/shared").EndTaskInput }
   | { kind: "roles"; roleId?: string }
   | { kind: "renameRoom" | "deleteRoom"; room: RoomSummary }
   | { kind: "team"; room?: RoomSummary; takeoverProposalId?: number }
@@ -50,10 +51,11 @@ interface DialogsProps {
   onWorktreeRemoved(): void;
   onManageWorktrees(workspace: Workspace): void;
   onConfirmDelivery(roomId: string, preview: DeliveryPreview): Promise<void>;
+  onEndTask(roomId: string, input: import("@myharness/shared").EndTaskInput): Promise<void>;
   onSaveRole(input: RoleInput, id?: string): Promise<void>;
   onDeleteRole(roleId: string): Promise<void>;
   onRequestDeleteRole(roleId: string): void;
-  onOverrideRole(roleId: string, input: OverrideInput): Promise<void>;
+  onOverrideRole(roleId: string, input: OverrideInput, resumeEpoch?: number): Promise<void>;
   onResetRoleSession(roleId: string): Promise<void>;
 }
 
@@ -1182,10 +1184,11 @@ function DeliveryForm({ roomId, actions, onConfirm }: {
 }
 
 function DialogView({ dialog, roles, presets, workspaces, workspace, room, onClose, onRegisterWorkspace, onCreateRoom, onRenameRoom, onDeleteRoom, onDetachProcesses, onSaveTeam,
-  onSaveWorkspace, onOpenDirectory, onWorktreeRemoved, onManageWorktrees, onConfirmDelivery,
+  onSaveWorkspace, onOpenDirectory, onWorktreeRemoved, onManageWorktrees, onConfirmDelivery, onEndTask,
   onSaveRole, onDeleteRole, onRequestDeleteRole, onOverrideRole, onResetRoleSession, onHistoryArchived,
   onDeleteWorkspace, onRestoreWorkspace, onLoadRemovedWorkspaces, removedWorkspaces }: DialogsProps) {
   const [modelLoading, setModelLoading] = useState(false);
+  const [retryEpoch, setRetryEpoch] = useState<number>();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
 
@@ -1213,6 +1216,24 @@ function DialogView({ dialog, roles, presets, workspaces, workspace, room, onClo
       void execute(() => action(data));
     },
   };
+
+  if (dialog.kind === "endTask") {
+    const withdraw = dialog.input.proposalEventId !== undefined;
+    const title = withdraw ? "撤回方案" : "结束任务";
+    const task = dialog.room.taskState;
+    return <Modal title={title} context={dialog.room.title} actions={actions}>
+      <form className="harness-dialog-body" onSubmit={actions.submit(()=>onEndTask(dialog.room.id,dialog.input))}>
+        <p>{withdraw ? "保留方案原文，撤回后回复 go 不会执行这份方案。" :
+          "结束主任务和它的子任务，保留当前对话、分支和所有文件改动。原任务不能再继续，需要重新委托。"}</p>
+        {!withdraw && task.organization?.target && <p className="harness-dialog-hint">
+          保留分支 · <code>{task.organization.target.defaultBranch}</code></p>}
+        {!withdraw && task.worktreePath && <p className="harness-dialog-hint">保留的工作树可从「变更 → Worktree」打开。</p>}
+        {!withdraw && task.finalCommitSha && task.finalCommitSha !== task.deliveredTaskSha &&
+          <p className="harness-dialog-hint">已验收的待合入提交会继续保留。</p>}
+        <Footer actions={actions} label={withdraw ? "确认撤回" : "确认结束"} destructive />
+      </form>
+    </Modal>;
+  }
 
   if (dialog.kind === "reading") return <Modal title="字体与阅读" context="即时预览，仅保存在当前浏览器。" actions={actions}>
     <ReadingSettings close={actions.close} />
@@ -1352,12 +1373,14 @@ function DialogView({ dialog, roles, presets, workspaces, workspace, room, onClo
   if (dialog.kind === "override") {
     const role = roles.find(({ id }) => id === dialog.roleId);
     const override = room?.sessions.find(({ roleId }) => roleId === dialog.roleId)?.override;
+    const failed = room && !room.hasActiveJob && (room.status === "paused" || room.status === "awaiting_approval") &&
+      room.taskState.organization?.nodes.some(node=>node.roleId === dialog.roleId && node.workerStage === "failed");
     const preset = role && matchingPreset(role, presets);
     return (
       <Modal title={role ? `@${role.handle} 的会话设置` : "角色会话设置"} context={room ? `仅应用于当前房间 · ${room.title}` : "仅应用于当前房间"}
         actions={actions}>
         {role && room ? (
-          <form className="harness-dialog-body" onSubmit={actions.submit((data) => onOverrideRole(role.id, settings(data)))}>
+          <form className="harness-dialog-body" onSubmit={actions.submit((data) => onOverrideRole(role.id, settings(data), failed ? retryEpoch : undefined))}>
             <ModelFields key={role.id} preset={preset} roles={roles} initial={override} inherit={role}
               history={model => roleOptions(room, role, preset, model)} onLoading={setModelLoading} />
             <details className="harness-command-panel">
@@ -1366,7 +1389,11 @@ function DialogView({ dialog, roles, presets, workspaces, workspace, room, onClo
               <button type="button" className="button secondary" disabled={actions.pending || room.hasActiveJob || room.status === "needs_check" || room.status === "stopping"}
                 onClick={() => actions.execute(() => onResetRoleSession(role.id))}><RotateCcw size={14} aria-hidden="true" />确认重置会话</button>
             </details>
-            <Footer actions={actions} label="保存覆盖" disabled={modelLoading} reset={override ? () => onOverrideRole(role.id, {}) : undefined} />
+            {failed && <label className="mh-target-warning">
+              <input type="checkbox" checked={retryEpoch!==undefined} onChange={e=>setRetryEpoch(e.target.checked ? room.taskState.mandateEpoch : undefined)}/>
+              保存后恢复原任务，保留已完成的分工和交付目标
+            </label>}
+            <Footer actions={actions} label={failed && retryEpoch!==undefined ? "保存并恢复原任务" : "保存覆盖"} disabled={modelLoading} reset={override ? () => onOverrideRole(role.id, {}) : undefined} />
           </form>
         ) : <p className="harness-dialog-body harness-dialog-hint">当前房间或角色不可用。</p>}
       </Modal>

@@ -79,7 +79,10 @@ export async function createTaskWorktree(
   base?: string,
 ): Promise<{ worktreePath: string; branch: string; baseCommitSha: string }> {
   if (!branch.startsWith("feat/")) throw new Error("Task branches must use feat/");
-  const baseCommitSha = base ?? await currentHead(repoRoot);
+  return addBranchWorktree(repoRoot, worktreePath, branch, base ?? await currentHead(repoRoot));
+}
+
+export async function addBranchWorktree(repoRoot: string, worktreePath: string, branch: string, baseCommitSha: string) {
   const target = resolve(worktreePath);
   await mkdir(dirname(target), { recursive: true });
   await temporaryDirectory((hooksPath) =>

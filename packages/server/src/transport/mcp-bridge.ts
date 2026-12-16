@@ -51,7 +51,8 @@ const actionSchemas = {
   }).strict(),
   propose_work: z.object({
     summary: textField, sourceEventIds: z.array(z.number().int().positive()).max(100).optional(),
-    worktree: textField.optional(),
+    worktree: textField.optional(), baseBranch: textField.optional(), newBranch: textField.optional(),
+    workerRoleIds: z.array(textField).min(1).max(100).optional(), reviewerRoleId: textField.optional(),
   }).strict(),
   report: z.object({
     summary: textField, test: testCommand.optional(), lesson,
@@ -79,7 +80,7 @@ const actionDescriptions = {
     "Set reworkOf to a prior worker node ID only for a follow-up to that worker's assignment.",
   assign_astra: "Delegate engineering ownership with background, goal, constraints and a summary of applicable engineering preferences.",
   begin_engineering: "Begin authorized implementation in the isolated task worktree. Freeze its acceptance criteria and choose a configured independent review role.",
-  propose_work: "Record a concrete proposal and its source events for the operator to authorize later. When a linked Git worktree is the proposed target, include its exact path or branch in worktree.",
+  propose_work: "Record a concrete proposal and its source events for the operator to authorize later. Use worktree ONLY for existing checkouts. For a new branch set baseBranch and newBranch separately. Bind explicitly requested workers and reviewer by roster ID in workerRoleIds and reviewerRoleId.",
   report: "Report a result. Engineering changes require a local verification command (program and argv). A diagnosis or POC includes public event evidence and explicit limitations.",
   escalate_functional: "Escalate a functional decision. Give the concrete question and distinct options with stable IDs.",
   submit_audit: "Submit independent review of this exact candidate and acceptance revision. Cover functionality, code restraint, and performance, marking anything unverified. A pass requires functional evidence and no open findings.",

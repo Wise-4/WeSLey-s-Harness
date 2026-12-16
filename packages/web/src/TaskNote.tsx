@@ -9,7 +9,7 @@ export const taskChanges = new EventTarget();
 
 const statuses: Record<TaskMemory["status"], string> = {
   diagnosis: "已诊断", poc: "已做实验", verified: "已验收", paused: "已暂停", decision: "待决定",
-  proposal: "已有方案", discussed: "已讨论", running: "进行中",
+  proposal: "已有方案", discussed: "已讨论", running: "进行中", ended: "已结束",
 };
 const versions: Record<HandoffCase["version"], string> = {
   same: "版本一致", changed: "版本已变化", unverified: "版本待核对", "other-workspace": "跨工作区 · 需复核",

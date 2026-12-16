@@ -61,7 +61,10 @@ try {
   assert.match(await projectLabel.textContent() ?? "", /api/u);
 
   await picker.click();
-  await page.getByRole("menuitem", { name: "移除工作区", exact: true }).click();
+  await menu.getByRole("searchbox").fill("parent-a");
+  assert.equal(await menu.getByRole("menuitemradio").count(),1);
+  await menu.getByRole("menuitem",{name:"管理",exact:true}).click();
+  await menu.getByRole("menuitem", { name: "移除工作区 console", exact: true }).click();
   const deleteDialog = page.getByRole("dialog");
   await deleteDialog.waitFor();
   assert.match(await deleteDialog.textContent() ?? "", /不会删除本地项目目录/u);

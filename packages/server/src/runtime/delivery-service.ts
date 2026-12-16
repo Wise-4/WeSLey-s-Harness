@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, realpath } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { type DiffReviewVersion, type DiffSourceKind, type DiffSourceResult, type GitSnapshot,
+import { branchNameIssue, type OrganizationState, type DiffReviewVersion, type DiffSourceKind, type DiffSourceResult, type GitSnapshot,
   type LocalBranches, type ManagedWorktree, type RoomFileSource, type TaskCheckpoint, type TaskState,
   type WorktreePruneResult, type WorktreeSetup } from "@myharness/shared";
-import { checkNoGitOperation, checkProtectedCommitRange, copyProtectedWorkspaceFiles, createTaskWorktree, currentHead, diff, equalSnapshot, GitConflictError,
+import { addBranchWorktree, git, checkNoGitOperation, checkProtectedCommitRange, copyProtectedWorkspaceFiles, createTaskWorktree, currentHead, diff, equalSnapshot, GitConflictError,
   inspectRepository, protectWorkspacePaths, registeredWorktrees, removeRoomWorktrees, restore, roomTaskFileRoot, snapshot, updateCheckpointRefs, worktreeHasUnprotectedChanges } from "../git/git-guard.js";
 import { DiffSourceError, inspectDiffSource, listLocalBranches } from "../git/diff-sources.js";
 import { WorktreeProtectionError } from "../git/worktree-environment.js";
@@ -69,6 +69,44 @@ export class DeliveryService {
     const workspace = this.room.projectWorkspace(room);
     const target = room.taskState.organization?.target;
     return target ? { ...workspace, ...target } : workspace;
+  }
+
+  async branchBases(room: RoomRecord) {
+    const output = await git(this.room.project(room).repoRoot,
+      ["for-each-ref", "--format=%(refname:strip=2)%00%(objectname)", "refs/heads"], { isolated: true });
+    return output.split(/\r?\n/u).flatMap(line => {
+      const [branch, head] = line.split("\0");
+      return branch && head && !branch.startsWith("feat/myharness-") ? [{branch,head}] : [];
+    });
+  }
+
+  async newTarget(room: RoomRecord, name: string, from: string, head: string) {
+    const issue = branchNameIssue(name);
+    if (issue) throw new HttpError(400, issue);
+    const root = this.room.project(room).repoRoot;
+    await git(root, ["check-ref-format", "refs/heads/" + name], { isolated: true })
+      .catch(() => { throw new HttpError(400, "无效的新分支名称"); });
+    const bases = await this.branchBases(room);
+    if (bases.find(item => item.branch === from)?.head !== head) conflict("起点已变化，请刷新并核对分支。");
+    if (bases.some(item => item.branch === name || item.branch.startsWith(name + "/") || name.startsWith(item.branch + "/"))) {
+      conflict("新分支与已有分支重名或路径冲突。请选择其他名称。");
+    }
+    return { repoRoot: join(await realpath(this.dataDir), "branches", randomUUID()), defaultBranch:name,
+      head, createdFrom:from, pendingCreation:true };
+  }
+
+  // 目标在接受请求的事务中先落库，重复请求不会再拉分支。中断后只接管同路径、同引用、同提交的检出。
+  async createTarget(job: Job, target: NonNullable<OrganizationState["target"]>) {
+    const room = this.room.current(job);
+    const root = this.room.project(room).repoRoot;
+    const existing = (await registeredWorktrees(root)).find(entry => entry.path === target.repoRoot);
+    if (!existing) {
+      const base = (await this.branchBases(room)).find(b => b.branch === target.createdFrom);
+      if (!base || base.head !== target.head) conflict("创建工作树前基线已改变，未创建分支。");
+      this.room.current(job);
+      await addBranchWorktree(root, target.repoRoot, target.defaultBranch, base.head);
+    }
+    await this.validateTaskTarget(room, target);
   }
 
   async proposalTargets(room: RoomRecord, requested: string | undefined, hints: string) {
@@ -427,7 +465,7 @@ export class DeliveryService {
             conflict("The task worktree has undelivered changes. Deliver or save these changes before resetting the task.");
           }
           const workspace = this.taskWorkspace(current);
-          if (head !== baseCommitSha && root === join(await realpath(this.dataDir), "worktrees", roomId)) {
+          if (head !== baseCommitSha && (current.taskState.separateTaskPath || root === join(await realpath(this.dataDir), "worktrees", roomId))) {
             const defaultHead = await registeredDefaultHead(workspace);
             if (!defaultHead || !await isGitAncestor(workspace.repoRoot, head, defaultHead)) {
               conflict("The task worktree has undelivered commits. Deliver them before resetting the task.");
@@ -438,7 +476,7 @@ export class DeliveryService {
         }
       }
       const reset = this.room.resetState(current, {
-        proposalsClearedThrough: this.store.roomEventCursor(current.id),
+        proposalsClearedThrough: this.store.roomEventCursor(current.id), separateTaskPath: current.taskState.separateTaskPath,
         roomId, mandateEpoch: current.taskState.mandateEpoch + 1, team, inboxGroup: "idle",
       });
       this.room.emit(roomId, "diff.updated", { files: [], stat: "", patch: "" });
@@ -586,7 +624,9 @@ export class DeliveryService {
     }
     this.room.change(this.room.current(job), "coding", { ...location, setup: { status: "running" } });
     try {
-      await copyProtectedWorkspaceFiles(workspace.repoRoot, created.worktreePath, paths, signal, created.reused);
+      const room = this.room.current(job);
+      const source = room.taskState.organization?.target?.createdFrom ? this.room.project(room).repoRoot : workspace.repoRoot;
+      await copyProtectedWorkspaceFiles(source, created.worktreePath, paths, signal, created.reused);
     } catch (error) {
       if (signal.aborted && !(error instanceof WorktreeProtectionError)) throw error;
       job.protectionFailed = true;
@@ -620,7 +660,7 @@ export class DeliveryService {
     const paths = workspace.settings?.symlinkFiles ?? [];
     job.setupRequested = !!(paths.length || workspace.settings?.setupCommand);
     const created = await prepareRoomTaskWorktree(workspace, this.dataDir, room.id, job.epoch, paths,
-      () => this.room.current(job), room.taskState.organization?.target?.head);
+      () => this.room.current(job), room.taskState.organization?.target?.head, room.taskState.separateTaskPath);
     job.created = created;
     return this.initializeTaskWorktree(job, workspace, created);
   }

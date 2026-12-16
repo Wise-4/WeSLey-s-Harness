@@ -9,7 +9,7 @@ import { isRoomActivity, type MemoryContext, type MemoryScopeFilter, type Memory
   type RoomActivityUpdate, type RoomStateChanged, type WsEnvelope } from "@myharness/shared";
 import {
   decisionInput, deliveryHeadsInput, diffReviewCreateInput, diffReviewDeleteInput, diffReviewDispatchInput, diffReviewResolveInput, diffReviewUpdateInput,
-  HttpError, roomResumeInput, memoryInput, memoryProfileSaveInput, memoryProfileTarget, memoryUndoInput, messageInput, overrideInput, revertInput, roleInput, roomInput,
+  HttpError, endTaskInput, roomResumeInput, memoryInput, memoryProfileSaveInput, memoryProfileTarget, memoryUndoInput, messageInput, overrideInput, revertInput, roleInput, roomInput,
   operatorInstructionsInput, processAcknowledgementInput, roomUpdateInput, workerExperienceInput, workspaceInput, workspaceOpenInput, workspaceSettingsInput, worktreeRemovalInput,
 } from "../runtime/inputs.js";
 import type { RoomRuntime } from "../runtime/room-runtime.js";
@@ -634,6 +634,9 @@ async function handleApi(
       if (action === "revert-turn") {
         return respond(response, 200, await runtime.delivery.revertTurn(id, revertInput(await readJsonBody(request)).expected));
       }
+    }
+    if (post && action === "task" && key === "end" && parts.length === 5) {
+      return respond(response, 200, await runtime.endTask(id, endTaskInput(await readJsonBody(request, 4096))));
     }
     if (post && action === "task" && key === "reset" && parts.length === 5) {
       return respond(response, 200, await runtime.delivery.resetTask(id));

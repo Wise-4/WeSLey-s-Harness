@@ -10,7 +10,7 @@ import {
 import { createPortal } from "react-dom";
 import type { EditorView } from "@codemirror/view";
 import {
-  conversationApproval, decisionTextLimit, dialogueText, explicitWorktree, findRoleMentions, hasExplicitRecipient, maskRoleMentionCode, normalizeRoleHandle, resolveMessageRoutePreview, roleHandlePattern,
+  conversationApproval, delegationIntent, decisionTextLimit, dialogueText, explicitWorktree, findRoleMentions, hasExplicitRecipient, maskRoleMentionCode, normalizeRoleHandle, resolveMessageRoutePreview, roleHandlePattern,
   type CommandSpec, type DecisionCard, type DecisionInput, type EmptyFailure, type MemoryUndonePayload, type MemoryUpdatedPayload, type MessageMedia,
   type OrganizationState, type RoleProfile, type RoomFileReference,
 } from "@myharness/shared";
@@ -752,7 +752,8 @@ function RoomTimeline({ room, roles, onCancelQueued, toolbar, appearance, workTo
       trackResult(event);
       if (activeCard && event.kind === "decision_requested" && (event.payload as DecisionCard).id === activeCard.id) {
         activeCardEvent = event;
-      } else if (visibleEvents.has(event.kind) || event.id === target?.id) list.push(event);
+      } else if (visibleEvents.has(event.kind) || event.id === target?.id ||
+          event.kind === "work_progress" && ["ended","withdrawn"].includes((event.payload as {stage:string}).stage)) list.push(event);
     }
     if (target && target.id !== activeCardEvent?.id && !list.some(({ id }) => id === target.id)) {
       if (activeCard && target.kind === "decision_requested" && (target.payload as DecisionCard).id === activeCard.id) activeCardEvent = target;
@@ -1228,14 +1229,20 @@ function RoomComposer({ room, roles, sending, onSend, ref, plan, showPlanLink, o
   const sendDisabled = sending || !!phase || composing || !hasContent || invalidRoute || room.status === "stopping";
   const recipient = route.kind !== "invalid" ? roles.find(({ id }) => id === route.roleId) : undefined;
   const model = recipient && (room.sessions.find(item => item.roleId === recipient.id)?.override?.model ?? recipient.model);
+  const intent = recipient && team && !reviewTaskHead && !composing && !room.hasActiveJob && delegationIntent(text,roles,recipient);
+  const mention = (id: string) => "@" + roles.find(role => role.id === id)?.handle;
+  const assignment = intent && intent.delegation;
   const approving = !composing && !reviewTaskHead && recipient &&
-    (recipient.id === astraRole?.id || recipient.id === team?.neonRoleId) &&
+    (recipient.id === astraRole?.id || recipient.id === team?.neonRoleId || recipient.id === plan?.proposal?.roleId) &&
     conversationApproval(dialogueText(text, recipient.handle)) && !explicitWorktree(text);
   const reviewOriginal = approving && plan?.proposal?.requireExplicitReview;
   const approval = approving && !reviewOriginal ? plan?.proposal : undefined;
   const waitingForPlan = approving && (plan?.loading || !!plan?.error);
   const destination = approval && plan?.selected;
   const routeLabel = approval ? "执行方案 · @" + astraRole?.handle
+    : assignment ? "派给 " + assignment.workerRoleIds.map(mention).join("、") +
+      (assignment.reviewerRoleId ? " · " + mention(assignment.reviewerRoleId) + " 审查" : "") +
+      (intent.newBranch !== undefined ? " · 新建分支" : "")
     : soloReview && recipient ? `修订任务 · @${recipient.handle}`
     : route.kind === "direct" && recipient ? `直聊 @${recipient.handle}`
     : recipient ? `团队 · @${recipient.handle}` : "未选择接收方";
@@ -1354,6 +1361,7 @@ function RoomComposer({ room, roles, sending, onSend, ref, plan, showPlanLink, o
     }
     const draft: MessageDraft = {
       text: submitted.content.text, reviewTaskHead, ...address,
+      ...(assignment && !mode && { requestId:crypto.randomUUID() }),
       ...(quote && { sourceEventIds: [quote.id] }),
       ...(approval && destination ? { mode: "work" as const, proposal: { eventId: approval.eventId, ...destination },
         requestId: crypto.randomUUID() }
@@ -1495,7 +1503,7 @@ function RoomComposer({ room, roles, sending, onSend, ref, plan, showPlanLink, o
           <span className="mh-composer-route" role="status" aria-label="消息接收方" title={routeLabel}>
             <ArrowRight size={13} aria-hidden="true" /><span>{routeLabel}</span>
           </span>
-          {approval ? <small>{destination ? `${destination.branch} · ${destination.head.slice(0, 8)}` : "请选择执行分支"}</small>
+          {assignment ? <small>由 Astra 调度</small> : approval ? <small>{destination ? `${destination.newBranch ? destination.branch + " → " + destination.newBranch : destination.branch} · ${destination.head.slice(0, 8)}` : "请选择执行分支"}</small>
             : explicitRecipient ? <small>正文点名优先</small>
             : !reviewTaskHead && <div className="mh-composer-recipients" role="group" aria-label="选择下一条消息的接收方">
               {team && route.kind !== "neon" && (team.neonRoleId || recipient?.id !== team.astraRoleId) &&
@@ -1510,7 +1518,7 @@ function RoomComposer({ room, roles, sending, onSend, ref, plan, showPlanLink, o
                 {others.map(role => <option key={role.id} value={role.id}>@{role.handle}</option>)}
               </select>}
             </div>}
-          {model && recipient && !approval && !reviewTaskHead && onModel && <button type="button" className="mh-recipient-model"
+          {model && recipient && !assignment && !approval && !reviewTaskHead && onModel && <button type="button" className="mh-recipient-model"
             aria-label={`设置 @${recipient.handle} 的房间模型`} title={`房间配置 · ${model}`} onClick={() => onModel(recipient.id)}>
             <span>{model}</span><ChevronDown size={13} />
           </button>}
@@ -1537,14 +1545,14 @@ function RoomComposer({ room, roles, sending, onSend, ref, plan, showPlanLink, o
             </button>}
             {showPlanLink && plan?.proposal && !approval && <button type="button" className="button"
               onClick={onShowPlan}>查看方案</button>}
-            {workTarget && !plan?.proposal && (!org || org.phase === "done") && <button type="button" className="button"
+            {workTarget && !assignment && !plan?.proposal && (!org || org.phase === "done") && <button type="button" className="button"
               title="从当前工作区发起工程委托，Astra 可派发子任务并组织验收"
               disabled={sendDisabled || !canStartWork} onClick={() => { void submit("work"); }}>
               交给 Astra 执行
             </button>}
             <button type="submit" className="button primary mh-send" disabled={sendDisabled || !!(waitingForPlan && plan?.loading)}
               aria-keyshortcuts="Control+Enter Meta+Enter" title="⌘ / Ctrl + Enter 发送">
-              {encoding ? "读取图片中" : sending || phase ? "发送中" : waitingForPlan ? plan?.loading ? "核对中" : "核对方案" : approval ? destination ? "执行" : "选择目标" : queueSend ? "排在当前轮后" : <span className="mh-send-label">发送</span>} <ArrowUp size={17} aria-hidden="true" />
+              {encoding ? "读取图片中" : sending || phase ? "发送中" : waitingForPlan ? plan?.loading ? "核对中" : "核对方案" : approval ? destination ? "执行" : "选择目标" : queueSend ? "排在当前轮后" : <span className="mh-send-label">{assignment ? "派工" : "发送"}</span>} <ArrowUp size={17} aria-hidden="true" />
             </button>
           </div>
         </div>

@@ -8,7 +8,7 @@ export type MessageRoutePreview =
   | { kind: "neon" | "direct"; roleId: string }
   | { kind: "invalid"; status: 400 | 409; message: string };
 
-export type RoomResumeInput = { target: "conversation"; requestEventId: number } | { target: "organization" };
+export type RoomResumeInput = { target: "conversation"; requestEventId: number } | { target: "organization"; expectedEpoch?: number };
 export interface RoomConversationRouting {
   conversationRoleId?: string;
   resumeTarget?: { kind: "conversation"; roleId: string; requestEventId: number; reconcile?: true } | { kind: "organization"; roleId: string };

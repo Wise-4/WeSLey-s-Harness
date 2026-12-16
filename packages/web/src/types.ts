@@ -92,6 +92,8 @@ export const statusLabels: Record<RoomStatus, string> = {
 };
 
 export function progressLabel(stage?: string) {
+  if (stage === "ended") return "任务已结束";
+  if (stage === "withdrawn") return "方案已撤回";
   return stage === "merged" ? "已整合" : stage === "conflict" ? "整合冲突" : "任务进展";
 }
 

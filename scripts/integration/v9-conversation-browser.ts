@@ -217,13 +217,22 @@ try {
     }
     const active = {status:"discussing",inboxGroup:"running",conversationRoleId:"engineer"} as const;
     const ready = {status:"idle",inboxGroup:"idle",conversationRoleId:"engineer"} as const;
-    frame(5,active,{status:"paused",taskState,conversationRoleId:"engineer",hasActiveJob:true,resumeTarget:undefined,organizationResumeRoleId:undefined});
+    frame(5,active,{status:"paused",taskState:{...taskState,taskSourceEventId:23},conversationRoleId:"engineer",hasActiveJob:true,resumeTarget:undefined,organizationResumeRoleId:undefined});
     await badge.filter({hasText:"@astra 正在回复"}).waitFor();
     await row("running","实际问题复现，@astra 正在回复").waitFor();
     assert.equal(await badge.getAttribute("data-status"),"discussing");
     assert.equal(await page.locator(".room-notices .notice").count(),0);
     assert(!(await backgroundTask.evaluate(e=>(e as HTMLDetailsElement).open)));
 
+    await backgroundTask.locator("summary").click();
+    const abandon = backgroundTask.getByRole("button",{name:"结束后台任务"});
+    assert(await abandon.isEnabled(),"ongoing direct chat must not block ending the paused organization job");
+    await abandon.click();
+    const endDialog = page.getByRole("dialog",{name:"结束任务"});
+    await endDialog.getByRole("button",{name:"确认结束"}).waitFor();
+    assert((await endDialog.innerText()).includes("保留当前对话"));
+    await endDialog.getByRole("button",{name:"取消"}).click();
+    await backgroundTask.locator("summary").click();
     otherFrame(1,active,100); // reply event watermark is newer than the durable room row
     await row("running","另一个房间，@astra 正在回复").waitFor();
     otherFrame(2,ready,1); // the side job settled without changing the paused task
@@ -289,6 +298,11 @@ try {
     await editor.fill("正文保留");
     await action("/messages",()=>send.click(),{text:"正文保留",recipientRoleId:"engineer"});
     await editor.locator(".cm-placeholder").waitFor();
+    await editor.fill("你派@ferry 完成实现，新建分支，交你负责 review");
+    await address.filter({hasText:"派给 @ferry · @neon 审查 · 新建分支"}).waitFor();
+    assert(await page.getByRole("button",{name:"派工",exact:true}).isVisible());
+    await editor.fill("如果让 @ferry 实现怎么样？");
+    await send.waitFor();
     await editor.fill("@neon 帮我解释一下");
     await execute.waitFor({state:"hidden"});
     await editor.fill("按刚才分工实做");
@@ -314,6 +328,19 @@ try {
       mode:"work", text:"按第 28 条方案执行，目标分支 " + branch, requestId:"proposal:51:" + head, proposal:{eventId:51,branch,head},
     });
     assert((await editor.innerText()).includes("这条草稿要保留"));
+    await plan.getByRole("button",{name:"新建分支",exact:true}).click();
+    const newName=plan.getByRole("textbox",{name:"新分支名称"});
+    const startNew=plan.getByRole("button",{name:"创建分支并执行"});
+    await newName.fill("main");
+    assert(await startNew.isDisabled());
+    await newName.fill("feat/metrics2");
+    await editor.fill("go");
+    const createPost=page.waitForResponse(response=>response.url().endsWith("/messages")&&response.request().method()==="POST");
+    await page.getByRole("button",{name:"执行",exact:true}).click();
+    assert.equal((await createPost).status(),202);
+    assert.deepEqual((requests.at(-1)!.body as MessageDraft).proposal,{eventId:51,branch,head,newBranch:"feat/metrics2"});
+    await editor.locator(".cm-placeholder").waitFor();
+    await plan.getByRole("button",{name:"已有分支"}).click();
     await plan.getByLabel("执行基线").selectOption("main");
     await editor.fill("要不要按照路线持续推进？");
     await send.waitFor();
@@ -334,6 +361,11 @@ try {
     frame(11,ready,{status:"coding",hasActiveJob:true,taskState:work});
     await panel.getByText("核对映射",{exact:true}).waitFor();
     await panel.getByText(/等待 核对映射/u).waitFor();
+    const ending=panel.getByRole("button",{name:"结束任务",exact:true});
+    assert(await ending.isEnabled());
+    await ending.click();
+    await action("/task/end",()=>endDialog.getByRole("button",{name:"确认结束"}).click(),{expectedEpoch:6,taskSourceEventId:60});
+    await endDialog.waitFor({state:"hidden"});
     await editor.fill("还需验证空结果");
     await action("/messages",()=>page.getByRole("button",{name:"补充给任务"}).click(),{
       text:"还需验证空结果",mode:"supplement",expectedEpoch:6,

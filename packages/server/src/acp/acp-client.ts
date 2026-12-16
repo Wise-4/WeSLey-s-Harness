@@ -177,7 +177,8 @@ function providerFailure(error: unknown, stage?: SetupStage, sessionId?: string)
   const data = record(error.data);
   const codexError = Object.values(record(data.codexErrorInfo))[0];
   const status = data.status ?? data.statusCode ?? record(codexError).httpStatusCode;
-  const detail = typeof data.message === "string" ? data.message : message;
+  const detail = typeof data.message === "string" ? data.message :
+    typeof data.details === "string" ? data.details.trim().slice(0, 600) || message : message;
   if (code === RequestError.authRequired().code || code === 401 || status === 401 || data.codexErrorInfo === "unauthorized") {
     return new AcpProviderError("auth_required", detail, code);
   }
@@ -323,6 +324,7 @@ export class AcpClient implements AcpAdapter {
     cwd: string;
     env?: NodeJS.ProcessEnv;
     setupTimeoutMs?: number | null;
+    model?: string;
     onProcessStart?: (pid: number) => void;
   }) {}
 
@@ -356,7 +358,7 @@ export class AcpClient implements AcpAdapter {
     }
     try {
       const supervisor = new ProcessSupervisor(command, args, {
-        cwd, env: acpEnvironment(command, args, env), watchParent: true,
+        cwd, env: acpEnvironment(command, args, env, this.launch.model), watchParent: true,
         onProcessStart: (pid, watched) => {
           this.supervisor = watched;
           onProcessStart?.(pid);
@@ -502,7 +504,9 @@ export class AcpClient implements AcpAdapter {
             if (error instanceof RequestError && error.code === RequestError.invalidParams().code) {
               throw new AcpConfigurationError(key, desired, configViews(state.options, state.modes));
             }
-            throw await this.failure(error);
+            const cause = await this.failure(error);
+            cause.message = "配置 " + key + "（" + desired + "）失败：" + cause.message;
+            throw cause;
           });
           state.options = result.configOptions;
         } else {

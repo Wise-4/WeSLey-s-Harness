@@ -329,7 +329,10 @@ export function messageInput(value: unknown): MessageInput {
     if (data.mode !== "work" || reviewTaskHead || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(head)) {
       throw new HttpError(400, "Invalid proposal approval");
     }
-    proposal = { eventId: number(bound.eventId, "proposal.eventId"), branch: required(bound.branch, "proposal.branch"), head };
+    const newBranch = bound.newBranch === undefined ? undefined : required(bound.newBranch, "proposal.newBranch");
+    if (bound.useExisting !== undefined && (bound.useExisting !== true || newBranch)) throw new HttpError(400, "请选择一种交付方式");
+    proposal = { eventId: number(bound.eventId, "proposal.eventId"), branch: required(bound.branch, "proposal.branch"), head, newBranch,
+      ...(bound.useExisting && { useExisting: true as const }) };
   }
   const input = { text, attachments, fileReferences, reviewTaskHead, proposal, recipientRoleId, recipient: data.recipient as "team" | undefined, test: command(data.test), requestId: data.requestId as string | undefined,
     sourceEventIds: refs === undefined ? undefined : [...new Set(refs as number[])] };
@@ -341,10 +344,22 @@ export function messageInput(value: unknown): MessageInput {
   return { ...input, mode: data.mode };
 }
 
+export function endTaskInput(value: unknown): import("@myharness/shared").EndTaskInput {
+  const data = object(value);
+  const expectedEpoch = data.expectedEpoch;
+  if (typeof expectedEpoch !== "number" || !Number.isSafeInteger(expectedEpoch) || expectedEpoch < 0 ||
+      Object.keys(data).length !== 2) throw new HttpError(400, "请指定当前委托或方案及授权版本");
+  return data.proposalEventId !== undefined
+    ? {expectedEpoch, proposalEventId: number(data.proposalEventId, "proposalEventId")}
+    : {expectedEpoch, taskSourceEventId: number(data.taskSourceEventId, "taskSourceEventId")};
+}
+
 export function roomResumeInput(value: unknown): import("@myharness/shared").RoomResumeInput | undefined {
   const data = object(value);
   if (!Object.keys(data).length) return;
-  if (data.target === "organization" && Object.keys(data).length === 1) return {target:"organization"};
+  if (data.target === "organization" && Object.keys(data).every(k=>k === "target" || k === "expectedEpoch")) {
+    return data.expectedEpoch === undefined ? {target:"organization"} : {target:"organization",expectedEpoch:number(data.expectedEpoch,"expectedEpoch")};
+  }
   if (data.target === "conversation" && Object.keys(data).length === 2 && Number.isSafeInteger(data.requestEventId) && Number(data.requestEventId) > 0) {
     return {target:"conversation",requestEventId:Number(data.requestEventId)};
   }

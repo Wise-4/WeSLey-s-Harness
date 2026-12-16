@@ -16,7 +16,7 @@ export interface TaskMemory {
   taskEventId: number;
   sourceEventId: number;
   updatedAt: number;
-  status: "diagnosis" | "poc" | "verified" | "paused" | "decision" | "proposal" | "discussed" | "running";
+  status: "diagnosis" | "poc" | "verified" | "paused" | "decision" | "proposal" | "discussed" | "running" | "ended";
   goal: string;
   summary: string;
   cause?: string;

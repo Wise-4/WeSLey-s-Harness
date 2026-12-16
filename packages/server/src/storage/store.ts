@@ -935,16 +935,18 @@ export class Store {
   workProposal(room: RoomRecord): RoomEvent | undefined {
     if (room.taskState.organization?.phase !== "done" || !room.taskState.taskSourceEventId) return;
     const row = this.get<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND kind = 'work_proposed'
-      AND json_extract(payload_json, '$.taskSourceEventId') = ? ORDER BY id DESC LIMIT 1`, room.id, room.taskState.taskSourceEventId);
+      AND json_extract(payload_json, '$.taskSourceEventId') = ? AND id > ? ORDER BY id DESC LIMIT 1`,
+      room.id, room.taskState.taskSourceEventId, room.taskState.proposalsClearedThrough ?? 0);
     return row && decodeEvent(row);
   }
 
   dialogueProposal(room: RoomRecord, roleId: string): RoomEvent | undefined {
     const after = Math.max(room.taskState.taskSourceEventId ?? 0, room.taskState.organization?.conversationPlanEventId ?? 0,
       room.taskState.proposalsClearedThrough ?? 0);
-    const row = this.get<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id=? AND actor_id IN (?,?) AND kind='work_proposed'
+    const row = this.get<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id=?
+      AND (actor_id IN (?,?) OR json_extract(payload_json,'$.astraRoleId')=?) AND kind='work_proposed'
       AND json_extract(payload_json,'$.scope')='dialogue' AND id>?
-      ORDER BY id DESC LIMIT 1`, room.id, roleId, room.taskState.team?.neonRoleId ?? null, after);
+      ORDER BY id DESC LIMIT 1`, room.id, roleId, room.taskState.team?.neonRoleId ?? null, roleId, after);
     if (row) return decodeEvent(row);
     // Before proposal actions were available, a successful answer to an explicit request for a plan was the only record.
     const replies = this.all<{id: number; request: string}>(`SELECT r.id, h.content_text AS request

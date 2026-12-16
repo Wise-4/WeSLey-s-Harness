@@ -32,9 +32,9 @@ ID 对应已注册角色。`neonRoleId` 可省略，指定时须与 `astraRoleId
 
 | 动作 | 授权回合 | 参数 |
 | --- | --- | --- |
-| explore | 对话主脑或工程负责人 | `{tasks:[{roleId,task}]}`，每项创建独立调查实例 |
+| explore | 用户直聊角色或工程负责人 | `{tasks:[{roleId,task}]}`，每项创建独立调查实例 |
 | assign_astra | neon 派单 | `{background,goal,constraints:string[],preferences:string}` |
-| propose_work | 主脑提案 | `{summary,sourceEventIds?,worktree?}` |
+| propose_work | 用户对话或主脑提案 | `{summary,sourceEventIds?,worktree?,baseBranch?,newBranch?,workerRoleIds?,reviewerRoleId?}` |
 | begin_engineering | Astra 确定验收条件 | `{acceptance,reviewerRoleId}` |
 | assign_workers | 工程派工 | `{tasks:[{roleId,task,planItemKey,writeScope,rationale,dependsOn?,test?,reworkOf?}]}` |
 | resolve_worker | Astra 处理冲突 | `{planItemKey,test}`，验证整合后的父任务树 |
@@ -105,7 +105,7 @@ Astra 实现回合可调用 `save_worker_experience {nodeId,note,expectedRevisio
 
 统一通过 `@agentclientprotocol/sdk` 的 stdio 会话执行。初始化读取 `agentCapabilities`，配置采用适配器实际返回的 configOptions 和选项值。支持标准追加 systemPrompt、Antigravity 的追加扩展以及首轮角色上下文。角色记录保留 acpCommand、acpArgs、模型、effort、速度、头像和配置版本；房间 override 独立于全局配置。
 
-池的复用键包含房间、角色、节点身份、工作目录、配置版本、读写模式和模型设置。每次 prompt 使用本轮新的 MCP 绑定。Agent 的流式事件带 turnId，工具信息保留最近 500 条明细与全量计数。静默提醒写入 `agent_silent`。取得池槽位后开始计算空闲时限 `MYHARNESS_ACP_TURN_IDLE_TIMEOUT_MS`（默认 600000 ms）和总上限 `MYHARNESS_ACP_TURN_TIMEOUT_MS`（默认 14400000 ms）。限值为 1 至 2147483647 的整数。仅当前 prompt 的有效活动续期，工具处于 `in_progress` 时只计算总时限。工具结束后恢复空闲计时。超时立即撤销本轮令牌，给 ACP 有界取消时间，再由 ProcessSupervisor 核验退出。池保留等待退出核验的槽位，确认退出后唤醒等待者。
+池的复用键包含房间、角色、节点身份、工作目录、配置版本、读写模式和模型设置。每次 prompt 使用本轮新的 MCP 绑定。Agent 的流式事件带 turnId，工具信息保留最近 500 条明细与全量计数。静默提醒写入 `agent_silent`。取得池槽位后开始计算空闲时限 `MYHARNESS_ACP_TURN_IDLE_TIMEOUT_MS`（默认 600000 ms）和总上限 `MYHARNESS_ACP_TURN_TIMEOUT_MS`（默认 14400000 ms）。限值为 1 至 2147483647 的整数。仅当前 prompt 的有效活动续期，工具处于 `in_progress` 时只计算总时限。工具结束后恢复空闲计时。子任务已提交提示、尚无工具或思考活动时允许排队至同轮总上限，继续保留取消和进程退出核验。超时立即撤销本轮令牌，给 ACP 有界取消时间，再由 ProcessSupervisor 核验退出。池保留等待退出核验的槽位，确认退出后唤醒等待者。
 
 正常 `end_turn` 须有正文或已接受的正式组织动作。生成期间中止时，事件的 `payload.stopReason` 区分 `timeout`、操作者 `cancelled`、`adapter_cancelled` 与 `empty_reply`。生成期间发生超时另带 `timeoutKind: "idle" | "total"`。握手或会话配置失败直接写入房间或直聊诊断。适配器要求的计划审批不会代替操作者拍板。工具失败后的补答与中断恢复规则见下文。
 
@@ -210,9 +210,9 @@ Astra 实现回合可调用 `save_worker_experience {nodeId,note,expectedRevisio
 
 正式委托、直聊和排队共同遵循方案版本约束。批准短句在有活动回合或待消费队列时返回 409，同一请求键的重试优先读取已接受回执。歧义目标、待排除分支、未找到的显式目标需由操作者选定。确认提案后的首个分析回合使用隔离检出，工程实施另用任务树。已验收提交随任务保留 `deliveryTarget`，移除任务目录或继续对话后仍使用原交付目标。
 
-**当前方案与执行基线。** `GET /api/rooms/:id/proposal` 返回 `{proposal?:{eventId,seq,roleId,summary,canSwitchToAstra?,branches:[{branch,head}],suggestedBranch?,targetIssue?}}`。按房间现行委托与清空水位选取较新的直聊或正式提案，旧版 Astra 直聊支持从明确索取方案的成功答复中恢复候选。执行中、归档、进程待核对及已有未完成工程时，返回空对象。可接手的旧 Neon 接待须无任务树、无待决定问题、无工程证据且没有未核清的写入。候选来自当前仓库登记的完整本地分支工作树，排除受管任务树与锁定、失效条目。分支名或路径有歧义时由操作者选择。
+**当前方案与执行基线。** `GET /api/rooms/:id/proposal` 返回 `{proposal?:{eventId,seq,roleId,summary,canSwitchToAstra?,branches:[{branch,head}],bases?,baseBranch?,newBranch?,delegation?,suggestedBranch?,targetIssue?}}`。按房间现行委托与清空水位选取较新的直聊或正式提案，旧版 Astra 直聊支持从明确索取方案的成功答复中恢复候选。执行中、归档、进程待核对及已有未完成工程时，返回空对象。可接手的旧 Neon 接待须无任务树、无待决定问题、无工程证据且没有未核清的写入。候选来自当前仓库登记的完整本地分支工作树，排除受管任务树与锁定、失效条目。分支名或路径有歧义时由操作者选择。
 
-Web 点击执行或在当前待执行方案上输入明确授权短句（例如 `go`、`按方案执行`、`按照路线持续推进吧`），会向消息接口传 `mode:"work"`、`proposal:{eventId,branch,head}` 和 `requestId`。后端重新核对提案、房间和 Git 状态；旧提案、旧提交或活动冲突返回 409。相同请求键的同参重试返回已有回执。创建任务树前再次核对目标 HEAD。交付时以绑定分支为目标，使用其独立索引和 Git 公共目录；预检与双端 SHA 校验、操作者确认、脏工作树保护继续生效。
+Web 点击执行或在当前待执行方案上输入明确授权短句（例如 `go`、`按方案执行`、`按照路线持续推进吧`），会向消息接口传 `mode:"work"`、`proposal:{eventId,branch,head,newBranch?,useExisting?}` 和 `requestId`。后端重新核对提案、房间和 Git 状态；旧提案、旧提交或活动冲突返回 409。相同请求键的同参重试返回已有回执。创建任务树前再次核对目标 HEAD。交付时以绑定分支为目标，使用其独立索引和 Git 公共目录；预检与双端 SHA 校验、操作者确认、脏工作树保护继续生效。
 
 **工作台。** `GET /api/rooms/:id?includeDiff=false` 可读取不含任务 Diff 的快照，缺省仍包含任务 Diff。工作台初始展示进展，进入变更时独立取 Diff，离开时停止轮询。执行中的补充和纠偏携带显示中的纪元。明确的「继续」可在挂起的 Astra 工程上使用，未完成直聊的恢复优先。
 
@@ -262,3 +262,16 @@ V9 对支持关闭并加载的 Codex 直聊，在显式型号、同一房间、�
 **模型清单。** 适配器声明支持时可通过 `session/options` 读取默认目录。首查后 60 秒内可复用同预设已核实型号的清单，强制刷新跳过缓存。未声明支持或明确缺少方法时使用临时会话。实际提交前重新核对生效配置。声明支持 `session/close` 的 Claude Agent ACP 可能在网关冷启动时先返回不完整的可选模型。探测模型列表时会在同一进程补读一次。实际回合首次创建或恢复时若找不到指定型号，也会在发送提示前关闭订阅并补读一次。恢复时沿用原会话 ID。仍缺失则拒绝使用该型号。已发送的提示及不支持关闭的适配器不走此路径。
 
 **工具失败。** 直聊或接待的读操作明确失败或遭拒，适配器空回或在工具失败后取消时，系统在确认没有进行中的工具和已尝试的副作用后，最多在同一原角色 ACP 会话追加一次文字补答（可写会话先收回宿主写权限）；不重发原始委托或图片，不重跑宿主命令。证据或报告不足仍记录为未完成。事件可带 `agent_message.payload.toolRecovery:{reason,firstStopReason}`。配置过的远端可以用可信 Git 执行完整的 `git ls-remote <remote> refs/heads/<branch>` 或标签查询；只读回合才适用此命令约束。
+
+## 对话委派与新分支（2026-12-16）
+
+- 前台用户可直接向当前角色要求派人实施。明确的本地执行指令由服务端按原消息和当时收件人建立一项 Astra 工程，保留 `delegation:{fromRoleId,workerRoleIds,reviewerRoleId?}`。问题、否定、引文、只读、咨询、旁聊及排队不构成新增的写授权。普通角色可以转交待批准方案，不获得工程写派单、跨项目原文或主脑记忆权限。用户点名优先，错误的实现者、审核者或未履行的分工均不得通过验收。
+- `propose_work` 可带 `baseBranch,newBranch,workerRoleIds,reviewerRoleId`。原 `worktree` 仍指定已有检出。GET proposal 增加本地基线 `bases`、可选 `newBranch,baseBranch,delegation`。审批传 `proposal:{eventId,branch,head,newBranch?}`，带新分支时 branch/head 只作起点。启动前校验本地引用，不覆盖同名分支，在独立目录创建用户命名的交付工作树。受管任务分支、独立复核和显式合入确认仍生效。常规旧请求沿用已有检出。对明确新建的提案，选择已有分支须显式传 `useExisting:true`，两种交付方式互斥。通过消息接口重新发送同一 `requestId` 只返回原回执。
+- 模型排队沿用当前 ACP 请求，允许用户停止，保留总时限。模型配置错误展示适配器的错误详情。只在操作者指定后按当前房间覆盖型号。`POST /rooms/:id/resume` 的 `target:"organization"` 可传 `expectedEpoch`，与当前授权不符时返回 409，避免恢复另一项委托。
+- 切换器按工作区区分多项目、单项目，支持搜索名称与路径，管理操作单列。工作区恢复上次阅读的会话，按会话和提案隔离分支草稿，已有会话的主项目不变。
+
+## 结束委托与撤回方案
+
+- `POST /api/rooms/:id/task/end` 要求 `expectedEpoch` 和 `taskSourceEventId`、`proposalEventId` 中的一项。按任务或提案的原始事件 ID 核对，已替换或已结束、归档、提交发布和进程待复查时拒绝旧请求。
+- 结束主任务先撤销其执行权并核实退出，保留前台直聊、会话记录、未提交文件、分支和工作树。取消旧任务的恢复、拍板和继续执行入口，任务结束以 `work_progress.stage=ended` 留档。后续委托独立分配任务目录。已验收的交付仍可预检。尚未执行的方案可单独撤回，不回退到更早的方案。
+- 「停止」保留恢复能力，「忽略提示」仅清提示。「结束任务」和「撤回方案」需显式确认，不提供对已结束委托的自动续跑。

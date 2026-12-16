@@ -5,6 +5,7 @@ import type { Store } from "../storage/store.js";
 const nextSteps: Record<TaskMemory["status"], string> = {
   proposal: "核对待选方案和当前范围，执行前取得本次授权。",
   paused: "到原会话核对未完成项和进程状态，再决定是否恢复。",
+  ended: "操作者已结束此项工作。重新实施需要新的委托。",
   running: "先核对原会话进度，避免重复派工。",
   decision: "回原会话确认未决选择。",
   discussed: "对照原始材料核实讨论结论。",
@@ -37,6 +38,7 @@ cause: field("根因|原因|root cause"), reuse: field("复用建议|可复用�
 }
 
 type EventInfo = Partial<EngineeringResult> & {
+  stage?: string;
   requestEventId?: number; taskSourceEventId?: number; proposalEventId?: number; acceptanceRevision?: number;
   audience?: string; instanceId?: string; toolRecovery?: unknown; emptyFailure?: unknown; directAccess?: string;
   externalHistory?: boolean; sourceEventIds?: number[]; verdict?: string; code?: number; timedOut?: boolean; tree?: string;
@@ -111,6 +113,7 @@ function project(store: Store, room: RoomRecord, goal: RoomEvent, source: RoomEv
     status = "discussed";
   } else if (source.kind === "work_proposed") status = "proposal";
   else if (source.kind === "decision_requested") status = "decision";
+  else if (source.kind === "work_progress" && (result.stage === "ended" || result.stage === "withdrawn")) status = "ended";
   else if (source.kind === "work_progress" || source.kind === "human_message" || source.kind === "agent_assigned") status = "running";
   else {
     status = "paused";
@@ -156,7 +159,7 @@ function project(store: Store, room: RoomRecord, goal: RoomEvent, source: RoomEv
     commit: technical ? result.commit : undefined, tree: technical ? result.snapshot?.worktreeTree : undefined,
     acceptanceRevision: result.acceptanceRevision,
     completed: distinct(points.filter(p => p.done).map(p => p.goal), 8),
-    remaining: distinct(points.filter(p => !p.done).map(p => p.goal), 8),
+    remaining: status === "ended" ? [] : distinct(points.filter(p => !p.done).map(p => p.goal), 8),
   };
   const dependencies = new Set([goal.id, source.id, ...origins, ...facts.keys(), ...corrections.map(e => e.id)]);
   for (const event of facts.values()) {
@@ -166,6 +169,7 @@ function project(store: Store, room: RoomRecord, goal: RoomEvent, source: RoomEv
   const all = [...dependencies];
   if (!omit(JSON.stringify(entry)) && !all.some(id => store.withdrawnSource(id, true))) {
     store.tasks.save(entry, room.title, all, proposal?.id);
+    if (status === "ended") store.tasks.setExcluded(roomId, source.id, true);
   }
 }
 

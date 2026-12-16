@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { lstat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { workerFeedbackSampleSize, type CommandSpec, type ExecutionNode, type GitSnapshot,
+import { workerFeedbackSampleSize, type Delegation, type CommandSpec, type ExecutionNode, type GitSnapshot,
   type OrganizationState, type RoleProfile, type RoomStatus, type TaskState, type WorkerBatch } from "@myharness/shared";
 import { checkProtectedCleanupIndex, commitAudited, compareDiff, copyProtectedWorkspaceFiles, createExperimentWorktree, createTaskWorktree, currentHead, diff, equalSnapshot, git, GitConflictError, protectedWorkspacePaths, protectWorkspacePaths, removeProtectedWorkspaceFiles, restore, roomTaskFileRoot, snapshot, temporaryDirectory, updateRefs, worktreeHasUnprotectedChanges } from "../git/git-guard.js";
 import { WorktreeProtectionError } from "../git/worktree-environment.js";
@@ -131,27 +131,29 @@ export class Organization {
     await this.delivery.checkTaskWorktree(job);
     const room = this.rooms.current(job);
     const team = room.taskState.team;
-    const canLead = allowActions && (team?.astraRoleId === role.id || team?.neonRoleId === role.id);
+    const canPropose = allowActions && !!team;
+    const lead = team?.astraRoleId === role.id || team?.neonRoleId === role.id;
     const workspace = this.rooms.projectWorkspace(room);
     const cwd = workspace.repoRoot;
     const options: TurnOptions = { tier: "direct", conclusion: true, personalDialogue: true, dialogueSession: true };
     let action: OrganizationAction | undefined;
-    const addTools: TurnOptions = canLead ? {
-      actions: ["explore", "propose_work"],
+    const addTools: TurnOptions = canPropose ? {
+      actions: lead || access === "edit" ? ["explore", "propose_work"] : ["explore"],
       onAction: (selected) => {
         if (selected.type === "explore") {
           for (const task of selected.tasks) this.poolRole(job, task.roleId);
         } else if (selected.type === "propose_work") {
           this.rooms.append(this.rooms.current(job), {
             kind: "work_proposed", actorType: "agent", actorId: role.id, contentText: selected.summary,
-            payload: { requestEventId: job.sourceEventId, scope: "dialogue", worktree: selected.worktree,
+            payload: { requestEventId: job.sourceEventId, scope: "dialogue", astraRoleId: team.astraRoleId,
+              ...this.proposalFields(job, selected, role.id),
               sourceEventIds: this.sources(job, [...(selected.sourceEventIds ?? []), job.sourceEventId!]) },
           });
         }
         action = selected;
       },
     } : {};
-    const investigators = canLead ? this.store.listRoles()
+    const investigators = canPropose ? this.store.listRoles()
       .filter(entry => !team!.subagentRoleIds.length || team!.subagentRoleIds.includes(entry.id))
       .map(({ id, handle }) => ({ roleId: id, handle })) : [];
     const members = this.rooms.workspace(room.workspaceId).projects ?? [];
@@ -161,9 +163,11 @@ export class Organization {
         "Read-only turns must not modify any project. Projects: " +
         members.map(project => `${project.repoRoot}${project.repoRoot === cwd ? " (primary)" : ""}`).join("; ") + ".\n\n"
       : "";
-    const guidance = projectContext + (canLead ?
+    const guidance = projectContext + (canPropose ?
       "Work in the current conversation. A prior turn's tool limits do not describe this turn. " +
-      "For a concrete implementation plan call propose_work with a concise actionable summary, sources and any exact linked checkout. " +
+      "For a concrete implementation plan, including a request to delegate, use propose_work if available. " +
+      "Return a short summary, sources, explicit workerRoleIds and reviewerRoleId (you means the addressed role, your ID is " + role.id + "). " +
+      "For a new branch specify baseBranch and newBranch separately. Do not create it yourself. Never substitute an external CLI for registered roles. " +
       "The operator can approve it here with go or the plan button. Astra then handles isolated implementation, assign_workers, regression and independent review. " +
       "For progress questions answer from the current work state and evidence. Do not ask the operator to enable dispatch. " +
       "For independent investigation use explore with these available role IDs: " + JSON.stringify(investigators) + "\n\n" : "");
@@ -276,6 +280,12 @@ export class Organization {
         if (selected.type === "explore") {
           for (const task of selected.tasks) this.poolRole(job, task.roleId);
         }
+        const assigned = this.org(job).delegation;
+        if (assigned && selected.type === "begin_engineering" && assigned.reviewerRoleId &&
+            assigned.reviewerRoleId !== selected.reviewerRoleId) throw new Error("请使用用户指定的审查角色 " + assigned.reviewerRoleId);
+        if (assigned && (selected.type === "report" || selected.type === "accept_result")) {
+          this.checkDelegation(this.org(job), assigned, selected.type === "accept_result");
+        }
         const receipt = selected.type === "assign_workers" ? await this.queueWorkers(job,id,selected.tasks,checkTurn) : undefined;
         action = selected;
         return receipt;
@@ -387,7 +397,10 @@ export class Organization {
     const team = room.taskState.team!;
     const org = room.taskState.organization!;
     if (!team.neonRoleId && org.engineering?.result) return this.finish(job, org.engineering.result.summary);
-    if (org.target) await this.delivery.validateTaskTarget(room);
+    if (org.target?.pendingCreation) {
+      await this.delivery.createTarget(job, org.target);
+      this.update(job, { target: { ...org.target, pendingCreation: undefined } });
+    } else if (org.target) await this.delivery.validateTaskTarget(room);
     if (org.phase === "neon") await this.delivery.checkTaskWorktree(job);
     return this.runEngineering(job);
   }
@@ -415,6 +428,24 @@ export class Organization {
       }
     }
     return ids;
+  }
+
+  private checkDelegation(org: OrganizationState, assigned: Delegation, accepting: boolean) {
+    const missing = assigned.workerRoleIds.filter(id => !org.nodes.some(n =>
+      n.roleId === id && n.planItemKey && n.workerStage === "merged" && n.commit));
+    if (missing.length) throw new Error("须先用 assign_workers 派给指定角色并整合其提交：" + missing.join(", "));
+    if (accepting && assigned.reviewerRoleId &&
+        org.nodes.find(n => n.id === org.engineering?.audit?.nodeId)?.roleId !== assigned.reviewerRoleId) {
+      throw new Error("验收缺少指定审查人的独立回执。");
+    }
+  }
+
+  private proposalFields(job: Job, action: Extract<OrganizationAction, {type:"propose_work"}>, fromRoleId: string) {
+    const {worktree, baseBranch, newBranch, reviewerRoleId, workerRoleIds} = action;
+    for (const id of workerRoleIds ?? []) this.poolRole(job,id);
+    if (reviewerRoleId) this.poolRole(job,reviewerRoleId);
+    return {worktree, baseBranch, newBranch, delegation: workerRoleIds || reviewerRoleId
+      ? {fromRoleId, workerRoleIds: [...new Set(workerRoleIds)], reviewerRoleId} : undefined};
   }
 
   private poolRole(job: Job, roleId: string) {
@@ -522,6 +553,8 @@ export class Organization {
         !neon && "You also own the final answer. In the operator's language, summarize outcome, cause, evidence and remaining uncertainty in report or accept_result.",
         "For reusable findings include a concise lesson in the final diagnosis or POC report. Distinguish demonstrated causes from hypotheses.",
         await this.astraRoster(job, redact), org.request,
+        org.delegation && "Mandatory operator assignment. Use begin_engineering with the requested reviewerRoleId, then assign_workers to every designated worker before reporting. Do not ask to approve again. " + encodeContext(org.delegation),
+        org.target && "Git target is already bound by myHarness. Do not create branches or change checkouts. " + encodeContext(org.target),
         org.assignment && encodeContext({
           background: redact(org.assignment.background), goal: redact(org.assignment.goal),
           constraints: org.assignment.constraints.map(redact), preferences: redact(org.assignment.preferences),
@@ -531,12 +564,17 @@ export class Organization {
       ].filter(Boolean).join("\n\n");
       const reviewed = org.diffReview?.opening;
       // A formal follow-up can still target an unmerged task. Let it inspect that scene without editing the retained candidate.
-      const inspectTask = understanding && (org.conversationPlanEventId !== undefined || reviewed !== undefined ||
+      const inspectTask = understanding && (org.delegation || org.conversationPlanEventId !== undefined || reviewed !== undefined ||
         !!this.rooms.current(job).taskState.worktreePath);
+      const mustStart = org.delegation && org.delegation.workerRoleIds.length > 0;
+      const awaitingAssignment = mustStart && !org.nodes.some(n => n.planItemKey);
       const response = understanding
-        ? await this.turn(job, astra, prompt, ["explore", "begin_engineering", "report", "propose_work", "escalate_functional"],
+        ? await this.turn(job, astra, prompt, mustStart ? ["begin_engineering", "explore", "escalate_functional"] :
+          ["explore", "begin_engineering", "report", "propose_work", "escalate_functional"],
           inspectTask ? undefined : this.repoRoot(job), inspectTask ? { candidate: reviewed } : { dialogue: true })
-        : await this.edit(job, astra, prompt, ["assign_workers", "resolve_worker", "explore", "report", "escalate_functional"]);
+        : awaitingAssignment
+          ? await this.turn(job, astra, prompt, ["assign_workers", "explore", "escalate_functional"])
+          : await this.edit(job, astra, prompt, ["assign_workers", "resolve_worker", "explore", "report", "escalate_functional"]);
       const action = response.action;
       if (!action) throw new Error("Astra must record a proposal, result, delegated task or product decision");
       if ((action.type === "report" || action.type === "propose_work" || action.type === "begin_engineering") && this.newerMaterial(job,response.throughEventId)) {
@@ -585,7 +623,7 @@ export class Organization {
     const roleId = org.nodes.find(node => node.tier === org.phase)?.roleId;
     this.update(job, { sourceEventIds: ids, phase: "done" }, "idle", undefined,
       system("work_proposed", action.summary, { taskSourceEventId: job.sourceEventId, sourceEventIds: ids,
-        worktree: action.worktree, roleId }));
+        ...this.proposalFields(job,action,roleId!), roleId }));
     this.finish(job, action.summary);
   }
 
@@ -746,6 +784,7 @@ export class Organization {
   private async publishAcceptedChange(job: Job) {
     const org = this.org(job);
     const engine = this.engineering(job);
+    if (org.delegation) this.checkDelegation(org, org.delegation, true);
     const intent = engine.publishing!;
     if (engine.acceptanceRevision !== intent.acceptanceRevision) throw new Error("Acceptance changed before publication");
     const current = this.rooms.current(job);
@@ -808,8 +847,10 @@ export class Organization {
   }
 
   private async queueWorkers(job: Job, parentId: string, tasks: WorkerAssignment[], checkTurn: () => void) {
+    const workers = this.org(job).delegation?.workerRoleIds;
     for (const task of tasks) {
       this.poolRole(job, task.roleId);
+      if (workers?.length && !workers.includes(task.roleId)) throw new Error("派单与用户指定的实现角色不符：" + workers.join(", "));
       if (task.reworkOf) this.workerEvidenceNode(job, parentId, task.reworkOf);
     }
     checkTurn();

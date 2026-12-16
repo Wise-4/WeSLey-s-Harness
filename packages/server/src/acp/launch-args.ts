@@ -3,8 +3,12 @@ import { delimiter, isAbsolute, join } from "node:path";
 import type { RoleProfile } from "@myharness/shared";
 
 // Use the same host for preset discovery and real sessions, including previously saved presets.
-export function acpEnvironment(command: string, args: string[], overrides?: NodeJS.ProcessEnv) {
+export function acpEnvironment(command: string, args: string[], overrides?: NodeJS.ProcessEnv, model?: string) {
   const env = { ...process.env, ...overrides };
+  // Claude SDK 运行时切模会额外请求网关确认，繁忙时先于排队失败。新进程直接指定，握手后仍校验实际型号。
+  if (model && /[\\/]@agentclientprotocol[\\/]claude-agent-acp[\\/]dist[\\/]index\.js$/iu.test(args[0] ?? "")) {
+    env.ANTHROPIC_MODEL = model;
+  }
   const codex = /(?:^|[\\/])codex-acp(?:\.exe)?$/iu.test(command) ||
     /[\\/]@agentclientprotocol[\\/]codex-acp[\\/]dist[\\/]index\.js$/iu.test(args[0] ?? "");
   if (!codex || env.CODEX_PATH) return env;

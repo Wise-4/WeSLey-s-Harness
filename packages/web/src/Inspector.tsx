@@ -363,6 +363,7 @@ interface StageProps {
   plan: ProposalView;
   onSend(draft: MessageDraft): Promise<void>;
   onResume(): void;
+  onEndTask(): void;
   onDiffVisible(visible: boolean): void;
   onDelivery?(): void;
   archived?: boolean;
@@ -383,7 +384,7 @@ interface StageProps {
 const noNodes: ExecutionNode[] = [];
 
 function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, onLocateEvent, onOpenSource, onOpenMemory, onModel, onClose, roles, onComposeReview,
-  deliveryActions, stageRequest, busy, onRestored, onSend, onResume, onDiffVisible, onDelivery, plan, notices, onTop, onRecords }: StageProps) {
+  deliveryActions, stageRequest, busy, onRestored, onSend, onResume, onEndTask, onDiffVisible, onDelivery, plan, notices, onTop, onRecords }: StageProps) {
   const id = useId();
   const scroller = useRef<HTMLDivElement>(null);
   const tabButtons = useRef<Array<HTMLButtonElement | null>>([]);
@@ -563,7 +564,7 @@ function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, o
         {value === "progress" && notices}
         {tab === "records" && value === "records" && <div className="mh-work-records" ref={onRecords} />}
         {tab === "progress" && value === "progress" && <>
-          <RoomProgress room={room} plan={plan} roles={roles} busy={busy} onSend={onSend} onResume={onResume}
+          <RoomProgress room={room} plan={plan} onEndTask={onEndTask} roles={roles} busy={busy} onModel={onModel} onSend={onSend} onResume={onResume}
             onRecords={() => setView("records")}
             timeline={timeline} milestones={milestones} onTimeline={show => setTimelineTask(show ? task.taskSourceEventId : undefined)}
             onLocateEvent={onLocateEvent} onDiff={() => setView("diff")} onDelivery={onDelivery}

@@ -164,7 +164,7 @@ a { color: var(--accent-ink); text-underline-offset: 3px; }
 .room-heading { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; }
 .room-path {
   display: flex; align-items: center; gap: 6px; flex: none;
-  max-width: 32%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted);
+  max-width: 57%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted);
   font-size: 13px; font-weight: 450;
 }
 .room-path code { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
