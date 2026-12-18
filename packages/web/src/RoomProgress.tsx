@@ -36,6 +36,7 @@ function Plan({ proposal, plan, busy, roles, room, onSend, onLocateEvent, onEndT
   proposal: RoomProposal;
 }) {
   const { selected, source, create, reload } = plan;
+  const chooseOption = (proposal.options?.length ?? 0) > 1;
   const branchDraft = useMemo(() => crypto.randomUUID(), [proposal.eventId, source?.branch, source?.head, create, plan.name]);
   const handle = (id:string) => "@" + (roles.find(r=>r.id===id)?.handle ?? "角色已移除");
   const assigned = proposal.delegation;
@@ -47,14 +48,14 @@ function Plan({ proposal, plan, busy, roles, room, onSend, onLocateEvent, onEndT
   const headline = summary.match(/^\*\*([^*\n]+)\*\*/mu)?.[1];
   const outline = steps.length > 1 && headline;
   async function execute() {
-    if (!selected || busy || pending) return;
+    if (!selected || busy || pending || chooseOption) return;
     setPending(true);
     setError("");
     try {
       const target = selected.newBranch ? "从 " + selected.branch + " 创建新分支 " + selected.newBranch : "目标分支 " + selected.branch;
       await onSend({ mode: "work", text: "按第 " + proposal.seq + " 条方案执行，" + target,
         requestId: selected.newBranch || proposal.newBranch ? branchDraft : "proposal:" + proposal.eventId + ":" + selected.head,
-        proposal: { eventId: proposal.eventId, ...selected } });
+        proposal: { eventId: proposal.eventId, version: proposal.version, selectedOptionId: proposal.selectedOptionId, ...selected } });
     } catch (cause) {
       setError(errorText(cause));
     } finally {
@@ -121,7 +122,8 @@ function Plan({ proposal, plan, busy, roles, room, onSend, onLocateEvent, onEndT
         <strong><GitMerge size={14}/> 验收后仅交付到</strong><code>{create ? plan.name : source.branch}</code>
         <p>{create ? "独立工作树，原分支保持不变。" : "在隔离任务树中实现。"}合入需另行确认，不推送。</p>
       </div>}
-      <button type="button" className="button primary" onClick={execute} disabled={busy || pending || !selected}>
+      {chooseOption && <p className="mh-pending-coverage">请在对话里指明要执行的选项。</p>}
+      <button type="button" className="button primary" onClick={execute} disabled={busy || pending || !selected || chooseOption}>
         <Play size={14} />{pending ? "正在交给 Astra…" : create ? "创建分支并执行" : "按方案执行"}
       </button>
       <button className="mh-end-task" type="button" disabled={pending} onClick={onEndTask}>
@@ -149,7 +151,10 @@ function milestoneTitle(item: WorkMilestone) {
     case "work_progress": return progressLabel(item.stage);
     case "agent_artifact": return "子任务产出";
     case "test_result": return item.exitCode === 0 ? "验证通过" : "验证未通过";
-    case "work_audit": return item.verdict === "pass" ? "审查通过" : "审查要求修订";
+    case "work_audit":
+      if (item.stage === "proposal_review") return "方案复核";
+      if (item.stage === "condition_check") return "条件核对";
+      return item.verdict === "pass" ? "审查通过" : "审查要求修订";
     case "technical_result": return "技术结论";
     case "commit_created": return "提交到本地";
     case "briefing": return "答复";
@@ -297,7 +302,7 @@ function Work({ room, roles, busy, onModel, onResume, onEndTask, onDiff, onDeliv
       {state.taskSourceEventId && <button type="button" className="mh-end-task" disabled={busy || !!engine?.publishing}
         onClick={onEndTask}>{result ? "结束简报" : "结束任务"}</button>}
     </div>}
-    <h2 className="mh-work-goal">{firstMessageLine(summary || acceptance[0] || org.assignment?.goal || org.request)}</h2>
+    {(summary || !state.mainline?.goal) && <h2 className="mh-work-goal">{firstMessageLine(summary || acceptance[0] || org.assignment?.goal || org.request)}</h2>}
     {(branch || base) && <div className="mh-work-branch" aria-label="任务基线">
       <GitBranch size={14} /><span>{branch ?? "任务基线"}</span>
       {base && <code title={base}>{base.slice(0, 8)}</code>}
@@ -415,22 +420,53 @@ function RecentReply({ room, onRecords }: Pick<ProgressProps, "room" | "onRecord
 export function RoomProgress(props: ProgressProps) {
   const { room, roles, busy, onLocateEvent, onParticipant } = props;
   const org = room.taskState.organization;
-  const { proposal, error, loading, reload } = props.plan;
+  const { preview, proposal, error, loading, reload, showDetails, setDetails } = props.plan;
   const { finalCommitSha, deliveredTaskSha, deliveryTarget } = room.taskState;
   const pendingDelivery = finalCommitSha && finalCommitSha !== deliveredTaskSha && finalCommitSha !== org?.engineering?.result?.commit;
   const partners = [...new Set([room.taskState.team?.astraRoleId, room.taskState.team?.neonRoleId, room.conversationRoleId])]
     .map(id => roles.find(role => role.id === id)).filter(role => role !== undefined);
-  return <div className="mh-progress">
-    <Activity room={room} roles={roles} onRecords={props.onRecords}/>
+  const mainline = room.taskState.mainline;
+  const active = org && org.phase !== "done" && mainline?.authorization?.status === "active" &&
+    mainline.authorization.taskSourceEventId === room.taskState.taskSourceEventId;
+  const check = mainline?.pendingConditional;
+  const checking = check?.status === "pending";
+  const current = preview ?? (active && mainline?.proposal?.eventId === org.conversationPlanEventId ? mainline?.proposal : undefined);
+  const chosen = active ? current?.options?.find(item => item.id === org.selectedOptionId) : undefined;
+  const headline = chosen?.label || current?.title || mainline?.goal?.title || (checking ? check.premises[0] : undefined);
+  const openIssues = mainline?.reviews.filter(item => item.status === "open" && item.proposalEventId === current?.eventId);
+  const running = active && !org.decision && !room.taskState.processCheck && ["discussing","coding","auditing"].includes(room.status);
+  const note = running ? org.operatorConstraints?.at(-1) : preview?.unresolved?.[0];
+  const details = <><Activity room={room} roles={roles} onRecords={props.onRecords}/>
     {error && <p className="mh-inspector-error" role="alert">{error} <button type="button" className="mh-progress-link" onClick={reload}>重试</button></p>}
     {loading ? <p className="mh-inspector-empty" role="status">正在核对当前方案…</p>
       : proposal ? <Plan room={room} onEndTask={props.onEndTask} proposal={proposal} plan={props.plan} busy={busy || !!room.hasActiveJob || !!room.queue?.length} key={proposal.eventId}
         roles={roles} onSend={props.onSend} onLocateEvent={onLocateEvent} />
-      : org && !(org.phase === "neon" && room.status === "paused" && room.displayState?.status === "discussing")
-        ? <Work {...props} /> : <header className="mh-conversation-overview">
+      : !preview && org && !(org.phase === "neon" && room.status === "paused" && room.displayState?.status === "discussing")
+        ? <Work {...props} /> : !headline && <header className="mh-conversation-overview">
           <div className="mh-progress-heading"><MessageCircle size={15} /><span>{room.hasActiveJob ? "正在对话" : "当前对话"}</span></div>
           <h2>{room.title}</h2>
         </header>}
+  </>;
+  return <div className="mh-progress">
+    {headline && <section className="mh-mainline" aria-label="需求主线">
+      <header className="mh-progress-heading">
+        <ListChecks size={15}/><span>{checking ? "正在核对前提" : check?.status === "blocked" ? "条件未满足"
+          : preview ? "当前方案" : running ? "Astra · " + phases[org.engineering?.stage ?? "understand"] : "需求主线"}</span>
+        {current && <button className="mh-progress-link" type="button" onClick={()=>onLocateEvent(current.eventId)}>查看原文<ArrowUpRight size={13}/></button>}
+      </header>
+      <h2 className="mh-work-goal">{firstMessageLine(headline)}</h2>
+      {note && <small>{firstMessageLine(note)}</small>}
+      {checking && <p>{check.premises.join("，")}</p>}
+      {preview && !chosen && preview.options?.map(opt=><p key={opt.id}><b>{opt.id}</b>{firstMessageLine(opt.label)}</p>)}
+      {openIssues?.map(issue=><button type="button" className="mh-progress-link" key={issue.eventId}
+        onClick={()=>onLocateEvent(issue.eventId)}>复核意见 · {firstMessageLine(issue.impact ?? issue.differences[0] ?? "待核实")}<ChevronRight size={14}/></button>)}
+      {preview && <button type="button" className="mh-progress-link mh-settings-toggle" aria-expanded={showDetails}
+        onClick={()=>setDetails(!showDetails)}><ChevronRight size={14}/>{showDetails ? "收起执行设置" : "方案详情与分支设置"}</button>}
+    </section>}
+    {preview ? showDetails && details : running && headline
+      ? <details key={room.taskState.taskSourceEventId} className="mh-work-history">
+          <summary>执行详情与任务分工</summary>{details}
+        </details> : details}
     {pendingDelivery && <section className="mh-progress-section" aria-label="之前的交付">
       <div className="mh-progress-heading"><h3>上次验收通过，待合入</h3>
         <button type="button" className="mh-progress-link" onClick={props.onDiff}>查看变更<ChevronRight size={14} /></button>
@@ -440,8 +476,8 @@ export function RoomProgress(props: ProgressProps) {
       {props.onDelivery && <button className="button secondary" type="button" disabled={busy || room.hasActiveJob}
         onClick={props.onDelivery}>预检上次交付</button>}
     </section>}
-    {!proposal && !org && <RecentReply room={room} onRecords={props.onRecords} />}
-    {partners.length > 0 && <details className="mh-progress-roles" open={!proposal && !org || undefined}>
+    {!headline && !proposal && !org && <RecentReply room={room} onRecords={props.onRecords} />}
+    {partners.length > 0 && <details className="mh-progress-roles" open={!headline && !proposal && !org || undefined}>
       <summary>角色与会话 <span>{partners.length}</span></summary>
       {partners.map(role => {
         const entry = room.agentParticipants?.find(p => p.roleId === role.id);

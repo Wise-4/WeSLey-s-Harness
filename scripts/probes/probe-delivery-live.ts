@@ -13,7 +13,7 @@ const run = promisify(execFile);
 type View = RoomRecord & {hasActiveJob: boolean; events: RoomEvent[]};
 
 async function main() {
-  const root = await realpath(await mkdtemp(join(tmpdir(),"strata-delivery-")));
+  const root = await realpath(await mkdtemp(join(tmpdir(),"straw-delivery-")));
   const repo = join(root,"example"), home = join(root,"codex"), agy = join(root,"gemini");
   const git = async (...args:string[]) => (await run("git",args,{cwd:repo,windowsHide:true})).stdout.trim();
   const start = Date.now();
@@ -29,7 +29,7 @@ async function main() {
     await mkdir(repo);
     await mkdir(agy);
     await git("init","--initial-branch=main","--template=");
-    await git("config","user.name","Strata fixture");
+    await git("config","user.name","Straw fixture");
     await git("config","user.email","example@example.invalid");
     await writeFile(join(repo,"total.mjs"),"export const total = xs => [...new Set(xs)].reduce((a,b) => a+b, 0);\n");
     const check = 'import {total} from "./total.mjs"; import assert from "node:assert/strict";\n' +
@@ -53,7 +53,7 @@ async function main() {
       const r = await api<{id:string}>("roles",{handle,displayName:handle,acpCommand:role.command,
         acpArgs:handle==="neon"?[...role.args,"--gemini-dir="+agy,"--include-default-customizations=false","--disable-telemetry"]:role.args,
         model:role.model,effort:role.effort,speedTier:role.speedTier,
-        rolePrompt:"This is an isolated two-file test. Work only in your assigned directory. No external research, no Git changes. Use the advertised myHarness action for your stage. Keep it concise."});
+        rolePrompt:"This is an isolated two-file test. Work only in your assigned directory. No external research, no Git changes. Use the advertised Straw action for your stage. Keep it concise."});
       names.set(r.id,handle);
     }
     const room = await api<View>("workspaces/"+ws.id+"/rooms",{title:"Duplicate values"});

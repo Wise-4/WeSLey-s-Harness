@@ -506,7 +506,7 @@ try {
   await plan.getByRole("button", { name: "按方案执行" }).click();
   const approved = (await manual).postDataJSON() as MessageInput;
   assert.equal(approved.mode, "work");
-  assert.deepEqual(approved.proposal, { eventId: proposalEvent.id, branch: "main", head: currentHead });
+  assert.deepEqual(approved.proposal, { eventId: proposalEvent.id, version: 1, branch: "main", head: currentHead });
 
   // 预览随当前房间卸载，不得污染另外一个房间的正式答复。
   const switching = room("switching", "切换期间的查询");

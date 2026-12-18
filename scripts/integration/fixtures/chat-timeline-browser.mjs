@@ -1,6 +1,6 @@
 import { createElement } from "react";
 import { createRoot } from "react-dom/client";
-import { ChatTimeline } from "/src/Chat.tsx";
+import { ChatTimeline } from "/src/ChatTimeline.tsx";
 import { retainHistory, roomUpdate } from "/src/use-room.ts";
 import "/src/themes.css";
 import "/src/styles.css";

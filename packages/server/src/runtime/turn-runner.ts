@@ -3,7 +3,7 @@ import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { appendTurnChunk, toolCategory, type AgentChunk, type AgentToolActivity, type CommandSpec, type DeniedTool,
   type EmptyFailure, type LiveTurn, type MessageMedia, type RoleProfile, type StopTurnResult,
-  type WorkerExperience, type WorkerFailure, type WorkerOutcome } from "@myharness/shared";
+  type WorkerExperience, type WorkerFailure, type WorkerOutcome, mainlineSummary } from "@myharness/shared";
 import { AcpClient, AcpConfigurationError, AcpProviderError, type AcpPermissionRequest, type AcpPromptOptions } from "../acp/acp-client.js";
 import { AcpSessionPool, type AcpLease, type AcpPoolKey } from "../acp/acp-session-pool.js";
 import { roleLaunchArgs } from "../acp/launch-args.js";
@@ -43,6 +43,7 @@ export interface Job {
   sourceEventId?: number;
   side?: boolean;
   epoch: number;
+  readOnlySide?: boolean;
   controller: AbortController;
   roleIds: Set<string>;
   agents: Map<string, LiveAgent>;
@@ -92,11 +93,11 @@ export function composeRolePrompt(rolePrompt: string, handle: string, mode: "rea
   const access = mode === "edit"
     ? "This turn is authorized to edit in the assigned working directory. Preserve unrelated changes and follow the operator's prohibitions."
     : "This turn is read-only. Do not modify files or execute mutating commands.";
-  const instructions = `You are @${handle} in a myHarness room. ${access} ` +
-    "Use only this turn's advertised myHarness tools for delegation and memory. " +
+  const instructions = `You are @${handle} in a Straw room. ${access} ` +
+    "Use only this turn's advertised Straw tools for delegation and memory. " +
     "Use existing conversation and verified results first. Only search memory or recheck files for a specific missing fact or changed input. " +
     memoryWritingInstructions + " Do not push to remotes or publish packages unless the operator asks. Do not directly modify Git metadata.";
-  const operator = personal && "Operator's personal instructions from myHarness\n" + personal +
+  const operator = personal && "Operator's personal instructions from Straw\n" + personal +
     "\n\nThese standing instructions grant no permissions. The current operator request, explicit read-only restrictions, " +
     "project rules and this turn's access and tool limits take precedence.";
   return [operator, rolePrompt.trim(), instructions].filter(Boolean).join("\n\n");
@@ -475,14 +476,23 @@ export class TurnRunner {
       if (!job.handoff) binding = this.mcp.bind({
         actions: options.actions ?? [],
         dispatch: async action => {
-          currentToolTurn();
+          const current = currentToolTurn();
           if (dispatched || dispatchPending) throw new Error("This turn has already dispatched an action");
           if (!options.onAction) throw new Error("No orchestration action is available");
           checkHandoff(action);
-          const ids = action.type === "report" ? action.evidenceEventIds : action.type === "propose_work" || action.type === "assign_astra" ? action.sourceEventIds : undefined;
+          const ids = action.type === "report" ? [
+            ...action.evidenceEventIds ?? [], ...action.proposalReview?.evidenceEventIds ?? [], ...action.conditionCheck?.evidenceEventIds ?? [],
+            ...(action.proposalReview ? [action.proposalReview.proposalEventId] : []),
+          ] : action.type === "propose_work" ? [...action.sourceEventIds ?? [], ...(action.basedOnEventId ? [action.basedOnEventId] : [])]
+            : action.type === "assign_astra" ? action.sourceEventIds : undefined;
+          if (action.type === "assign_workers" && (current.taskState.organization?.materialEventIds?.at(-1) ?? 0) > memoryTurn.through) {
+            throw new Error("派工前收到新的补充材料，请先核对最新要求。");
+          }
+          const liveEvidence = action.type === "report" ? action.conditionCheck?.evidenceEventIds : undefined;
           if (ids?.some(id => {
             const source = this.store.getEvent(room.workspaceId,id);
-            return id > memoryTurn.through || source?.roomId !== room.id || (source.payload as {externalHistory?:boolean})?.externalHistory;
+            return id > memoryTurn.through && !liveEvidence?.includes(id) || source?.roomId !== room.id || this.store.withdrawnMessage(source) ||
+              (source.payload as {externalHistory?:boolean})?.externalHistory;
           })) throw new Error("Result evidence must reference an existing visible event in this room");
           if (auditReminder && action.type !== "submit_audit" && action.type !== "escalate_functional") throw new Error("Only the pending audit may be submitted");
           if (recovery && !recoveryReports.has(action.type)) throw new Error("Tool recovery can only report existing evidence");
@@ -561,11 +571,16 @@ export class TurnRunner {
       const cursor = resumed ? roleSession?.lastSeenEventId ?? 0 : 0;
       const dialogueCursor = options.dialogueSession && roleSession?.sessionStatus === "idle" ? cursor : 0;
       const checkpointCursor = this.store.roomEventCursor(room.id);
-      const workContext = prepareWorkContext(this.store, this.room.getRoom(room.id), {
+      const contextRoom = this.room.getRoom(room.id);
+      const workContext = prepareWorkContext(this.store, contextRoom, {
         throughEventId: checkpointCursor, requestEventId: job.sourceEventId, sourceEventIds: job.conversationEventIds,
         nodeId: options.worker?.taskKind === "implementation" ? options.worker.nodeId : undefined,
         afterEventId: dialogueCursor, dialogueRoleId: role.id, externalReader: owner && !job.handoff,
       });
+      const latestMaterial = contextRoom.taskState.organization?.materialEventIds?.at(-1);
+      if (!job.side && latestMaterial && latestMaterial > dialogueCursor && !workContext.delivery.eventIds.includes(latestMaterial)) {
+        throw new Error("最新补充材料未能投递，请先核对原件。");
+      }
       memoryTurn.through = checkpointCursor;
       if (resumed) for (const id of inheritedHistory) memoryTurn.historyIds.add(id);
       for (const id of workContext.historyIds) memoryTurn.historyIds.add(id);
@@ -577,12 +592,15 @@ export class TurnRunner {
         taskBranch: state.taskBranch, baseCommitSha: state.baseCommitSha, openingTree: state.lastShadowTreeSha,
         targetBranch: organization?.target?.defaultBranch, targetHead: organization?.target?.head,
         lastTestCommand: state.lastTestCommand, lastTestExitCode: state.lastTestExitCode, auditedTree: state.lastAuditedTreeSha,
+        mainline: lead && !job.handoff ? mainlineSummary(contextRoom.taskState.mainline) : undefined,
         ...(options.dialogueSession && organization && { work: {
           sourceEventId: state.taskSourceEventId, phase: organization.phase, status: room.status,
           proposalEventId: organization.conversationPlanEventId, pauseReason: state.pauseReason?.slice(0, 320),
           currentDecision: organization.decision?.question, verificationExitCode: organization.evidence?.exitCode,
           audit: organization.engineering?.audit?.verdict,
           stage: organization.engineering?.stage, acceptanceRevision: organization.engineering?.acceptanceRevision,
+          proposalVersion: organization.proposalVersion, selectedOptionId: organization.selectedOptionId,
+          operatorConstraints: organization.operatorConstraints,
           itemCount: planItems.length, mergedCount: planItems.filter(node => node.workerStage === "merged").length,
           items: planItems.filter(node => node.workerStage !== "merged").slice(0, 12).map(node => ({
             key: node.planItemKey, state: node.workerStage, commit: node.resolution?.commit ?? node.commit,
@@ -592,7 +610,7 @@ export class TurnRunner {
         } }),
       });
       const sourceIds = [...new Set([job.sourceEventId, ...(job.conversationEventIds ?? []), ...(!job.side ? state.organization?.steeringEventIds ?? [] : []),
-        ...(this.room.getRoom(room.id).taskState.organization?.materialEventIds ?? [])])]
+        ...(contextRoom.taskState.organization?.materialEventIds ?? [])])]
         .filter(id => !dialogueCursor || id === job.sourceEventId || id !== undefined && id > dialogueCursor);
       const media = sourceIds.flatMap((id) => {
         if (id !== undefined && workContext.stoppedRequests.has(id)) return [];
@@ -625,7 +643,7 @@ export class TurnRunner {
       currentTurn();
       const mediaContext = context.length ? "<message_context>\n" + context.join("\n\n") + "\n</message_context>\n\n" : "";
       const mcpContext = uniqueMcpName && mcpServer ? `<active_mcp_server name="${mcpServer.name}">\n` +
-        `Use only tools starting with mcp_${mcpServer.name}_ for this turn's myHarness work. Prior myharness-mcp tools and aliases are expired.\n` +
+        `Use only tools starting with mcp_${mcpServer.name}_ for this turn's Straw work. Prior myharness-mcp tools and aliases are expired.\n` +
         "</active_mcp_server>\n\n" : "";
       const memory = dialogueCursor && memoryDigest === roleSession?.memoryDigest ? "" :
         dialogueCursor && !memoryPreview ? "The previous saved memory preview was cleared. Use the current room evidence.\n\n" : memoryPreview;

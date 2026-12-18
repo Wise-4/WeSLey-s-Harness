@@ -1,6 +1,8 @@
-# Astra 怎样记住信息
+# 现行记忆与检索机制（As-Is）
 
-[入门](../README.md) · [日常设置](OPERATIONS.md) · [原始调研和 24 题旧实验](history/MEMORY-RESEARCH.md)
+> **演进提示**：本文描述**当前代码**的实际存储与检索实现。按 [Phase 1 地基施工图](../plans/phase-1-foundation.md#p1-5-mobile-ready-and-memory-groundwork) 规划，后续将逐步收口为 SQLite 唯一真相的三层极简记忆模型（活主线 / 经验证经验 / 规则与偏好），移除磁盘 Markdown 双写与子进程双连接直写。
+
+[入门](../../README.md) · [架构总览](OVERVIEW.md) · [日常设置](../guides/OPERATIONS.md) · [原始调研和 24 题旧实验](../history/MEMORY-RESEARCH.md)
 
 ## 换会话后能带走什么
 
@@ -55,7 +57,7 @@
 
 **默认路径。** 已知事件 ID 直接读索引。SQLite FTS5 对中文同时索引单字与相邻双字，对代码标识符和路径优先做词法检索。普通房间搜索还包括房间名、用户与助手消息，归档房间仍可定位。
 
-**按需补查。** 见[配置方法](OPERATIONS.md#本地语义检索)。模型可用时，自然语言未得到充分的直接命中才补查。`search_memory` 可显式用 `expand:true` 要求补查。两路按相同可见范围取候选，按来源去重，每路按 `1 / (60 + 名次)` 加分。相似度和排名不代表事实成立。无依据时应保留未知。
+**按需补查。** 见[配置方法](../guides/OPERATIONS.md#本地语义检索)。模型可用时，自然语言未得到充分的直接命中才补查。`search_memory` 可显式用 `expand:true` 要求补查。两路按相同可见范围取候选，按来源去重，每路按 `1 / (60 + 名次)` 加分。相似度和排名不代表事实成立。无依据时应保留未知。
 
 **运行成本。** 模型推理在独立线程中用单线程 WASM 运行。精确命中不启动模型。首次需要语义的查询最多等 1.2 秒，已就绪查询最多等 300 毫秒。索引尚在生成、出错或超时均可用全文路径。空闲 3 分钟释放工作线程，下一次可读取已有向量。查询时间会随资料规模增长，暂未针对超大库引入专用向量数据库。
 
@@ -63,8 +65,8 @@
 
 ## 怎么复测
 
-`node --import tsx scripts/integration/astra-preferences.ts` 覆盖偏好、冲突和撤销。`node --import tsx scripts/integration/astra-handoff.ts` 用临时 SQLite、真实 Git 与 ACP 测试进程复测十个任务。实际回答质量见[真实模型验收方法](../scripts/probes/README.md#十个跨会话任务)。
+`node --import tsx scripts/integration/astra-preferences.ts` 覆盖偏好、冲突和撤销。`node --import tsx scripts/integration/astra-handoff.ts` 用临时 SQLite、真实 Git 与 ACP 测试进程复测十个任务。实际回答质量见[真实模型验收方法](../../scripts/probes/README.md#十个跨会话任务)。
 
 从根目录运行 `node --import tsx scripts/probes/probe-recall.ts`，事先将 `MYHARNESS_EMBEDDING_DIR` 指向本地目录。只写临时 SQLite。比较全文、按需补查、每次补查的 Top 1 / Top 3、触发次数、响应字节、就绪时间和内存。另核对同名项目隔离、处理中删除、历史上界和原位更新。新题集独立于早期调研，见[验收记录](../MILESTONES.md)。
 
-[自动沉淀](../packages/server/src/runtime/retention.ts) · [档案与撤销](../packages/server/src/storage/memory-profiles.ts) · [权限与溯源](../packages/server/src/runtime/turn-memory.ts) · [重建材料](../packages/server/src/runtime/work-context.ts) · [混合排序](../packages/server/src/runtime/recall.ts) · [离线索引](../packages/server/src/runtime/semantic-worker.mjs)
+[自动沉淀](../../packages/server/src/runtime/retention.ts) · [档案与撤销](../../packages/server/src/storage/memory-profiles.ts) · [权限与溯源](../../packages/server/src/runtime/turn-memory.ts) · [重建材料](../../packages/server/src/runtime/work-context.ts) · [混合排序](../../packages/server/src/runtime/recall.ts) · [离线索引](../../packages/server/src/runtime/semantic-worker.mjs)

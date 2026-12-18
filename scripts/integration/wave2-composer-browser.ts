@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { MessageDraft, RoomDetail } from "../../packages/web/src/types.js";
 
 const webRequire = createRequire(new URL("../../packages/web/package.json", import.meta.url));
-const { preview } = await import(webRequire.resolve("vite"));
+const { createServer, preview } = await import(webRequire.resolve("vite"));
 
 const workspaceId = "composer-fixture";
 const webRoot = fileURLToPath(new URL("../../packages/web", import.meta.url));
@@ -32,13 +32,20 @@ alpha.diff = { files: ["README.md"], stat: "1 file changed", patch: [
   "diff --git a/README.md b/README.md", "--- a/README.md", "+++ b/README.md", "@@ -1 +1 @@", "-Before", "+After", "",
 ].join("\n") };
 
-const server = await preview({
+const dev = process.argv.includes("--dev");
+const server = dev ? await createServer({
+  root: webRoot,
+  cacheDir: join("node_modules", ".vite-composer"),
+  optimizeDeps: { force: true },
+  server: { host: "127.0.0.1", port: 0, strictPort: false, watch: null },
+}) : await preview({
   root: webRoot,
   configFile: false,
   preview: { host: "127.0.0.1", port: 0 },
 });
 
 try {
+  if (dev) await server.listen();
   const browser = await launchTestBrowser();
   try {
     const url = new URL(server.resolvedUrls.local[0]);
@@ -102,6 +109,14 @@ try {
     await editor.waitFor().catch(async (cause: unknown) => {
       throw new Error(`Composer did not mount. Page errors: ${errors.map((error) => error.message).join("\n")}\n${await page.locator("body").innerText()}`, { cause });
     });
+    if (dev) {
+      const versions = await page.evaluate(() => performance.getEntriesByType("resource")
+        .filter(entry => entry.name.includes("/deps/@codemirror_"))
+        .map(entry => new URL(entry.name).searchParams.get("v")));
+      assert.equal(new Set(versions).size, 1, "CodeMirror 入口应共享同一轮 Vite 预构建");
+      await page.reload();
+      await editor.waitFor();
+    }
     await editor.press("ArrowUp");
     await textIs(firstMarkdown);
     assert.deepEqual(await markers.allTextContents(), ["1.", "2."]);
@@ -240,5 +255,6 @@ try {
     await browser.close();
   }
 } finally {
-  await new Promise<void>((resolve, reject) => server.httpServer.close((error?: Error) => error ? reject(error) : resolve()));
+  if (dev) await server.close();
+  else await new Promise<void>((resolve, reject) => server.httpServer.close((error?: Error) => error ? reject(error) : resolve()));
 }

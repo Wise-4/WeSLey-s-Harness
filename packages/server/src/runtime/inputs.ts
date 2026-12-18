@@ -286,7 +286,7 @@ export function processAcknowledgementInput(value: unknown): PreviousProcessAckn
 
 export function messageInput(value: unknown): MessageInput {
   const data = object(value);
-  if (Object.keys(data).some((key) => !["text", "attachments", "fileReferences", "test", "reviewTaskHead", "mode", "expectedEpoch", "requestId", "sourceEventIds", "recipient", "recipientRoleId", "proposal", "handoff"].includes(key))) {
+  if (Object.keys(data).some((key) => !["text", "attachments", "fileReferences", "test", "reviewTaskHead", "mode", "expectedEpoch", "requestId", "sourceEventIds", "recipient", "recipientRoleId", "proposal", "proposalRef", "handoff"].includes(key))) {
     throw new HttpError(400, "Unsupported message field");
   }
   const attachments = mediaInputs(data.attachments, messageMediaLimits.images, "attachments", (item): MessageImageInput => {
@@ -332,10 +332,27 @@ export function messageInput(value: unknown): MessageInput {
     const newBranch = bound.newBranch === undefined ? undefined : required(bound.newBranch, "proposal.newBranch");
     if (bound.useExisting !== undefined && (bound.useExisting !== true || newBranch)) throw new HttpError(400, "请选择一种交付方式");
     proposal = { eventId: number(bound.eventId, "proposal.eventId"), branch: required(bound.branch, "proposal.branch"), head, newBranch,
-      ...(bound.useExisting && { useExisting: true as const }) };
+      ...(bound.useExisting && { useExisting: true as const }),
+      ...(bound.version !== undefined && { version: number(bound.version, "proposal.version") }),
+      ...(bound.selectedOptionId !== undefined && { selectedOptionId: required(bound.selectedOptionId, "proposal.selectedOptionId") }) };
+  }
+  let proposalRef: MessageInput["proposalRef"];
+  if (data.proposalRef !== undefined) {
+    const ref = object(data.proposalRef);
+    if (Object.keys(ref).some(key => !["eventId", "version", "selectedOptionId"].includes(key))) {
+      throw new HttpError(400, "Invalid proposalRef");
+    }
+    proposalRef = { eventId: number(ref.eventId, "proposalRef.eventId"),
+      ...(ref.version !== undefined && { version: number(ref.version, "proposalRef.version") }),
+      ...(ref.selectedOptionId !== undefined && { selectedOptionId: required(ref.selectedOptionId, "proposalRef.selectedOptionId") }) };
+    if (proposal && (proposal.eventId !== proposalRef.eventId ||
+        proposal.version !== undefined && proposalRef.version !== undefined && proposal.version !== proposalRef.version ||
+        proposal.selectedOptionId && proposalRef.selectedOptionId && proposal.selectedOptionId.toUpperCase() !== proposalRef.selectedOptionId.toUpperCase())) {
+      throw new HttpError(409, "方案引用的事件、版本或选项不一致。");
+    }
   }
   const input = { text, attachments, fileReferences, reviewTaskHead, proposal, recipientRoleId, recipient: data.recipient as "team" | undefined, test: command(data.test), requestId: data.requestId as string | undefined,
-    sourceEventIds: refs === undefined ? undefined : [...new Set(refs as number[])] };
+    sourceEventIds: refs === undefined ? undefined : [...new Set(refs as number[])], ...(proposalRef && { proposalRef }) };
   if (data.mode === "steer") return { ...input, mode: "steer", expectedEpoch: number(data.expectedEpoch, "expectedEpoch") };
   if (data.mode === "supplement") return { ...input, mode: "supplement", expectedEpoch: number(data.expectedEpoch, "expectedEpoch") };
   if ((data.mode !== undefined && data.mode !== "queue" && data.mode !== "work" && data.mode !== "consult") || data.expectedEpoch !== undefined) {

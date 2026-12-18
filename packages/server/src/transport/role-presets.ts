@@ -86,7 +86,7 @@ async function discoverRolePresetOptions(id: PresetId, requestedModel: string | 
     throw new HttpError(503, `Could not load ${preset.label} options. Check the local CLI installation and login, then retry.`);
   } finally {
     if (!(await client.forceKillTree()).verifiedExited) {
-      throw new HttpError(503, `Could not confirm ${preset.label} discovery exited. Restart myHarness before retrying.`);
+      throw new HttpError(503, `Could not confirm ${preset.label} discovery exited. Restart Straw before retrying.`);
     }
     await rm(cwd, { recursive: true, force: true });
   }

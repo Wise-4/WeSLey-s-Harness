@@ -1,4 +1,6 @@
 import type { WorkContextDelivery, WorkContextSource, WorkAttemptReceipt } from "../../../shared/src/work-context.js";
+import { activeMainlineConstraints, extractProposalOptions, proposalOptionDetail, type RoomMainline, type WorkAudit, type WorkProposedPayload } from "@myharness/shared";
+import { reviewSnapshot } from "./mainline-state.js";
 import type { RoomEvent, RoomRecord, Store } from "../storage/store.js";
 
 const maxContextBytes = 24 * 1024;
@@ -46,14 +48,29 @@ export function publicWorkSource(event: RoomEvent): RoomEvent {
     "cardId", "optionId", "text", "id", "kind", "question", "options", "summary", "files", "verification",
     "fileReferences", "attachments", "diffReview", "mode", "acceptanceRevision", "planItemKey", "rationale", "writeScope", "dependsOn", "inputs", "base",
     "sourceEventIds", "evidenceEventIds", "snapshot", "limitations", "verdict", "coverage", "acceptedAt", "experiment", "findings",
+    "goal", "basedOnEventId", "roleId", "selectedOptionId", "unresolved", "constraints", "proposalEventId", "proposalVersion",
+    "differences", "impact", "stage", "satisfied", "detail", "conditionCheckEventId", "target",
   ];
   const safe = Object.fromEntries(Object.entries(payload).filter(([key]) => allowed.includes(key)));
   return { ...original, payload: safe };
 }
 
-function source(event: RoomEvent): WorkContextSource {
+function source(event: RoomEvent, mainline?: RoomMainline): WorkContextSource {
+  const current = event.id === mainline?.proposal?.eventId ? mainline.proposal : undefined;
+  const selected = current?.status === "accepted" ? current.selectedOptionId : undefined;
+  const data = event.kind === "work_proposed" ? event.payload as WorkProposedPayload : undefined;
+  // 只向已授权任务投递所选项，未选项的原文仍可按事件号回查。
+  const options = data?.options ?? (current || data ? extractProposalOptions(event.contentText ?? "") : undefined);
+  const chosen = selected && options?.find(option => option.id === selected);
   const original = { eventId: event.id, kind: event.kind, actorId: event.actorId, actorType: event.actorType,
-    ...excerpt(publicText(event), maxSourceBytes) };
+    ...excerpt(chosen ? proposalOptionDetail(chosen) : publicText(event), maxSourceBytes) };
+  const proposal = current || data ? {
+    eventId: event.id, version: current?.version ?? data?.proposalVersion, basedOnEventId: data?.basedOnEventId,
+    status: current?.status ?? data?.status, selectedOptionId: selected,
+    options: (chosen ? [chosen] : options)?.slice(0, 6).map(({ id, label }) => ({ id, label: label.slice(0, 120) })),
+  } : undefined;
+  const audit = event.kind === "work_audit" ? event.payload as WorkAudit : undefined;
+  if (audit?.stage === "proposal_review") return { ...original, review: reviewSnapshot(mainline, event, audit, audit.roleId) };
   const plan = event.payload as WorkContextSource["assignment"];
   if ((event.kind === "work_inputs_bound" || event.kind === "agent_assigned") && plan?.planItemKey) {
     const { nodeId, planItemKey, writeScope, dependsOn, rationale, inputs, base } = plan;
@@ -74,11 +91,14 @@ function source(event: RoomEvent): WorkContextSource {
     snapshot: verification.snapshot, evidenceEventIds: verification.evidenceEventIds,
     limitations: verification.limitations, verdict: verification.verdict, coverage: verification.coverage,
     kind: verification.kind, experiment: verification.experiment, findings: verification.findings,
+    satisfied: verification.satisfied, detail: verification.detail?.slice(0, 300), requestEventId: verification.requestEventId,
+    proposalVersion: verification.proposalVersion, selectedOptionId: verification.selectedOptionId,
     ...(event.kind === "test_result" && { exitCode: verification.exitCode ??
       (verification.timedOut ? -1 : verification.code), timedOut: !!verification.timedOut }),
     ...(event.kind === "commit_created" ? { commit: event.contentText } : { commit: verification.commit }),
   } : undefined;
-  return { ...original, ...(references && Object.keys(references).length && { references }), ...(evidence && { evidence }) };
+  return { ...original, ...(references && Object.keys(references).length && { references }),
+    ...(proposal && { proposal }), ...(evidence && { evidence }) };
 }
 
 export function encodeContext(value: unknown): string {
@@ -90,16 +110,25 @@ export function encodeContext(value: unknown): string {
 export function prepareWorkContext(store: Store, room: RoomRecord, selection: ContextSelection): PreparedWorkContext {
   const { throughEventId, requestEventId, nodeId, afterEventId = 0, dialogueRoleId } = selection;
   const organization = room.taskState.organization;
+  const mainline = room.taskState.mainline;
   const taskSourceEventId = room.taskState.taskSourceEventId;
   // 本轮明确引用的原话优先于增量游标。引用只交付正文，不恢复旧动作或旧附件。
   const request = requestEventId && requestEventId <= throughEventId ? store.getEvent(room.workspaceId, requestEventId) : undefined;
   const quoted = new Set(request?.roomId === room.id && request.kind === "human_message"
     ? (request.payload as { sourceEventIds?: number[] } | undefined)?.sourceEventIds : undefined);
+  const mainlineIds = new Set([
+    ...(afterEventId ? [] : [mainline?.goal?.sourceEventId, mainline?.proposal?.eventId,
+      ...activeMainlineConstraints(mainline).toReversed().map(item => item.sourceEventId),
+      mainline?.authorization?.requestEventId, mainline?.pendingConditional?.requestEventId]),
+    ...(mainline?.reviews.filter(r => r.status === "open" && r.proposalEventId === mainline.proposal?.eventId).map(r => r.eventId) ?? []),
+    mainline?.pendingConditional?.result?.eventId,
+  ].filter((id): id is number => id !== undefined && id <= throughEventId));
   const sourceEventIds = [...new Set([
-    requestEventId, ...quoted, ...(organization?.steeringEventIds?.toReversed() ?? []), ...(selection.sourceEventIds ?? []),
-    ...(organization?.materialEventIds?.toReversed() ?? []), taskSourceEventId,
+    requestEventId, ...(organization?.materialEventIds?.toReversed() ?? []),
+    ...quoted, ...(organization?.steeringEventIds?.toReversed() ?? []), ...(selection.sourceEventIds ?? []), taskSourceEventId,
     ...(organization?.sourceEventIds?.toReversed() ?? []),
-  ].filter((id): id is number => id !== undefined && (id > afterEventId || id === requestEventId || quoted.has(id))))];
+    ...mainlineIds,
+  ].filter((id): id is number => id !== undefined && (id > afterEventId || id === requestEventId || quoted.has(id) || mainlineIds.has(id))))];
   const historyIds = new Set<number>();
   const history = store.contextHistory(room.id, throughEventId, sourceEventIds, afterEventId).filter(event => {
     const reply = event.payload as { sideDiscussion?: boolean; requestEventId?: number; externalHistory?: boolean; historyIds?: number[] } | undefined;
@@ -143,7 +172,7 @@ export function prepareWorkContext(store: Store, room: RoomRecord, selection: Co
   for (const event of candidates) {
     if (seen.has(event.id)) continue;
     seen.add(event.id);
-    const item = source(event);
+    const item = source(event, mainline);
     if (stoppedRequests.has(event.id)) item.stoppedBeforePrompt = true;
     const cost = Buffer.byteLength(encodeContext(item)) + 1;
     if (usedBytes + cost > maxContextBytes) continue;

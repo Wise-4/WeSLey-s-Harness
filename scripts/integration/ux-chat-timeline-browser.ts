@@ -15,6 +15,7 @@ const moduleId = join(fileURLToPath(webPackage), "timeline-fixture.mjs");
 const server = await createServer({
   root: fileURLToPath(webPackage),
   configFile: false,
+  cacheDir: join("node_modules", ".vite-timeline"),
   esbuild: { jsx: "automatic" },
   optimizeDeps: { include: ["react", "react-dom/client", "react/jsx-dev-runtime"] },
   server: { host: "127.0.0.1", port: 0, hmr: false, ws: false, watch: null },

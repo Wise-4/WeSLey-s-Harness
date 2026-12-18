@@ -12,6 +12,8 @@ import { agent, methods, ndJsonStream } from "@agentclientprotocol/sdk/unstable"
 import type { RoleProfile, CommandSpec } from "../../packages/shared/src/index.js";
 import type { WorkContextDelivery, WorkAttemptReceipt, WorkContextSource } from "../../packages/shared/src/work-context.js";
 import { Store, type RoomRecord, type RoomEvent } from "../../packages/server/src/storage/store.js";
+import { addMainlineConstraints, recordMainlineProposal, recordMainlineReview, reviseMainline } from "../../packages/server/src/runtime/mainline-state.js";
+import { extractProposalOptions, resolveProposalOption } from "../../packages/shared/src/index.js";
 import { prepareWorkContext } from "../../packages/server/src/runtime/work-context.js";
 import { startDaemon } from "../../packages/server/src/index.js";
 
@@ -109,6 +111,45 @@ function bindRoom(store: Store, room: RoomRecord, requestEventId: number, source
   return updated;
 }
 
+function verifyMainline(store: Store, room: RoomRecord, roleId: string) {
+  const options = extractProposalOptions("方案 A：补监控；方案 B：新建分支")!;
+  assert.deepEqual(options.map(o => o.label), ["补监控", "新建分支"]);
+  const multiline = extractProposalOptions("A. 补打点\n  - 从 feat/uv 新建分支 feat/fix\n  - 覆盖六项\nB. 全局升级")!;
+  assert.equal(multiline[0]?.detail, "补打点\n- 从 feat/uv 新建分支 feat/fix\n- 覆盖六项");
+  assert.equal(resolveProposalOption([{id:"B",label:"A: 前端"}, ...options.slice(0, 1)], "A").option?.id, "A");
+  const payload = { options: options.map(o => ({ ...o, detail: "x".repeat(16000) })), selectedOptionId: "B" };
+  const propose = () => store.appendEvent(room, { kind: "work_proposed", actorType: "agent", actorId: roleId,
+    contentText: "长".repeat(1000), payload });
+  const first = propose();
+  const initial = recordMainlineProposal(undefined, first, payload).mainline;
+  assert.equal(initial.proposal?.selectedOptionId, undefined);
+  assert(!JSON.stringify(initial).includes("xxxx"));
+  const review = { stage: "proposal_review", proposalEventId: first.id, roleId, verdict: "disagree" as const, differences: ["只验证了旧版"] };
+  const event = store.appendEvent(room, { kind: "work_audit", actorType: "system", actorId: "daemon", contentText: "复核", payload: review });
+  const reviewed = recordMainlineReview(initial, event, review, roleId).mainline;
+  assert.equal(reviewed.reviews.length, 1);
+  const next = propose();
+  const current = recordMainlineProposal(reviewed, next, payload).mainline;
+  assert.equal(current.reviews.length, 0);
+  room.taskState.mainline = current;
+  const { sources } = promptPacket(prepareWorkContext(store, room, {
+    throughEventId: next.id, sourceEventIds: [first.id, event.id, next.id],
+  }).prompt);
+  const old = sources.find(s => s.eventId === first.id)!;
+  assert(old.truncated && Buffer.byteLength(old.text) <= 2048 && !old.text.includes("�"));
+  assert.equal(old.proposal?.options?.length, 2);
+  const historical = sources.find(s => s.eventId === event.id)!.review!;
+  assert.equal(historical.roleId, roleId);
+  assert.equal(historical.status, "superseded");
+  current.constraints = addMainlineConstraints(current, ["暂不推送", "排除 UV"], first.id);
+  const revised = addMainlineConstraints(current, ["把排除 UV 改为覆盖 UV"], next.id);
+  assert.deepEqual(revised.map(item => item.text), ["暂不推送", "覆盖 UV"]);
+  assert.equal(revised[1]?.replaces, first.id);
+  const changed = reviseMainline({ ...current, constraints: revised }, "@astra 把目标改为补齐下载验证", next.id);
+  assert.equal(changed.goal?.title, "补齐下载验证");
+  assert.deepEqual(changed.constraints, revised);
+}
+
 async function verify() {
   const root = await realpath(await mkdtemp(join(tmpdir(), "myharness-context-")));
   const repo = join(root, "repo");
@@ -148,6 +189,7 @@ async function verify() {
     const message = (text: string, payload: unknown, roleId = astra.id) => store!.appendEvent(room, { kind: "agent_message", actorType: "agent", actorId: roleId, contentText: text, payload });
     const system = (kind: "test_result" | "decision_requested" | "agent_artifact" | "briefing", text: string, payload: unknown) =>
       store!.appendEvent(room, { kind, actorType: "system", actorId: "daemon", contentText: text, payload });
+    verifyMainline(store, foreign, neon.id);
     const independent = store.appendEvent(store.getRoom(foreign.id)!, { kind: "human_message", actorType: "human", actorId: "operator", contentText: "foreignSourceMarker 双工作树" });
     store.indexMemory({ workspaceId: room.workspaceId, roomId: foreign.id, sourceEventId: independent.id,
       sourceKind: "conclusion", title: "Known foreign source", rawText: independent.contentText! });

@@ -12,6 +12,16 @@
 }
 .mh-conversation-overview { display: grid; gap: 9px; }
 .mh-conversation-overview h2 { overflow-wrap: anywhere; }
+.mh-mainline {
+  display: grid; min-width: 0; grid-template-columns: minmax(0, 1fr); gap: 9px;
+  margin-bottom: 17px;
+}
+.mh-mainline :is(header, small, p) { color: var(--muted); font-size: var(--fs-meta); }
+.mh-mainline p b { margin-right: 6px; color: var(--accent-ink); }
+.mh-mainline h2.mh-work-goal { font-size: 16px; line-height: 1.55; font-weight: 560; }
+.mh-mainline > button { justify-self: start; text-align: start; }
+.mh-settings-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
+.mh-work-history > .mh-current-work { margin-top: 20px; }
 .mh-conversation-overview > div, .mh-work-overview > header { color: var(--muted); font-size: 13px; gap: 7px; }
 .mh-reply-time {
   display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 10px;

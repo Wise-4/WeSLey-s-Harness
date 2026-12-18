@@ -25,7 +25,7 @@ import {
   type SessionConfigOption,
   type SessionNotification,
 } from "@agentclientprotocol/sdk/unstable";
-import { ProcessSupervisor } from "./process-supervisor.js";
+import { ProcessSupervisor } from "../../packages/server/src/process/process-supervisor.js";
 
 const run = promisify(execFile);
 const require = createRequire(import.meta.url);
@@ -272,26 +272,48 @@ async function probeAdapter(adapter: Adapter, cwd: string): Promise<void> {
   });
 }
 
-const adapters: Adapter[] = [
-  { name: "agy", command: executable("agy", process.env.MYHARNESS_AGY_EXECUTABLE), args: ["acp", "--stdio"] },
-  npmAdapter("codex-acp"),
-];
-if (await claudeAuthenticated()) adapters.push({ ...npmAdapter("claude-agent-acp"), optionalAuth: true });
-else console.log("[claude-agent-acp] skipped: local Claude CLI authentication unavailable");
+// 仅做接入验证。不要用 session/load 打开桌面线程，也不保留或转发历史正文。
+async function readHistory(sessionId: string) {
+  assert(sessionId, "usage: pnpm probe:acp --read <thread-id>");
+  let userChunks = 0, agentChunks = 0;
+  await withAdapter(npmAdapter("codex-acp"), process.cwd(), ({ sessionId: id, update }) => {
+    if (id !== sessionId) return;
+    if (update.sessionUpdate === "user_message_chunk" && update.content.type === "text") ++userChunks;
+    if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") ++agentChunks;
+  }, async peer => {
+    await peer.request("_session/read", { sessionId }, timed(setupTimeout));
+  });
+  console.log("Codex ACP read-only replay", { userChunks, agentChunks });
+}
 
-for (const adapter of adapters) {
-  const cwd = await mkdtemp(join(tmpdir(), "myharness-acp-"));
-  try {
-    await probeAdapter(adapter, cwd);
-  } catch (error) {
-    if (adapter.optionalAuth && error instanceof RequestError && error.code === RequestError.authRequired().code) {
-      console.log(`[${adapter.name}] blocked by ACP ${error.code} (authentication required after local auth status reported logged in)`);
-    } else {
-      const code = error instanceof RequestError ? ` ACP ${error.code}` : "";
-      console.error(`[${adapter.name}] FAIL${code}: ${error instanceof Error ? error.message : error}`);
-      process.exitCode = 1;
+if (process.argv[2] === "--read") {
+  await readHistory(process.argv[3] ?? "");
+} else {
+  await probeAdapters();
+}
+
+async function probeAdapters() {
+  const adapters: Adapter[] = [
+    { name: "agy", command: executable("agy", process.env.MYHARNESS_AGY_EXECUTABLE), args: ["acp", "--stdio"] },
+    npmAdapter("codex-acp"),
+  ];
+  if (await claudeAuthenticated()) adapters.push({ ...npmAdapter("claude-agent-acp"), optionalAuth: true });
+  else console.log("[claude-agent-acp] skipped: local Claude CLI authentication unavailable");
+
+  for (const adapter of adapters) {
+    const cwd = await mkdtemp(join(tmpdir(), "myharness-acp-"));
+    try {
+      await probeAdapter(adapter, cwd);
+    } catch (error) {
+      if (adapter.optionalAuth && error instanceof RequestError && error.code === RequestError.authRequired().code) {
+        console.log(`[${adapter.name}] blocked by ACP ${error.code} (authentication required after local auth status reported logged in)`);
+      } else {
+        const code = error instanceof RequestError ? ` ACP ${error.code}` : "";
+        console.error(`[${adapter.name}] FAIL${code}: ${error instanceof Error ? error.message : error}`);
+        process.exitCode = 1;
+      }
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
     }
-  } finally {
-    await rm(cwd, { recursive: true, force: true });
   }
 }

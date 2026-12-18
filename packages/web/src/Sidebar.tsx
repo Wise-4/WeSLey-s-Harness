@@ -208,7 +208,7 @@ function NavigationMenu({ menu, label, items, children, onDismiss }: { menu: Ope
   );
 }
 
-function StrataMark() {
+function StrawMark() {
   return <svg viewBox="0 0 20 20" width="20" height="20" fill="none" aria-hidden="true">
     <path d="M10 2.4 17 6.1 10 9.8 3 6.1 10 2.4Z" fill="currentColor" />
     <path d="m3 9.4 7 3.7 7-3.7" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" opacity=".68" />
@@ -252,8 +252,8 @@ export function Sidebar({
     <aside className="harness-sidebar" aria-label="工作区与房间导航">
       <div className="harness-brand">
         <span className="harness-brand-identity">
-          <span className="harness-brand-mark" aria-hidden="true"><StrataMark /></span>
-          <span className="harness-brand-name">Strata</span>
+          <span className="harness-brand-mark" aria-hidden="true"><StrawMark /></span>
+          <span className="harness-brand-name">Straw</span>
         </span>
         {onCollapseSidebar && <button type="button" className="icon-button harness-brand-collapse"
           aria-label="收起侧栏" title="收起侧栏 (⌘\)" onClick={onCollapseSidebar}>

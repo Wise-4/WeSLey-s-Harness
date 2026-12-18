@@ -394,7 +394,6 @@
 .mh-message-markdown tbody tr:hover { background: var(--elevated); }
 .mh-message-markdown hr { height: 1px; margin: 1em 0; border: 0; background: var(--line); }
 
-.mh-message-actions { display: flex; align-items: center; min-height: 24px; margin-top: 4px; }
 
 .mh-message-note {
   display: inline-flex;

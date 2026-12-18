@@ -406,20 +406,6 @@
 .harness-folder-details form .harness-field { flex: 1; margin: 0; }
 
 .harness-folder-confirm { display: grid; gap: 7px; padding-top: 4px; }
-.harness-folder-selection { display: grid; gap: 5px; }
-
-.harness-folder-selection p {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  margin: 0;
-  color: var(--accent-ink);
-  font-size: var(--fs-control);
-}
-
-.harness-folder-selection p svg { flex: none; }
-.harness-folder-selection p span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .harness-directory-picker small[data-registered] {
   flex: none;
   padding: 1px 5px;

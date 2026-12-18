@@ -1,0 +1,75 @@
+# Straw 系统架构总览
+
+[文档总目录](../README.md) · [现行契约](../contracts/README.md) · [记忆与检索](MEMORY-RETRIEVAL.md) · [产品蓝图](../vision/PRODUCT-BLUEPRINT.md) · [当前任务](../../TASKS.md)
+
+> **如何阅读本文件**：第 1–3 节描述**当前代码现状（As-Is）**，供定位模块与理解数据流；第 4 节写明**已定型的目标架构红线（Target Guardrails）**，所有重构与新功能必须向该边界收敛，落地进度见 [Phase 1 施工图](../plans/phase-1-foundation.md)。
+
+---
+
+## 1. 系统总览与数据流（As-Is）
+
+Straw 是本地运行的个人多 Agent 工程工作台（Node.js `>= 22.13` + TypeScript ESM + 内置 `node:sqlite` + `@agentclientprotocol/sdk` + React/Vite）。守护进程独占本地数据目录并作为控制面真相源。
+
+```mermaid
+flowchart LR
+    UI["Web 工作台 (React/Vite)"] -->|HTTP / WS| Transport["Transport (HTTP/WS/MCP)"]
+    Transport --> Runtime["RoomRuntime & Organization"]
+    Runtime -->|事务与状态| Store[("SQLite Store")]
+    Runtime -->|角色会话| Runner["TurnRunner & ACP Pool"]
+    Runtime -->|隔离与交付| Delivery["DeliveryService & GitGuard"]
+    Runner -->|ACP stdio| Host["本机模型宿主 (Codex/Claude/Agy)"]
+    Host -->|当轮 MCP 令牌| Transport
+    Delivery --> Trees["受管 Git 工作树"]
+    Runner -->|受管进程树| Proc["ProcessSupervisor"]
+```
+
+---
+
+## 2. 源码定位表（按改哪里找入口）
+
+| 分层 | 核心模块 | 当前职责 | 备注（Phase 1 演进） |
+| --- | --- | --- | --- |
+| **共享层** `packages/shared/src/` | [index.ts](../../packages/shared/src/index.ts) · [mainline.ts](../../packages/shared/src/mainline.ts) · [room.ts](../../packages/shared/src/room.ts) · [conversation-work.ts](../../packages/shared/src/conversation-work.ts) · [delegation.ts](../../packages/shared/src/delegation.ts) | 跨端类型、主线契约、对话意图与委派纯函数（零 Node 依赖） | 待清理子模块反向导入 `index.ts` 导致的循环依赖 |
+| **传输层** `packages/server/src/transport/` | [http-server.ts](../../packages/server/src/transport/http-server.ts) · [mcp-bridge.ts](../../packages/server/src/transport/mcp-bridge.ts) · [role-presets.ts](../../packages/server/src/transport/role-presets.ts) · [room-files.ts](../../packages/server/src/transport/room-files.ts) | REST 路由、WS 推送、当轮 MCP 令牌桥接、安全文件浏览与角色预设探测 | 待拆路由、移除 V8 归档直连、抽离访问鉴权薄层 |
+| **编排层** `packages/server/src/runtime/` | [room-runtime.ts](../../packages/server/src/runtime/room-runtime.ts) · [organization.ts](../../packages/server/src/runtime/organization.ts) · [mainline-state.ts](../../packages/server/src/runtime/mainline-state.ts) · [work-proposals.ts](../../packages/server/src/runtime/work-proposals.ts) · [work-plan.ts](../../packages/server/src/runtime/work-plan.ts) | 消息分发、主线维护、提案核对、多阶段工程调度、并行派工、独立审查与发布 | 待按域拆分上帝类、引入每房间串行队列、移除 Neon 前台态 |
+| **执行与上下文** `packages/server/src/runtime/` | [turn-runner.ts](../../packages/server/src/runtime/turn-runner.ts) · [work-context.ts](../../packages/server/src/runtime/work-context.ts) · [permission-policy.ts](../../packages/server/src/runtime/permission-policy.ts) · [delivery-service.ts](../../packages/server/src/runtime/delivery-service.ts) | 单回合执行、上下文裁剪、工具权限门禁、Git 交付协调 | 待拆分 `runRoleAttempt` 并去除个人插件硬编码 |
+| **记忆与检索** `packages/server/src/runtime/` & `storage/` | [retention.ts](../../packages/server/src/runtime/retention.ts) · [turn-memory.ts](../../packages/server/src/runtime/turn-memory.ts) · [recall.ts](../../packages/server/src/runtime/recall.ts) · [task-memory.ts](../../packages/server/src/runtime/task-memory.ts) · [handoff.ts](../../packages/server/src/runtime/handoff.ts) · [memory-profiles.ts](../../packages/server/src/storage/memory-profiles.ts) | 偏好/事实沉淀、本轮权限召回、工作经验聚合、跨会话只读接手 | 详见 [MEMORY-RETRIEVAL.md](MEMORY-RETRIEVAL.md)；待收口为 SQLite 单真相 |
+| **持久化层** `packages/server/src/storage/` | [store.ts](../../packages/server/src/storage/store.ts) · [schema.ts](../../packages/server/src/storage/schema.ts) · [task-index.ts](../../packages/server/src/storage/task-index.ts) · [knowledge.ts](../../packages/server/src/storage/knowledge.ts) | SQLite 建表、原位迁移、事件/房间/队列/知识/工作经验读写 | 待按业务域拆分 `store.ts`（127 方法），消除反向引用 `runtime` |
+| **底层基础设施（稳固，保持）** | [acp/](../../packages/server/src/acp/acp-session-pool.ts) · [git/](../../packages/server/src/git/git-guard.ts) · [process/](../../packages/server/src/process/process-supervisor.ts) | ACP stdio 会话池、Git Worktree 隔离与防脏树保护、跨平台进程树强杀 | **已验证稳固的核心地基，重构期严禁推倒重写** |
+| **前端工作台** `packages/web/src/` | [App.tsx](../../packages/web/src/App.tsx) · [ChatTimeline.tsx](../../packages/web/src/ChatTimeline.tsx) · [Composer.tsx](../../packages/web/src/Composer.tsx) · [Inspector.tsx](../../packages/web/src/Inspector.tsx) · [RoomProgress.tsx](../../packages/web/src/RoomProgress.tsx) · [use-room.ts](../../packages/web/src/use-room.ts) · [use-timeline-window.ts](../../packages/web/src/use-timeline-window.ts) | 三栏工作台、虚拟时间线（稳固）、进展与 Diff 审阅、WS 状态同步 | 待按业务域分目录、拔除定时轮询、收敛全局样式前缀 |
+
+---
+
+## 3. 现行核心链路摘要（As-Is）
+
+1. **房间主线与授权闭环**：[mainline-state.ts](../../packages/server/src/runtime/mainline-state.ts) 与来源事件在同一 SQLite 事务写入 `TaskState.mainline`（保存目标、有效约束、现行方案、未决复核、当轮授权和条件核对）。[work-proposals.ts](../../packages/server/src/runtime/work-proposals.ts) 校验候选版本与 Git 基线；正式执行由授权纪元（`mandateEpoch`）和验收版本（`acceptanceRevision`）双重保护，防止过期回执或旧操作越权写入。
+2. **隔离执行与真实交付**：[delivery-service.ts](../../packages/server/src/runtime/delivery-service.ts) 与 [git-guard.ts](../../packages/server/src/git/git-guard.ts) 为任务创建受管 worktree，并行子任务从冻结基线独立执行后收回本地 Git 对象合并；守护进程核验验证前后的 HEAD、索引与工作树快照一致，独立审查在私有检出上进行，本地合入默认分支必须经 `git merge-tree` 预检与用户显式确认。
+3. **会话与恢复**：直聊会话记在 `room_dialogue_sessions`，工程写者记在 `room_role_sessions`；独立审查与并行子实例使用隔离会话，不污染写者检查点。主动停止先撤销当轮 MCP 令牌，再通过 [process-supervisor.ts](../../packages/server/src/process/process-supervisor.ts) 核验进程树退出（POSIX 独立进程组 / Windows `taskkill /T /F`）。
+4. **前端渲染与状态同步**：[use-timeline-window.ts](../../packages/web/src/use-timeline-window.ts) 维护虚拟滚动与像素锚点；房间与工作区各用独立 WS 接收增量帧。详见 [api-and-ws.md](../contracts/api-and-ws.md)。
+
+---
+
+## 4. 目标架构红线（Target Guardrails，自 Phase 1 起生效）
+
+所有重构与后续迭代必须遵守以下 6 条硬约束，任何偏离需先获得操作者明确确认：
+
+1. **单主脑职责模型（Single Brain）**
+   - **Astra** 为唯一工程主脑与交付负责人，负责规划、派工、整合、技术正确性审计与分歧裁决。
+   - **Neon / Gemini 系列**不再承担前台接待或任务主权（移除 `phase: "neon"`、`planWithNeon`、`assign_astra`、`takeoverProposalId`），专注三件事：**只读技术解说、对 Astra 方案的独立补充与挑刺、交付前的独立工程质量复检**（以及用户显式点名的独立文档/单次任务）。
+2. **严格单向依赖，零循环依赖**
+   - `packages/shared`：零 Node 依赖，内部按领域分文件且严禁子模块反向导入 `index.ts`；其他包一律通过 `@myharness/shared` 引用，禁止越界相对路径导入。
+   - `packages/server`：严格保持 `transport → runtime → {storage, acp, git, process}` 单向依赖；共享错误类型（如 `HttpError`）下沉至独立基础模块，禁止 `storage` 反向引用 `runtime` 或 `acp`，禁止 `runtime` 反向引用 `transport`。
+   - 模块体积警戒线：重构后核心业务文件原则上控制在 **600 行以内**，单函数不超过 150 行。
+3. **每房间串行命令队列与单写者存储**
+   - 对同一房间的状态变更命令（消息入队、授权、纠偏、停止、恢复、交付）统一进入每房间串行队列，替代分散的手动乐观重读检查。
+   - 守护进程主连接为 SQLite **唯一写者**；禁止子进程/Worker 直接打开第二条可写 `DatabaseSync` 连接（如 `semantic-worker.mjs` 仅负责计算，由主进程统一落库）。
+4. **SQLite 唯一真相的极简三层记忆演进**
+   - 记忆演进收敛为三层：**L1 活主线（目标/约束/验收矩阵/证据指针）**、**L2 经验证经验（仅在验收或分歧裁决后沉淀）**、**L3 偏好与项目规则（数据库表行历史替代磁盘字节偏移撤销）**。逐步淘汰磁盘 Markdown 双写真相与 V8 独立归档链路。
+5. **面向未来手机同步的 5 条低成本地基约束**
+   - **业务态迁出 `localStorage`**：房间已读游标、默认团队、通知偏好与待决状态存服务端 SQLite；浏览器本地仅保留纯视口偏好（栏宽、折叠、字体、输入草稿）。
+   - **服务端 ViewModel（瘦客户端）**：主线摘要卡片、待决事项、验收矩阵由服务端统一投影下发，前端不重复推导状态机逻辑。
+   - **事件游标流替代轮询**：移除前端定时轮询（房间列表/Diff），WS 补齐断线增量同步能力。
+   - **隔离 `transport/` 访问与鉴权薄层**：把监听地址策略与 Token/Cookie 鉴权抽离为独立中间件（默认仍为本地 `127.0.0.1` 免登；未来开启 LAN/Tailscale 时零业务改动）。
+   - **独立分级通知出口（AttentionRouter）**：把通知按 `P0 需决策/阻断`、`P1 阶段交付`、`P2 静默进展` 分级，桌面提醒与未来手机推送共用同一出口。
+6. **克制与反过度设计**
+   - 明确不做：原生 C++ addon、全量 Rust 重写、云端多租户同步服务、离线 CRDT、无人值守无限模型辩论。

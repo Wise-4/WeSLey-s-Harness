@@ -3,7 +3,7 @@ import { ArrowLeft, Braces, Check, ChevronRight, Copy, File, FileCode2, FileText
 import { useEffect, useRef, useState } from "react";
 import type { RoomFileContent, RoomFileDirectory, RoomFileSearch, RoomFileSource, WorkspaceProject } from "@myharness/shared";
 import { api, errorText, roomPath } from "./api.js";
-import { MessageMarkdown } from "./Chat.js";
+import { MessageMarkdown } from "./MessageMarkdown.js";
 import { CodeBlock } from "./CodeBlock.js";
 import type { RoomDetail } from "./types.js";
 

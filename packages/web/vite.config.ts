@@ -36,6 +36,10 @@ export default defineConfig(({ command }) => {
 
   return {
     plugins,
+    // 输入框异步加载。让所有 CodeMirror 入口在同一轮预构建，共用同一个 EditorState。
+    optimizeDeps: {
+      include: ["@codemirror/commands", "@codemirror/lang-markdown", "@codemirror/language", "@codemirror/state", "@codemirror/view"],
+    },
     server: {
       host: loopback,
       port: port("MYHARNESS_WEB_PORT", 5189),

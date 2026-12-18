@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
-import { ProcessSupervisor } from "./process-supervisor.js";
+import { ProcessSupervisor } from "../../packages/server/src/process/process-supervisor.js";
 
 const run = promisify(execFile);
 

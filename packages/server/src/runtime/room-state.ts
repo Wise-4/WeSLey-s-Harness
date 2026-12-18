@@ -14,6 +14,8 @@ export interface RoomStateOperations {
   available(room: RoomRecord): void;
   releaseMaintenance(roomId: string): void;
   change(room: RoomRecord, status: RoomStatus, patch: Partial<TaskState>, event?: RoomEventInput, persist?: () => void): RoomRecord;
+  appendWithState(room: RoomRecord, status: RoomStatus, event: RoomEventInput,
+    patch: (event: RoomEvent) => Partial<TaskState>): { event: RoomEvent; room: RoomRecord };
   append(room: RoomRecord, input: RoomEventInput, conclusion?: boolean): RoomEvent;
   emit(roomId: string, type: WsEnvelope["type"], payload: unknown): void;
 }

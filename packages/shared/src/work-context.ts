@@ -1,5 +1,6 @@
 import type { CommandSpec, ExecutionNode, GitSnapshot, StoredEventKind } from "./index.js";
 import type { EngineeringCoverage } from "./engineering.js";
+import type { MainlineReview, MainlineProposal } from "./mainline.js";
 
 /** Only public event fields are included; raw payloads and model thought blocks stay out. */
 export interface WorkContextSource {
@@ -17,6 +18,11 @@ export interface WorkContextSource {
     diffReview?: { noteIds: string[]; version: string; head: string };
     sourceEventIds?: number[];
   };
+  /** Structured proposal metadata survives the per-source text preview budget. */
+  proposal?: Pick<MainlineProposal, "eventId" | "options" | "selectedOptionId"> & {
+    version?: number; basedOnEventId?: number; status?: MainlineProposal["status"];
+  };
+  review?: MainlineReview;
   evidence?: {
     turnId?: string;
     nodeId?: string;
@@ -37,6 +43,11 @@ export interface WorkContextSource {
     kind?: "diagnosis" | "poc" | "change";
     experiment?: { expectation: string; observation: string; scope: string };
     findings?: string[];
+    satisfied?: boolean;
+    detail?: string;
+    requestEventId?: number;
+    proposalVersion?: number;
+    selectedOptionId?: string;
   };
 }
 

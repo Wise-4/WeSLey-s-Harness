@@ -55,7 +55,8 @@ const server = await createServer({
 let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
 let data = "";
 try {
-  const { Composer, ChatTimeline } = await server.ssrLoadModule("/src/Chat.tsx");
+  const { Composer } = await server.ssrLoadModule("/src/Composer.tsx");
+  const { ChatTimeline } = await server.ssrLoadModule("/src/ChatTimeline.tsx");
   const { Dialogs } = await server.ssrLoadModule("/src/Dialogs.tsx");
   const { Sidebar } = await server.ssrLoadModule("/src/Sidebar.tsx");
   const { ProfileDialog } = await server.ssrLoadModule("/src/Profile.tsx");
@@ -240,7 +241,7 @@ try {
   assert(!sidebar.includes('data-group="idle"') && !sidebar.includes("harness-team-list"));
   assert(sidebar.includes("演示房间") && sidebar.includes("个人资料") && sidebar.includes("小林"));
   assert(sidebar.includes("有未读消息") && sidebar.includes("团队配置"));
-  assert(sidebar.includes("Strata") && sidebar.includes('aria-label="收起侧栏"') && sidebar.includes("harness-brand-mark"));
+  assert(sidebar.includes("Straw") && sidebar.includes('aria-label="收起侧栏"') && sidebar.includes("harness-brand-mark"));
 
   const profileDialog = renderToStaticMarkup(createElement(ProfileDialog, {
     profile: { name: "小林", avatar: "prism" }, onSave: () => {}, onClose: () => {},

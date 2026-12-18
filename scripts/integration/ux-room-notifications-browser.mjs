@@ -87,14 +87,14 @@ try {
 
   await page.goto(web.resolvedUrls.local[0] + "?workspace=primary&room=a");
   await waitForHeading(front.title);
-  await waitForTitle("Front A · Strata");
+  await waitForTitle("Front A · Straw");
   await waitForSocket(1);
   assert.deepEqual(roomConnections, ["a"]);
   await counts(0, 0);
   frame(back, 1, undefined, undefined, "awaiting_approval", "decision");
   frame(back, 2, 26, "approval", "awaiting_approval", "decision");
   await page.getByText("等待你拍板").waitFor();
-  await waitForTitle("(1) Front A · Strata");
+  await waitForTitle("(1) Front A · Straw");
   await counts(1, 0);
 
   frame(back, 2, 26, "approval");
@@ -109,7 +109,7 @@ try {
   await counts(2, 1);
   await page.evaluate(() => window.notificationTest.toasts.at(-1).onclick());
   await waitForHeading(back.title);
-  await waitForTitle("Background B · Strata");
+  await waitForTitle("Background B · Straw");
   assert.deepEqual(roomConnections, ["a", "b"]);
 
   frame(back, 5, 29, "failure", "paused", "decision");
@@ -117,10 +117,10 @@ try {
   await counts(2, 1);
   await changeVisibility(false);
   frame(back, 6, 30, "failure", "paused", "decision");
-  await waitForTitle("(1) Background B · Strata");
+  await waitForTitle("(1) Background B · Straw");
   await counts(3, 2);
   await changeVisibility(true);
-  await waitForTitle("Background B · Strata");
+  await waitForTitle("Background B · Straw");
 
   const more = page.getByRole("button", { name: "更多房间操作" });
   await more.click();
@@ -130,7 +130,7 @@ try {
   await page.getByText("任务已通过终审，等待合入").waitFor();
   await counts(4, 2);
   await page.getByRole("button", { name: "关闭房间通知" }).click();
-  await waitForTitle("Background B · Strata");
+  await waitForTitle("Background B · Straw");
   await page.evaluate(() => {
     window.notificationTest.permission = "default";
     window.dispatchEvent(new Event("focus"));
@@ -141,11 +141,11 @@ try {
   await page.keyboard.press("Escape");
   frame(other, 2, 32, "failure", "paused", "decision");
   await page.getByText("任务遇到异常，等待处理").waitFor();
-  await waitForTitle("(1) Background B · Strata");
+  await waitForTitle("(1) Background B · Straw");
   await counts(4, 2);
   await page.getByRole("button", { name: "打开房间" }).click();
   await waitForHeading(other.title);
-  await waitForTitle("Cross-workspace C · Strata");
+  await waitForTitle("Cross-workspace C · Straw");
   assert.equal(new URL(page.url()).searchParams.get("workspace"), "other");
   assert.deepEqual(roomConnections, ["a", "b", "c"]);
   assert.equal(aggregate.length, 2);

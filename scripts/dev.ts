@@ -20,7 +20,7 @@ process.once("SIGTERM", stop);
 
 let web: ProcessSupervisor | undefined;
 const daemon = await startDaemon(dataDir, port);
-console.log(`myHarness daemon listening ${daemon.url}`);
+console.log(`Straw daemon listening ${daemon.url}`);
 try {
   if (!stopping.signal.aborted) {
     web = new ProcessSupervisor(process.execPath, [viteEntry], {

@@ -8,7 +8,7 @@ import { buildSearchMatch, indexSearchText } from "../../packages/server/src/sto
 /**
  * 从指定 V8 SQLite 只读库生成独立的公开对话历史索引。
  *
- * 不写入 myHarness 主库，不注册工作区，不创建可执行会话，也不读取任务状态、
+ * 不写入 Straw 主库，不注册工作区，不创建可执行会话，也不读取任务状态、
  * 凭据、模型状态或角色配置。只收录操作者消息、公开回复和公开简报；跳过进度、
  * 旁聊、内部记录、审批/回执载荷和敏感文本。重复执行按事件 ID 与内容哈希去重。
  *

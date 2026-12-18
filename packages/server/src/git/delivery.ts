@@ -267,7 +267,7 @@ async function withDeliveryRefs<T>(root: string, hooksPath: string, plan: Delive
   apply: (publish: () => Promise<void>) => Promise<T>): Promise<T> {
   const { defaultRef, taskRef, preview } = plan;
   const launch = gitProcess(root, ["-c", "core.filesRefLockTimeout=1000", "-c", "core.packedRefsTimeout=1000",
-    "update-ref", "-m", "myHarness local delivery", "--stdin"], { hooksPath, isolated: true });
+    "update-ref", "-m", "Straw local delivery", "--stdin"], { hooksPath, isolated: true });
   const child = spawn("git", launch.args, { ...launch.options, stdio: ["pipe", "pipe", "ignore"] });
   const closed = once(child, "close") as Promise<[number | null, NodeJS.Signals | null]>;
   void closed.catch(() => undefined);
@@ -322,8 +322,8 @@ export async function mergeDelivery(workspace: DeliveryRepository, task: Verifie
       throw error;
     })).trim();
     const identity = mode === "merge_commit" ? await Promise.all([author("user.name"), author("user.email")]) : [];
-    const target = mode === "fast_forward" ? taskHead : (await git(root, ["-c", "user.name=" + (identity[0] || "myHarness"),
-      "-c", "user.email=" + (identity[1] || "myharness@localhost"), "commit-tree", "--no-gpg-sign", plan.tree,
+    const target = mode === "fast_forward" ? taskHead : (await git(root, ["-c", "user.name=" + (identity[0] || "Straw"),
+      "-c", "user.email=" + (identity[1] || "straw@localhost"), "commit-tree", "--no-gpg-sign", plan.tree,
       "-p", defaultHead, "-p", taskHead, "-m", "Merge " + task.taskBranch], options)).trim();
     await withDeliveryRefs(root, directory, plan, target, async (publish) => {
       await checkMainChanges(root, indexFile, defaultHead, target);
@@ -342,7 +342,7 @@ export async function mergeDelivery(workspace: DeliveryRepository, task: Verifie
         published = true;
         await installIndex();
       } catch (cause) {
-        if (published) await git(root, ["update-ref", "-m", "myHarness delivery index update failed", plan.defaultRef, defaultHead, target], options);
+        if (published) await git(root, ["update-ref", "-m", "Straw delivery index update failed", plan.defaultRef, defaultHead, target], options);
         await installTree(defaultHead);
         throw new GitConflictError("Git could not finish the local delivery", { cause });
       }

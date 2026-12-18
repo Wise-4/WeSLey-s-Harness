@@ -12,7 +12,9 @@ const server = await createServer({
   server: { middlewareMode: true, hmr: false, ws: false, watch: null, preTransformRequests: false },
 });
 try {
-  const { MessageMarkdown, Composer, ChatTimeline } = await server.ssrLoadModule("/src/Chat.tsx");
+  const { MessageMarkdown } = await server.ssrLoadModule("/src/MessageMarkdown.tsx");
+  const { Composer } = await server.ssrLoadModule("/src/Composer.tsx");
+  const { ChatTimeline } = await server.ssrLoadModule("/src/ChatTimeline.tsx");
   const { RoleAvatar } = await server.ssrLoadModule("/src/Avatar.tsx");
   const role: RoleProfile = { id: "astra", handle: "astra", displayName: "Astra", avatar: "prism",
     acpCommand: "fixture", acpArgs: [], rolePrompt: "Fixture", profileVersion: 1, defaultAccess: "discuss" };

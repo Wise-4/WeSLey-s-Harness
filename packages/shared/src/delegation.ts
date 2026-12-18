@@ -59,7 +59,7 @@ export function delegationIntent(raw: string, roles: readonly Role[], recipient:
   if (!/(?:实现|完成|动手|修复|修改|编码|写代码|落地|开发|更新|改造|迁移|重构|新建|开工|去做|做一下|去搞|去把|去改|执行|编写|implement|fix\b|build\b|update\b)/iu.test(task) ||
       /^(?:去|负责|来|先)?\s*(?:看看|看下|查|分析|调查|研究|评估|审查|解释|讨论|review|审计|检查|核实|复核|给出方案)/iu.test(task)) return;
   let reviewerRoleId = reviewFirst ? recipient.id : undefined;
-  const review = /^(?:(?:来|负责|进行|做|独立|最终|严格|再|代码|去)\s*)*(?:review\b|审查|审核|复核|审计|评审)/iu;
+  const review = /^(?:(?:来|负责|进行|做|独立|最终|严格|再|代码|去)\s*)*(?:review\b|审查|审核|复核|审计|评审|审阅|审(?:一下)?(?=$|[\s，,。；;]))/iu;
   for (const m of task.matchAll(/(?:交给?|由|给|让|请|再|完成后|做完后?|[，,；;。\n]|\bthen\s+)\s*/giu)) {
     const tail = task.slice(m.index + m[0].length);
     const candidate = tail.startsWith("你") ? {id:recipient.id,rest:tail.slice(1).trimStart()} : roleAt(tail);
@@ -74,5 +74,5 @@ export function delegationIntent(raw: string, roles: readonly Role[], recipient:
   const name = create && /^\s*(?:命名为|名为|叫|[：:=])?\s*[\x60]?([A-Za-z0-9._-][A-Za-z0-9._/-]*)/u.exec(text.slice(create.index+create[0].length))?.[1];
   const base = /(?:从|基于|from\s+)\s*[\x60]?([A-Za-z0-9][\w./-]*)/iu.exec(text)?.[1];
   return {delegation, newBranch:create ? name ?? "" : undefined, baseBranch:base,
-    continuePlan: /(?:这(?:个|份)?|该|上面|上次|之前|前面|刚才|上述|按|照)(?:的|原|独立)?(?:方案|任务|计划|分支|branch)/iu.test(body)};
+    continuePlan: /^做[，,。\s]/u.test(task) || /(?:这(?:个|份)?|该|上面|上次|之前|前面|刚才|上述|按|照)(?:的|原|独立)?(?:方案|任务|计划|分支|branch)/iu.test(body)};
 }

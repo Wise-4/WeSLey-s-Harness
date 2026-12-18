@@ -1,4 +1,4 @@
-"""Rebuild completed-wave worker evidence from a read-only myHarness SQLite snapshot."""
+"""Rebuild completed-wave worker evidence from a read-only Straw SQLite snapshot."""
 from __future__ import annotations
 
 import argparse

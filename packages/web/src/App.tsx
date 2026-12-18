@@ -5,9 +5,10 @@ import { isRoomActivity, type DecisionInput, type DeleteResult, type GitSnapshot
   type DeliveryPreview, type DeliveryResult, type RoomActivityUpdate, type RoomResumeInput, type RoomStatus, type StopTurnResult, type TeamConfig, type WorkspaceSettingsUpdate, type WsEnvelope } from "@myharness/shared";
 import type { SearchSelection } from "./RoomSearch.js";
 import { api, ApiError, errorText, roomPath, workspacePath, workspaceRooms } from "./api.js";
-import type { ChatDisplay, CollapseAllSignal, ComposerHandle } from "./Chat.js";
+import type { ChatDisplay, CollapseAllSignal } from "./ChatTimeline.js";
+import type { ComposerHandle } from "./Composer.js";
 import type { StageRequest } from "./Inspector.js";
-import { Dialogs, type DialogRequest } from "./Dialogs.js";
+import type { DialogRequest } from "./Dialogs.js";
 import { readDefaultTeam, readOperatorProfile, readPreference, readPreferenceObject, readSidebarCollapsed,
   saveOperatorProfile, savePreference, saveSidebarCollapsed, type OperatorProfile } from "./preferences.js";
 import { RoomNotificationButtons, RoomNotificationToast, useRoomNotifications } from "./RoomNotifications.js";
@@ -31,11 +32,12 @@ function readChatDisplay(): ChatDisplay {
 }
 
 const selectionKey = "myharness.selection";
+const Dialogs = lazy(() => import("./Dialogs.js").then(({ Dialogs }) => ({ default: Dialogs })));
 const MemorySearch = lazy(() => import("./Memory.js").then(({ MemorySearch }) => ({ default: MemorySearch })));
 const ProfileDialog = lazy(() => import("./Profile.js").then(({ ProfileDialog }) => ({ default: ProfileDialog })));
 const OperatorInstructionsEditor = lazy(() => import("./OperatorInstructions.js").then(({ OperatorInstructionsEditor }) => ({ default: OperatorInstructionsEditor })));
-const ChatTimeline = lazy(() => import("./Chat.js").then(({ ChatTimeline }) => ({ default: ChatTimeline })));
-const Composer = lazy(() => import("./Chat.js").then(({ Composer }) => ({ default: Composer })));
+const ChatTimeline = lazy(() => import("./ChatTimeline.js").then(({ ChatTimeline }) => ({ default: ChatTimeline })));
+const Composer = lazy(() => import("./Composer.js").then(({ Composer }) => ({ default: Composer })));
 const Inspector = lazy(() => import("./Inspector.js").then(({ Inspector }) => ({ default: Inspector })));
 const CommandPalette = lazy(() => import("./CommandPalette.js"));
 const TerminalDrawer = lazy(() => import("./TerminalDrawer.js"));
@@ -321,7 +323,7 @@ export function App() {
     useRoom(roomId, inspector && diffVisible, historyTarget ?? source);
   const plan = useProposal(room?.openingHistory ? undefined : room);
   const documentTitle = room?.title ?? selectedRoom?.title;
-  const notifications = useRoomNotifications(roomId, documentTitle ? `${documentTitle} · Strata` : "Strata", readActivity, openRoomNotice);
+  const notifications = useRoomNotifications(roomId, documentTitle ? `${documentTitle} · Straw` : "Straw", readActivity, openRoomNotice);
   const observeRoomActivity = useEffectEvent(notifications.observe);
   const busy = !!room?.openingHistory || !!roomId && busyRooms.has(roomId);
   const visibleRoom = useRef(roomId);
@@ -772,8 +774,8 @@ export function App() {
     const {taskSourceEventId, mandateEpoch:expectedEpoch, organization} = room.taskState;
     if (organization && organization.phase !== "done" && taskSourceEventId) {
       setDialog({kind:"endTask", room, input:{expectedEpoch,taskSourceEventId}});
-    } else if (plan.proposal) {
-      setDialog({kind:"endTask", room, input:{expectedEpoch,proposalEventId:plan.proposal.eventId}});
+    } else if (plan.eventId) {
+      setDialog({kind:"endTask", room, input:{expectedEpoch,proposalEventId:plan.eventId}});
     }
   }
 
@@ -871,7 +873,7 @@ export function App() {
     try {
       await roomAction("/messages", draft);
     } catch (error) {
-      if (draft.proposal && visibleRoom.current === roomId && error instanceof ApiError && error.status === 409) {
+      if ((draft.proposal || draft.proposalRef) && visibleRoom.current === roomId && error instanceof ApiError && error.status === 409) {
         setAlert({ tone: "error", text: error.message, roomId });
         refresh();
         plan.reload();
@@ -978,8 +980,8 @@ export function App() {
           {headline && <button className="status-badge" type="button" aria-label="查看房间状态" title="查看进展和待处理事项" onClick={openPlan} data-status={headline.status}>
             <i className="status-dot" /><span role="status" aria-label="房间状态" data-status={headline.status}>{headline.label}</span>
             {!!room?.queue?.length && <small>排队 {room.queue.length}</small>}</button>}
-          {!inspector && plan.proposal && <button type="button" className="button secondary mh-header-plan" onClick={openPlan}
-            aria-label={`核对方案 #${plan.proposal.seq} 和执行目标`}>核对方案</button>}
+          {!inspector && plan.eventId && <button type="button" className="button secondary mh-header-plan" onClick={openPlan}
+            aria-label={plan.proposal ? `核对方案 #${plan.proposal.seq} 和执行目标` : "查看当前方案"}>查看方案</button>}
           {workspace && <button className="icon-button mh-memory-toggle" type="button" onClick={() => setMemoryOpen(true)}
             aria-label="搜索项目记忆" title="搜索项目记忆 (⌘K 可打开命令面板)"><Search size={17} aria-hidden="true" /></button>}
           {running && <button className="button stop-button" type="button" aria-label="全部停止" title="全部停止" onClick={stop} disabled={busy || headerRoom?.status === "stopping"}>
@@ -1032,7 +1034,7 @@ export function App() {
                 onClick={() => setDialog({kind: "reading"})}><Type size={16} /></button>}
               stoppingTurnIds={stoppingTurns} onStopTurn={stopTurn} busy={busy}
               onLoadHistory={loadHistory} onDecide={room.taskState.processCheck ? undefined : decide} onOpenStage={openTimelineStage} collapseAllSignal={collapseAll}
-              proposalId={plan.proposal?.eventId} onShowPlan={openPlan} onTaskDiff={openTaskDiff}
+              proposalId={plan.eventId} onShowPlan={openPlan} onTaskDiff={openTaskDiff}
               onSend={selectedArchived ? undefined : send} onQuote={selectedArchived ? undefined : quoteReply} />
             {selectedArchived ? <div className="mh-composer-wrap">
               <div className="mh-composer">
@@ -1065,7 +1067,7 @@ export function App() {
       {inspector && room && <Suspense fallback={null}>
         <Inspector room={room} plan={plan} onEndTask={openEndTask} archived={selectedArchived} onSend={send} onResume={() => resume({ target: "organization" })}
           chatRight={chatRight} onTop={setWorkTop} onRecords={setWorkRecords}
-          notices={<Notices room={room} roles={roles} onEndTask={openEndTask} busy={busy} hasProposal={plan.loading || !!plan.proposal}
+          notices={<Notices room={room} roles={roles} onEndTask={openEndTask} busy={busy} hasProposal={plan.loading || !!plan.eventId}
             onResume={resume} onAsk={() => { if (!wide) setInspector(false); composer.current?.focus(); }}
             onModel={openRoleModel} onTeam={openTeam} onDismiss={dismissNotice}
             onRecheck={() => { void roomAction("/recheck-processes", {}).catch(() => {}); }}

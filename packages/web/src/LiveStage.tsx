@@ -4,7 +4,7 @@ import type { AgentHistoryDetail, AgentHistoryEntry, AgentHistoryPage, AgentPart
 import { compactDuration } from "./ActivityRail.js";
 import { api, errorText, roomPath } from "./api.js";
 import { RoleAvatar } from "./Avatar.js";
-import { MessageMarkdown } from "./Chat.js";
+import { MessageMarkdown } from "./MessageMarkdown.js";
 import type { RoomDetail } from "./types.js";
 
 const nodeStatuses: Record<ExecutionNode["status"], string> = {

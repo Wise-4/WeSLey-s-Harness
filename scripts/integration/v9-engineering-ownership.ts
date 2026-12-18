@@ -338,9 +338,12 @@ async function verify() {
         // A subsequent ordinary wave still sees the unmerged result, even without a new Diff dispatch.
         await api(path + "/messages",202,"POST",{text:"go"});
         const follow = await settled(room.id);
-        assert.equal(follow.status,"idle",follow.taskState.pauseReason);
-        assert(follow.events.some(e => e.kind === "work_proposed" && e.contentText === "Rechecked the exact selected diff" &&
-          (e.payload as {taskSourceEventId?:number}).taskSourceEventId === follow.taskState.taskSourceEventId));
+        assert.equal(follow.status,"paused",follow.taskState.pauseReason);
+        assert.match(follow.taskState.pauseReason!, /重复提议已授权/);
+        assert(!follow.taskState.organization?.engineering?.result, "A repeated proposal must not count as a result");
+        assert(!follow.events.some(e => e.kind === "work_proposed" && e.contentText === "Rechecked the exact selected diff" &&
+          (e.payload as {taskSourceEventId?:number}).taskSourceEventId === follow.taskState.taskSourceEventId),
+          "An already authorized scope must not create a second proposal event");
         assert.equal(await readFile(join(done.taskState.worktreePath!,"output.txt"),"utf8"),"accepted output\n");
       } else {
         assert.equal(done.status, "idle", JSON.stringify(done.taskState));

@@ -165,7 +165,7 @@ async function throughHarness(root: string, cwd: string, config: string, role: R
     const result = payload(reply);
     assert.equal(result.stopReason, "end_turn");
     assert.equal(result.sideDiscussion, true);
-    return { entry: "myHarness V9 consult", seconds: Number(((performance.now() - start) / 1000).toFixed(2)),
+    return { entry: "Straw V9 consult", seconds: Number(((performance.now() - start) / 1000).toFixed(2)),
       text: reply.contentText?.trim() ?? "", configuration: selections(result.configOptions),
       tools: result.activity?.toolCount ?? 0, contextBytes: result.contextDelivery?.inputBytes };
   } finally {
@@ -193,7 +193,7 @@ try {
   const cwd = join(root, "repository");
   await mkdir(cwd); await writeFile(join(cwd, "README.md"), "Controlled complete-context text-only comparison.\n");
   await run("git", ["init", "-q"], { cwd });
-  await run("git", ["config", "user.name", "myHarness probe"], { cwd });
+  await run("git", ["config", "user.name", "Straw probe"], { cwd });
   await run("git", ["config", "user.email", "probe@localhost"], { cwd });
   await run("git", ["add", "."], { cwd });
   await run("git", ["commit", "-qm", "Initial comparison fixture"], { cwd });

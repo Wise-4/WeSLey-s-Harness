@@ -63,9 +63,9 @@ try {
     page.on("pageerror", e => errors.push(e.message));
     const requests: Array<{ path: string; body: unknown }> = [];
     const preset = { id: "codex-acp", label: "Codex", acpCommand: "node", acpArgs: ["fixture.js"] };
-    let refreshed = false;
+    let refreshed = false, loseReceipt = false;
     let diffLoads = 0;
-    let showProposal = false;
+    let showProposal = false, proposalLoads = 0;
     const branch = "feat/uv-inline";
     const head = "a".repeat(40);
     let socket: WebSocketRoute | undefined, workspaceSocket: WebSocketRoute | undefined;
@@ -100,10 +100,13 @@ try {
       }
       else if (pathname === `/api/rooms/${roomId}`) json = room;
       else if (pathname.endsWith("/milestones")) json = { milestones: [], throughId: 0 };
-      else if (pathname.endsWith("/proposal")) json = showProposal ? {
+      else if (pathname.endsWith("/proposal")) {
+        proposalLoads++;
+        json = showProposal ? {
         proposal: {eventId: 51, seq: 28, summary: "优先修正执行风险，再验证真实链路。", roleId: "engineer", canSwitchToAstra: true,
           branches: [{branch:"main",head:"b".repeat(40)},{branch,head}], suggestedBranch: branch},
-      } : {};
+        } : {};
+      }
       else if (pathname.endsWith("/delivery/preflight") || pathname.endsWith("/delivery/target")) {
         const changed=pathname.endsWith("/target");
         if(changed) requests.push({path:pathname,body:request.postDataJSON()});
@@ -120,6 +123,7 @@ try {
       }
       else if (request.method() === "POST") {
         requests.push({path: pathname, body:request.postDataJSON()}); status = 202; json = {};
+        if (loseReceipt) { loseReceipt = false; status = 503; json = {error:"测试回执丢失"}; }
       }
       await route.fulfill({ json, status });
     });
@@ -378,9 +382,13 @@ try {
     await action("/task/end",()=>endDialog.getByRole("button",{name:"确认结束"}).click(),{expectedEpoch:6,taskSourceEventId:60});
     await endDialog.waitFor({state:"hidden"});
     await editor.fill("还需验证空结果");
-    await action("/messages",()=>page.getByRole("button",{name:"补充给任务"}).click(),{
-      text:"还需验证空结果",mode:"supplement",expectedEpoch:6,
-    });
+    const material = page.waitForResponse(r => r.url().endsWith("/messages") && r.request().method() === "POST");
+    await page.getByRole("button",{name:"补充给任务"}).click();
+    const sentMaterial = await material;
+    assert.equal(sentMaterial.status(),202);
+    const {requestId, ...supplement} = sentMaterial.request().postDataJSON();
+    assert(requestId);
+    assert.deepEqual(supplement, {text:"还需验证空结果",mode:"supplement",expectedEpoch:6});
     await panel.getByRole("tab",{name:"变更"}).click();
     await panel.getByText("主仓库没有未提交改动").waitFor();
     assert.equal(diffLoads,1);
@@ -476,6 +484,69 @@ try {
       await stage.click();
     }
     assert.equal(before,requests.length);
+    // 主线直接随房间状态到达。分支列表没有加载，也能从 Neon 的方案切到 Astra 执行。
+    const review = {stage:"proposal_review", proposalEventId:51, roleId:"interpreter", verdict:"disagree" as const,
+      differences:["新版应补测"], evidenceEventIds:[], impact:"需要核对过滤条件"};
+    append(++seq, 69, "work_audit", review, review.impact);
+    const mainline = {revision:3, updatedAt:30, goal:{title:"恢复 UV 监控",sourceEventId:23,createdAt:1},
+      constraints:[],reviews:[{...review,status:"open" as const,eventId:69,createdAt:30}],proposal:{eventId:51,version:2,title:"修复下载监控",createdAt:30,
+        status:"open" as const,options:[{id:"A",label:"先补六个打点"},{id:"B",label:"全局升级"}]}};
+    const loads = proposalLoads;
+    frame(++seq,ready,{status:"idle",hasActiveJob:false,conversationRoleId:"interpreter",
+      taskState:{roomId, team:taskState.team, mandateEpoch:7, inboxGroup:"idle",mainline}});
+    const brief = panel.getByRole("region",{name:"需求主线"});
+    await brief.getByText("先补六个打点",{exact:false}).waitFor();
+    await brief.getByRole("button",{name:/复核意见/}).click();
+    await page.locator("#event-69[data-memory-target]").filter({hasText:"新版应补测"}).waitFor({timeout:4000});
+    await stage.click();
+    assert(!await plan.isVisible());
+    assert(await panel.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+    await page.setViewportSize({width:1350,height:860});
+    await editor.fill("@astra 先给我方案，别动代码");
+    await address.filter({hasText:"只读"}).waitFor();
+    await send.waitFor();
+    assert(!await execute.isVisible());
+    const instruction = "@astra 按 A 做，暂不推送";
+    await editor.fill(instruction);
+    await address.filter({hasText:"执行方案 · @astra"}).waitFor();
+    const [start]=await Promise.all([
+      page.waitForResponse(r=>r.url().endsWith("/messages")&&r.request().method()==="POST"),
+      page.getByRole("button",{name:"执行",exact:true}).click({timeout:5000}),
+    ]);
+    const sentWork=start.request().postDataJSON() as MessageDraft;
+    assert.equal(sentWork.text,instruction);
+    assert(sentWork.requestId);
+    assert.deepEqual(sentWork.proposalRef,{eventId:51,version:2,selectedOptionId:"A"});
+    assert.equal(sentWork.proposal,undefined);
+    assert.equal(proposalLoads,loads,"正常开工不依赖分支列表");
+    await editor.locator(".cm-placeholder").waitFor();
+    const accepted = {...mainline,proposal:{...mainline.proposal,status:"accepted" as const,selectedOptionId:"A"},
+      authorization:{status:"active" as const,requestEventId:70,taskSourceEventId:70,createdAt:32,proposalEventId:51,selectedOptionId:"A"}};
+    frame(++seq,active,{status:"coding",hasActiveJob:true,taskState:{...work,mainline:accepted,mandateEpoch:8,taskSourceEventId:70,
+      organization:{...work.organization!,conversationPlanEventId:51,selectedOptionId:"A",operatorConstraints:["暂不推送"]}}});
+    await brief.getByRole("heading",{name:"先补六个打点"}).waitFor();
+    await brief.getByText("暂不推送",{exact:true}).waitFor();
+    assert(!await panel.getByText("核对映射",{exact:true}).isVisible());
+    await page.getByRole("button",{name:"全部停止"}).waitFor();
+    for (const [text,mode] of [["@astra 补充这组日志","supplement"],["@astra 把打点修了","steer"]] as const) {
+      await editor.fill(text);
+      loseReceipt = mode === "steer";
+      const [response] = await Promise.all([page.waitForResponse(r=>r.url().endsWith("/messages")), send.click()]);
+      const body = response.request().postDataJSON();
+      assert(body.requestId && body.mode === mode && body.expectedEpoch === 8, JSON.stringify(body));
+      if (mode === "steer") {
+        assert.equal(response.status(), 503);
+        await page.getByText("测试回执丢失", { exact:true }).first().waitFor({timeout:4000});
+        frame(++seq, active, {taskState:{ ...room.taskState, mandateEpoch:9,
+          organization:{ ...room.taskState.organization!, operatorConstraints:["已切换到新版本"] } }});
+        await brief.getByText("已切换到新版本").waitFor({timeout:4000});
+        const [retry] = await Promise.all([page.waitForResponse(r=>r.url().endsWith("/messages")), send.click()]);
+        assert.deepEqual(retry.request().postDataJSON(), body);
+      }
+      await editor.locator(".cm-placeholder").waitFor();
+    }
+    await panel.getByText("执行详情与任务分工").click();
+    await panel.getByText("核对映射",{exact:true}).waitFor();
     assert.deepEqual(errors,[]);
     console.log("PASS V9 addressed routing, bound resume/reconciliation and foreground status across room/workspace sockets, real decisions and process checks");
   } finally { await browser.close(); }

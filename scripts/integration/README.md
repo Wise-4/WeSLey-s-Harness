@@ -30,7 +30,7 @@ pnpm p2:accept
 | `wave2-navigator.ts` | 170 轮真实房间，交错事件 ID、双向翻页、二次深跳、窗口外的拍板和撤销、回到最新、过期请求取消、焦点与窄屏目录 |
 | `wave2-worker-recovery.ts` | 独立 daemon 在派单、子提交、父树应用窗口异常退出，换端口对账，核验调用次数、人工暂存和冲突工作树 |
 | `wave2-worker-feedback.ts` | 真实 ACP 名册、按节点归因的测试、经验版本冲突、跨工作区隔离和浏览器编辑清空 |
-| `wave2-composer-browser.ts` | Chromium 真实键盘、剪贴板和中文合成，验证列表、文件角色补全、附件、切房和 Diff 草稿 |
+| `wave2-composer-browser.ts` | Chromium 真实键盘、剪贴板和中文合成，验证列表、文件角色补全、附件、切房和 Diff 草稿。默认使用构建产物，追加 `--dev` 用独立缓存验证 Vite 冷启动、CodeMirror 预构建和刷新 |
 | `wave3-steering.ts` | Chromium 两种发送方式、纠偏正文与附件的实际 ACP prompt、已完成节点保留、验证与独立审查中断、FIFO、并发纪元门禁及重启 |
 | `wave3-decision.ts` | HTTP / SQLite 单次消费、预设附补充与自定义答复，返工上限只读复审中纠偏和更新验证命令，Chromium 提交与刷新回显 |
 | `wave3-diff-review.ts` | Git 文件头显示与隐藏、单双栏切换、行锚点和版本核验、生产包交办、归档访问和恢复、整改中纠偏与中间提交归因、人工核销、旧草稿、验收树无变化或改写提交历史的拒绝路径、受保护路径历史核验、换端口重启 |
@@ -92,6 +92,7 @@ node --import tsx scripts/integration/history-jump-benchmark.ts --primary --size
 | 名称 | 核对的用户路径 |
 | --- | --- |
 | astra-delegation | 两种中文派工、非主脑转交提案、指定执行与审查、错误换人拒绝、模型配置失败与同节点恢复、宿主排队越过空闲时限、无工具的审查错误暂停、只补审查回执、原实施提交复用、新分支预检和真实合入。覆盖方案撤回、任务结束时直聊继续、脏文件保留、旧页面过期、启动新任务和重启。 |
+| v9-collaboration | 覆盖长提案与 Git 目标隔离、推荐与用户选择、冲突引用、只读、委派、旁聊、重试、重启、过期版本、核对回执前后停止、适配器取消、异常、固定提交的文件核对与证据关联。`v9-conversation-browser` 验证收起分支设置时直接发送、自动补充和纠偏的纪元、网络重试与版本变化、复核原件与展开详情。 |
 | astra-reading-browser | 生产构建中验证三种字体、字号与恢复默认，核对面板对齐、输入区高度、分段用时和总用时。鼠标与键盘双向换位，检查草稿、长对话锚点、独立宽度、刷新和 320 至 1051 像素下的目录与抽屉，核验没有额外写请求。 |
 | astra-workbench-browser | 短答、Markdown 长答、引用追问、候选文件与未测项、原文、并行进度、独立停止、窄屏显示和滚动回底。查看进展以及拖动换位不预取 Diff。 |
 | astra-memory-browser | 候选确认、改写、忽略和撤销。检查跨项目归档原话、返回锚点、编辑时的版本冲突与索引状态。 |
@@ -105,7 +106,7 @@ node --import tsx scripts/integration/history-jump-benchmark.ts --primary --size
 | v9-conversation-browser | 收件人与状态、后台暂停时结束确认与取消、运行中结束请求、延迟加载输入框不遮挡末行、后台暂停折叠、恢复、实时帧竞态、方案原文跳转、按分支授权、草稿保存、任务依赖、冲突、补充、按需加载 Diff、窄屏验收、调整交付目标并重新确认。按三个慢回合的时长与工具数重建进展，核对最新并行活动和记录入口。 |
 | v9-tool-continuation | 真实 ACP 失败/拒绝后的有限补答、部分输出、Stop、鉴权、断连、已派工或写入不重放。 |
 | v9-operator-messages | 普通消息→提案→go，重复提交、并发点名追问、补材和重启后的请求回执。 |
-| v9-work-context / v9-cutoff-replay | 有界召回、过期和未来证据、旧尝试未知、冷启动与 Mine 截止点对照。 |
+| v9-work-context / v9-cutoff-replay | 有界召回、长选项、复核角色和版本、限制替换、过期和未来证据、旧尝试未知、冷启动与 Mine 截止点对照。 |
 | v9-engineering-ownership | 三类结案、独立审查、审查恢复状态、修订撤销、相同树复验、Neon 冷恢复只补简报。 |
 | v9-publication-recovery | Git 引用已发布、SQLite 事务未完成时只补结算；未确认写入先核对；晚到补材刷新审查与接受。 |
 | v9-work-plan | 旧接待转单主脑、保护未出场的审查者、调查消息不重复通知、鉴权错误归因。挂起的旧接待 → Astra 直聊调查和提案 → 普通消息批准 → 同仓 linked worktree 派工。验证冷启动续接、Neon 并行问进度、目标基线、重复批准、失败后对话恢复、A/B/C 的执行次数和输入提交。实测旧方案与移动基线拒绝、脏树拦截、还原后实际合入目标工作树。 |

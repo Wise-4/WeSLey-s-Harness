@@ -671,7 +671,7 @@ export async function commitAudited(
     try {
       // Compare-and-swap publishes the immutable tree on the task ref only.
       if (outputRef) await refTransaction(cwd, [`update ${ref} ${sha} ${head}`, `create ${outputRef} ${sha}`], hooksPath);
-      else await git(cwd, ["update-ref", "-m", "myHarness audited commit", ref, sha, head], { hooksPath });
+      else await git(cwd, ["update-ref", "-m", "Straw audited commit", ref, sha, head], { hooksPath });
     } catch (error) {
       throw new GitConflictError("Task branch could not be updated after audit", { cause: error });
     }
@@ -679,7 +679,7 @@ export async function commitAudited(
       if (stagedChanged) await install();
     } catch (error) {
       if (outputRef) await refTransaction(cwd, [`update ${ref} ${head} ${sha}`, `delete ${outputRef} ${sha}`], hooksPath);
-      else await git(cwd, ["update-ref", "-m", "myHarness index update failed", ref, head, sha], { hooksPath });
+      else await git(cwd, ["update-ref", "-m", "Straw index update failed", ref, head, sha], { hooksPath });
       throw error;
     }
     return sha;

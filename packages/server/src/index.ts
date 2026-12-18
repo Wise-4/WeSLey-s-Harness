@@ -100,7 +100,7 @@ export async function startDaemon(dataDir: string, port: number) {
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
   const { dataDir, port } = serverOptions();
   const daemon = await startDaemon(dataDir, port);
-  console.log("myHarness listening " + daemon.url);
+  console.log("Straw listening " + daemon.url);
   let shuttingDown = false;
   function shutdown() {
     if (shuttingDown) return;

@@ -100,7 +100,7 @@ export function useRoomNotifications(roomId: string | undefined, baseTitle: stri
       toasts.clear();
       if (audio.current) void audio.current.close().catch(() => {});
       audio.current = undefined;
-      document.title = "Strata";
+      document.title = "Straw";
     };
   }, []);
 
