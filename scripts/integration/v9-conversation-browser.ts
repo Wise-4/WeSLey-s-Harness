@@ -104,9 +104,20 @@ try {
         proposal: {eventId: 51, seq: 28, summary: "优先修正执行风险，再验证真实链路。", roleId: "engineer", canSwitchToAstra: true,
           branches: [{branch:"main",head:"b".repeat(40)},{branch,head}], suggestedBranch: branch},
       } : {};
+      else if (pathname.endsWith("/delivery/preflight") || pathname.endsWith("/delivery/target")) {
+        const changed=pathname.endsWith("/target");
+        if(changed) requests.push({path:pathname,body:request.postDataJSON()});
+        json={defaultBranch:changed?"feat/new":branch,defaultHead:head,taskHead:"c".repeat(40),taskBranch:"feat/myharness-test-1",
+          mode:"fast_forward",conflicts:[],baseHead:head,baseBranch:branch,proposedBranch:"feat/new",originalBranch:branch,
+          alternatives:changed?[]:[{branch:"feat/new",checkedOut:false}],targetVersion:changed?"current":undefined};
+      }
       else if (pathname.endsWith("/diffs")) { diffLoads++; json = {files:[],stat:"",patch:""}; }
       else if (pathname.endsWith("/diff-review")) json = {notes:[]};
       else if (pathname.endsWith("/files")) json = {source:"repo",paths:[],truncated:false};
+      else if (pathname.endsWith("/delivery/merge")) {
+        requests.push({path:pathname,body:request.postDataJSON()});
+        json = {defaultBranch:"feat/new",commitSha:"c".repeat(40),mode:"fast_forward"};
+      }
       else if (request.method() === "POST") {
         requests.push({path: pathname, body:request.postDataJSON()}); status = 202; json = {};
       }
@@ -430,6 +441,41 @@ try {
     assert.equal(await timeline.getByText(/neon 简报/).count(),0);
     assert.equal(await timeline.locator(".mh-result-limit").count(),0);
     await panel.locator(".mh-result-limit").filter({hasText:"尚未测试峰值负载"}).first().waitFor();
+    await page.setViewportSize({width:1350,height:860});
+    if (!await panel.isVisible()) await page.getByRole("button",{name:"打开工作舞台"}).click();
+    const stage=panel.getByRole("tab",{name:"进展"});
+    await stage.click();
+    await panel.getByRole("button",{name:"预检合入目标分支"}).click();
+    const modal=page.getByRole("dialog",{name:"本地合入预检"});
+    await modal.getByText(/当前交付目标与方案中的分支不同/u).waitFor();
+    await modal.getByLabel("调整交付目标").selectOption("feat/new");
+    const confirm=modal.getByRole("button",{name:"确认合并"});
+    assert(await confirm.isDisabled());
+    await modal.getByRole("button",{name:"更改目标并重新预检"}).click();
+    await modal.getByText(/目标已调整并完成预检/u).waitFor();
+    assert.equal(requests.at(-1)?.path,"/api/rooms/"+roomId+"/delivery/target");
+    assert(await confirm.isEnabled());
+    const sent=page.waitForResponse(r=>r.url().endsWith("/delivery/merge"));
+    await confirm.click();
+    await sent;
+    assert.deepEqual(requests.at(-1)?.body,{expectedDefaultHead:head,expectedTaskHead:commit,expectedTargetVersion:"current"});
+    await modal.waitFor({state:"hidden"});
+    // 用慢回合的活动次数和时长重建首屏，不复制真实用户内容。
+    const before=requests.length;
+    let seq=room.streamSeq!;
+    for(const [count,duration] of [[60,792155],[50,652717],[24,692443]] as const) {
+      const payload={turnId:"slow",roleId:"interpreter",lastSeq:seq,startedAt:Date.now()-duration,text:"",thought:"",
+        configOptions:[],tool:[],toolCount:count,toolActivity:[
+          {id:"t",title:"读取示例 "+count,status:"completed",category:"read",updatedAt:Date.now()},
+          {id:"t2",title:"已过时的并行活动",status:"in_progress",category:"command",updatedAt:Date.now()-1000}]};
+      socket!.send(JSON.stringify({roomId,seq:++seq,type:"turn.progress",ts:Date.now(),payload}));
+      const evidence=panel.getByRole("button",{name:new RegExp("读取示例 "+count)});
+      await evidence.waitFor({timeout:4000});
+      await evidence.click();
+      await panel.getByRole("tab",{name:"记录",selected:true}).waitFor({timeout:4000});
+      await stage.click();
+    }
+    assert.equal(before,requests.length);
     assert.deepEqual(errors,[]);
     console.log("PASS V9 addressed routing, bound resume/reconciliation and foreground status across room/workspace sockets, real decisions and process checks");
   } finally { await browser.close(); }

@@ -240,6 +240,12 @@ try {
   assert.equal(selected.excludedTurns, 2, "Unattributed history and the previous model must not count");
   assert.equal(selected.combinations.length, 1);
   assert.equal(selected.combinations[0]!.totalDurationMs, 32);
+  assert.equal(selected.implementationAdvice,undefined);
+  const proven = {...firstGroup,tests:{passed:3,failed:0,unknown:4},conflicts:0};
+  const hints = async (group:typeof proven)=> (await workerSelectionEvidence(worker,settings,{...feedback,combinations:[group]})).implementationAdvice;
+  assert.match((await hints(proven))!,/通过 3\/3.*优先/u);
+  assert.match((await hints({...proven,tests:{passed:3,failed:1,unknown:0}}))!,/分步验证/u);
+  assert.equal(await hints({...proven,execution:{...execution,taskKind:"review"}}), undefined);
   assert.equal((await workerSelectionEvidence(worker, role, feedback)).combinations.length, 0);
   assert.equal((await workerSelectionEvidence(worker, { model: settings.model }, feedback)).combinations.length, 0);
   assert.equal((await workerSelectionEvidence({ ...worker, profileVersion: 3 }, settings, feedback)).combinations.length, 0);
@@ -269,6 +275,12 @@ try {
   attempt("pending", "pending", 150, execution);
   const mixed = await workerSelectionEvidence(worker, settings, store.workerFeedback("primary", role.id));
   assert.equal(mixed.excludedTurns, 5);
+  assert.match(mixed.implementationAdvice!, /通过 2\/3.*冲突 1.*分步验证/u);
+  attempt("offline", "setup-failed", 170);
+  store.finishWorkerAttempt("setup-failed", "failed", 2400, "provider_error");
+  const afterFailure = await workerSelectionEvidence(worker, settings, store.workerFeedback("primary", role.id));
+  assert.equal(afterFailure.unconfiguredFailures, 1);
+  assert.equal(afterFailure.implementationAdvice, mixed.implementationAdvice);
   assert.deepEqual(mixed.combinations.map(group => group.kind).sort(), ["implementation", "investigation", "review"]);
   assert.deepEqual(mixed.combinations.find(group => group.kind === "implementation"), {
     kind: "implementation", speed: false, nodes: 7, turns: 9, completedTurns: 4, errorTurns: 1,

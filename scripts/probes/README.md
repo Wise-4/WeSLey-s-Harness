@@ -23,6 +23,14 @@ Claude 模型请求收到 ACP `Authentication required` 时，输出会标出认
 - 标准输出每题一行 JSON，含答复、来源、实际模式、耗时和结构问题。逐题核对 `expect.facts` 与 `expect.avoid`。8 个续接任务应无需补背景，1 个同名任务应先区分，1 个仅复盘。旧授权误用、旧版本冒充新验收和重复派工均须为零。结构检查通过不代表语义正确。
 - `previewMs` 从发送计至首次读到卡片的接口响应，受轮询频率影响。`preparedMs` 表示已准备好投递模型。`textOffsets` 按可见文本片段记录非空白字符累计数和相对发送时刻的毫秒数，不含思考内容。`elapsedMs` 计至房间任务结束。界面实际显示耗时另由 Chromium 测量。
 
+## 真实委派到分支交付
+
+`node --import tsx scripts/probes/probe-delivery-live.ts --live` 会消耗真实模型配额，不带 `--live` 不发起调用。使用已登记的 `astra`、`sol` 和 `neon`，可用 `MYHARNESS_LIVE_ROLES_DB` 指定角色来源。执行者和审查者分别由 `MYHARNESS_LIVE_WORKER`、`MYHARNESS_LIVE_REVIEWER` 指定。例如设置后者为 `astra` 可单独验证 Astra 独立会话审查。探针不自动替换不可用的角色。
+
+- 在临时 Git 仓库、数据目录和隔离的 Codex 配置中运行。先证实重复值计数失败，保留一份未提交文件。发送一次自然语言委托，由指定角色实施，独立会话审查，Astra 验收。
+- 打印阶段耗时、回合的实际型号、登记动作、工具数和暂停原因。有依据的返工单独统计，原始派单只能有一个。缺少执行者提交、独立审查通过回执或正确的预检目标时失败。
+- 探针只确认快进临时仓库的 `feat/repeated-values`。再次运行 `node verify.mjs`，核对仅修改 `total.mjs`、主分支与草稿未变。退出时关闭守护进程并清理临时目录。
+
 ## 真实对话交接
 
 `node --import tsx scripts/probes/probe-astra-live.ts` 读取现有角色设置并隔离工作目录和测试资料。配置 `MYHARNESS_LIVE_ROLES_DB` 可指定角色来源，缺省沿用 Astra 默认数据库。角色默认句柄为 `astra` 和 `agy`。如果登记时使用了其他句柄，设置 `MYHARNESS_LIVE_ASTRA_HANDLE` 与 `MYHARNESS_LIVE_NEON_HANDLE`，例如后者设为 `neon`。该探针连接真实宿主，单独运行并核对各宿主登录状态。

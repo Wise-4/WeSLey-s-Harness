@@ -37,3 +37,7 @@
 
 .p2-worktree-group h3 { margin: 0 0 6px; font-size: var(--fs-control); }
 .p2-worktree-group h3 span { color: var(--muted); font-size: var(--fs-meta); margin-inline-start: 3px; }
+
+.mh-delivery-choice { display:grid; gap:9px; padding:12px 14px; background:var(--canvas); border:1px solid var(--line); border-radius:9px; }
+.mh-delivery-choice code { overflow-wrap:anywhere; }
+.mh-delivery-choice select { min-width:0; max-width:100%; font-family:var(--mono); }

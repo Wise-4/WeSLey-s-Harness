@@ -760,7 +760,7 @@ export function App() {
 
   async function confirmDelivery(id: string, preview: DeliveryPreview) {
     const result = await api<DeliveryResult>(roomPath(id) + "/delivery/merge", {
-      body: { expectedDefaultHead: preview.defaultHead, expectedTaskHead: preview.taskHead },
+      body: { expectedDefaultHead: preview.defaultHead, expectedTaskHead: preview.taskHead, expectedTargetVersion:preview.targetVersion },
     });
     if (visibleRoom.current === id) refresh();
     setAlert({ tone: "success", text: `已合入 ${result.defaultBranch} · ${result.commitSha.slice(0, 12)}`,

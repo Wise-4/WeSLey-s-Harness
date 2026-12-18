@@ -19,7 +19,7 @@ pnpm p2:accept
 | `pnpm exec tsx scripts/integration/ux-v4-prism.ts` | 主题迁移、状态收件箱、空执行池可保存、简报与历史拍板、执行树与历史/直聊参与角色、Markdown 折叠、文件页的 SSR，以及角色创建、重启恢复与忽略提示的 HTTP 回归 |
 | `node --import tsx scripts/integration/ux-v3-files.ts` | 真实 Git 目录、文件搜索与预览接口，覆盖主仓库和任务工作区、过期根目录、路径隔离和搜索限额 |
 | `pnpm v4:memory:accept`、`pnpm v6:memory:accept` | 旧库迁移、FTS5、目录切片、作用域、上下文注入与撤销 |
-| `node --import tsx scripts/integration/p2-git-delivery.ts` | 默认分支预检、双端 SHA、快进与合并、脏工作树保护 |
+| `node --import tsx scripts/integration/p2-git-delivery.ts` | 同起点更改交付目标、未检出分支、旧确认失效、双端 SHA、快进与合并、脏工作树保护 |
 | `node --import tsx scripts/integration/v7-workbench-tools.ts` | 真实终端进程树、Checkpoint 工作树与暂存区还原、批量清理 |
 | `node --import tsx scripts/integration/v7-parallel-chat-queue.ts` | 独立旁聊与 Stop、FIFO、历史分页和工作区未读推送 |
 | `node --import tsx scripts/integration/p1-acp-pool.ts` | 延迟退出、槽位等待、冷加载与重启后核对。模拟 Claude 清单在首次创建和冷加载时不完整，验证补读保留原 ID、型号已存在时免补读、缺型号不回落。 |
@@ -83,7 +83,7 @@ node --import tsx scripts/integration/history-jump-benchmark.ts --primary --size
 
 ## 对话与工程专项
 
-方案授权回归覆盖活动时的重复批准和排队、错误或否定目标、工作树前缀歧义、已批准方案的首个隔离回合，以及移除检出目录后原验收提交的交付目标。
+方案授权回归覆盖活动时的重复批准和排队、错误或否定目标、工作树前缀歧义、已批准方案的首个隔离回合，以及换话题和移除检出目录后原验收提交的交付目标。完整的[真实委派探针](../probes/README.md#真实委派到分支交付)需显式开启，日常回归只使用确定性 ACP。
 
 模型设置相关回归覆盖 `personal-room` 中 Codex 宿主优先级、`p1-acp-pool` 中可选继承与显式参数拒绝，以及 `v9-conversation-browser` 中的模型刷新和档位切换。`v9-addressed-resume` 覆盖带冒号、带「请」的只读指令、多行限制、读写模式切换及旧排队记录的收件人与权限。`v9-work-plan` 核对直聊调查实际读到未提交的项目修改。
 
@@ -91,7 +91,7 @@ node --import tsx scripts/integration/history-jump-benchmark.ts --primary --size
 
 | 名称 | 核对的用户路径 |
 | --- | --- |
-| astra-delegation | 两种中文派工、非主脑转交提案、指定执行与审查、错误换人拒绝、模型配置失败与同节点恢复、排队越过空闲时限、新分支预检和真实合入。覆盖方案撤回、任务结束时直聊继续、脏文件保留、旧页面过期、启动新任务和重启。 |
+| astra-delegation | 两种中文派工、非主脑转交提案、指定执行与审查、错误换人拒绝、模型配置失败与同节点恢复、宿主排队越过空闲时限、无工具的审查错误暂停、只补审查回执、原实施提交复用、新分支预检和真实合入。覆盖方案撤回、任务结束时直聊继续、脏文件保留、旧页面过期、启动新任务和重启。 |
 | astra-reading-browser | 生产构建中验证三种字体、字号与恢复默认，核对面板对齐、输入区高度、分段用时和总用时。鼠标与键盘双向换位，检查草稿、长对话锚点、独立宽度、刷新和 320 至 1051 像素下的目录与抽屉，核验没有额外写请求。 |
 | astra-workbench-browser | 短答、Markdown 长答、引用追问、候选文件与未测项、原文、并行进度、独立停止、窄屏显示和滚动回底。查看进展以及拖动换位不预取 Diff。 |
 | astra-memory-browser | 候选确认、改写、忽略和撤销。检查跨项目归档原话、返回锚点、编辑时的版本冲突与索引状态。 |
@@ -102,7 +102,7 @@ node --import tsx scripts/integration/history-jump-benchmark.ts --primary --size
 | v9-model-picker-browser | 在 Chrome 中阻塞探测，验证房间历史、空房间的同版本选项、适配器隔离、旧请求失效、部分目录、422 后刷新失败以及最终保存内容。 |
 | v9-first-response | 在临时 Git 仓库与 ACP 子进程内卡住建立和恢复会话，验证首屏提示、刷新、首个工具与正文的时间顺序、在线发送不重读历史、换型号保留进程和会话、联动配置出错禁止发送、早停后保留取消标记。用旧格式检查点验证首次换型号继续原线程、改为只读时单独开会话。 |
 | v9-addressed-resume | 真实项目目录写入、换端读回、直聊续接增量材料、原主任务保持暂停、两个 WS 与列表投影一致，以及断连后的核对不重写。 |
-| v9-conversation-browser | 收件人与状态、后台暂停时结束确认与取消、运行中结束请求、延迟加载输入框不遮挡末行、后台暂停折叠、恢复、实时帧竞态、方案原文跳转、按分支授权、草稿保存、任务依赖、冲突、补充、按需加载 Diff、窄屏验收和预检入口。 |
+| v9-conversation-browser | 收件人与状态、后台暂停时结束确认与取消、运行中结束请求、延迟加载输入框不遮挡末行、后台暂停折叠、恢复、实时帧竞态、方案原文跳转、按分支授权、草稿保存、任务依赖、冲突、补充、按需加载 Diff、窄屏验收、调整交付目标并重新确认。按三个慢回合的时长与工具数重建进展，核对最新并行活动和记录入口。 |
 | v9-tool-continuation | 真实 ACP 失败/拒绝后的有限补答、部分输出、Stop、鉴权、断连、已派工或写入不重放。 |
 | v9-operator-messages | 普通消息→提案→go，重复提交、并发点名追问、补材和重启后的请求回执。 |
 | v9-work-context / v9-cutoff-replay | 有界召回、过期和未来证据、旧尝试未知、冷启动与 Mine 截止点对照。 |
@@ -110,11 +110,11 @@ node --import tsx scripts/integration/history-jump-benchmark.ts --primary --size
 | v9-publication-recovery | Git 引用已发布、SQLite 事务未完成时只补结算；未确认写入先核对；晚到补材刷新审查与接受。 |
 | v9-work-plan | 旧接待转单主脑、保护未出场的审查者、调查消息不重复通知、鉴权错误归因。挂起的旧接待 → Astra 直聊调查和提案 → 普通消息批准 → 同仓 linked worktree 派工。验证冷启动续接、Neon 并行问进度、目标基线、重复批准、失败后对话恢复、A/B/C 的执行次数和输入提交。实测旧方案与移动基线拒绝、脏树拦截、还原后实际合入目标工作树。 |
 | v9-conflict-recovery | 四个真实 Git 文本冲突由 Astra 修复；依赖只能消费验证后的父树提交，核对工作区通知数量。 |
-| v9-memory-feedback | 偏好来源、删除与撤销、旧库迁移、跨房同名节点、配置归因、独立测试和重试成本。 |
+| v9-memory-feedback | 偏好来源、删除与撤销、旧库迁移、跨房同名节点、配置归因、独立测试、选人建议门槛和重试成本。 |
 | v9-single-lead | 单主脑普通首句、个人偏好、授权、同角色独立派工与审计、主脑读取外部原件后由同一角色执行和独立审查、验收后简报事务中断、目标变化时补回结论。 |
 | v9-team-editor-browser | 真实 Astra 服务、当前及新房间默认团队、Unicode 昵称，含按配置查看派工档案、未知配置和键盘操作。 |
 | v9-operator-instructions | 全局个人指令作用域、双窗口并发编辑、旧版本冲突、清空、冷启动、会话隔离、只读约束与默认团队。 |
-| v9-acp-recovery | ACP 临时握手错误、加载原 ID、缺方法、错 ID、旧 MCP 令牌、总时限、Stop 与提示后不重放。 |
+| v9-acp-recovery | ACP 临时握手错误、配置请求遇到 503 重建一次且只发送一个提示、加载原 ID、缺方法、错 ID、旧 MCP 令牌、总时限、Stop 与提示后不重放。 |
 
 离线示例：`python3 scripts/analysis/worker-feedback.py --database <SQLite路径> --workspace-id <工作区ID>`；额外传 `--duckdb <独立分析文件>` 时才需本机 Python 安装 DuckDB。对账测试：`uv run --no-project --isolated --with duckdb==2.0.1 python scripts/analysis/test-worker-feedback.py`。
 

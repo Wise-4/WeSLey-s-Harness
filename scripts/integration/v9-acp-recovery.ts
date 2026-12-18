@@ -29,6 +29,8 @@ async function peer(key: string, path: string) {
     appendFile(path, JSON.stringify({ stage, value, pid: process.ppid }) + "\n");
   const modes = { currentModeId: "edit",
     availableModes: [{ id: "readonly", name: "Read only" }, { id: "edit", name: "Edit" }] };
+  const preset = (currentValue: string) => [{ type: "select" as const, id: "mode", name: "Mode", currentValue,
+    options: modes.availableModes.map(({id: value, name}) => ({ value, name })) }];
   await agent().onRequest(methods.agent.initialize, async ({ params }) => {
     await record("initialize");
     if (prior.length) assert(!processIdMayBeActive(prior[0]!.pid), "Old process group still alive");
@@ -49,7 +51,7 @@ async function peer(key: string, path: string) {
     if (key === "exit") process.exit(1);
     const sessionId = randomUUID();
     await record("created", sessionId);
-    return { sessionId, modes };
+    return key === "preset" ? { sessionId, configOptions: preset("readonly") } : { sessionId, modes };
   }).onRequest(methods.agent.session.load, async ({ params }) => {
     await record("session/load", params.sessionId);
     const server = params.mcpServers[0];
@@ -64,6 +66,11 @@ async function peer(key: string, path: string) {
     if (key === "other-method") throw RequestError.methodNotFound("session/close");
     if (key === "unknown") throw RequestError.internalError({ message: "503 service unavailable" });
     return { modes: key === "configure" ? { ...modes, currentModeId: "readonly" } : modes };
+  }).onRequest(methods.agent.session.setConfigOption, async ({params}) => {
+    assert.equal(params.configId, "mode");
+    await record("preset", String(params.value));
+    if (first) throw RequestError.internalError({ status: 503 });
+    return { configOptions: preset(String(params.value)) };
   }).onRequest(methods.agent.session.setMode, async () => {
     await record("configure");
     throw RequestError.internalError({ status: 503 });
@@ -102,9 +109,9 @@ async function verify() {
     daemon = await startDaemon(join(root, "data"), 0);
     const workspace = await api<{ id: string }>("/workspaces", { name: "Recovery", repoRoot: repo });
     const hot = ["load", ...hotMissing, "wrong-id", "no-id", "unsupported", "other-method", "unknown", "configure"];
-    const recoveries = new Map([["initialize", 503], ["new", 502], ["load", 504], ["twice", 502], ["budget", 502]]);
+    const recoveries = new Map([["initialize", 503], ["preset", 503], ["new", 502], ["load", 504], ["twice", 502], ["budget", 502]]);
     for (const key of hotMissing) recoveries.set(key, -32002);
-    for (const key of [...hot, "initialize", "new", "twice", "auth", "quota", "cancel", "exit", "late", "stop", "budget"]) {
+    for (const key of [...hot, "initialize", "preset", "new", "twice", "auth", "quota", "cancel", "exit", "late", "stop", "budget"]) {
       const log = join(root, key);
       await api("/roles", { handle: key, displayName: key, rolePrompt: "", acpCommand: process.execPath,
         acpArgs: ["--import", import.meta.resolve("tsx"), fileURLToPath(import.meta.url), "--peer", key, log] });
@@ -132,7 +139,7 @@ async function verify() {
       const retries = view.events.filter(e => e.kind === "acp_setup_retry");
       assert.equal(retries.length, Number(recoveries.has(key)), key + " " + JSON.stringify(view.events));
       assert.equal(values("initialize").length, 1 + retries.length, key);
-      const success = ["initialize", "new", "load", "reattach", "missing", "unsupported"].includes(key);
+      const success = ["initialize", "preset", "new", "load", "reattach", "missing", "unsupported"].includes(key);
       assert.deepEqual(values("prompt"), [...(hot.includes(key) ? ["A"] : []), ...(success || key === "late" ? ["B"] : [])], key);
       assert.equal(view.events.some(e => e.contentText === "Confirmed B"), success, key);
       if (key === "unsupported") {
@@ -145,7 +152,8 @@ async function verify() {
         const status = recoveries.get(key);
         const payload = retries[0]!.payload as { stage: string; status: number; turnId: string };
         assert.equal(payload.status, status);
-        assert.equal(payload.stage, key === "initialize" ? key : hot.includes(key) ? "session/load" : "session/new");
+        assert.equal(payload.stage, key === "initialize" ? key : key === "preset" ? "session/set_config_option" :
+          hot.includes(key) ? "session/load" : "session/new");
         assert(payload.turnId && !processIdMayBeActive(logItems[0]!.pid));
       }
       if (key === "new") {
@@ -163,6 +171,7 @@ async function verify() {
         assert(hotBinding && hotBinding !== coldBinding);
         assert.equal((await fetch(hotBinding, { method: "POST" })).status, 404);
       }
+      if (key === "preset") assert.deepEqual(values("preset"), ["edit", "edit"]);
       if (key === "configure") assert.equal(values("configure").length, 1);
       if (key === "budget") assert(view.events.some(e => e.kind === "paused" && e.contentText?.includes("总时限")));
     }

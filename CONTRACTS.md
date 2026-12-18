@@ -99,7 +99,7 @@ Astra 实现回合可调用 `save_worker_experience {nodeId,note,expectedRevisio
 
 房间 WS 在取得执行槽后发送 `turn.progress`。其载荷为 `LiveTurn`，`phase` 为 `connecting`、`opening`、`restoring` 或 `waiting`。快照 `liveTurns` 使用相同的临时状态，`startedAt` 从取得执行槽起计。热进程可跳过连接，首个 `agent.chunk` 清除准备阶段。正常结束由 `agent_message` 收尾，准备失败或重试前发送 `{turnId,phase:"ended"}`。这些临时帧不增加历史事件和通知。已联网的发消息操作跟随序号应用推送，断连时通过快照重新对齐。
 
-`agent_message.payload.timing` 记录本次角色尝试开始后的累计毫秒数，按顺序为 `acquiredMs`、`initializedMs`、`configuredMs`、`submittedMs`、`firstActivityMs?` 和 `firstTextMs?`。最后两项分别取首个有效 ACP 活动、首个非空正文，缺失时省略。布尔值 `hot` 指复用进程，`resumed` 指加载原会话。原 `durationMs` 仍从提交提示词起计。以上均为服务端时间，排队等待被调度和浏览器绘制另计。
+`agent_message.payload.timing` 记录本次角色尝试开始后的累计毫秒数，准备阶段依次是 `acquiredMs`、`initializedMs`、`configuredMs`、`submittedMs`。`firstActivityMs?`、`firstTextMs?`、`firstToolMs?` 分别取首个有效 ACP 活动、首个非空正文、首次工具活动。`queueMs?` 是宿主明确报告的各段等待时长之和，已包含在总耗时内。缺失时省略。布尔值 `hot` 指复用进程，`resumed` 指加载原会话。原 `durationMs` 仍从提交提示词起计。以上均为服务端时间，排队等待被调度和浏览器绘制另计。
 
 ## ACP 会话
 
@@ -176,8 +176,9 @@ Astra 实现回合可调用 `save_worker_experience {nodeId,note,expectedRevisio
 - `GET /rooms/:id/diff-review` 返回 `{notes}`。`POST` 接受 `{version,anchor:{path,side,line},body}`，side 为 before 或 after，正文最多 2,000 字符。`PATCH /:noteId` 接受 `{revision,body}`，`DELETE /:noteId` 接受 `{revision}`，已交办批注冻结。
 - 在同一批注路径下，`POST /dispatch` 接受 `{version,notes:[{id,revision}]}`，单批最多 20 条。要求当前任务 Diff 已验收且快照一致。交办事件与任务在 SQLite 中一起提交。整改回合可在原受管任务分支上产生中间提交。检查点核验新 HEAD 是回合开始时 HEAD 的后代。终审核验被验收的 HEAD 包含原交办提交，两次检查都覆盖新增提交历史中的受保护路径。提交归因使用房间和交办事件，比较原批注树与验收树后写入结果。`POST /:noteId/resolve` 接受 `{version,revision}`，操作者在同任务、包含整改产出的已验收版本上核销。重复、陈旧或整批无内容变化时返回 409。
 - `POST /rooms/:roomId/task/reset`：无活跃任务时清空任务上下文并回到 `idle`。保留房间设置、聊天历史和记忆，递增 `mandateEpoch` 并广播空 `diff.updated`。若现存任务工作树包含未交付改动，或稳定目录中的任务提交尚未合入注册默认分支，返回 `409`。目录已从磁盘删除时允许解绑。
-- `GET /rooms/:roomId/delivery/preflight`：对已审计的 `finalCommitSha` 和工作区默认分支执行 `git merge-tree` 预检，返回 `DeliveryPreview`（两端提交、合并方式、冲突路径）。
-- `POST /rooms/:roomId/delivery/merge`：接收 `{expectedDefaultHead, expectedTaskHead}`，重复预检并核对两端 ref、索引、默认分支检出状态与主目录现场，只在条件仍满足时执行本地快进或普通合并。冲突或现场变化返回 `409`，保留未提交改动。
+- `GET /rooms/:roomId/delivery/preflight` 对已审计的 `finalCommitSha` 和当前交付目标执行 `git merge-tree` 预检。`DeliveryPreview` 包含两端分支和提交、合并方式、冲突路径，以及可选的 `baseBranch,baseHead,originalBranch,proposedBranch,alternatives,targetVersion`。`alternatives` 的每项为 `{branch,checkedOut}`。
+- `POST /rooms/:roomId/delivery/target` 接收 `{branch,expectedBranch,expectedDefaultHead,expectedTaskHead,expectedTargetVersion?}`。成功后返回本次校正后的 `DeliveryPreview`，不合入。
+- `POST /rooms/:roomId/delivery/merge` 接收 `{expectedDefaultHead,expectedTaskHead,expectedTargetVersion?}`，核对目标版本，重复预检并核对两端 ref、索引、目标分支检出状态与本地现场，只在条件仍满足时执行本地快进或普通合并。冲突或现场变化返回 `409`，保留未提交改动。
 - `GET /rooms/:roomId/files?source=repo|task&path=<相对目录>&root=<预期根目录>&project=<绝对根>` 与 `/files/content`：只读目录与源码预览，返回共享 `RoomFileDirectory` 或 `RoomFileContent`。`project` 必须是工作区成员，缺省为房间主项目；`task` 仍只读主项目任务 worktree。响应携带 `project`（规范根身份）与 `projectName`。拒绝越界、Git 元数据、嵌套仓库、符号链接、硬链接和忽略路径。源码只读 UTF-8 文本，限制 256 KiB。
 - `GET /rooms/:roomId/files?source=repo|task&query=<子串>&project=<绝对根>`：返回 `RoomFileSearch`。`source=repo` 且省略 `project` 时跨全部成员项目搜索，`hits` 每项携带规范根 `project`、显示名 `projectName` 和相对 `path`；同名目录不会合并。文件引用使用 `{source,path,project?}`，发送时按 `project` 重新校验并读取对应根。
 - `GET /memory?scope=…&workspaceId=…&roomId=…&query=…&limit=…&offset=…&archive=active|archived|all`：无查询时返回 `{docs: KnowledgeDoc[]}`，搜索时返回 `{hits: ScopedMemoryHit[]}`。`archive` 默认 `active`，归档资料不出现在默认目录，但可切换查看或用搜索按需检索。可选分页参数，默认 20 条，最多 100 条。
@@ -257,7 +258,7 @@ V9 对支持关闭并加载的 Codex 直聊，在显式型号、同一房间、�
 
 `POST /rooms/:id/resume` 的空体或 `{}` 优先处理当前中断的直聊，否则恢复挂起的主任务。原只读回合不会因升级被当作新写入授权。新的 `context_prepared` 记录实际 `access` 和 `checkout:project|task|private`；直聊回执的 `mayHaveWritten` 可为真、假或未知。若任一次写权限投递后缺回执或可能产生副作用，`resumeTarget.reconcile=true`，显式恢复仅在原项目核对当前现场；只有实际可确认没有副作用才允许沿原编辑权限继续。新发消息不受这一恢复限制。`{target:"conversation",requestEventId}` 仅续接该活跃选择的原请求，过期返回 409，不新增人工消息、不推进主任务纪元。`{target:"organization"}` 明确恢复原编排阶段；实际下一个执行者由阶段决定。已答完的焦点可继续输入，聚焦输入框不会重做已完成的动作。进程核对、归档和功能拍板仍遵守原约束。
 
-**连接恢复。** ACP 在 `initialize`、`session/new`、`session/load` 收到结构化临时 502、503、504，或热进程报告精确对应原会话 ID 的 `session/load` 缺失（-32002）时，提示发送前可更换进程一次。必须已撤销旧令牌、核验进程退出并沿用原总时限。记录 `acp_setup_retry`，包含阶段、状态码、角色、原回合及请求标识。热进程找不到会话时先用原 ID 冷载，确认同一 ID 不存在才新建。适配器声明支持加载但明确返回 `-32601` 且 `data.method=session/load` 时，在原进程新建上下文，重新交付有界原件。鉴权、额度、配置错误、取消和结果不明均不触发此恢复。
+**连接恢复。** ACP 在 `initialize`、`session/new`、`session/load`、`session/set_config_option` 收到结构化临时 502、503、504，或热进程报告精确对应原会话 ID 的 `session/load` 缺失（-32002）时，提示发送前可更换进程一次。必须已撤销旧令牌、核验进程退出并沿用原总时限。记录 `acp_setup_retry`，包含阶段、状态码、角色、原回合及请求标识。热进程找不到会话时先用原 ID 冷载，确认同一 ID 不存在才新建。适配器声明支持加载但明确返回 `-32601` 且 `data.method=session/load` 时，在原进程新建上下文，重新交付有界原件。鉴权、额度、配置错误、取消和结果不明均不触发此恢复。
 
 **模型清单。** 适配器声明支持时可通过 `session/options` 读取默认目录。首查后 60 秒内可复用同预设已核实型号的清单，强制刷新跳过缓存。未声明支持或明确缺少方法时使用临时会话。实际提交前重新核对生效配置。声明支持 `session/close` 的 Claude Agent ACP 可能在网关冷启动时先返回不完整的可选模型。探测模型列表时会在同一进程补读一次。实际回合首次创建或恢复时若找不到指定型号，也会在发送提示前关闭订阅并补读一次。恢复时沿用原会话 ID。仍缺失则拒绝使用该型号。已发送的提示及不支持关闭的适配器不走此路径。
 
@@ -275,3 +276,10 @@ V9 对支持关闭并加载的 Codex 直聊，在显式型号、同一房间、�
 - `POST /api/rooms/:id/task/end` 要求 `expectedEpoch` 和 `taskSourceEventId`、`proposalEventId` 中的一项。按任务或提案的原始事件 ID 核对，已替换或已结束、归档、提交发布和进程待复查时拒绝旧请求。
 - 结束主任务先撤销其执行权并核实退出，保留前台直聊、会话记录、未提交文件、分支和工作树。取消旧任务的恢复、拍板和继续执行入口，任务结束以 `work_progress.stage=ended` 留档。后续委托独立分配任务目录。已验收的交付仍可预检。尚未执行的方案可单独撤回，不回退到更早的方案。
 - 「停止」保留恢复能力，「忽略提示」仅清提示。「结束任务」和「撤回方案」需显式确认，不提供对已结束委托的自动续跑。
+
+## 交付进展与校正（2026-12-16）
+
+- 独立审查以 `end_turn` 结束、至少报告过一个工具且全部成功、没有已登记或处理中的动作时，核对候选和私有检出后向原会话补请求一次 `submit_audit` 或 `escalate_functional`。不重放实施、验证或派单，不把文本答复提升为验收。停止、错误、候选变化、回执已确认时不重试。补交仍缺失则暂停，并保留失败节点与实际原因。
+- `agent_message.payload` 可记录 `action`、`auditReminder`。ACP `notice.title` 作为 `LiveTurn.hostNotice` 发送，可选元数据 `_meta.queuePosition` 为正整数时显示队列位置。值为零、工具活动、思考或回合结束时停止计时。普通文本不推测队列位置，未上报时不生成耗时。
+- 任务发布时 `deliveryTarget` 保留起点分支、来源事件和原提案。仅在已验收未交付、当前目标与备选目标都位于任务起点、可以快进时允许改到同仓本地分支。未检出分支创建独立检出，目标有未提交改动时保留现场。成功后记录 `work_progress.stage=retargeted` 并更新 `deliveryTarget.version`。后续调整和合并都必须附最新 `expectedTargetVersion`，旧确认即使两端 SHA 相同也失效。
+- Astra 在未指定执行者时可获得 `implementationAdvice`。同工作区、同角色版本和实际配置的实现节点，至少三个有独立测试结果才生成。未确认配置的失败单独记为 `unconfiguredFailures`。未知、排队和宿主故障不计为测试失败。用户指定人选优先。

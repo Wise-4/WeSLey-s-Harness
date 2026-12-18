@@ -386,7 +386,14 @@ function gitOid(value: unknown, field: string): string {
 
 export function deliveryHeadsInput(value: unknown) {
   const data = object(value);
-  return { expectedDefaultHead: gitOid(data.expectedDefaultHead, "expectedDefaultHead"), expectedTaskHead: gitOid(data.expectedTaskHead, "expectedTaskHead") };
+  return { expectedDefaultHead: gitOid(data.expectedDefaultHead, "expectedDefaultHead"),
+    expectedTaskHead: gitOid(data.expectedTaskHead, "expectedTaskHead"),
+    expectedTargetVersion: optional(data.expectedTargetVersion, "expectedTargetVersion") };
+}
+
+export function deliveryTargetInput(value: unknown) {
+  const data = object(value);
+  return { ...deliveryHeadsInput(data), branch:required(data.branch,"branch"), expectedBranch:required(data.expectedBranch,"expectedBranch") };
 }
 
 export function worktreeRemovalInput(value: unknown) {

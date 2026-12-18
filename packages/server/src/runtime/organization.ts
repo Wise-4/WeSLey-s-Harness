@@ -109,6 +109,12 @@ export class Organization {
       let checkedVerdict = false;
       const onAction = options.onAction;
       if (candidate && onAction) {
+        inspection.checkAuditCandidate = async () => {
+          await checkReviewCopy(copy.path, candidate);
+          const state=this.rooms.current(job).taskState;
+          const actual=await this.delivery.taskSnapshot(state.worktreePath);
+          if (!actual || !equalSnapshot(candidate,actual)) throw new GitConflictError("审核期间候选已变化，请重新核验。");
+        };
         inspection.onAction = async (action, checkTurn) => {
           const verdict = action.type === "submit_audit" || action.type === "accept_result";
           if (verdict) await checkReviewCopy(copy.path, candidate);
@@ -370,6 +376,7 @@ export class Organization {
       if (!eligibleForAssignment) return card;
       const feedback = this.store.workerFeedback(room.workspaceId, id);
       const evidence = await workerSelectionEvidence(role, settings, feedback);
+      if (room.taskState.organization?.delegation?.workerRoleIds.length) evidence.implementationAdvice = undefined;
       return { ...card, ...evidence, experience: { ...feedback.experience, note: redact(feedback.experience.note) } };
     }));
     return JSON.stringify({ ...team, workerSampleLimit: workerFeedbackSampleSize, roles });
@@ -549,7 +556,7 @@ export class Organization {
           "Every implementation turn must finish with an accepted myHarness action. A plain-text progress update leaves the implementation paused. Use escalate_functional only for material product choices.";
       const prompt = [
         instructions,
-        "Choose eligible workers by task fit, cost preferences and independent tests for the same task kind and configuration. Unknown or missing results are not failures. Only delegate work that serves this request. Give the reason, dependencies, write ownership and regression check for each assignment. A separate instance of the same role can review or implement. If the operator requires a different model and none is available, surface that choice before proceeding.",
+        "Choose eligible workers by task fit, cost preferences and independent tests for the same task kind and configuration. Implementation advice only breaks ties after task fit and operator requirements. Unconfigured failures are availability evidence, not worker quality. Do not rank by wall time including queueing. Only delegate work that serves this request. Give the reason, dependencies, write ownership and regression check for each assignment. A separate instance of the same role can review or implement. If the operator requires a different model and none is available, surface that choice before proceeding.",
         !neon && "You also own the final answer. In the operator's language, summarize outcome, cause, evidence and remaining uncertainty in report or accept_result.",
         "For reusable findings include a concise lesson in the final diagnosis or POC report. Distinguish demonstrated causes from hypotheses.",
         await this.astraRoster(job, redact), org.request,
@@ -704,6 +711,7 @@ export class Organization {
         "You are an independent reviewer with a private checkout of the exact candidate below. You may run checks here. Keep temporary test artifacts outside the candidate tree or clean them up before submitting your verdict. Read the operator's original request and acceptance criteria before inspecting the code. Review functional behavior, unnecessary defensive code and performance. Cite concrete findings; mark missing performance comparisons unverified. A worker's own success claim is reference material. Use submit_audit to return a verdict and the evidence for each dimension. Product ambiguities may use escalate_functional.",
         org.request, encodeContext({ acceptance: engine.acceptance, acceptanceRevision: engine.acceptanceRevision }),
         encodeContext(evidence), patch.slice(0, 48000),
+        "Required final step: call the active myHarness submit_audit tool with verdict, summary, findings, and coverage for functional, quality, performance (each with status and detail). Plain text alone leaves the task paused.",
       ].join("\n\n");
       const { action, throughEventId } = await this.turn(job, reviewer, prompt, ["submit_audit", "escalate_functional"], undefined, { candidate: current });
       if (action?.type === "escalate_functional") {
@@ -811,7 +819,8 @@ export class Organization {
     const dispatched = org.diffReview?.eventId;
     const { repoRoot, defaultBranch } = this.delivery.taskWorkspace(this.rooms.current(job));
     this.accepted(job, result, { lastAuditedTreeSha: intent.snapshot.worktreeTree, finalCommitSha: sha,
-      deliveryTarget: { repoRoot, defaultBranch } }, dispatched === undefined ? undefined :
+      deliveryTarget: { repoRoot, defaultBranch, baseBranch: org.target?.createdFrom ?? defaultBranch,
+        proposalEventId: org.conversationPlanEventId, sourceEventId: job.sourceEventId } }, dispatched === undefined ? undefined :
       () => this.store.recordDiffRemediation(job.roomId, dispatched, intent.snapshot.worktreeTree, sha));
     job.publishingCommit = false;
   }

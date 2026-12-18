@@ -313,7 +313,7 @@
 .mh-plan-picker input { width:100%; border:0; outline:none; min-width:0; padding:10px 0; font:12px var(--mono); background:none; color:var(--text); }
 .mh-progress .mh-target-warning { display:flex; align-items:start; gap:6px; color:var(--warning); }
 .mh-target-warning input { flex:none; margin-top:4px; }
-.mh-target-summary, .mh-worker-wait {
+.mh-target-summary {
   display:grid; gap:5px; padding:11px 13px; border-radius:9px; border:1px solid var(--line);
   color:var(--muted); background:var(--canvas); font-size:12px; overflow-wrap:anywhere;
 }
@@ -330,3 +330,16 @@
 }
 .mh-end-task:hover:not(:disabled) { background:var(--hover); color:var(--danger); }
 .mh-plan-start .mh-end-task { border:0; justify-self:center; padding:2px 10px; }
+
+.mh-current-activity { display:grid; gap:5px; padding-bottom:14px; }
+.mh-current-activity button {
+  display:grid; min-width:0; grid-template-columns:minmax(0,1fr); gap:5px; text-align:start;
+  font-size:13px; padding:10px 12px; color:var(--text); background:var(--canvas); border:1px solid var(--line); border-radius:9px;
+}
+.mh-current-activity button:hover { background:var(--hover); }
+.mh-current-activity button > span { display:flex; align-items:center; gap:5px 8px; flex-wrap:wrap; }
+.mh-current-activity button > span > strong { color:var(--accent-ink); }
+.mh-current-activity button > span > :nth-child(3) { margin-inline-start:auto; font-variant-numeric:tabular-nums; }
+.mh-current-activity small { color:var(--muted); font-size:12px; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
+.mh-progress-link.mh-failure-reply { text-align:start; overflow-wrap:anywhere; }
+.mh-progress-link.mh-latest-receipt { color:var(--accent-ink); flex-wrap:wrap; font-size:12px; }

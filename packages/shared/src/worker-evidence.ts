@@ -42,6 +42,14 @@ export interface WorkerCombinationSummary {
   sessions: { new: number; load: number; unknown: number };
 }
 
+// 只用已独立验过的同配置实现节点。没有回执、宿主不可用和审查次数都不能代表代码质量。
+export function implementationAdvice({tests,conflicts}: Pick<WorkerCombinationSummary,"tests"|"conflicts">) {
+  const tested = tests.passed + tests.failed;
+  if (tested < 3) return;
+  const reason = "同配置实现的独立测试通过 " + tests.passed + "/" + tested + "，冲突 " + conflicts + " 次";
+  return tests.failed || conflicts ? reason + "。缩小写入范围，分步验证。" : reason + "。技能匹配时优先考虑。";
+}
+
 export interface AttributedWorkerFeedback extends WorkerFeedback {
   attempts: RecordedWorkerAttempt[];
   combinations?: WorkerCombinationSummary[];

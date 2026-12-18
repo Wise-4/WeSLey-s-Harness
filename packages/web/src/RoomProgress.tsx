@@ -7,6 +7,8 @@ import { errorText } from "./api.js";
 import type { ProposalView } from "./use-proposal.js";
 import { firstMessageLine, MessageMarkdown } from "./MessageMarkdown.js";
 import { RoleAvatar } from "./Avatar.js";
+import { LiveElapsed } from "./ActivityRail.js";
+import { latestReceipt, latestTool, liveStatus } from "./work-progress.js";
 import { progressLabel, statusLabels, type ConfigOption, type MessageDraft, type RoomDetail } from "./types.js";
 import "./progress.css";
 
@@ -193,6 +195,24 @@ function Assignments({ nodes, roles, integrated, onNode }: {
   })}</ul>;
 }
 
+function Activity({ room, roles, onRecords }: Pick<ProgressProps,"room"|"roles"|"onRecords">) {
+  if (!room.liveTurns?.length) return null;
+  return <section className="mh-current-activity" aria-label="实时进展">
+    {room.liveTurns.slice(0,3).map(turn=>{
+      const last = latestTool(turn);
+      const summary = turn.hostNotice || last?.title || turn.text?.trim().slice(-110);
+      return <button key={turn.turnId} type="button" onClick={onRecords}>
+        <span><strong>@{roles.find(role=>role.id===turn.roleId)?.handle ?? "助手"}</strong>
+          <span>{liveStatus(turn, last)}</span><span><LiveElapsed startedAt={turn.startedAt}/></span><ChevronRight size={14}/></span>
+        {summary && <small>{summary}</small>}
+      </button>;
+    })}
+    {!room.taskState.organization?.decision && !room.taskState.processCheck && room.status!=="paused" &&
+      <small>正在处理，无需操作。可随时停止。</small>}
+    {room.liveTurns.length>3 && <button type="button" onClick={onRecords}>查看全部 {room.liveTurns.length} 个运行回合</button>}
+  </section>;
+}
+
 function Work({ room, roles, busy, onModel, onResume, onEndTask, onDiff, onDelivery, onNode, onLocateEvent, timeline, milestones, onTimeline }: ProgressProps) {
   const state = room.taskState;
   const org = state.organization!;
@@ -210,7 +230,8 @@ function Work({ room, roles, busy, onModel, onResume, onEndTask, onDiff, onDeliv
   const title = blocked ? statusLabels[room.status] : decision ? "需要你决定" : paused ? result ? "结论已保存，简报中断" : "主任务已暂停"
     : done ? result?.kind === "change" ? "改动已验收" : "已完成" : current;
   const source = org.conversationPlanEventId ?? state.taskSourceEventId;
-  const branch = org.target?.defaultBranch ?? (result?.commit && result.commit === state.finalCommitSha && state.deliveryTarget?.defaultBranch);
+  const delivery = result?.commit && result.commit === state.finalCommitSha ? state.deliveryTarget : undefined;
+  const branch = delivery?.defaultBranch ?? org.target?.defaultBranch;
   const base = org.target?.head ?? (org.evidence && state.baseCommitSha);
   const snapshot = result?.snapshot;
   const evidence = org.evidence && (!snapshot || org.evidence.tree === snapshot.worktreeTree &&
@@ -242,8 +263,11 @@ function Work({ room, roles, busy, onModel, onResume, onEndTask, onDiff, onDeliv
   const summary = result?.summary ?? org.briefing?.summary;
   const acceptance = engine?.acceptance ?? [];
   const stopReason = state.pauseReason?.split("\nACP stderr:")[0];
-  const failed = paused && workers.find(n => n.workerStage === "failed");
-  const liveWorkers = room.liveTurns?.filter(t=>workers.some(w=>w.id===t.nodeId)) ?? [];
+  const failed = paused && org.nodes.findLast(n => n.workerStage === "failed" || n.status === "failed");
+  const failureReply = failed && room.events.findLast(e=>e.kind==="agent_message" && e.actorId===failed.roleId &&
+    (e.payload as {nodeId?:string})?.nodeId===failed.id);
+  const receipt = useMemo(()=>state.taskSourceEventId && !done ? latestReceipt(room.events,state.taskSourceEventId) : undefined,
+    [room.events,state.taskSourceEventId,done]);
   const next = blocked ? undefined : decision ? "请在进展里选择方案，Astra 会沿用已有结果。" : paused ? undefined
     : done ? delivered ? "已合入目标分支。" : commit && state.finalCommitSha === commit ? "本地提交待合入，先核对下方的验证依据。"
       : result?.limitations[0] ? "未验证 · " + result.limitations[0] : undefined
@@ -263,6 +287,8 @@ function Work({ room, roles, busy, onModel, onResume, onEndTask, onDiff, onDeliv
     </header>
     {paused && !decision && <p className="mh-pending-coverage">{stopReason === "Turn stopped by operator" || stopReason === "Stopped by operator"
       ? "你已停止上一轮。" : stopReason ?? current}</p>}
+    {failureReply && failureReply.contentText && <button type="button" className="mh-progress-link mh-failure-reply"
+      onClick={()=>onLocateEvent(failureReply.id)}>查看最后答复 #{failureReply.seq} · {firstMessageLine(failureReply.contentText)}</button>}
     {failed && !room.archivedAt && <button type="button" className="mh-progress-link" disabled={busy || room.hasActiveJob}
       onClick={()=>onModel(failed.roleId)}>仅本房间切换 @{roles.find(r=>r.id===failed.roleId)?.handle} 的型号</button>}
     {!done && !room.archivedAt && !blocked && !state.processCheck && <div className="mh-task-actions">
@@ -276,13 +302,14 @@ function Work({ room, roles, busy, onModel, onResume, onEndTask, onDiff, onDeliv
       <GitBranch size={14} /><span>{branch ?? "任务基线"}</span>
       {base && <code title={base}>{base.slice(0, 8)}</code>}
     </div>}
-    {org.target?.createdFrom && <details className="mh-plan-scope">
+    {delivery?.version && done && delivery.originalBranch !== branch &&
+      <p className="mh-plan-scope">交付目标已从 {delivery.originalBranch} 调整为 {branch}</p>}
+    {org.target?.createdFrom && !delivery?.version && <details className="mh-plan-scope">
       <summary>起点 {org.target.createdFrom} · 独立交付目录</summary><code>{org.target.repoRoot}</code>
     </details>}
-    {liveWorkers.map(turn=><p key={turn.turnId} className="mh-worker-wait" role="status">
-      @{roles.find(r=>r.id===turn.roleId)?.handle} · {turn.phase === "waiting" ? "等待模型响应，保留当前请求，可随时停止" :
-        turn.phase ? "正在配置模型" : turn.toolCount ? "执行中" : turn.text?.slice(-120) || "模型处理中"}
-    </p>)}
+    {receipt && <button type="button" className="mh-progress-link mh-latest-receipt" onClick={()=>onLocateEvent(receipt.id)}>
+      最近回执 · {receipt.label} <code>#{receipt.seq}</code><ArrowUpRight size={13}/>
+    </button>}
     {!done && workers.length > 0 && <progress value={integrated.size} max={workers.length} aria-label="子任务整合进度" />}
     {next && <p className="mh-work-next" data-warning={!!conflicts.length || !!decision || next.startsWith("未验证") || undefined}>{next}</p>}
     {state.taskSourceEventId && <div className="mh-work-switch" role="group" aria-label="进展明细">
@@ -375,6 +402,8 @@ function RecentReply({ room, onRecords }: Pick<ProgressProps, "room" | "onRecord
     <dl>
       {model && <><dt>模型</dt><dd>{model}{effort && " · "+effort}</dd></>}
       {firstTextMs !== undefined && <><dt>首段回复</dt><dd>{duration(firstTextMs)}</dd></>}
+      {data.timing.firstToolMs !== undefined && <><dt>首次工具活动</dt><dd>{duration(data.timing.firstToolMs)}</dd></>}
+      {data.timing.queueMs !== undefined && <><dt>宿主报告的排队</dt><dd>{duration(data.timing.queueMs)}</dd></>}
       {total !== undefined && <><dt>本轮总用时</dt><dd>{duration(total)}</dd></>}
       {!!data.activity?.toolCount && <><dt>工具调用</dt><dd>{data.activity.toolCount} 次</dd></>}
       {data.contextDelivery?.state === "provided" && data.contextDelivery.eventIds.length > 0 &&
@@ -392,6 +421,7 @@ export function RoomProgress(props: ProgressProps) {
   const partners = [...new Set([room.taskState.team?.astraRoleId, room.taskState.team?.neonRoleId, room.conversationRoleId])]
     .map(id => roles.find(role => role.id === id)).filter(role => role !== undefined);
   return <div className="mh-progress">
+    <Activity room={room} roles={roles} onRecords={props.onRecords}/>
     {error && <p className="mh-inspector-error" role="alert">{error} <button type="button" className="mh-progress-link" onClick={reload}>重试</button></p>}
     {loading ? <p className="mh-inspector-empty" role="status">正在核对当前方案…</p>
       : proposal ? <Plan room={room} onEndTask={props.onEndTask} proposal={proposal} plan={props.plan} busy={busy || !!room.hasActiveJob || !!room.queue?.length} key={proposal.eventId}

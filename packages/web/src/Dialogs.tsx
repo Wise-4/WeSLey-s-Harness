@@ -1,6 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ArrowUp, ChevronRight, Folder, FolderGit2, Plus, RotateCcw, Type, X } from "lucide-react";
-import { routingCapabilityLimit, speedTierValues, suggestedTeam, summarizeWorkerAttempts, workerExperienceLimit, workerFeedbackSampleSize,
+import { implementationAdvice, routingCapabilityLimit, speedTierValues, suggestedTeam, summarizeWorkerAttempts, workerExperienceLimit, workerFeedbackSampleSize,
   type DeliveryPreview, type ManagedWorktree, type PreviousProcessAcknowledgement, type RoleProfile, type RoleRouting, type SpeedTier, type TeamConfig,
   type WorkerCombinationSummary, type WorkerExperience, type WorkerFailure, type WorkerFeedback, type WorkerOutcome, type WorkspaceSettingsUpdate, type WorktreePruneResult } from "@myharness/shared";
 import { api, ApiError, errorText, roomPath, workspacePath } from "./api.js";
@@ -566,6 +566,7 @@ function WorkerCombination({ group }: { group: WorkerCombinationSummary }) {
   const { execution, tests } = group;
   const speed = execution?.speed;
   const tier = speed == null ? undefined : speedTier(speed);
+  const advice = execution?.taskKind === "implementation" && execution.model && execution.effort && implementationAdvice(group);
   return <li>
     {execution ? <>
       <strong>{workerTasks[execution.taskKind]} · {execution.host} · {execution.model ?? "模型未知"}</strong>
@@ -574,6 +575,7 @@ function WorkerCombination({ group }: { group: WorkerCombinationSummary }) {
     </> : <strong>历史配置未知，无法比较</strong>}
     <span>{group.nodes} 个子任务，{group.turns} 回合。返工 {group.reworks ?? "未知"}，冲突 {group.conflicts}。</span>
     <span>独立测试通过 {tests.passed}，失败 {tests.failed}，未知 {tests.unknown}。</span>
+    {advice && <span>该配置参考 · {advice}</span>}
     <span>失败或空回 {group.failedTurns}，回合超时 {group.timeoutTurns}，测试超时 {group.testTimeouts ?? "未知"}。</span>
   </li>;
 }
@@ -1153,6 +1155,9 @@ function DeliveryForm({ roomId, actions, onConfirm }: {
   roomId: string; actions: FormActions; onConfirm: DialogsProps["onConfirmDelivery"];
 }) {
   const [preview, setPreview] = useState<DeliveryPreview>();
+  const [other, setOther] = useState("");
+  const [changing, setChanging] = useState(false);
+  const staleBase = !!preview?.targetVersion && preview.mode!=="already_merged" && preview.baseHead!==preview.defaultHead;
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
   useEffect(() => {
@@ -1163,23 +1168,51 @@ function DeliveryForm({ roomId, actions, onConfirm }: {
   }, [roomId, revision]);
   return <form className="harness-dialog-body" onSubmit={(event) => {
     event.preventDefault();
-    if (preview && preview.mode !== "conflict" && preview.mode !== "already_merged") actions.execute(() => onConfirm(roomId, preview));
+    if (preview && !staleBase && !changing && !other && preview.mode !== "conflict" && preview.mode !== "already_merged") actions.execute(() => onConfirm(roomId, preview));
   }}>
     {preview ? <>
       <dl className="p2-merge-summary">
+        {preview.baseHead && <div><dt>任务起点</dt><dd><code>{preview.baseBranch ?? preview.originalBranch} · {preview.baseHead.slice(0,12)}</code></dd></div>}
+        {preview.originalBranch && preview.originalBranch!==preview.defaultBranch && <div><dt>原交付目标</dt><dd><code>{preview.originalBranch}</code></dd></div>}
+        {preview.proposedBranch && preview.proposedBranch!==preview.defaultBranch && <div><dt>方案中的分支</dt><dd><code>{preview.proposedBranch}</code></dd></div>}
         <div><dt>目标分支</dt><dd><code>{preview.defaultBranch} · {preview.defaultHead.slice(0, 12)}</code></dd></div>
-        <div><dt>已终审的提交</dt><dd><code>{preview.taskBranch} · {preview.taskHead.slice(0, 12)}</code></dd></div>
+        <div><dt>验收提交</dt><dd><code title={preview.taskBranch + " · " + preview.taskHead}>{preview.taskHead.slice(0, 12)}</code></dd></div>
         <div><dt>预检结果</dt><dd>{mergeLabels[preview.mode]}</dd></div>
       </dl>
+      {preview.proposedBranch && preview.proposedBranch!==preview.defaultBranch &&
+        <p className="harness-dialog-error" role="status">当前交付目标与方案中的分支不同，请核对实际要更新的分支。</p>}
+      {!!preview.alternatives?.length && <div className="mh-delivery-choice">
+        <label className="harness-field">调整交付目标
+          <select value={other} disabled={actions.pending || changing} onChange={e=>{setOther(e.target.value);actions.clearError()}}>
+            <option value="">保留 {preview.defaultBranch}</option>
+            {preview.alternatives.map(b=><option key={b.branch} value={b.branch}>{b.branch}{b.checkedOut ? "" : " · 创建独立检出"}</option>)}
+          </select>
+        </label>
+        {other && <>
+          <p className="harness-dialog-hint">将交给 <code>{other}</code>。这一步只调整目标，保留原目录和分支。</p>
+          <button type="button" className="button secondary" disabled={changing || actions.pending} onClick={async()=>{
+            setChanging(true);
+            try {
+              const next = await api<DeliveryPreview>(roomPath(roomId)+"/delivery/target",{body:{
+                branch:other,expectedBranch:preview.defaultBranch,expectedTargetVersion:preview.targetVersion,
+                expectedDefaultHead:preview.defaultHead,expectedTaskHead:preview.taskHead,
+              }});
+              setPreview(next); setOther(""); setError(""); actions.clearError();
+            } catch(cause) { setError(errorText(cause));setPreview(undefined);setOther(""); }
+            finally {setChanging(false)}
+          }}>{changing ? "正在核对…" : "更改目标并重新预检"}</button>
+        </>}
+      </div>}
+      {staleBase ? <p role="alert" className="harness-dialog-error">目标分支已偏离任务起点，请重新验证，不会直接合入。</p> : preview.targetVersion && <p role="status" className="harness-dialog-hint">目标已调整并完成预检，确认合并仅更新 {preview.defaultBranch}。</p>}
       {preview.conflicts.length > 0 && <ul className="p2-conflict-list" aria-label="冲突文件">
         {preview.conflicts.map((path) => <li key={path}><code>{path}</code></li>)}
       </ul>}
       <p className="harness-dialog-hint">确认时会重新检查提交和目标工作树，只执行本地合并。</p>
     </> : error ? <p className="harness-dialog-error" role="alert">{error}</p> : <p role="status">正在预检合并…</p>}
-    {(actions.error || error || preview?.mode === "conflict") && <button type="button" className="button secondary" disabled={actions.pending} onClick={() => {
-      setPreview(undefined); setError(""); actions.clearError(); setRevision((value) => value + 1);
+    {(actions.error || error || staleBase || preview?.mode === "conflict") && <button type="button" className="button secondary" disabled={actions.pending} onClick={() => {
+      setPreview(undefined); setOther(""); setError(""); actions.clearError(); setRevision((value) => value + 1);
     }}>重新预检</button>}
-    <Footer actions={actions} disabled={!preview || preview.mode === "conflict" || preview.mode === "already_merged"} label="确认合并" />
+    <Footer actions={actions} disabled={staleBase || changing || !!other || !preview || preview.mode === "conflict" || preview.mode === "already_merged"} label="确认合并" />
   </form>;
 }
 
@@ -1374,7 +1407,7 @@ function DialogView({ dialog, roles, presets, workspaces, workspace, room, onClo
     const role = roles.find(({ id }) => id === dialog.roleId);
     const override = room?.sessions.find(({ roleId }) => roleId === dialog.roleId)?.override;
     const failed = room && !room.hasActiveJob && (room.status === "paused" || room.status === "awaiting_approval") &&
-      room.taskState.organization?.nodes.some(node=>node.roleId === dialog.roleId && node.workerStage === "failed");
+      room.taskState.organization?.nodes.some(node=>node.roleId === dialog.roleId && (node.workerStage === "failed" || node.status === "failed"));
     const preset = role && matchingPreset(role, presets);
     return (
       <Modal title={role ? `@${role.handle} 的会话设置` : "角色会话设置"} context={room ? `仅应用于当前房间 · ${room.title}` : "仅应用于当前房间"}

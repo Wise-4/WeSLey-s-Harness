@@ -100,6 +100,7 @@ export interface AcpPromptOptions {
   onEvent: (event: AcpStreamEvent) => void;
   onActivity?: (toolInProgress: boolean) => void;
   onSilence?: (ms: number) => void;
+  onNotice?: (title:string, queuePosition?:number) => void;
   onPermissionRequest: (request: AcpPermissionRequest) => Promise<"allow" | "deny">;
 }
 
@@ -114,7 +115,7 @@ export interface AcpAdapter {
 }
 
 export type AcpFailureKind = "quota_exhausted" | "auth_required" | "provider_error";
-type SetupStage = "initialize" | "session/new" | "session/load";
+type SetupStage = "initialize" | "session/new" | "session/load" | "session/set_config_option";
 type SetupRecovery = { stage: SetupStage; status: 502 | 503 | 504 } | { stage: "session/load"; status: -32002 | -32601 };
 
 export class AcpProviderError extends Error {
@@ -504,7 +505,7 @@ export class AcpClient implements AcpAdapter {
             if (error instanceof RequestError && error.code === RequestError.invalidParams().code) {
               throw new AcpConfigurationError(key, desired, configViews(state.options, state.modes));
             }
-            const cause = await this.failure(error);
+            const cause = await this.failure(error, "session/set_config_option");
             cause.message = "配置 " + key + "（" + desired + "）失败：" + cause.message;
             throw cause;
           });
@@ -664,6 +665,12 @@ export class AcpClient implements AcpAdapter {
 
     const turn = state.turn;
     if (!turn || turn.permissions.signal.aborted) return;
+    if (update.sessionUpdate === "notice") {
+      const position = update._meta?.queuePosition;
+      turn.options.onNotice?.(update.title.slice(0,180),
+        typeof position === "number" && Number.isSafeInteger(position) && position >= 0 ? position : undefined);
+      return;
+    }
     if (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") {
       const channel = update.sessionUpdate === "agent_message_chunk" ? "text" : "thought";
       const delta = update.content.type === "text" ? update.content.text : "";

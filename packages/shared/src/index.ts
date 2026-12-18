@@ -251,6 +251,12 @@ export interface RoomSearchPage {
 }
 
 export interface DeliveryPreview {
+  baseHead?: string;
+  baseBranch?: string;
+  originalBranch?: string;
+  proposedBranch?: string;
+  alternatives?: { branch: string; checkedOut: boolean }[];
+  targetVersion?: string;
   defaultBranch: string;
   defaultHead: string;
   taskBranch: string;
@@ -684,7 +690,9 @@ export interface TaskState {
   lastAuditedTreeSha?: string;
   finalCommitSha?: string;
   /** Retained until this audited commit is replaced, even if its checkout is removed. */
-  deliveryTarget?: Pick<WorkspaceRecord, "repoRoot" | "defaultBranch">;
+  deliveryTarget?: Pick<WorkspaceRecord, "repoRoot" | "defaultBranch"> & {
+    version?: string; originalBranch?: string; baseBranch?: string; proposalEventId?: number; sourceEventId?: number;
+  };
   deliveredTaskSha?: string;
   pauseReason?: string;
   taskSourceEventId?: number;
@@ -883,6 +891,8 @@ export interface TurnTiming {
   submittedMs: number;
   firstActivityMs?: number;
   firstTextMs?: number;
+  firstToolMs?: number;
+  queueMs?: number;
   hot: boolean;
   resumed: boolean;
 }
@@ -892,6 +902,8 @@ export interface LiveTurn extends TurnActivity {
   roleId: string;
   profileVersion?: number;
   phase?: "connecting" | "opening" | "restoring" | "waiting";
+  hostNotice?: string;
+  queuePosition?: number;
   turnId: string;
   nodeId?: string;
   requestEventId?: number;
@@ -922,7 +934,9 @@ const toolHistoryLimit = 500;
 const blockHistoryLimit = 1024;
 
 export function appendTurnChunk(turn: LiveTurn, chunk: AgentChunk, seq: number): LiveTurn {
-  if (turn.phase) turn = { ...turn, phase: undefined };
+  if (turn.phase || turn.hostNotice || turn.queuePosition) {
+    turn = { ...turn, phase: undefined, ...(chunk.channel!=="text" && {queuePosition:undefined,hostNotice:undefined}) };
+  }
   const blocks = turn.blocks ?? [];
   if (chunk.channel === "tool") {
     const line = chunk.delta.trim().slice(0, 1000);

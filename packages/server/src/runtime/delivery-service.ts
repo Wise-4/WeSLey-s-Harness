@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, realpath } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { lstat, mkdir, realpath } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { branchNameIssue, type OrganizationState, type DiffReviewVersion, type DiffSourceKind, type DiffSourceResult, type GitSnapshot,
   type LocalBranches, type ManagedWorktree, type RoomFileSource, type TaskCheckpoint, type TaskState,
   type WorktreePruneResult, type WorktreeSetup } from "@myharness/shared";
-import { addBranchWorktree, git, checkNoGitOperation, checkProtectedCommitRange, copyProtectedWorkspaceFiles, createTaskWorktree, currentHead, diff, equalSnapshot, GitConflictError,
+import { addBranchWorktree, git, temporaryDirectory, checkNoGitOperation, checkProtectedCommitRange, copyProtectedWorkspaceFiles, createTaskWorktree, currentHead, diff, equalSnapshot, GitConflictError,
   inspectRepository, protectWorkspacePaths, registeredWorktrees, removeRoomWorktrees, restore, roomTaskFileRoot, snapshot, updateCheckpointRefs, worktreeHasUnprotectedChanges } from "../git/git-guard.js";
 import { DiffSourceError, inspectDiffSource, listLocalBranches } from "../git/diff-sources.js";
 import { WorktreeProtectionError } from "../git/worktree-environment.js";
@@ -217,7 +217,27 @@ export class DeliveryService {
     const room = this.room.getRoom(roomId);
     try {
       const workspace = await this.deliveryWorkspace(room);
-      return await deliveryPreflight(workspace, this.deliveryTask(room));
+      const preview = await deliveryPreflight(workspace, this.deliveryTask(room));
+      const { baseCommitSha: baseHead, deliveryTarget, organization, deliveredTaskSha } = room.taskState;
+      const originalBranch = deliveryTarget?.originalBranch ?? preview.defaultBranch;
+      // 最新一次对话可以与待交付提交无关。仅用原任务的提案和起点解释交付目标。
+      const owner = organization?.engineering?.result?.commit === preview.taskHead ? organization : undefined;
+      const proposalId = deliveryTarget?.proposalEventId ?? owner?.conversationPlanEventId;
+      const plan = proposalId ? this.store.getEvent(room.workspaceId,proposalId)?.payload as
+        {newBranch?:string; worktree?:string} | undefined : undefined;
+      const proposedBranch = plan?.newBranch ?? (plan?.worktree && !branchNameIssue(plan.worktree) ? plan.worktree : undefined);
+      const alternatives: {branch:string;checkedOut:boolean}[] = [];
+      if (baseHead === preview.defaultHead && deliveredTaskSha !== preview.taskHead && preview.mode === "fast_forward") {
+        const [branches, trees] = await Promise.all([this.branchBases(room),registeredWorktrees(workspace.repoRoot)]);
+        const refs = new Map(trees.map(tree=>[tree.ref,tree]));
+        for (const {branch,head} of branches) {
+          const tree=refs.get("refs/heads/"+branch);
+          if (branch !== preview.defaultBranch && !tree?.blocked && head===baseHead && !branchNameIssue(branch))
+            alternatives.push({branch,checkedOut:!!tree});
+        }
+      }
+      const baseBranch = deliveryTarget?.baseBranch ?? owner?.target?.createdFrom ?? originalBranch;
+      return { ...preview, baseHead, baseBranch, originalBranch, proposedBranch, alternatives, targetVersion:deliveryTarget?.version };
     } catch (error) {
       if (error instanceof GitConflictError) conflict(error.message);
       throw error;
@@ -233,6 +253,57 @@ export class DeliveryService {
     return { ...workspace, repoRoot, defaultBranch };
   }
 
+  async changeDeliveryTarget(roomId: string, input: DeliveryHeads & {branch:string;expectedBranch:string}) {
+    const room = this.room.getRoom(roomId);
+    this.room.available(room);
+    if (room.archivedAt != null || this.room.job(roomId) || room.status !== "idle" ||
+        this.delivering.has(room.workspaceId)) conflict("请等待当前操作结束后再调整交付目标。");
+    this.maintenance.add(roomId);
+    this.delivering.add(room.workspaceId);
+    try {
+      const preview = await this.deliveryPreflight(roomId);
+      const {branch} = input;
+      const choice = preview.alternatives.find(item=>item.branch===branch);
+      if (!choice || preview.defaultBranch!==input.expectedBranch || preview.targetVersion!==input.expectedTargetVersion ||
+          preview.defaultHead!==input.expectedDefaultHead || preview.taskHead!==input.expectedTaskHead)
+        conflict("交付目标或起点已变化，请重新预检。");
+      const root = this.room.project(room).repoRoot;
+      const ref = "refs/heads/" + branch;
+      let entry = (await registeredWorktrees(root)).find(tree=>tree.ref===ref);
+      if (!entry && !choice.checkedOut) {
+        const path = join(await realpath(this.dataDir),"branches",randomUUID());
+        await mkdir(dirname(path),{recursive:true});
+        // Git 仅检出已选本地分支。禁止隐式创建、跟踪远程分支或覆盖其他工作树。
+        await temporaryDirectory(hooksPath => git(root,["worktree","add","--no-guess-remote","--",path,branch],
+          {hooksPath,isolated:true})).catch(()=>conflict("工作树创建失败，请核对同名分支或并发检出。"));
+        entry = (await registeredWorktrees(root)).find(tree=>tree.path===path && tree.ref===ref);
+      }
+      if (!entry || entry.blocked || entry.head!==preview.baseHead) conflict("所选分支已偏离任务基线。");
+      await checkNoGitOperation(entry.path);
+      if (await worktreeHasUnprotectedChanges(entry.path,{includeIgnored:false,isolated:true}))
+        conflict("所选工作树有未提交改动，请先保留现场。");
+      const target = { ...room.taskState.deliveryTarget, repoRoot:entry.path,defaultBranch:branch,
+        version:randomUUID(),originalBranch:preview.originalBranch,baseBranch:preview.baseBranch };
+      const task = this.deliveryTask(room);
+      const next = await deliveryPreflight({...this.room.projectWorkspace(room),...target},task);
+      if (next.mode!=="fast_forward" || next.defaultHead!==preview.baseHead || next.taskHead!==preview.taskHead)
+        conflict("新目标需要重新验证，未改变原交付目标。");
+      await this.validateTaskTarget(room, target);
+      this.room.change(this.room.getRoom(roomId), "idle", { deliveryTarget: target },
+        system("work_progress","交付目标已调整为 "+branch+"，尚未合入。",{
+          stage:"retargeted",taskSourceEventId:target.sourceEventId,previousBranch:input.expectedBranch,
+          branch,head:preview.baseHead,commit:next.taskHead,
+        }));
+      return await this.deliveryPreflight(roomId);
+    } catch(error) {
+      if (error instanceof GitConflictError) conflict(error.message);
+      throw error;
+    } finally {
+      this.delivering.delete(room.workspaceId);
+      this.room.releaseMaintenance(roomId);
+    }
+  }
+
   async deliver(roomId: string, heads: DeliveryHeads) {
     const room = this.room.getRoom(roomId);
     const workspace = this.taskWorkspace(room);
@@ -242,6 +313,10 @@ export class DeliveryService {
     this.delivering.add(workspace.id);
     try {
       const task = this.deliveryTask(room);
+      if (room.taskState.deliveryTarget?.version !== heads.expectedTargetVersion)
+        conflict("交付目标已更改，旧确认已失效，请重新预检。");
+      if (heads.expectedTargetVersion && heads.expectedDefaultHead !== room.taskState.baseCommitSha)
+        conflict("校正后的目标已偏离验收起点，请重新验证。");
       await this.turns.retirePool((key) => key.roomId === roomId);
       if (this.room.getRoom(roomId).taskState.ownedProcessIds?.some(processTreeIsAlive)) conflict("Room processes still need verification");
       const result = await mergeDelivery(await this.deliveryWorkspace(room), task, heads);

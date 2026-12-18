@@ -64,6 +64,7 @@ export interface TurnOptions {
   actions?: OrganizationAction["type"][];
   onAction?: (action: OrganizationAction, checkTurn: () => void) => DispatchReceipt | Promise<DispatchReceipt>;
   onToolActivity?: (activity: AgentToolActivity) => void;
+  checkAuditCandidate?: () => Promise<void>;
   conclusion?: boolean;
   personalDialogue?: boolean;
   dialogueSession?: boolean;
@@ -415,6 +416,7 @@ export class TurnRunner {
     let workerFailure: WorkerFailure | undefined;
     let effectStarted = false;
     let lastToolFailed = false;
+    let auditReminder = false;
     let recovery: { reason: "tool_denied" | "tools_failed"; firstStopReason: string } | undefined;
     const elapsed = () => Math.round(performance.now() - requestedAt);
     const acquiredMs = Math.round(attemptStarted - requestedAt);
@@ -482,6 +484,7 @@ export class TurnRunner {
             const source = this.store.getEvent(room.workspaceId,id);
             return id > memoryTurn.through || source?.roomId !== room.id || (source.payload as {externalHistory?:boolean})?.externalHistory;
           })) throw new Error("Result evidence must reference an existing visible event in this room");
+          if (auditReminder && action.type !== "submit_audit" && action.type !== "escalate_functional") throw new Error("Only the pending audit may be submitted");
           if (recovery && !recoveryReports.has(action.type)) throw new Error("Tool recovery can only report existing evidence");
           effectStarted = true;
           dispatchPending = Promise.resolve(options.onAction(action, currentToolTurn));
@@ -656,13 +659,31 @@ export class TurnRunner {
       prompting = true;
       const started = performance.now();
       const submittedMs = Math.round(started - requestedAt);
-      let firstActivityMs: number | undefined, firstTextMs: number | undefined;
+      let firstActivityMs: number | undefined, firstTextMs: number | undefined, firstToolMs: number | undefined;
+      let queueStart: number | undefined, queueMs: number | undefined;
+      const closeQueue = () => {
+        if (queueStart !== undefined) {
+          queueMs = (queueMs ?? 0) + elapsed() - queueStart;
+          queueStart = undefined;
+        }
+      };
       let promptFailure: unknown;
       let promptObserved = false;
       let partial = "";
       let separateContinuation = false;
-      const callbacks: Pick<AcpPromptOptions, "onActivity" | "onSilence" | "onEvent" | "onPermissionRequest"> = {
+      const callbacks: Pick<AcpPromptOptions, "onActivity" | "onSilence" | "onEvent" | "onPermissionRequest" | "onNotice"> = {
         onActivity: recordActivity,
+        onNotice: (hostNotice, position) => {
+          if (!turnActive()) return;
+          const current = job.liveTurns.get(turnId)!;
+          const queuePosition = position ?? current.queuePosition;
+          if (queuePosition) queueStart ??= elapsed();
+          else closeQueue();
+          recordActivity(!!queuePosition);
+          const frame = {...current, hostNotice, queuePosition};
+          job.liveTurns.set(turnId,frame);
+          this.room.emit(room.id,"turn.progress",frame);
+        },
         onSilence: (silentMs) => {
           checkDeadline();
           if (!turnActive()) return;
@@ -678,6 +699,8 @@ export class TurnRunner {
             delta = "\n\n" + delta;
             separateContinuation = false;
           }
+          if (toolUpdate) firstToolMs ??= elapsed();
+          if (toolUpdate || channel === "thought") closeQueue();
           if (waitingForWorker && (toolUpdate || channel === "thought")) {
             waitingForWorker = false;
             recordActivity(toolUpdate?.status === "in_progress");
@@ -713,7 +736,7 @@ export class TurnRunner {
           const call = request.toolCall;
           const roomTool = call.mcp?.server === mcpServer.name || call.name?.startsWith("mcp__" + mcpServer.name + "__") ||
             call.name?.startsWith("mcp_" + mcpServer.name + "_");
-          if (checked.decision === "allow" && (!recovery || roomTool)) {
+          if (checked.decision === "allow" && (!(recovery || auditReminder) || roomTool)) {
             if (mode === "edit" && !roomTool && toolCategory(call) !== "read") effectStarted = true;
             return "allow";
           }
@@ -736,6 +759,24 @@ export class TurnRunner {
           recordActivity(false);
         }
         result = await ask(prompt, images);
+        // 仅补当前候选的审查回执。禁止重放原委托，仍由 inspect 前后核对私有检出。
+        if (options.worker?.taskKind === "review" && options.checkAuditCandidate &&
+            result.stopReason === "end_turn" && !dispatched && !dispatchPending && toolStatuses.size > 0 &&
+            [...toolStatuses.values()].every(status => status === "completed")) {
+          await options.checkAuditCandidate();
+          currentTurn();
+          auditReminder = true;
+          partial = result.finalText.trimEnd();
+          separateContinuation = !!partial;
+          const reminder = mcpContext + "No audit receipt was registered. Use the existing evidence and call submit_audit now. " +
+            "Include verdict (pass or revise), summary, findings, and coverage for functional, quality and performance " +
+            "(each needs status and detail). Mark unverified checks honestly. If a product decision is required, call escalate_functional. " +
+            "Do not repeat commands, edit files, or delegate. A prose reply is not a receipt.";
+          workContext.delivery.promptTextBytes += Buffer.byteLength(reminder);
+          result = undefined;
+          recordActivity(false);
+          result = await ask(reminder);
+        }
         const statuses = [...toolStatuses.values()];
         const emptyAfterTool = result.stopReason === "end_turn" && !result.finalText.trim() &&
           (deniedTools.size > 0 || statuses.includes("failed"));
@@ -762,6 +803,7 @@ export class TurnRunner {
         clearTimeout(deadline);
         prompting = false;
       }
+      closeQueue();
       const durationMs = Math.round(performance.now() - started);
       const current = this.room.getRoom(room.id);
       const interruptedTurn = !turnActive() ? interruption() : undefined;
@@ -794,7 +836,7 @@ export class TurnRunner {
       const event = { kind: "agent_message" as const, actorType: "agent" as const, actorId: role.id,
         mandateEpoch: job.epoch, contentText: finalText,
         payload: { turnId, nodeId: options.nodeId, instanceId: options.instanceId, stopReason, durationMs, profileVersion: role.profileVersion,
-          timing: { acquiredMs, initializedMs, configuredMs, submittedMs, firstActivityMs, firstTextMs,
+          timing: { acquiredMs, initializedMs, configuredMs, submittedMs, firstActivityMs, firstTextMs, firstToolMs, queueMs,
             hot: lease.hot, resumed: !!resumed },
           requestEventId: job.sourceEventId, configOptions: created.configOptions, memorySources: [...memoryTurn.sources.values()],
           ...(memoryTurn.historyIds.size > 0 && { externalHistory: true, historyIds: [...memoryTurn.historyIds] }),
@@ -809,6 +851,7 @@ export class TurnRunner {
           ...(acpStopReason === "cancelled" && !interruptedTurn && { acpStopReason }),
           ...(emptyFailure && { emptyFailure }),
           ...(recovery && { toolRecovery: recovery }),
+          ...(dispatched && { action: dispatched }), ...(auditReminder && { auditReminder }),
           ...(blocks?.length || tool.length ? { activity: { thought, tool, toolActivity, toolCount, toolCounts, blocks } } : {}) } };
       if (persistentSession && this.room.active(job)) saveSession({
         ...checkpoint, lastSeenEventId: checkpointCursor || cursor || undefined,
@@ -830,6 +873,9 @@ export class TurnRunner {
           ? "ACP adapter cancelled the turn without an operator Stop."
           : "Unexpected ACP stop reason " + acpStopReason + ".";
         throw new Error(client.diagnostic(message + " Check any partial edits before continuing."));
+      }
+      if (options.worker?.taskKind === "review" && !dispatched) {
+        throw new Error("@" + role.handle + " 未提交独立审查回执。已保留实现与回归结果，恢复时只重试审查。");
       }
       retainProcess = persistentSession && capabilities.supportsLoadSession;
       workerOutcome = "completed";

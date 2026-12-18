@@ -29,6 +29,7 @@ interface DeliveryPlan {
 }
 
 export interface DeliveryHeads {
+  expectedTargetVersion?: string;
   expectedDefaultHead: string;
   expectedTaskHead: string;
 }

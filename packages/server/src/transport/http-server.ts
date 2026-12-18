@@ -8,7 +8,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import { isRoomActivity, type MemoryContext, type MemoryScopeFilter, type MemorySectionSelector,
   type RoomActivityUpdate, type RoomStateChanged, type WsEnvelope } from "@myharness/shared";
 import {
-  decisionInput, deliveryHeadsInput, diffReviewCreateInput, diffReviewDeleteInput, diffReviewDispatchInput, diffReviewResolveInput, diffReviewUpdateInput,
+  decisionInput, deliveryHeadsInput, deliveryTargetInput, diffReviewCreateInput, diffReviewDeleteInput, diffReviewDispatchInput, diffReviewResolveInput, diffReviewUpdateInput,
   HttpError, endTaskInput, roomResumeInput, memoryInput, memoryProfileSaveInput, memoryProfileTarget, memoryUndoInput, messageInput, overrideInput, revertInput, roleInput, roomInput,
   operatorInstructionsInput, processAcknowledgementInput, roomUpdateInput, workerExperienceInput, workspaceInput, workspaceOpenInput, workspaceSettingsInput, worktreeRemovalInput,
 } from "../runtime/inputs.js";
@@ -475,6 +475,7 @@ async function handleApi(
     }
     if (action === "delivery" && parts.length === 5) {
       if (get && key === "preflight") return respond(response, 200, await runtime.delivery.deliveryPreflight(id));
+      if (post && key === "target") return respond(response, 200, await runtime.delivery.changeDeliveryTarget(id, deliveryTargetInput(await readJsonBody(request,4096))));
       if (post && key === "merge") return respond(response, 200, await runtime.delivery.deliver(id, deliveryHeadsInput(await readJsonBody(request))));
     }
     if (get && action === "nodes" && key && subAction === "diff" && parts.length === 6) {

@@ -252,3 +252,11 @@ macOS 运行 Node.js 24.10.0、pnpm 11.9.0。类型检查通过，Web 主入口 
 
 - 真实临时 Git、SQLite、确定性 ACP 验证退出主任务、保留活动直聊、拒绝过期请求、旧任务无法恢复、原目录未提交文件保留，以及新任务使用另一目录，重启后不会重现旧方案。
 - 类型检查和 Web 构建通过，主入口 408.27 kB。串行专项通过 astra-delegation、v9-conversation-browser、v5-diff-decouple、wave3-primary-sessions。预览房间实测打开确认框并取消，写请求数为 0。未结束真实用户任务，未跑全量。
+
+## 2026-12-16 · 派工恢复、进展和调整交付目标
+
+- 真实模型在两文件临时仓库跑通一次自然语言委派，耗时 317.5 秒。Sol 实施，独立 Astra 会话审查，Astra 验收。一个原始派单，审查提出去掉多余数组复制和兜底后有一次关联返工。没有第二次用户授权或人工补背景。探针另行确认快进 `feat/repeated-values`，重新验证通过。原 `main`、未提交文件和验证脚本未变。
+- 指定 Neon 独立审查的试验未完成。一次收到宿主以普通文字报告的地区不可用错误（400），没有审查回执，工作台保持暂停。成功样例使用另行指定的 Astra 审查，未证明 Neon 或小鲸鱼在真实环境可完成全程。
+- 真实 SQLite、Git 和确定性 ACP 子进程验证配置阶段的 503 只重试一次，业务提示只发送一次。明确队列位置时记录等待时间。审查无工具活动且无回执会暂停，恢复时沿用原实施提交。已完成检查但漏交回执时在原会话补交一次。确认交付目标切换再切回后先前版本仍过期，脏工作树、基线变化和重复合并均被拦截。
+- Chromium 以三个慢回合的时长与工具数重建界面，验证进展可见、更新顺序和记录跳转。320 和 390 像素宽的工作区菜单、交付弹窗无横向溢出。十项脱敏历史任务回放验证接手依据与授权隔离。选人建议另用归因样本验证，未测量实际减少的人工追问或返工数。
+- `pnpm typecheck` 和 Web 构建通过，主入口 411.25 kB。按入口去重的 13 个串行专项通过，覆盖 astra-delegation、astra-handoff、v9-first-response、v9-acp-recovery、v9-tool-continuation、v9-work-plan、v9-engineering-ownership、v9-publication-recovery、v9-conversation-browser、v9-memory-feedback、wave2-worker-recovery、wave2-worker-feedback、p2-git-delivery。未执行全量、Windows 实机或用户业务仓交付。

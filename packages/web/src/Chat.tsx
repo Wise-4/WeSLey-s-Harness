@@ -124,6 +124,7 @@ function CopyMarkdown({ text }: { text?: string }) {
 const preparing = { connecting: "正在连接宿主", opening: "正在建立会话", restoring: "正在恢复会话", waiting: "等待模型输出" };
 
 function turnLabel(turn: LiveTurn) {
+  if (turn.queuePosition) return "排队中 · 第 " + turn.queuePosition + " 位";
   if (turn.phase) return preparing[turn.phase];
   if (turn.toolCount && turn.blocks?.at(-1)?.type === "tool") return `处理中 · 已调用 ${turn.toolCount} 次工具`;
   return turn.text ? "正在回复" : "模型处理中";
@@ -137,6 +138,8 @@ function ResponseTiming({ timing }: { timing: TurnTiming }) {
     <div>取得执行槽 {seconds(acquiredMs)} · {timing.hot ? "复用进程" : "启动宿主"} {seconds(initializedMs - acquiredMs)}
       {" · "}{timing.resumed ? "恢复会话" : "建立会话"} {seconds(configuredMs - initializedMs)}
       {" · 准备材料 "}{seconds(submittedMs - configuredMs)}</div>
+    {timing.queueMs !== undefined && <div>宿主明确报告的排队时长 {seconds(timing.queueMs)}</div>}
+    {timing.firstToolMs !== undefined && <div>提交至首次工具活动 {seconds(timing.firstToolMs - submittedMs)}</div>}
     <div>提交后{firstActivityMs === undefined ? "未收到活动" : "首次活动 " + seconds(firstActivityMs - submittedMs)}
       {" · "}{firstTextMs === undefined ? "无正文" : "首段文字 " + seconds(firstTextMs - submittedMs)}</div>
   </details>;
@@ -753,7 +756,7 @@ function RoomTimeline({ room, roles, onCancelQueued, toolbar, appearance, workTo
       if (activeCard && event.kind === "decision_requested" && (event.payload as DecisionCard).id === activeCard.id) {
         activeCardEvent = event;
       } else if (visibleEvents.has(event.kind) || event.id === target?.id ||
-          event.kind === "work_progress" && ["ended","withdrawn"].includes((event.payload as {stage:string}).stage)) list.push(event);
+          event.kind === "work_progress" && ["ended","withdrawn","retargeted"].includes((event.payload as {stage:string}).stage)) list.push(event);
     }
     if (target && target.id !== activeCardEvent?.id && !list.some(({ id }) => id === target.id)) {
       if (activeCard && target.kind === "decision_requested" && (target.payload as DecisionCard).id === activeCard.id) activeCardEvent = target;

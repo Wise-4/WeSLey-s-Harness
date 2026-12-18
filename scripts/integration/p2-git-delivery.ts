@@ -86,6 +86,46 @@ try {
   await request(opener, 400, "POST", { worktreeId: "../external" });
   await request(opener, 404, "POST", { worktreeId: "missing-1" });
 
+  // 将交付改到同一起点的普通本地分支。旧确认即使两端 SHA 相同也不能使用。
+  const example=await repository("correct-target");
+  const candidate=await committedTask(example.root,example.workspace,"Change destination",{"same.txt":"approved\n"});
+  await git(example.root,"branch","feat/alternate");
+  await git(example.root,"branch","feat/stale");
+  await git(example.root,"branch","feat/occupied");
+  const linked=join(scratch,"occupied");
+  await git(example.root,"worktree","add",linked,"feat/occupied");
+  await writeFile(join(linked,"same.txt"),"needs preservation");
+  await writeFile(join(example.root,"draft.txt"),"untouched");
+  const old=await preflight(candidate.room);
+  assert(old.alternatives?.some(b=>b.branch==="feat/alternate" && !b.checkedOut));
+  const choose=(branch:string,status:number,from=old)=>request<DeliveryPreview>("/rooms/"+candidate.room.id+"/delivery/target",status,"POST",{
+    branch,expectedBranch:from.defaultBranch,expectedTargetVersion:from.targetVersion,expectedTaskHead:from.taskHead,expectedDefaultHead:from.defaultHead,
+  });
+  await choose("feat/occupied",409);
+  await choose("feat/missing",409);
+  await git(example.root,"branch","-f","feat/stale",old.taskHead);
+  await choose("feat/stale",409);
+  const corrected=await choose("feat/alternate",200);
+  assert(corrected.targetVersion && corrected.defaultHead===old.defaultHead && corrected.defaultBranch==="feat/alternate");
+  assert.equal(await git(example.root,"rev-parse","feat/alternate"),old.defaultHead);
+  await merge(candidate.room,old,409);
+  await choose("main",409);
+  // 同一分支被换回后，以前的预检仍不能复用。
+  await git(example.root, "branch", "feat/second");
+  const second = await choose("feat/second", 200, corrected);
+  const returned = await choose("feat/alternate", 200, second);
+  assert.equal(returned.originalBranch, "main");
+  assert.notEqual(returned.targetVersion, corrected.targetVersion);
+  const ok = { expectedDefaultHead: returned.defaultHead, expectedTaskHead: returned.taskHead, expectedTargetVersion: returned.targetVersion };
+  const destination="/rooms/"+candidate.room.id+"/delivery/merge";
+  await request(destination, 409, "POST", { ...ok, expectedTargetVersion: corrected.targetVersion });
+  await request(destination,200,"POST",ok);
+  await request(destination,409,"POST",ok);
+  assert.equal(await git(example.root,"rev-parse","feat/alternate"),old.taskHead);
+  assert.equal(await git(example.root,"rev-parse","main"),old.defaultHead);
+  assert.equal(await readFile(join(example.root,"draft.txt"),"utf8"),"untouched");
+  assert.equal(await readFile(join(linked,"same.txt"),"utf8"),"needs preservation");
+
   const task = await committedTask(root, workspace, "Audited fast-forward", {
     "same.txt": "task\n", "collision.log": "tracked by task\n", "build": "new file\n", "other.txt": "tracked by task\n",
     "siblings/new.txt": "tracked sibling\n",

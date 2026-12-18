@@ -24,6 +24,7 @@ type Ids = Record<"astra"|"neon"|"小鲸鱼"|"sol",string>;
 
 async function peer(handle:string, root:string) {
   let cwd = "", endpoint = "";
+  let auditPrompt: string | undefined;
   const ids:Ids = JSON.parse(await readFile(join(root,"roles"),"utf8"));
   const configOptions: SessionConfigOption[] = [{ type:"select",id:"model",name:"Model",currentValue:"ready",
     options:["ready","busy"].map(value=>({name:value,value}))}];
@@ -60,12 +61,31 @@ async function peer(handle:string, root:string) {
     } else if (tools.includes("submit_audit")) {
       assert.equal(handle,"neon");
       assert.equal(await readFile(join(cwd,"data"),"utf8"),"done");
-      await call("submit_audit",auditResult(prompt,"Checked file"));
+      if (!(await readFile(join(root,"audit-enabled"),"utf8").catch(()=>""))) {
+        await client.notify(methods.client.session.update,{sessionId:params.sessionId,
+          update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text:"Host unavailable"}}});
+        return {stopReason:"end_turn"};
+      }
+      if (!auditPrompt) {
+        auditPrompt=prompt;
+        await client.notify(methods.client.session.update,{sessionId:params.sessionId,update:{
+          sessionUpdate:"tool_call",toolCallId:"read",kind:"read",status:"completed",title:"Inspect file",
+        }});
+      } else {
+        assert(prompt.includes("No audit receipt was registered"));
+        await call("submit_audit",auditResult(auditPrompt,"Checked file"));
+      }
     } else if (tools.includes("accept_result")) {
       await call("accept_result",{summary:"Accepted"});
     } else if (handle==="小鲸鱼") {
       assert(!tools.includes("propose_work"));
+      await client.notify(methods.client.session.update,{sessionId:params.sessionId,update:{
+        sessionUpdate:"notice",severity:"info",title:"In queue",_meta:{queuePosition:4},
+      }});
       await delay(idle+300);
+      await client.notify(methods.client.session.update,{sessionId:params.sessionId,update:{
+        sessionUpdate:"tool_call",toolCallId:"update",kind:"edit",status:"completed",title:"Edit data",
+      }});
       await writeFile(join(cwd,"data"),"done");
     } else {
       assert.equal(handle,"neon");
@@ -157,7 +177,26 @@ async function run() {
     await api(path+"/roles/"+ids.小鲸鱼+"/override",{model:"ready"});
     await api(path+"/resume",{target:"organization",expectedEpoch:failed.mandateEpoch+1},409);
     await api(path+"/resume",{target:"organization",expectedEpoch:failed.mandateEpoch},202);
+    // 宿主以普通文字报告不可用，既没有工具活动，也没有审查回执。恢复时复用已提交的实施和测试。
+    const auditPause=await settled(path,"paused");
+    assert.match(auditPause.pauseReason!,/未提交独立审查回执/u);
+    assert.equal(auditPause.organization!.engineering!.stage,"audit");
+    assert.equal(auditPause.organization!.engineering!.audit,undefined);
+    assert.equal(auditPause.finalCommitSha,undefined);
+    const implemented=auditPause.organization!.nodes.find(n=>n.id===node.id)!;
+    assert(implemented.commit && implemented.workerStage==="merged");
+    await writeFile(join(root,"audit-enabled"),"yes");
+    await api(path+"/resume",{target:"organization",expectedEpoch:auditPause.mandateEpoch},202);
     const done=await settled(path);
+    const observed=await api<Room & {events:{kind:string;actorId:string;payload?:{auditReminder?:boolean;action?:string;timing?:{queueMs?:number;firstToolMs?:number}}}[]}>(path);
+    assert.equal(observed.events.filter(e=>e.actorId===ids.小鲸鱼 && e.kind==="agent_message").length,1);
+    assert.equal(observed.events.filter(e=>e.kind==="agent_artifact").length,1);
+    assert.equal(done.organization!.nodes.find(n=>n.id===node.id)?.commit,implemented.commit);
+    const audit=observed.events.filter(e=>e.payload?.auditReminder);
+    assert.equal(audit.length,1);
+    assert.equal(audit[0]!.payload!.action,"submit_audit");
+    const timing=observed.events.find(e=>e.actorId===ids.小鲸鱼 && e.kind==="agent_message")?.payload?.timing;
+    assert(timing && timing.queueMs!>=idle && timing.firstToolMs!>=idle);
     const nodes=done.organization!.nodes.filter(n=>n.planItemKey);
     assert.deepEqual(nodes.map(n=>[n.id,n.workerStage]),[[node.id,"merged"]]);
     assert.equal(done.organization!.engineering!.audit?.verdict,"pass");

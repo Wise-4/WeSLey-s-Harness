@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
-import { matchingWorkerCombinations, type OverrideInput, type RoleProfile, type WorkerExecutionSnapshot,
-  type WorkerFeedback, type WorkerHost } from "@myharness/shared";
+import { implementationAdvice, matchingWorkerCombinations, type OverrideInput, type RoleProfile, type WorkerExecutionSnapshot,
+  type AttributedWorkerFeedback, type WorkerHost } from "@myharness/shared";
 import type { AcpConfigOptionView } from "../acp/options.js";
 
 async function adapterPackage(path: string): Promise<{ name: string; version: string } | undefined> {
@@ -35,10 +35,14 @@ async function workerHost(role: WorkerLaunch): Promise<WorkerHost> {
   return { executable, host, adapter: adapter?.name ?? null, adapterVersion: adapter?.version ?? null, profileVersion: role.profileVersion };
 }
 
-export async function workerSelectionEvidence(role: RoleProfile, settings: OverrideInput, feedback: WorkerFeedback) {
+export async function workerSelectionEvidence(role: RoleProfile, settings: OverrideInput, feedback: AttributedWorkerFeedback) {
   const current = await workerHost(role);
   const combinations = matchingWorkerCombinations(current, settings, feedback.combinations ?? []);
+  const implemented = combinations.filter(group => group.kind === "implementation");
+  const setupFailures = feedback.attempts.filter(a => !a.execution && a.outcome === "failed" && a.failure).length;
   return {
+    implementationAdvice: implemented.length === 1 ? implementationAdvice(implemented[0]!) : undefined,
+    unconfiguredFailures: setupFailures || undefined,
     host: current.host, model: settings.model ?? null, effort: settings.effort ?? null, speedTier: settings.speedTier ?? null,
     profileVersion: current.profileVersion, cost: role.routing?.cost ?? null, combinations,
     excludedTurns: feedback.attempts.length - combinations.reduce((sum, group) => sum + group.turns, 0),
