@@ -1,4 +1,6 @@
-import type { CommandSpec, ExecutionNode, GitSnapshot, StoredEventKind } from "./index.js";
+import type { CommandSpec, GitSnapshot } from "./primitives.js";
+import type { ExecutionNode } from "./room.js";
+import type { StoredEventKind } from "./events.js";
 import type { EngineeringCoverage } from "./engineering.js";
 import type { MainlineReview, MainlineProposal } from "./mainline.js";
 

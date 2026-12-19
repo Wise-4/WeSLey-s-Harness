@@ -1,11 +1,15 @@
 import { readFile, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import type { CommandSpec, WorktreeSetup } from "@myharness/shared";
-import { ProcessExitUnconfirmedError } from "../process/process-supervisor.js";
-import type { Job, TurnRunner } from "./turn-runner.js";
+import { ProcessExitUnconfirmedError, type runCommand } from "../process/process-supervisor.js";
+import type { Job } from "./turn-types.js";
+
+interface WorkspaceSetupTurns {
+  execute(job: Job, cwd: string, command: CommandSpec, env?: NodeJS.ProcessEnv): ReturnType<typeof runCommand>;
+}
 
 export async function runWorkspaceSetup(
-  turns: Pick<TurnRunner, "execute">, job: Job, cwd: string, command?: CommandSpec,
+  turns: WorkspaceSetupTurns, job: Job, cwd: string, command?: CommandSpec,
 ): Promise<WorktreeSetup> {
   const signal = job.controller.signal;
   signal.throwIfAborted();

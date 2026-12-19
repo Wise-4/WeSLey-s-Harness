@@ -2,9 +2,8 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
-import type { DecisionCard, DecisionInput, MemoryCandidate, RoomHistoryContext, RoomHistoryPage } from "@myharness/shared";
-import { summarizeWorkerCombinations, type AttributedWorkerFeedback, type RecordedWorkerAttempt, type WorkerExecutionSnapshot } from "../../../shared/src/worker-evidence.js";
-import type { MemoryProfileEvidence } from "../../../shared/src/memory-evidence.js";
+import type { AttributedWorkerFeedback, DecisionCard, DecisionInput, MemoryCandidate, MemoryProfileEvidence,
+  RecordedWorkerAttempt, RoomHistoryContext, RoomHistoryPage, WorkAttemptReceipt, WorkerExecutionSnapshot } from "@myharness/shared";
 import { workerFeedbackSampleSize, type RoomMilestone, type WorkMilestone, type AgentHistoryDetail, type AgentHistoryEntry, type AgentHistoryPage,
   type AgentParticipant, type DiffReviewNote, type TurnActivity, type KnowledgeDoc, type KnowledgeDocIndex, type MemoryContext, type MemoryScopeFilter, type MemorySectionResult, type MemorySectionSelector,
   type MessageImage, type RoleProfile, type RoomEvent, type RoomEventKind, type RoomQueueItem, type RoomRecord, type RoomRoleOverride, type RoomSearchPage,
@@ -16,10 +15,10 @@ import { decodeKnowledgeDoc, decodeKnowledgeIndex, decodeKnowledgeSource, decode
   type ScopedMemoryRow, type SectionIndexItem } from "./knowledge.js";
 import { buildSearchMatch, indexSearchText } from "./memory-tokenizer.js";
 import { preferenceKind, repeatedPreference, samePreference, sensitive, reusableHistory, unrecorded } from "./memory-safety.js";
-import { dialogueText, roomActivityKinds, roomMilestoneLabels, suggestedTeam, type AcpConfigOptionView, type OperatorInstructions } from "@myharness/shared";
+import { dialogueText, roomActivityKinds, roomMilestoneLabels, suggestedTeam, summarizeWorkerCombinations,
+  type AcpConfigOptionView, type OperatorInstructions } from "@myharness/shared";
 import { backfillRoomSearch, backfillTaskMemory, candidateSchema, knowledgeIndexes, memoryItemColumns, roomSearchSchema, schema } from "./schema.js";
 import { TaskIndex } from "./task-index.js";
-import type { WorkAttemptReceipt } from "../../../shared/src/work-context.js";
 
 export type { KnowledgeDocInput, KnowledgeDocSource } from "./knowledge.js";
 

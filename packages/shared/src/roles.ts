@@ -1,4 +1,4 @@
-import type { CommandSpec } from "./workspace.js";
+import type { CommandSpec } from "./primitives.js";
 
 export type EffortLevel = string;
 export type SpeedTier = "standard" | "fast";
@@ -58,12 +58,6 @@ export interface WorkerExperience {
   revision: number;
   updatedAt?: number;
   source?: { roomId: string; nodeId: string; astraRoleId: string };
-}
-
-export interface WorkerFeedback {
-  combinations?: import("./worker-evidence.js").WorkerCombinationSummary[];
-  experience: WorkerExperience;
-  attempts: WorkerAttempt[];
 }
 
 export function summarizeWorkerAttempts(attempts: WorkerAttempt[]) {

@@ -2,59 +2,28 @@ import { createHash, randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { appendTurnChunk, toolCategory, type AgentChunk, type AgentToolActivity, type CommandSpec, type DeniedTool,
-  type EmptyFailure, type LiveTurn, type MessageMedia, type RoleProfile, type StopTurnResult,
+  type EmptyFailure, type LiveTurn, type MessageMedia, type RoleProfile,
   type WorkerExperience, type WorkerFailure, type WorkerOutcome, mainlineSummary } from "@myharness/shared";
 import { AcpClient, AcpConfigurationError, AcpProviderError, type AcpPermissionRequest, type AcpPromptOptions } from "../acp/acp-client.js";
-import { AcpSessionPool, type AcpLease, type AcpPoolKey } from "../acp/acp-session-pool.js";
+import { AcpSessionPool, type AcpPoolKey } from "../acp/acp-session-pool.js";
 import { roleLaunchArgs } from "../acp/launch-args.js";
-import type { createTaskWorktree } from "../git/git-guard.js";
 import { ProcessExitUnconfirmedError, runCommand, type ProcessSupervisor } from "../process/process-supervisor.js";
 import type { AttachmentStore } from "../storage/attachments.js";
 import type { MemoryProfiles } from "../storage/memory-profiles.js";
 import { workerExecutionSnapshot } from "../storage/worker-attribution.js";
 import type { RoomRoleSessionRecord, Store } from "../storage/store.js";
-import { historySearchTool, workerExperienceTool, type McpBridge, type DispatchReceipt, type OrganizationAction, type WorkerExperienceInput } from "../transport/mcp-bridge.js";
+import { historySearchTool, workerExperienceTool, type McpBridgeContract, type DispatchReceipt, type OrganizationAction,
+  type WorkerExperienceInput } from "./mcp-actions.js";
 import { workspaceSetupCommand } from "./workspace-setup.js";
 import type { OverrideInput } from "./inputs.js";
 import { inspectToolPermission, prohibitedCommand } from "./permission-policy.js";
 import { memoryProfileContext, memoryWritingInstructions } from "./memory-context.js";
 import type { Recall } from "./recall.js";
-import { historyScope, type HandoffRequest, type Handoffs } from "./handoff.js";
+import { historyScope, type Handoffs } from "./handoff.js";
 import { turnMemory } from "./turn-memory.js";
 import { encodeContext, prepareWorkContext } from "./work-context.js";
 import { system, type RoomStateOperations } from "./room-state.js";
-
-export interface LiveAgent {
-  client: AcpClient;
-  lease: AcpLease;
-  writesTask: boolean;
-  controller: AbortController;
-  finished: Promise<void>;
-  unverified?: boolean;
-  sessionId?: string;
-  cancellation?: ReturnType<AcpClient["forceKillTree"]>;
-  stopped?: Promise<StopTurnResult>;
-}
-
-export interface Job {
-  conversationEventIds?: number[];
-  handoff?: HandoffRequest;
-  roomId: string;
-  sourceEventId?: number;
-  side?: boolean;
-  epoch: number;
-  readOnlySide?: boolean;
-  controller: AbortController;
-  roleIds: Set<string>;
-  agents: Map<string, LiveAgent>;
-  liveTurns: Map<string, LiveTurn>;
-  unverified: boolean;
-  created?: Awaited<ReturnType<typeof createTaskWorktree>>;
-  setupRequested?: boolean;
-  protectionFailed?: boolean;
-  publishingCommit?: boolean;
-  finished: Promise<void>;
-}
+import type { Job, LiveAgent } from "./turn-types.js";
 
 interface TurnResult { text: string; turnId: string; throughEventId?: number }
 
@@ -150,7 +119,7 @@ export class TurnRunner {
   private readonly pool = new AcpSessionPool((key, pid, outcome) => this.processRetired(key, pid, outcome.verifiedExited));
   private readonly commands = new Map<number, { roomId: string; supervisor: ProcessSupervisor }>();
 
-  constructor(private readonly store: Store, private readonly dataDir: string, private readonly mcp: McpBridge,
+  constructor(private readonly store: Store, private readonly dataDir: string, private readonly mcp: McpBridgeContract,
     private readonly attachments: AttachmentStore, private readonly memoryProfiles: MemoryProfiles, private readonly room: TurnContext) {}
 
   owns(roomId: string, pid: number): boolean {
@@ -394,7 +363,7 @@ export class TurnRunner {
     const deniedCallIds = new Set<string>();
     const settledTools = () => toolStatuses.size > 0 &&
       [...toolStatuses.values()].every(status => status === "failed" || status === "completed");
-    let binding: ReturnType<McpBridge["bind"]> | undefined;
+    let binding: ReturnType<McpBridgeContract["bind"]> | undefined;
     let dispatchPending: Promise<DispatchReceipt> | undefined;
     let prompting = false;
     let retainProcess = false;

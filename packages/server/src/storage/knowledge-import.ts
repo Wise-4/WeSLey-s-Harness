@@ -3,7 +3,7 @@ import { constants, type BigIntStats } from "node:fs";
 import { lstat, open, opendir, realpath } from "node:fs/promises";
 import { basename, extname, isAbsolute, join, normalize, parse, relative, sep } from "node:path";
 import type { KnowledgeDoc, KnowledgeImportResult, MemoryContext, MemoryScope } from "@myharness/shared";
-import { HttpError } from "../runtime/inputs.js";
+import { HttpError } from "../errors.js";
 import { chunkKnowledge, knowledgeSummary } from "./markdown-chunker.js";
 import type { KnowledgeDocInput, Store } from "./store.js";
 

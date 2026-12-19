@@ -1,6 +1,8 @@
 import type { MessageRouteInput } from "./message-route.js";
-import type { ProposalReference, ProposalOption } from "./mainline.js";
-import type { CommandSpec } from "./workspace.js";
+import type { MainlineProposal, ProposalOption, ProposalReference } from "./mainline.js";
+import type { CommandSpec } from "./primitives.js";
+import type { Delegation } from "./delegation-contract.js";
+import type { HandoffSelection } from "./task-memory.js";
 
 export type RoomFileSource = "repo" | "task";
 
@@ -53,7 +55,7 @@ export type MessageDelivery =
 export type MessageInput = MessageRouteInput & MessageDelivery & {
   proposal?: ProposalApproval;
   proposalRef?: ProposalReference;
-  handoff?: import("./task-memory.js").HandoffSelection;
+  handoff?: HandoffSelection;
   requestId?: string;
   sourceEventIds?: number[];
   attachments?: MessageImageInput[];
@@ -80,13 +82,13 @@ export interface RoomProposal extends ProposalReference {
   options?: ProposalOption[];
   unresolved?: string[];
   constraints?: string[];
-  status?: import("./mainline.js").MainlineProposal["status"];
+  status?: MainlineProposal["status"];
   requireExplicitReview?: boolean;
   branches: Array<{ branch: string; head: string }>;
   bases?: Array<{ branch: string; head: string }>;
   newBranch?: string;
   baseBranch?: string;
-  delegation?: import("./delegation.js").Delegation;
+  delegation?: Delegation;
   suggestedBranch?: string;
   targetIssue?: string;
 }

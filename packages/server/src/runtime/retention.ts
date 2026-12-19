@@ -2,7 +2,7 @@ import { dialogueText, type MemoryEntryInput, type RoomEvent, type RoomRecord } 
 import type { MemoryProfiles } from "../storage/memory-profiles.js";
 import type { Store } from "../storage/store.js";
 import { preferenceKind, preferenceStatements, repeatedPreference, sensitive } from "../storage/memory-safety.js";
-import { HttpError } from "./inputs.js";
+import { HttpError } from "../errors.js";
 
 export class Retention {
   private readonly queued = new Map<number, () => void>();

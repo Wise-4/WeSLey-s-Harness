@@ -1,7 +1,7 @@
 import type { MemoryProfileTarget } from "@myharness/shared";
 import { chunkKnowledge } from "../storage/markdown-chunker.js";
 import type { MemoryProfiles } from "../storage/memory-profiles.js";
-import { HttpError } from "./inputs.js";
+import { HttpError } from "../errors.js";
 
 export const memoryWritingInstructions =
   "Use upsert_memory_entry only for durable, reusable facts verified against project evidence or, as the operator's conversation lead, a long-term preference " +

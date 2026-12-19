@@ -3,7 +3,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { toolCategory } from "@myharness/shared";
 import type { AcpPermissionRequest } from "../acp/acp-client.js";
 import { git } from "../git/git-guard.js";
-import { builtInMcpTools } from "../transport/mcp-bridge.js";
+import { builtInMcpTools } from "./mcp-actions.js";
 
 type ToolCall = AcpPermissionRequest["toolCall"];
 

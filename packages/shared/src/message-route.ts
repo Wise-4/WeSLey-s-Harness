@@ -1,4 +1,4 @@
-import type { RoleProfile, TaskState } from "./index.js";
+import type { RoleProfile } from "./roles.js";
 import { findRoleMentions } from "./mentions.js";
 
 export interface MessageRouteInput { text: string; recipient?: "team"; recipientRoleId?: string }
@@ -65,7 +65,7 @@ export function hasExplicitRecipient(text: string) {
 
 export function resolveMessageRoutePreview(
   { text, recipient, recipientRoleId }: MessageRouteInput, roles: readonly Pick<RoleProfile, "id" | "handle">[],
-  { taskState }: { taskState: Pick<TaskState, "team"> }, options?: { conversationRoleId?: string },
+  { taskState }: { taskState: { team?: { astraRoleId: string } } }, options?: { conversationRoleId?: string },
 ): MessageRoutePreview {
   const handles = addressedHandles(text);
   if (handles.length > 1) return multiple;

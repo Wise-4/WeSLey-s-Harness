@@ -1,3 +1,5 @@
+import type { MemoryEntryProvenance, MemoryProfileEvidence } from "./memory-evidence.js";
+
 export type MemoryScope = "global" | "workspace" | "room";
 export type MemoryScopeFilter = MemoryScope | "all";
 
@@ -18,18 +20,12 @@ export interface MemoryCandidate {
 }
 
 export interface MemoryProfile {
-  evidence?: import("./memory-evidence.js").MemoryProfileEvidence[];
+  evidence?: MemoryProfileEvidence[];
   target: MemoryProfileTarget;
   workspaceId?: string;
   markdown: string;
   revision: string;
   docId?: string;
-}
-
-export interface MemoryEntryProvenance {
-  kind: "explicit" | "observed" | "inferred";
-  sourceEventId: number;
-  quote?: string;
 }
 
 export interface MemoryEntryInput {

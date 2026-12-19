@@ -1,16 +1,4 @@
-import type { RoomStatus } from "./room.js";
-
-export interface GitSnapshot {
-  head: string;
-  worktreeTree: string;
-  indexTree: string;
-}
-
-export interface CommandSpec {
-  command: string;
-  args: string[];
-  timeoutMs?: number;
-}
+import type { CommandSpec, GitSnapshot, RoomStatus } from "./primitives.js";
 
 export interface WorkspaceSettings {
   symlinkFiles?: string[];

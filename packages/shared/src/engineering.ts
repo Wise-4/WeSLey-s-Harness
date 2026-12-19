@@ -1,4 +1,4 @@
-import type { GitSnapshot, CommandSpec } from "./index.js";
+import type { CommandSpec, GitSnapshot } from "./primitives.js";
 import type { TaskLesson } from "./task-memory.js";
 
 export interface EngineeringCoverageItem {

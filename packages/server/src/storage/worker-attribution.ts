@@ -1,8 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join } from "node:path";
-import { implementationAdvice, matchingWorkerCombinations, type OverrideInput, type RoleProfile, type WorkerExecutionSnapshot,
-  type AttributedWorkerFeedback, type WorkerHost } from "@myharness/shared";
-import type { AcpConfigOptionView } from "../acp/options.js";
+import { implementationAdvice, matchingWorkerCombinations, type AcpConfigOptionView, type OverrideInput, type RoleProfile,
+  type WorkerExecutionSnapshot, type AttributedWorkerFeedback, type WorkerHost } from "@myharness/shared";
 
 async function adapterPackage(path: string): Promise<{ name: string; version: string } | undefined> {
   let directory = dirname(path);

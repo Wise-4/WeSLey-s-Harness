@@ -1,12 +1,7 @@
 import { dialogueText, requestsReadOnly } from "./conversation-work.js";
 import { maskRoleMentionCode } from "./mentions.js";
-import type { RoleProfile } from "./index.js";
-
-export interface Delegation {
-  fromRoleId: string;
-  workerRoleIds: string[];
-  reviewerRoleId?: string;
-}
+import type { Delegation } from "./delegation-contract.js";
+import type { RoleProfile } from "./roles.js";
 
 export function branchNameIssue(name: string) {
   if (!name) return "请输入新分支名称";

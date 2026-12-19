@@ -1,7 +1,7 @@
 import type { RoomStatus, TaskState, WorkspaceProject, WsEnvelope } from "@myharness/shared";
 import type { RoomEvent, RoomEventInput, RoomRecord, WorkspaceRecord } from "../storage/store.js";
-import { HttpError } from "./inputs.js";
-import type { Job } from "./turn-runner.js";
+import { HttpError } from "../errors.js";
+import type { Job } from "./turn-types.js";
 
 export interface RoomStateOperations {
   getRoom(id: string): RoomRecord;

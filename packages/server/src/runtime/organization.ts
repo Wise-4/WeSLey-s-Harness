@@ -2,23 +2,23 @@ import { randomUUID } from "node:crypto";
 import { lstat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { workerFeedbackSampleSize, type Delegation, type CommandSpec,
-  type ExecutionNode, type GitSnapshot, type OrganizationState, type RoleProfile,
-  type RoomStatus, type TaskState, type WorkerBatch, type WorkProposedPayload } from "@myharness/shared";
+  type EngineeringAudit, type EngineeringResult, type EngineeringState, type ExecutionNode, type GitSnapshot,
+  type OrganizationState, type RoleProfile, type RoomStatus, type TaskState, type WorkerBatch, type WorkProposedPayload } from "@myharness/shared";
 import { checkProtectedCleanupIndex, commitAudited, compareDiff, copyProtectedWorkspaceFiles, createExperimentWorktree, createTaskWorktree, currentHead, diff, equalSnapshot, git, GitConflictError, protectedWorkspacePaths, protectWorkspacePaths, removeProtectedWorkspaceFiles, restore, roomTaskFileRoot, snapshot, temporaryDirectory, updateRefs, worktreeHasUnprotectedChanges } from "../git/git-guard.js";
 import { WorktreeProtectionError } from "../git/worktree-environment.js";
 import { ProcessExitUnconfirmedError } from "../process/process-supervisor.js";
-import type { OrganizationAction, WorkerAssignment, WorkerExperienceInput } from "../transport/mcp-bridge.js";
+import type { OrganizationAction, WorkerAssignment, WorkerExperienceInput } from "./mcp-actions.js";
 import type { Store, RoomEventInput, RoomRecord, WorkspaceRecord } from "../storage/store.js";
 import { workerSelectionEvidence } from "../storage/worker-attribution.js";
-import { HttpError } from "./inputs.js";
+import { HttpError } from "../errors.js";
 import type { DeliveryService } from "./delivery-service.js";
 import { errorMessage, system, type RoomStateOperations } from "./room-state.js";
-import { acpConfig, type Job, type TurnOptions, type TurnRunner } from "./turn-runner.js";
+import { acpConfig, type TurnOptions, type TurnRunner } from "./turn-runner.js";
+import type { Job } from "./turn-types.js";
 import { encodeContext } from "./work-context.js";
 import { readyAssignments, registerAssignments } from "./work-plan.js";
 import { runWorkspaceSetup } from "./workspace-setup.js";
 import { nextMainline, recordMainlineProposal, recordMainlineReview } from "./mainline-state.js";
-import type { EngineeringAudit, EngineeringResult, EngineeringState } from "../../../shared/src/engineering.js";
 
 type ActionName = OrganizationAction["type"];
 type Evidence = NonNullable<OrganizationState["evidence"]>;
@@ -295,14 +295,6 @@ export class Organization {
       if (!node.workerStage && this.rooms.active(job)) this.setNode(job, id, { status: "failed", endedAt: Date.now(), summary: errorMessage(error) });
       throw error;
     }
-  }
-
-  private roster(job: Job) {
-    const team = this.rooms.current(job).taskState.team!;
-    return JSON.stringify({ ...team, roles: this.store.listRoles().map(({ id, handle, displayName, model, effort, rolePrompt }) => ({
-      id, handle, displayName, model: model ?? null, effort: effort ?? null, rolePrompt,
-      eligibleForAssignment: !team.subagentRoleIds.length || team.subagentRoleIds.includes(id),
-    })) });
   }
 
   private routingRedactor(astraRoleId: string) {

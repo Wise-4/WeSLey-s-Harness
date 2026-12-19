@@ -1,8 +1,8 @@
-import type { HandoffReceipt, HandoffSelection, HandoffView, TurnActivity, TurnTiming } from "@myharness/shared";
+import type { HandoffSelection, HandoffView, TurnActivity, TurnTiming } from "@myharness/shared";
 import { ArrowDown, ArrowRight, ListChecks, MessageSquare, X } from "lucide-react";
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type UIEvent } from "react";
 import { createPortal } from "react-dom";
-import { findRoleMentions, hasExplicitRecipient, normalizeRoleHandle, type DecisionCard, type DecisionInput, type EmptyFailure,
+import { findRoleMentions, hasExplicitRecipient, normalizeRoleHandle, type DecisionCard, type DecisionInput,
   type MemoryUndonePayload, type OrganizationState, type RoleProfile } from "@myharness/shared";
 import { ActivityRail, LiveElapsed } from "./ActivityRail.js";
 import { errorText } from "./api.js";
@@ -12,8 +12,9 @@ import { defaultOperatorProfile, type OperatorProfile } from "./preferences.js";
 import { RoomNavigator } from "./RoomNavigator.js";
 import type { ConfigOption, LiveTurn, MemorySource, MessageDraft, RoomDetail, RoomEvent } from "./types.js";
 import { timelineEntryId, timelinePosition, useTimelineWindow, type TimelineEntry } from "./use-timeline-window.js";
+import type { ChatDisplay, CollapseAllSignal, Decide, MessageFolds, ProcessPayload, TimelineSharedProps } from "./timeline-types.js";
 import "./chat.css";
-import { type Decide, type OpenStage, type MessageFolds, ChatMessage, TimelineEvent, ProcessCapsule, DecisionNotice,
+import { ChatMessage, TimelineEvent, ProcessCapsule, DecisionNotice,
   BackgroundTurns, Handoff, turnLabel, LiveMessage } from "./TimelineMessages.js";
 
 const visibleEvents = new Set<RoomEvent["kind"]>([
@@ -22,13 +23,10 @@ const visibleEvents = new Set<RoomEvent["kind"]>([
   "tool_denied", "attachment_notice", "worktree_missing", "memory.updated", "agent_silent",
 ]);
 
-export interface CollapseAllSignal { collapsed: boolean; version: number }
 // 只记正在查阅的工作原件和行内偏移。对话位置仍由独立的虚拟列表管理。
 const recordPositions = new Map<string, { id: number; offset: number }>();
 
-export type ChatDisplay = "briefing" | "timeline" | "full";
-
-export interface ChatTimelineProps {
+export interface ChatTimelineProps extends TimelineSharedProps {
   onCancelQueued?(id?: string): void;
   toolbar?: ReactNode;
   appearance?: ReactNode;
@@ -39,7 +37,6 @@ export interface ChatTimelineProps {
   onSend?(draft: MessageDraft): Promise<void>;
   onTaskDiff?(): void;
   proposalId?: number;
-  onShowPlan?(): void;
   room: RoomDetail;
   roles: RoleProfile[];
   display?: ChatDisplay;
@@ -47,24 +44,15 @@ export interface ChatTimelineProps {
   focusedSource?: RoomEvent;
   historyTarget?: { roomId: string; id: number };
   onOpenSource: (hit: MemorySource) => void;
-  onStopTurn: (turnId: string) => void;
-  stoppingTurnIds?: ReadonlySet<string>;
   busy: boolean;
   onLoadHistory?(until?: number | "after" | "latest", signal?: AbortSignal): Promise<boolean>;
   onDecide?: Decide;
-  onOpenStage?: OpenStage;
   collapseAllSignal?: CollapseAllSignal;
 }
 
 export function ChatTimeline(props: ChatTimelineProps) {
   return <RoomTimeline key={props.room.id} {...props} />;
 }
-
-export type ProcessPayload = {
-  handoff?: HandoffReceipt;
-  nodeId?: string; instanceId?: string; requestEventId?: number; cardId?: string; stopReason?: string; sideDiscussion?: boolean;
-  emptyFailure?: EmptyFailure; code?: number; timedOut?: boolean; signal?: string;
-};
 
 function RoomTimeline({ room, roles, onCancelQueued, toolbar, appearance, workTop, workRecords, onRecords, proposalId, onShowPlan, onQuote, onSend, onTaskDiff, display = "briefing", operator = defaultOperatorProfile, focusedSource, historyTarget,
   onOpenSource, onStopTurn, stoppingTurnIds, busy, onLoadHistory, onDecide, onOpenStage, collapseAllSignal }: ChatTimelineProps) {

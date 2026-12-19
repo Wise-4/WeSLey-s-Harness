@@ -6,9 +6,10 @@ import { isRoomActivity, type MemoryContext, type MemoryScopeFilter, type Memory
   type RoomActivityUpdate, type RoomStateChanged, type WsEnvelope } from "@myharness/shared";
 import {
   decisionInput, deliveryHeadsInput, deliveryTargetInput, diffReviewCreateInput, diffReviewDeleteInput, diffReviewDispatchInput, diffReviewResolveInput, diffReviewUpdateInput,
-  HttpError, endTaskInput, roomResumeInput, memoryProfileSaveInput, memoryProfileTarget, memoryUndoInput, messageInput, overrideInput, revertInput, roleInput, roomInput,
+  endTaskInput, roomResumeInput, memoryProfileSaveInput, memoryProfileTarget, memoryUndoInput, messageInput, overrideInput, revertInput, roleInput, roomInput,
   operatorInstructionsInput, processAcknowledgementInput, roomUpdateInput, workerExperienceInput, workspaceInput, workspaceOpenInput, workspaceSettingsInput, worktreeRemovalInput,
 } from "../runtime/inputs.js";
+import { HttpError } from "../errors.js";
 import type { RoomRuntime } from "../runtime/room-runtime.js";
 import type { RoomEvent, RoomRecord } from "../storage/store.js";
 import { readMemoryProfile } from "../runtime/memory-context.js";

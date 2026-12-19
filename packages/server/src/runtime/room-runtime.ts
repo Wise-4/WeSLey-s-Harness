@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename } from "node:path";
 import { delegationIntent, type Delegation, dialogueText, parseWorkIntent, requestsReadOnly,
   extractProposalOptions, proposalOptionDetail, resolveProposalOption, activeMainlineConstraints,
   findDiffAnchor, formatDiffReview, hasExplicitRecipient, parsePatch, resolveMessageRoutePreview,
@@ -20,14 +20,16 @@ import { Recall } from "./recall.js";
 import { Handoffs } from "./handoff.js";
 import { sensitive } from "../storage/memory-safety.js";
 import { Retention } from "./retention.js";
-import type { RoomEvent, RoomEventInput, RoomRecord, Store, WorkspaceRecord } from "../storage/store.js";
-import type { McpBridge } from "../transport/mcp-bridge.js";
-import { roomFileError, validateRoomFileReference } from "../transport/room-files.js";
-import { HttpError, type diffReviewCreateInput, type diffReviewDispatchInput, type diffReviewResolveInput,
-  type diffReviewUpdateInput, type MessageInput, type OverrideInput, type RoleInput } from "./inputs.js";
+import { RoomEvent, RoomEventInput, RoomRecord, Store, WorkspaceRecord } from "../storage/store.js";
+import { McpBridgeContract } from "./mcp-actions.js";
+import { roomFileError, validateRoomFileReference } from "./room-files.js";
+import { HttpError } from "../errors.js";
+import { diffReviewCreateInput, diffReviewDispatchInput, diffReviewResolveInput,
+  diffReviewUpdateInput, MessageInput, OverrideInput, RoleInput } from "./inputs.js";
 import { interruptOrganization, Organization, type VerificationHistory } from "./organization.js";
 import { DeliveryService, taskLocation, WorkspaceProvisioningError } from "./delivery-service.js";
-import { acpConfig, acpConfigKeys, TurnCancelledError, TurnRunner, type Job, type LiveAgent } from "./turn-runner.js";
+import { acpConfig, acpConfigKeys, TurnCancelledError, TurnRunner } from "./turn-runner.js";
+import type { Job, LiveAgent } from "./turn-types.js";
 import { conflict, errorMessage, system } from "./room-state.js";
 import { TerminalService } from "./terminal-service.js";
 import { WorkProposals, type CurrentProposal } from "./work-proposals.js";
@@ -87,7 +89,7 @@ export class RoomRuntime {
   private queuesReady = false;
   private closing = false;
 
-  constructor(readonly store: Store, private readonly dataDir: string, mcp: McpBridge) {
+  constructor(readonly store: Store, private readonly dataDir: string, mcp: McpBridgeContract) {
     this.attachments = new AttachmentStore(dataDir);
     this.memoryProfiles = new MemoryProfiles(store, dataDir);
     this.recall = new Recall(store, dataDir);

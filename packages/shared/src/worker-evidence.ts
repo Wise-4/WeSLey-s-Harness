@@ -1,4 +1,4 @@
-import type { OverrideInput, SpeedTier, WorkerAttempt, WorkerFailure, WorkerFeedback } from "./index.js";
+import type { OverrideInput, SpeedTier, WorkerAttempt, WorkerFailure, WorkerExperience } from "./roles.js";
 
 export const speedTierValues: Record<SpeedTier, readonly (boolean | string)[]> = {
   fast: [true, "fast", "on"], standard: [false, "standard", "normal", "default", "off"],
@@ -40,6 +40,12 @@ export interface WorkerCombinationSummary {
   tests: { passed: number; failed: number; unknown: number };
   conflicts: number;
   sessions: { new: number; load: number; unknown: number };
+}
+
+export interface WorkerFeedback {
+  combinations?: WorkerCombinationSummary[];
+  experience: WorkerExperience;
+  attempts: WorkerAttempt[];
 }
 
 // 只用已独立验过的同配置实现节点。没有回执、宿主不可用和审查次数都不能代表代码质量。

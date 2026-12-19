@@ -5,7 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { RoomFileSource, TerminalState } from "@myharness/shared";
 import { inspectRepository } from "../git/git-guard.js";
 import { ProcessExitUnconfirmedError, ProcessSupervisor } from "../process/process-supervisor.js";
-import { HttpError } from "./inputs.js";
+import { HttpError } from "../errors.js";
 import { prohibitedCommand } from "./permission-policy.js";
 import { conflict, errorMessage, type RoomStateOperations } from "./room-state.js";
 

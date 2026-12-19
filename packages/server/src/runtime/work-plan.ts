@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ExecutionNode } from "@myharness/shared";
-import type { WorkerAssignment } from "../transport/mcp-bridge.js";
+import type { WorkerAssignment } from "./mcp-actions.js";
 
 const ordered = (items: string[] = []) => [...new Set(items.map(x => x.trim()))].sort();
 const fingerprint = (n: ExecutionNode) => JSON.stringify([n.roleId, n.goal, n.writeScope, n.dependsOn, n.rationale,

@@ -5,10 +5,10 @@ import { isRoomActivity, type DecisionInput, type DeleteResult, type GitSnapshot
   type DeliveryPreview, type DeliveryResult, type RoomActivityUpdate, type RoomResumeInput, type RoomStatus, type StopTurnResult, type TeamConfig, type WorkspaceSettingsUpdate, type WsEnvelope } from "@myharness/shared";
 import type { SearchSelection } from "./RoomSearch.js";
 import { api, ApiError, errorText, roomPath, workspacePath, workspaceRooms } from "./api.js";
-import type { ChatDisplay, CollapseAllSignal } from "./ChatTimeline.js";
+import type { ChatDisplay, CollapseAllSignal } from "./timeline-types.js";
 import type { ComposerHandle } from "./Composer.js";
 import type { StageRequest } from "./Inspector.js";
-import type { DialogRequest } from "./Dialogs.js";
+import type { DialogRequest } from "./dialog-types.js";
 import { readDefaultTeam, readOperatorProfile, readPreference, readPreferenceObject, readSidebarCollapsed,
   saveOperatorProfile, savePreference, saveSidebarCollapsed, type OperatorProfile } from "./preferences.js";
 import { RoomNotificationButtons, RoomNotificationToast, useRoomNotifications } from "./RoomNotifications.js";

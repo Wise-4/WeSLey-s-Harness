@@ -1,4 +1,8 @@
-import type { MemoryEntryProvenance } from "./index.js";
+export interface MemoryEntryProvenance {
+  kind: "explicit" | "observed" | "inferred";
+  sourceEventId: number;
+  quote?: string;
+}
 
 export interface MemoryProfileEvidence {
   key: string;

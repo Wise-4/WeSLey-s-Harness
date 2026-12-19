@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AcpClient, AcpConfigurationError, AcpProviderError } from "../acp/acp-client.js";
-import { HttpError } from "../runtime/inputs.js";
+import { HttpError } from "../errors.js";
 
 const require = createRequire(import.meta.url);
 const presetIds = ["agy", "codex-acp", "claude-agent-acp"] as const;

@@ -3,10 +3,8 @@ import { ArrowUp, ChevronRight, Folder, FolderGit2, X } from "lucide-react";
 import type { WorkspaceSettingsUpdate } from "@myharness/shared";
 import { api, errorText } from "./api.js";
 import type { DirectoryListing, Workspace } from "./types.js";
-import type { DialogsProps } from "./Dialogs.js";
+import type { DialogsProps } from "./dialog-types.js";
 import { type FormActions, field, Footer, argv } from "./DialogFrame.js";
-
-export type WorkspaceUpdateInput = WorkspaceSettingsUpdate & { name?: string; projectRoots?: string[]; primaryProjectRoot?: string };
 
 function breadcrumbs(path: string) {
   const root = /^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+\\?|\/)/u.exec(path)?.[0] ?? "";

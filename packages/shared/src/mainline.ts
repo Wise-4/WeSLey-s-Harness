@@ -1,4 +1,4 @@
-import type { Delegation } from "./delegation.js";
+import type { Delegation } from "./delegation-contract.js";
 
 export interface ProposalOption {
   id: string;

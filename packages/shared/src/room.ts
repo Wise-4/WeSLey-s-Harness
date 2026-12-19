@@ -1,18 +1,10 @@
 import type { RoleProfile } from "./roles.js";
-import type { WorktreeSetup, CommandSpec, GitSnapshot, WorkspaceRecord } from "./workspace.js";
+import type { CommandSpec, GitSnapshot, RoomStatus } from "./primitives.js";
+import type { WorktreeSetup, WorkspaceRecord } from "./workspace.js";
 import type { EngineeringState } from "./engineering.js";
 import type { RoomConversationRouting } from "./message-route.js";
-
-export type RoomStatus =
-  | "idle"
-  | "discussing"
-  | "coding"
-  | "auditing"
-  | "awaiting_approval"
-  | "paused"
-  | "interrupted_on_restart"
-  | "stopping"
-  | "needs_check";
+import type { Delegation } from "./delegation-contract.js";
+import type { RoomMainline } from "./mainline.js";
 
 export interface RoomQueueItem {
   id: string;
@@ -116,7 +108,7 @@ export interface OrganizationState {
   /** Stored with the task so an incompatible database can be rejected before recovery. */
   flowVersion?: 9;
   conversationPlanEventId?: number;
-  delegation?: import("./delegation.js").Delegation;
+  delegation?: Delegation;
   target?: { repoRoot: string; defaultBranch: string; head?: string; createdFrom?: string; pendingCreation?: boolean };
   sourceEventIds?: number[];
   materialEventIds?: number[];
@@ -203,7 +195,7 @@ export interface TaskState {
     recoveryId?: string;
   };
   /** Room-level goal, constraints, current proposal and authorization shared across roles and restarts. */
-  mainline?: import("./mainline.js").RoomMainline;
+  mainline?: RoomMainline;
 }
 
 export interface PreviousProcessAcknowledgement {

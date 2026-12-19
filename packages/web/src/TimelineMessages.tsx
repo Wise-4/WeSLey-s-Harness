@@ -14,7 +14,7 @@ import { MemoryWriteNotice } from "./MemoryWriteNotice.js";
 import { StoredMessageMedia } from "./MessageMedia.js";
 import type { OperatorProfile } from "./preferences.js";
 import { progressLabel, type ConfigOption, type LiveTurn, type MemoryHit, type RoomEvent } from "./types.js";
-import type { CollapseAllSignal, ChatDisplay, ChatTimelineProps, ProcessPayload } from "./ChatTimeline.js";
+import type { ChatDisplay, CollapseAllSignal, Decide, MessageFolds, OpenStage, ProcessPayload, TimelineSharedProps } from "./timeline-types.js";
 
 export const Handoff = lazy(() => import("./Handoff.js"));
 const timeFormat = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
@@ -39,8 +39,6 @@ function CollapseToggle({ collapsed, onToggle }: { collapsed: boolean; onToggle:
     <span>{collapsed ? "展开" : "收起"}</span>
   </button>;
 }
-
-export type MessageFolds = Map<number, CollapseAllSignal>;
 
 function useMessageFold(folds: MessageFolds, id: number, signal?: CollapseAllSignal) {
   const [local, setLocal] = useState(() => folds.get(id));
@@ -359,9 +357,6 @@ function BriefingCard({ event, focused, omitSummary, roles, folds, collapseAllSi
   </EvidenceCard>;
 }
 
-export type Decide = (input: DecisionInput) => Promise<void>;
-export type OpenStage = (nodeId?: string) => void;
-
 export function DecisionNotice({ card, event, focused, active, answer, disabled, onDecide }: {
   card: DecisionCard; event?: RoomEvent; focused?: boolean; active: boolean; answer?: DecisionInput; disabled: boolean; onDecide: Decide;
 }) {
@@ -421,7 +416,7 @@ export function ProcessCapsule({ label, nodeId, onOpenStage, expanded, onToggle 
 
 export function BackgroundTurns({ turns, roles, organization, onShowPlan, onOpenStage, onStopTurn, stoppingTurnIds }: {
   turns: LiveTurn[]; roles: Map<string, RoleProfile>; organization?: OrganizationState;
-} & Pick<ChatTimelineProps, "onShowPlan" | "onOpenStage" | "onStopTurn" | "stoppingTurnIds">) {
+} & TimelineSharedProps) {
   const [expanded, setExpanded] = useState(false);
   const nodes = new Map(organization?.nodes.map(node => [node.id, node]));
   const queued = organization?.nodes.filter(node => node.workerStage === "queued").length ?? 0;

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import type { DeliveryPreview, ManagedWorktree, WorktreePruneResult } from "@myharness/shared";
 import { api, errorText, roomPath, workspacePath } from "./api.js";
 import { statusLabels, type Workspace } from "./types.js";
-import type { DialogsProps } from "./Dialogs.js";
+import type { DialogsProps } from "./dialog-types.js";
 import { type FormActions, Footer } from "./DialogFrame.js";
 
 const worktreeGroups = [

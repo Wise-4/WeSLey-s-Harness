@@ -1,5 +1,5 @@
-import type { WorkContextDelivery, WorkContextSource, WorkAttemptReceipt } from "../../../shared/src/work-context.js";
-import { activeMainlineConstraints, extractProposalOptions, proposalOptionDetail, type RoomMainline, type WorkAudit, type WorkProposedPayload } from "@myharness/shared";
+import { activeMainlineConstraints, extractProposalOptions, proposalOptionDetail, type RoomMainline, type WorkAudit,
+  type WorkAttemptReceipt, type WorkContextDelivery, type WorkContextSource, type WorkProposedPayload } from "@myharness/shared";
 import { reviewSnapshot } from "./mainline-state.js";
 import type { RoomEvent, RoomRecord, Store } from "../storage/store.js";
 

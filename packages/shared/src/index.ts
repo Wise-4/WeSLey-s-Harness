@@ -1,3 +1,4 @@
+export * from "./primitives.js";
 export * from "./roles.js";
 export * from "./workspace.js";
 export * from "./messages.js";
@@ -5,7 +6,8 @@ export * from "./memory.js";
 export * from "./room.js";
 export * from "./events.js";
 export * from "./turns.js";
-export { delegationIntent, branchNameIssue, type Delegation } from "./delegation.js";
+export { delegationIntent, branchNameIssue } from "./delegation.js";
+export type { Delegation } from "./delegation-contract.js";
 export { conversationApproval, dialogueText, parseWorkIntent, requestsReadOnly } from "./conversation-work.js";
 export * from "./mainline.js";
 export type { EngineeringAudit, EngineeringCoverage, EngineeringCoverageItem, EngineeringResult, EngineeringState } from "./engineering.js";

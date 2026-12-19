@@ -3,12 +3,9 @@ import { decisionTextLimit, diffReviewBatchLimit, diffReviewBodyLimit, imageMime
   type GitSnapshot, type ImageMimeType, type MemoryProfileTarget, type MessageInput, type MessageImageInput, type PreviousProcessAcknowledgement, type RoleInput, type RoomFileReference,
   type RoomRenameInput, type OverrideInput, type RoomUpdateInput, type SpeedTier, type WorkspaceSettingsUpdate } from "@myharness/shared";
 import { mappedPathKey, validMappedPath } from "../git/worktree-environment.js";
+import { HttpError } from "../errors.js";
 
-export class HttpError extends Error {
-  constructor(readonly status: number, message: string) {
-    super(message);
-  }
-}
+export { HttpError };
 
 export function memoryProfileTarget(value: unknown): MemoryProfileTarget {
   if (value !== "preference" && value !== "facts") throw new HttpError(400, "Expected preference or facts");

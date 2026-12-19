@@ -6,7 +6,7 @@ import { git } from "../git/git-guard.js";
 import { sensitive } from "../storage/memory-safety.js";
 import { tokenizeForMemory } from "../storage/memory-tokenizer.js";
 import type { Store } from "../storage/store.js";
-import { HttpError } from "./inputs.js";
+import { HttpError } from "../errors.js";
 import type { Recall } from "./recall.js";
 import { TaskMemoryService } from "./task-memory.js";
 import { encodeContext } from "./work-context.js";

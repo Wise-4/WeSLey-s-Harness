@@ -12,9 +12,10 @@ import { cleanOwnedWorktree, deliveryPreflight, isGitAncestor, mergeDelivery, op
   prepareRoomTaskWorktree, registeredDefaultHead, removeRoomRefs, type DeliveryHeads, type OwnedWorktree } from "../git/delivery.js";
 import { processTreeIsAlive, ProcessExitUnconfirmedError } from "../process/process-supervisor.js";
 import type { RoomEvent, RoomRecord, Store, WorkspaceRecord } from "../storage/store.js";
-import { HttpError } from "./inputs.js";
+import { HttpError } from "../errors.js";
 import { conflict, errorMessage, system, type RoomStateOperations } from "./room-state.js";
-import type { Job, TurnRunner } from "./turn-runner.js";
+import type { Job } from "./turn-types.js";
+import type { TurnRunner } from "./turn-runner.js";
 import { runWorkspaceSetup } from "./workspace-setup.js";
 
 export interface ExperimentScene {

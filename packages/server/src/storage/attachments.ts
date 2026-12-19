@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { messageMediaLimits, type ImageMimeType, type MessageImage, type MessageImageInput } from "@myharness/shared";
-import { HttpError } from "../runtime/inputs.js";
+import { HttpError } from "../errors.js";
 
 const extensions: Record<ImageMimeType, string> = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" };
 const maxBase64Length = Math.ceil(messageMediaLimits.imageBytes / 3) * 4;

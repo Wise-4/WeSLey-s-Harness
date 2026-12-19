@@ -9,7 +9,7 @@ import { avatarGlyph, avatarPresets, RoleAvatar } from "./Avatar.js";
 import { readDefaultTeam, saveDefaultTeam } from "./preferences.js";
 import { roleOptions, type ConfigOption, type OverrideInput, type RolePreset, type RoomDetail, type RoomSummary,
   type Workspace } from "./types.js";
-import type { DialogsProps } from "./Dialogs.js";
+import type { DialogsProps } from "./dialog-types.js";
 import { field, type FormActions, Section, argv, settings, Footer } from "./DialogFrame.js";
 
 const speedLabel: Record<SpeedTier, string> = { standard: "标准", fast: "快速" };

@@ -1,7 +1,7 @@
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
-import { HttpError } from "../runtime/inputs.js";
+import { HttpError } from "../errors.js";
 
 async function hasGitMarker(path: string): Promise<boolean> {
   try {

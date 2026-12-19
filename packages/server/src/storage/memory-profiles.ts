@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { CommandSpec, MemoryCandidate, MemoryEntryInput, MemoryProfile, MemoryProfileTarget, MemoryScope, MemoryUndonePayload, MemoryUpdatedPayload } from "@myharness/shared";
-import { HttpError } from "../runtime/inputs.js";
+import { HttpError } from "../errors.js";
 import { matchesStatement, preferenceKind, preferenceStatements, samePreference, sensitive } from "./memory-safety.js";
 import { memoryProfileDocPrefix } from "./knowledge.js";
 import { chunkKnowledge, knowledgeSummary } from "./markdown-chunker.js";

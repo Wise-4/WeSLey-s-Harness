@@ -1,7 +1,7 @@
 import type { RoomRecord } from "@myharness/shared";
 import type { MemoryHit, Store } from "../storage/store.js";
-import type { TurnTools } from "../transport/mcp-bridge.js";
-import { HttpError } from "./inputs.js";
+import type { TurnTools } from "./mcp-actions.js";
+import { HttpError } from "../errors.js";
 import type { Recall } from "./recall.js";
 import { publicWorkSource } from "./work-context.js";
 
