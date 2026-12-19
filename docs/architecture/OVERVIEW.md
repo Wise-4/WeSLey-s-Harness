@@ -48,9 +48,9 @@ flowchart LR
 
 ### 从意见到验收
 
-- [定向复核](../../packages/server/src/runtime/directed-review.ts)沿用房间消息和只读回合，复核角色只提交本轮对应的结论。[进展栏](../../packages/web/src/stage/RoomProgress.tsx)从房间主线读取原意见、结论和证据引用。
-- [验收清单](../../packages/server/src/runtime/acceptance.ts)用候选快照和验收修订核对独立审查事件，投影到 `mainlineView.acceptance`。新旧版本和不同环境的结论不能混用。
-- [外部会话](../../packages/server/src/runtime/external-session-service.ts)只在用户要求时调用 [Codex 读取器](../../packages/server/src/runtime/external-session-reader.ts)。缓存与房间事件隔离，外部文字没有消息发送、授权或记忆写入能力。DSH 仅有读取接口的兼容边界。
+- [定向复核](../../packages/server/src/runtime/directed-review.ts)沿用房间消息和只读回合，复核角色只提交本轮对应的结论。[进展栏](../../packages/web/src/stage/RoomProgress.tsx)从房间主线读取原意见、结论和证据引用。排队、核实及补证状态由服务端计算，与浏览器当前加载的历史页无关。
+- [验收清单](../../packages/server/src/runtime/acceptance.ts)用候选快照和验收修订核对验证记录与审查观测，投影到 `mainlineView.acceptance`。新旧版本和不同环境的结论不能混用。
+- [外部会话](../../packages/server/src/runtime/external-session-service.ts)只在用户要求时调用 [Codex 读取器](../../packages/server/src/runtime/external-session-reader.ts)。读取过程与房间短命令分开。归档、移除工作区或解除关联时，旧读取失效。摘录与房间事件隔离，外部文字没有消息发送、授权或记忆写入能力。DSH 仅有读取接口的兼容边界。
 
 ### 房间的写入顺序
 

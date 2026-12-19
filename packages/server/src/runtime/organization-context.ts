@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Delegation, ExecutionNode, GitSnapshot, OrganizationState, RoleProfile, RoomStatus, TaskState } from "@myharness/shared";
 import { createExperimentWorktree, equalSnapshot, git, GitConflictError, roomTaskFileRoot, snapshot } from "../git/git-guard.js";
 import type { Store, RoomEventInput, RoomRecord } from "../storage/store.js";
-import { validateAuditItems } from "./acceptance.js";
+import { validateAcceptanceChecklist, validateAuditItems } from "./acceptance.js";
 import type { DeliveryService } from "./delivery-service.js";
 import type { DispatchReceipt, OrganizationAction, WorkerAssignment, WorkerExperienceInput } from "./mcp-actions.js";
 import { errorMessage, system, type RoomStateOperations } from "./room-state.js";
@@ -120,7 +120,8 @@ export class OrganizationContext {
   }
 
   protected async turn(job: Job, id: string, prompt: string, actions: ActionName[], cwd?: string,
-    { mode = "edit", dialogue = false, candidate }: { mode?: "edit" | "readonly"; dialogue?: boolean; candidate?: GitSnapshot } = {}): Promise<TurnOutcome> {
+    { mode = "edit", dialogue = false, candidate, auditEvidenceEventIds }:
+      { mode?: "edit" | "readonly"; dialogue?: boolean; candidate?: GitSnapshot; auditEvidenceEventIds?: number[] } = {}): Promise<TurnOutcome> {
     const room = this.rooms.current(job);
     const org = room.taskState.organization!;
     const node = org.nodes.find((node) => node.id === id)!;
@@ -144,8 +145,10 @@ export class OrganizationContext {
       personalDialogue: dialogue,
       checkout: cwd && !dialogue && mode === "edit" ? "task" : undefined,
       tier: node.tier, nodeId: node.id, instanceId: node.tier === "subagent" || !cwd ? node.id : undefined, actions, worker, astraRouting,
+      ...(auditEvidenceEventIds?.length && { auditEvidenceEventIds }),
       onAction: async (selected, checkTurn) => {
         this.rooms.current(job);
+        if (selected.type === "begin_engineering") validateAcceptanceChecklist(selected.acceptance);
         if (selected.type === "explore") {
           for (const task of selected.tasks) this.poolRole(job, task.roleId);
         }

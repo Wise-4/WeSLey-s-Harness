@@ -48,7 +48,14 @@ export class RoomRuntime {
     this.work = new WorkAuthorization(this.core);
     messages = this.messages = new MessageDispatcher(this.core, this.work,
       (roomId, reference, signal) => this.validateFileReference(roomId, reference, signal));
-    this.lifecycle = new RoomLifecycle(this.core, this.work);
+    this.externalSessions = new ExternalSessionService({
+      store: store.externalSessions,
+      getRoom: (roomId) => this.core.getRoom(roomId),
+      run: (roomId, command) => this.core.queue.run(roomId, command),
+      maintenance: this.core.maintenance,
+      reader: externalSessionReader,
+    });
+    this.lifecycle = new RoomLifecycle(this.core, this.work, (roomIds) => this.invalidateExternalSessions(roomIds));
     this.review = new RoomReview(this.core);
     this.memoryProfiles = this.core.memoryProfiles;
     this.retention = this.core.retention;
@@ -57,12 +64,6 @@ export class RoomRuntime {
     this.delivery = this.core.delivery;
     this.terminal = this.core.terminal;
     this.operatorState = new OperatorStateService(store, (change) => this.broadcast("operator.state_changed", change));
-    this.externalSessions = new ExternalSessionService({
-      store: store.externalSessions,
-      getRoom: (roomId) => this.core.getRoom(roomId),
-      run: (roomId, command) => this.core.queue.run(roomId, command),
-      reader: externalSessionReader,
-    });
   }
 
   subscribe(listener: (event: WsEnvelope) => void) {
@@ -86,6 +87,7 @@ export class RoomRuntime {
     requireUnarchived(room);
     const event = this.memoryProfiles.undo(room, eventId);
     this.core.emit(roomId, "event.appended", event);
+    this.core.publishState(this.core.getRoom(roomId));
     return { undone: true };
   }
 
@@ -200,12 +202,19 @@ export class RoomRuntime {
   }
 
   deleteWorkspace(id: string) {
-    const workspace = this.core.workspace(id);
-    const busy = this.store.rooms.listRooms(id, "all").flatMap(room => this.core.roomBusy(room) ? [room.title] : []);
-    if (busy.length) conflict("请先停止这些会话的执行、队列或终端：" + busy.join("、"));
-    this.store.workspaces.setWorkspaceDeleted(id, Date.now());
-    this.core.broadcast("workspace.removed", { workspaceId: id });
-    return { ...workspace, deletedAt: Date.now() };
+    this.core.workspace(id);
+    const roomIds = this.store.rooms.listRooms(id, "all").map(room => room.id);
+    return this.core.queue.runMany(roomIds, () => {
+      const workspace = this.core.workspace(id);
+      const rooms = this.store.rooms.listRooms(id, "all");
+      const busy = rooms.flatMap(room => this.core.roomBusy(room) ? [room.title] : []);
+      if (busy.length) conflict("请先停止这些会话的执行、队列或终端：" + busy.join("、"));
+      const deletedAt = Date.now();
+      this.store.workspaces.setWorkspaceDeleted(id, deletedAt);
+      this.invalidateExternalSessions(rooms.map(room => room.id));
+      this.core.broadcast("workspace.removed", { workspaceId: id });
+      return { ...workspace, deletedAt };
+    });
   }
 
   restoreWorkspace(id: string) {
@@ -370,6 +379,7 @@ export class RoomRuntime {
   pendingProposal(roomId: string) { return this.work.pendingProposal(roomId); }
 
   externalSession(roomId: string) { return this.externalSessions.view(roomId); }
+  waitExternalSession(roomId: string) { return this.externalSessions.wait(roomId); }
   bindExternalSession(roomId: string, reference: unknown) { return this.externalSessions.bind(roomId, reference); }
   refreshExternalSession(roomId: string) { return this.externalSessions.refresh(roomId); }
   unbindExternalSession(roomId: string) { return this.externalSessions.unbind(roomId); }
@@ -381,13 +391,10 @@ export class RoomRuntime {
   archiveHistory(input: { before: number; workspaceId?: string; roomIds?: string[]; docIds?: string[] }) {
     return this.lifecycle.archiveHistory(input);
   }
-  async setRoomArchived(roomId: string, archived: boolean): Promise<RoomRecord> {
-    const room = await this.lifecycle.setRoomArchived(roomId, archived);
-    if (archived) this.externalSessions.invalidate(roomId);
-    return room;
+  setRoomArchived(roomId: string, archived: boolean): Promise<RoomRecord> {
+    return this.lifecycle.setRoomArchived(roomId, archived);
   }
   deleteRoom(roomId: string): Promise<DeleteResult> {
-    this.externalSessions.invalidate(roomId);
     return this.lifecycle.deleteRoom(roomId);
   }
   dismissNotice(roomId: string): Promise<RoomRecord> { return this.lifecycle.dismissNotice(roomId); }
@@ -405,5 +412,9 @@ export class RoomRuntime {
   async close(): Promise<void> {
     await this.externalSessions.close();
     await this.lifecycle.close();
+  }
+
+  private invalidateExternalSessions(roomIds: readonly string[]): void {
+    for (const roomId of roomIds) this.externalSessions.invalidate(roomId);
   }
 }

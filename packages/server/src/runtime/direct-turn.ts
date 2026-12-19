@@ -62,7 +62,14 @@ export class DirectTurn extends OrganizationContext {
             }
             const room = this.rooms.current(job);
             if (role.id !== room.taskState.team?.astraRoleId) throw new Error("Only the current Astra may resolve a directed review");
-            validateDirectedReviewBinding(this.store, room, reviewBinding);
+            try {
+              validateDirectedReviewBinding(this.store, room, reviewBinding);
+            } catch (error) {
+              if (error instanceof StaleDirectedReviewError) {
+                await this.rooms.runCommand(job.roomId, () => this.recordStaleReview(job, reviewBinding, error.message));
+              }
+              throw error;
+            }
             validateReviewResolutionEvidence(this.store, room, reviewBinding, selected.reviewResolution.evidenceEventIds ?? [],
               selected.reviewResolution.verdict, job.epoch, job.deliveredEventIds ?? new Set(), job.sourceEventId);
             pendingReview = { resolution: selected.reviewResolution, summary: selected.summary };
@@ -109,9 +116,23 @@ export class DirectTurn extends OrganizationContext {
           exploreGuidance
         : canPropose ? "This is a read-only conversation. Do not edit files, execute work, or propose work. " + reviewGuidance + exploreGuidance
         : "");
-    let reply = await this.turns.runRole(job, role, cwd, access, prompt, { ...options, ...addTools, instructions: guidance });
+    let reply: Awaited<ReturnType<TurnRunner["runRole"]>>;
+    try {
+      reply = await this.turns.runRole(job, role, cwd, access, prompt, { ...options, ...addTools, instructions: guidance });
+    } catch (error) {
+      if (reviewBinding && pendingReview && !job.unverified) {
+        await this.rooms.runCommand(job.roomId, () => {
+          try {
+            validateDirectedReviewBinding(this.store, this.rooms.getRoom(job.roomId), reviewBinding);
+          } catch (cause) {
+            if (cause instanceof StaleDirectedReviewError) this.recordStaleReview(job, reviewBinding, cause.message);
+          }
+        });
+      }
+      throw error;
+    }
     if (reviewBinding) {
-      if (pendingReview && this.rooms.active(job) && !job.unverified) {
+      if (pendingReview && !job.unverified) {
         await this.rooms.runCommand(job.roomId, () => this.commitReviewResolution(job, role.id, reviewBinding, pendingReview!));
       }
       return;
@@ -250,21 +271,31 @@ export class DirectTurn extends OrganizationContext {
 
   private commitReviewResolution(job: Job, roleId: string, binding: ReviewRequestBinding,
     pending: { resolution: ReviewResolutionInput; summary: string }) {
-    if (!this.rooms.active(job) || job.unverified) return;
+    if (job.unverified) return;
     let target: DirectedReviewTarget;
     let evidenceEventIds: number[];
     try {
-      const room = this.rooms.current(job);
+      const room = this.rooms.getRoom(job.roomId);
       target = validateDirectedReviewBinding(this.store, room, binding);
       evidenceEventIds = validateReviewResolutionEvidence(this.store, room, binding, pending.resolution.evidenceEventIds ?? [],
         pending.resolution.verdict, job.epoch, job.deliveredEventIds ?? new Set(), job.sourceEventId);
     } catch (error) {
-      if (error instanceof StaleDirectedReviewError) return;
+      if (error instanceof StaleDirectedReviewError) {
+        this.recordStaleReview(job, binding, error.message);
+        return;
+      }
       throw error;
     }
-    const room = this.rooms.current(job);
+    if (!this.rooms.active(job)) {
+      this.recordStaleReview(job, binding, "复核回合已失效，结果未写回。");
+      return;
+    }
+    const room = this.rooms.getRoom(job.roomId);
     const prior = target.review.resolution;
-    if (target.review.status !== "open" || prior && (prior.verdict !== "insufficient" || prior.eventId !== binding.previousResolutionEventId)) return;
+    if (target.review.status !== "open" || prior && (prior.verdict !== "insufficient" || prior.eventId !== binding.previousResolutionEventId)) {
+      this.recordStaleReview(job, binding, "该复核意见已处理、已失效或不属于当前方案。");
+      return;
+    }
     const payload: Extract<WorkAudit, { stage: "review_resolution" }> = {
       stage: "review_resolution", roleId, reviewEventId: target.review.eventId,
       proposalEventId: target.proposal.eventId, proposalVersion: target.proposal.version,
@@ -277,6 +308,19 @@ export class DirectTurn extends OrganizationContext {
       const result = recordMainlineReviewResolution(room.taskState.mainline, event, payload);
       return result.applied ? { mainline: result.mainline } : {};
     });
+  }
+
+  private recordStaleReview(job: Job, binding: ReviewRequestBinding, reason: string) {
+    const room = this.store.rooms.getRoom(job.roomId);
+    if (!room) return;
+    if (this.store.roomEvents.hasReviewStaleNotice(room.id, binding.reviewEventId, job.sourceEventId)) return;
+    this.rooms.append(room, system("work_progress", "定向复核未写回：" + reason, {
+      stage: "review_stale", reviewEventId: binding.reviewEventId,
+      proposalEventId: binding.proposalEventId, proposalVersion: binding.proposalVersion,
+      ...(job.sourceEventId !== undefined && { requestEventId: job.sourceEventId }),
+      ...(binding.taskSourceEventId !== undefined && { taskSourceEventId: binding.taskSourceEventId }),
+      reason, audience: "progress",
+    }));
   }
 
   private async recordConditionCheck(job: Job, action: Extract<OrganizationAction, { type: "report" }>, roleId: string, checkTurn: () => void) {

@@ -42,42 +42,39 @@ export class RoomEventStore {
       .map(decodeEvent);
   }
 
-  newReviewMaterialEventIds(roomId: string, afterId: number, proposalEventId?: number, taskSourceEventId?: number, limit = 32): number[] {
-    const rows = this.database.all<{ id: number }>(`
-      SELECT id FROM events
-      WHERE room_id = ? AND id > ? AND kind IN ('test_result','technical_result','commit_created','work_audit','human_message')
+  reviewMaterialCandidates(roomId: string, afterId: number, proposalEventId?: number, taskSourceEventId?: number,
+    beforeId = Number.MAX_SAFE_INTEGER, limit = 128): RoomEvent[] {
+    const rows = this.database.statement(`SELECT ${eventColumns} FROM events
+      WHERE room_id = $room AND id > $after AND id < $before
+        AND COALESCE(json_extract(payload_json, '$.externalHistory'), 0) = 0
         AND (
           (kind = 'human_message'
             AND json_extract(payload_json, '$.reviewEventId') IS NULL
             AND (
               (json_type(payload_json, '$.attachments') = 'array' AND json_array_length(payload_json, '$.attachments') > 0) OR
               (json_type(payload_json, '$.fileReferences') = 'array' AND json_array_length(payload_json, '$.fileReferences') > 0) OR
-              (json_type(payload_json, '$.sourceEventIds') = 'array' AND json_array_length(payload_json, '$.sourceEventIds') > 0) OR
-              json_extract(payload_json, '$.mode') = 'supplement'
+              (json_type(payload_json, '$.sourceEventIds') = 'array' AND json_array_length(payload_json, '$.sourceEventIds') > 0)
             )
           )
-          OR (kind = 'work_audit'
-            AND COALESCE(json_extract(payload_json, '$.stage'), '') NOT IN ('proposal_review','review_resolution')
+          OR (kind IN ('test_result', 'commit_created', 'agent_artifact')
             AND (
-              (? IS NOT NULL AND json_extract(payload_json, '$.proposalEventId') = ?) OR
-              (? IS NOT NULL AND (json_extract(payload_json, '$.taskSourceEventId') = ? OR json_extract(payload_json, '$.requestEventId') = ?))
-            )
-          )
-          OR (kind IN ('test_result','technical_result','commit_created')
-            AND (
-              (? IS NOT NULL AND json_extract(payload_json, '$.proposalEventId') = ?) OR
-              (? IS NOT NULL AND (json_extract(payload_json, '$.taskSourceEventId') = ? OR json_extract(payload_json, '$.requestEventId') = ?))
+              ($proposal IS NOT NULL AND json_extract(payload_json, '$.proposalEventId') = $proposal) OR
+              ($task IS NOT NULL AND (json_extract(payload_json, '$.taskSourceEventId') = $task OR json_extract(payload_json, '$.requestEventId') = $task))
             )
           )
         )
-      ORDER BY id DESC LIMIT ?
-    `, roomId, afterId,
-      proposalEventId ?? null, proposalEventId ?? null,
-      taskSourceEventId ?? null, taskSourceEventId ?? null, taskSourceEventId ?? null,
-      proposalEventId ?? null, proposalEventId ?? null,
-      taskSourceEventId ?? null, taskSourceEventId ?? null, taskSourceEventId ?? null,
-      limit);
-    return rows.map(row => row.id).sort((left, right) => left - right);
+      ORDER BY id DESC LIMIT $limit`)
+      .all({ room: roomId, after: afterId, before: beforeId, proposal: proposalEventId ?? null,
+        task: taskSourceEventId ?? null, limit }) as EventRow[];
+    return rows.map(decodeEvent);
+  }
+
+  hasReviewStaleNotice(roomId: string, reviewEventId: number, requestEventId?: number): boolean {
+    return this.database.get(`SELECT 1 FROM events WHERE room_id = ? AND kind = 'work_progress'
+      AND json_extract(payload_json, '$.stage') = 'review_stale'
+      AND json_extract(payload_json, '$.reviewEventId') = ?
+      AND (? IS NULL OR json_extract(payload_json, '$.requestEventId') = ?) LIMIT 1`,
+      roomId, reviewEventId, requestEventId ?? null, requestEventId ?? null) !== undefined;
   }
 
   roomEventPage(roomId: string, beforeId: number | undefined, limit: number): RoomHistoryPage {
@@ -385,7 +382,7 @@ export class RoomEventStore {
     ), pinned AS (
       SELECT id FROM events WHERE room_id = $room AND id <= $through AND id IN (SELECT value FROM json_each($sources)) AND kind IN
         ('human_message', 'agent_message', 'briefing', 'decision_requested', 'test_result', 'commit_created', 'agent_assigned',
-         'work_inputs_bound', 'work_proposed', 'work_audit', 'technical_result')
+         'work_inputs_bound', 'work_proposed', 'work_audit', 'technical_result', 'agent_artifact')
     )
     SELECT ${eventFields}, CASE WHEN kind <> 'agent_message' OR $after > 0 THEN payload_json
       ELSE json_object('externalHistory',json_extract(payload_json,'$.externalHistory'),
@@ -426,12 +423,17 @@ export class RoomEventStore {
   }
 
   workVerificationEvent(roomId: string, taskSourceEventId: number, tree: string, acceptanceRevision: number,
-    command: WorkerTestEvidence["command"], throughEventId = Number.MAX_SAFE_INTEGER): RoomEvent | undefined {
+    command: WorkerTestEvidence["command"], throughEventId = Number.MAX_SAFE_INTEGER,
+    head?: string, indexTree?: string): RoomEvent | undefined {
     const row = this.database.get<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND id <= ?
       AND kind = 'test_result' AND json_extract(payload_json, '$.taskSourceEventId') = ?
       AND json_extract(payload_json, '$.tree') = ? AND json_extract(payload_json, '$.acceptanceRevision') = ?
-      AND json_extract(payload_json, '$.command') = ? ORDER BY id DESC LIMIT 1`,
-      roomId, throughEventId, taskSourceEventId, tree, acceptanceRevision, JSON.stringify(command));
+      AND json_extract(payload_json, '$.command') = ?
+      AND (? IS NULL OR json_extract(payload_json, '$.head') IS NULL OR json_extract(payload_json, '$.head') = ?)
+      AND (? IS NULL OR json_extract(payload_json, '$.indexTree') IS NULL OR json_extract(payload_json, '$.indexTree') = ?)
+      ORDER BY id DESC LIMIT 1`,
+      roomId, throughEventId, taskSourceEventId, tree, acceptanceRevision, JSON.stringify(command),
+      head ?? null, head ?? null, indexTree ?? null, indexTree ?? null);
     return row && decodeEvent(row);
   }
 
@@ -504,6 +506,16 @@ export class RoomEventStore {
   getEvent(workspaceId: string, eventId: number): RoomEvent | undefined {
     const row = this.database.get<EventRow>(`SELECT ${eventColumns} FROM events WHERE workspace_id = ? AND id = ?`, workspaceId, eventId);
     return row && decodeEvent(row);
+  }
+
+  eventsByIds(workspaceId: string, ids: number[]): Map<number, RoomEvent> {
+    if (!ids.length) return new Map();
+    const rows = this.database.all<EventRow>(`SELECT ${eventColumns} FROM events
+      WHERE workspace_id = ? AND id IN (SELECT value FROM json_each(?))`, workspaceId, JSON.stringify(ids));
+    return new Map(rows.map(row => {
+      const event = decodeEvent(row);
+      return [event.id, event];
+    }));
   }
 
   // 直聊和工程共用回执。保留旧命中的身份用于核对，不把旧授权带到下一轮。

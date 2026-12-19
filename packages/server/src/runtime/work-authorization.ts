@@ -40,7 +40,7 @@ export class WorkAuthorization {
     if (handoff && role.id !== room.taskState.team?.astraRoleId) conflict("接手任务的主脑已更换。");
     const history = reviewBinding ? [] : this.core.store.roomEvents.conversationReplies(room.id, focus);
     const sources = reviewBinding
-      ? [...new Set([focus.anchorEventId, ...reviewBinding.contextEventIds])]
+      ? [...new Set([...reviewBinding.contextEventIds, focus.anchorEventId])]
       : [...new Set([focus.anchorEventId, ...(previous ? [previous.requestEventId] : []),
         ...history.flatMap(reply => [reply.requestEventId, reply.id])])];
     let completed = false;

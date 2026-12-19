@@ -33,6 +33,7 @@ export interface TurnOptions {
   onAction?: (action: OrganizationAction, checkTurn: () => void) => DispatchReceipt | Promise<DispatchReceipt>;
   onToolActivity?: (activity: AgentToolActivity) => void;
   checkAuditCandidate?: () => Promise<void>;
+  auditEvidenceEventIds?: number[];
   conclusion?: boolean;
   personalDialogue?: boolean;
   dialogueSession?: boolean;
@@ -206,7 +207,7 @@ export async function acquireTurnLease(deps: AcquireTurnDeps, request: AcquireTu
   const scopedTask = tier==="astra" && !deps.room.handoffs.allowExternal(room,job.sourceEventId);
   const persistentSession = !job.handoff && !scopedTask && !options.instanceId && !keepWriter;
   // 读取外部原件的能力绑定这次职责，不能由角色昵称或同一模型继承。
-  const owner = role.id === state.team?.astraRoleId && (tier === "astra" && !scopedTask ||
+  const owner = !options.reviewBinding && role.id === state.team?.astraRoleId && (tier === "astra" && !scopedTask ||
     tier === "direct" && !!options.dialogueSession && (!!job.handoff || historyScope(text)==="all"));
   if (job.handoff && (!owner || mode!=="readonly" || tier!=="direct")) throw new Error("Only the current lead can read task history");
   const operator = deps.store.workspaces.operatorInstructions();
@@ -413,6 +414,7 @@ export async function prepareTurnPrompt(deps: PromptDeps, input: PreparePromptIn
     throughEventId: checkpointCursor, requestEventId: job.sourceEventId, sourceEventIds: job.conversationEventIds,
     nodeId: options.worker?.taskKind === "implementation" ? options.worker.nodeId : undefined,
     afterEventId: dialogueCursor, dialogueRoleId: role.id, externalReader: owner && !job.handoff,
+    ...(options.reviewBinding && { priorityEventIds: options.reviewBinding.contextEventIds }),
   });
   if (options.reviewBinding) job.deliveredEventIds = new Set(workContext.delivery.eventIds);
   const latestMaterial = contextRoom.taskState.organization?.materialEventIds?.at(-1);

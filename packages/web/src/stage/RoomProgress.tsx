@@ -146,7 +146,8 @@ const verdict = { passed: "已通过", not_applicable: "不适用", unverified: 
 
 function acceptanceProgress(view: RoomAcceptanceView, done: boolean) {
   const counts = view.stages.map(stage => acceptanceStageLabels[stage.stage] + " " + stage.passed + "/" + stage.total);
-  const localDone = done && view.structured && view.summary.localTotal > 0 && view.summary.localPassed === view.summary.localTotal;
+  const localDone = done && !view.summary.blocked && view.structured && view.summary.localTotal > 0 &&
+    view.summary.localPassed === view.summary.localTotal;
   const firstLater = view.rows.find(row => row.stage !== "local" && row.status !== "passed");
   const pending = view.rows.filter(row => row.status !== "passed");
   const first = pending.find(row => row.stage === "local" && row.status === "failed")
@@ -178,6 +179,11 @@ function milestoneTitle(item: WorkMilestone) {
     case "work_audit":
       if (item.stage === "proposal_review") return "方案复核";
       if (item.stage === "condition_check") return "条件核对";
+      if (item.stage === "review_resolution") {
+        if (item.verdict === "adopt") return "复核采纳";
+        if (item.verdict === "reject") return "复核驳回";
+        return item.verdict === "insufficient" ? "复核证据不足" : "定向复核";
+      }
       return item.verdict === "pass" ? "审查通过" : "审查要求修订";
     case "technical_result": return "技术结论";
     case "commit_created": return "提交到本地";
@@ -195,7 +201,9 @@ function WorkTimeline({ milestones, onLocateEvent }: Pick<ProgressProps, "milest
     <ol className="mh-task-timeline" aria-label="本次委托的时间线">
       {items.toReversed().map(item => <li key={item.id}>
         <button type="button" onClick={() => onLocateEvent(item.id)} title="定位到这条原始记录"
-          data-warning={item.stage === "conflict" || item.verdict === "revise" || item.exitCode !== undefined && item.exitCode !== 0 || undefined}>
+          data-warning={item.stage === "conflict" || item.verdict === "revise" ||
+            item.stage === "review_resolution" && item.verdict !== "adopt" ||
+            item.exitCode !== undefined && item.exitCode !== 0 || undefined}>
           <span><strong>{milestoneTitle(item)}</strong><time title={new Date(item.createdAt).toLocaleString("zh-CN")}>{milestoneTime.format(item.createdAt)}</time>
             <ArrowUpRight size={13} /></span>
           {item.summary && <span>{firstMessageLine(item.summary)}</span>}
@@ -257,11 +265,13 @@ function Work({ room, roles, busy, onModel, onResume, onEndTask, onDiff, onDeliv
   const decision = org.decision;
   const blocked = room.status === "needs_check" || room.status === "stopping";
   const acceptanceView = room.mainlineView?.acceptance;
-  const localOnlyComplete = done && !!acceptanceView?.structured && acceptanceView.summary.localTotal > 0 &&
+  const acceptanceBlocked = done && !!acceptanceView?.summary.blocked &&
+    (result?.kind === "change" || !!acceptanceView.structured);
+  const localOnlyComplete = done && !acceptanceBlocked && !!acceptanceView?.structured && acceptanceView.summary.localTotal > 0 &&
     acceptanceView.summary.localPassed === acceptanceView.summary.localTotal &&
     acceptanceView.rows.some(row => row.stage !== "local" && row.status !== "passed");
   const title = blocked ? statusLabels[room.status] : decision ? "需要你决定" : paused ? result ? "结论已保存，简报中断" : "主任务已暂停"
-    : done ? localOnlyComplete ? "本地完成" : result?.kind === "change" ? "改动已验收" : "已完成" : current;
+    : done ? acceptanceBlocked ? "验收未完成" : localOnlyComplete ? "本地完成" : result?.kind === "change" ? "改动已验收" : "已完成" : current;
   const source = org.conversationPlanEventId ?? state.taskSourceEventId;
   const delivery = result?.commit && result.commit === state.finalCommitSha ? state.deliveryTarget : undefined;
   const branch = delivery?.defaultBranch ?? org.target?.defaultBranch;
@@ -302,6 +312,7 @@ function Work({ room, roles, busy, onModel, onResume, onEndTask, onDiff, onDeliv
   const receipt = useMemo(()=>state.taskSourceEventId && !done ? latestReceipt(room.events,state.taskSourceEventId) : undefined,
     [room.events,state.taskSourceEventId,done]);
   const next = blocked ? undefined : decision ? "请在进展里选择方案，Astra 会沿用已有结果。" : paused ? undefined
+    : acceptanceBlocked ? acceptanceView?.summary.gap ?? "验收未完成。"
     : done ? delivered ? "已合入目标分支。" : commit && state.finalCommitSha === commit ? "本地提交待合入，先核对下方的验证依据。"
       : result?.limitations[0] ? "未验证 · " + result.limitations[0] : undefined
     : conflicts.length ? `${conflicts.length} 项存在冲突。Astra 负责整合，完成后重新验证。`
@@ -310,10 +321,12 @@ function Work({ room, roles, busy, onModel, onResume, onEndTask, onDiff, onDeliv
     : engine?.stage === "audit" ? "独立核对功能、工程质量和性能，再交给 Astra 验收。"
     : engine?.stage === "accept" ? "Astra 正在核对审查结论与候选版本。"
     : engine?.stage === "understand" ? "先核对问题和验收条件。" : undefined;
+  const headingWarning = paused || decision || blocked || acceptanceBlocked;
+  const headingDone = done && !localOnlyComplete && !acceptanceBlocked;
   return <section className="mh-current-work" aria-label="当前任务">
     <div className="mh-work-overview">
-    <header className="mh-progress-heading" data-tone={paused || decision || blocked ? "warning" : done && !localOnlyComplete ? "done" : undefined}>
-      {paused || decision || blocked ? <CircleAlert size={16} /> : done && !localOnlyComplete ? <CircleCheck size={16} /> : <ListChecks size={16} />}
+    <header className="mh-progress-heading" data-tone={headingWarning ? "warning" : headingDone ? "done" : undefined}>
+      {headingWarning ? <CircleAlert size={16} /> : headingDone ? <CircleCheck size={16} /> : <ListChecks size={16} />}
       <span>{title}</span>
       {source && <button type="button" className="mh-progress-link" onClick={() => onLocateEvent(source)}>
         {org.conversationPlanEventId ? "查看方案" : "查看委托"} <ArrowUpRight size={14} /></button>}

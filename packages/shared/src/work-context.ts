@@ -1,7 +1,7 @@
 import type { CommandSpec, GitSnapshot } from "./primitives.js";
 import type { ExecutionNode } from "./room.js";
 import type { StoredEventKind } from "./events.js";
-import type { EngineeringCoverage } from "./engineering.js";
+import type { EngineeringAudit, EngineeringAuditItem, EngineeringCoverage } from "./engineering.js";
 import type { MainlineReview, MainlineProposal } from "./mainline.js";
 
 /** Only public event fields are included; raw payloads and model thought blocks stay out. */
@@ -45,6 +45,9 @@ export interface WorkContextSource {
     kind?: "diagnosis" | "poc" | "change";
     experiment?: { expectation: string; observation: string; scope: string };
     findings?: string[];
+    items?: EngineeringAuditItem[];
+    environment?: EngineeringAudit["environment"];
+    previousResolutionEventId?: number;
     satisfied?: boolean;
     detail?: string;
     requestEventId?: number;

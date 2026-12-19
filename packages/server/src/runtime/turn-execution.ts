@@ -229,9 +229,15 @@ class TurnAttempt {
         this.toolState.auditReminder = true;
         progress.partial = result.finalText.trimEnd();
         progress.separateContinuation = !!progress.partial;
+        const evidenceHint = options.auditEvidenceEventIds?.length
+          ? " Available independent test_result event IDs for this candidate: " + options.auditEvidenceEventIds.join(", ") +
+            ". For every passed local item, explicitly cite at least one of these real test_result IDs in evidenceEventIds; " +
+            "do not rely on this audit itself or omit evidence for a passed item. "
+          : "";
         const reminder = prepared.mcpContext + "No audit receipt was registered. Use the existing evidence and call submit_audit now. " +
           "Include verdict (pass or revise), summary, findings, coverage for functional, quality and performance " +
-          "(each needs status and detail), and items (index, status, observation) for every frozen checklist item. " +
+          "(each needs status and detail), and items (index, status, observation, evidenceEventIds for passed local items) " +
+          "for every frozen checklist item. " + evidenceHint +
           "Mark unverified checks honestly. If a product decision is required, call escalate_functional. " +
           "Do not repeat commands, edit files, or delegate. A prose reply is not a receipt.";
         prepared.workContext.delivery.promptTextBytes += Buffer.byteLength(reminder);

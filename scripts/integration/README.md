@@ -16,7 +16,7 @@ pnpm p2:accept
 | `node --import tsx scripts/integration/ux-multi-project-workspace.ts` | 多项目工作区原子保存、规范根去重、同名跨目录文件身份、房间主项目绑定、软删除/恢复、归档白名单 |
 | `node --import tsx scripts/integration/ux-multi-project-browser.ts` | 同名工作区菜单显示不同规范路径、会话项目来源、删除确认、主项目选择，以及 320/390px 无横向溢出 |
 | `node --import tsx scripts/integration/ux-multi-project-acp.ts` | 确定性 ACP 在授权直聊中修改成员项目、只读回合拒绝写入，成员改动不进入主项目提交状态，Diff 按项目隔离 |
-| `pnpm exec tsx scripts/integration/ux-v4-prism.ts` | 主题迁移、状态收件箱、空执行池可保存、简报与历史拍板、执行树与历史/直聊参与角色、Markdown 折叠、文件页的 SSR，以及角色创建、重启恢复与忽略提示的 HTTP 回归 |
+| `pnpm exec tsx scripts/integration/ux-v4-prism.ts` | 主题迁移、状态收件箱、空执行池可保存、简报与历史拍板、执行树与历史/直聊参与角色、Markdown 折叠、定向复核和失效验收状态、文件页的 SSR，以及角色创建、重启恢复与忽略提示的 HTTP 回归 |
 | `node --import tsx scripts/integration/ux-v3-files.ts` | 真实 Git 目录、文件搜索与预览接口，覆盖主仓库和任务工作区、过期根目录、路径隔离和搜索限额 |
 | `pnpm v4:memory:accept`、`pnpm v6:memory:accept` | 旧库迁移、FTS5、目录切片、作用域、上下文注入与撤销 |
 | `node --import tsx scripts/integration/p2-git-delivery.ts` | 同起点更改交付目标、未检出分支、旧确认失效、双端 SHA、快进与合并、脏工作树保护 |
@@ -38,9 +38,9 @@ pnpm p2:accept
 | `wave3-room-search.ts` | SQLite 旧库回填和增量索引、跨工作区隔离、归档写入 409、恢复输入、直达归档原文与相邻消息、二次跳转、Worker 按需启停、取消旧请求和失败后显式重试 |
 | `wave3-primary-sessions.ts` | 换端口跨波次的 ACP 会话 ID、只读终审隔离、稳定工作树切换、跨波次配置更新与旧目录保护、Chromium 手动重置 |
 | `node --import tsx scripts/integration/room-command-queue.ts` | 异步屏障验证同房间命令顺序、跨房间并行、重叠批次排序、异常隔离和空闲回收，验证删除与解归档互斥、旁聊退出未确认时的主任务撤销 |
-| `directed-review` | 临时仓库与真实 ACP/MCP 回合验证定向采纳、驳回、补证再核、重复提交、停止和换版晚到 |
-| `acceptance-checklist` | 真实导出缺列与修复、逐项证据、环境边界、版本变更、重启和旧文本清单 |
-| `external-session` | 指定线程只读回放、公开文本过滤、限量摘录、重读与增量、失败保留、归档与解绑、超时和进程回收 |
+| `directed-review` | 临时仓库与真实 ACP/MCP 回合验证定向采纳、驳回、撤回与自引过滤、长房间补证、重启、排队、停止及换版晚到 |
+| `acceptance-checklist` | 真实导出缺列与修复、逐项独立证据与审查观测、全非本地清单拒绝、跨环境限制、换版、旧验收恢复时重新审查及旧文本清单兼容 |
+| `external-session` | 指定线程只读回放、公开文本过滤与分片、长线程尾部摘录、重读与增量、旁观客户端共用在途读取和取消、失败保留、归档和工作区移除期间的迟到结果、解绑、超时和进程回收 |
 | `operator-state` | 默认团队、已读游标、迁移、并发冲突、删除与重启 |
 | `room-sync` | HTTP/WS 游标补拉、版本回退、跨房间边界、目录变化、通知分级、WS 初始化与单连接发送故障隔离、文件接口失效房间和同源校验 |
 | `live-diff-watch` | 编码中真实工作树的变化与删除、合并刷新、订阅隔离、重连与监听释放 |

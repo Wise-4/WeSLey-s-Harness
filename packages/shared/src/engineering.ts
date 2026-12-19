@@ -40,6 +40,8 @@ export interface AcceptanceRow {
   stage: AcceptanceStage;
   status: AcceptanceStatus;
   evidenceEventIds: number[];
+  /** Review observation event for local rows; never attached to non-local rows. */
+  observationEventId?: number;
 }
 
 export interface AcceptanceStageSummary {
@@ -116,6 +118,8 @@ export function summarizeAcceptance(rows: readonly AcceptanceRow[], structured: 
 
 export interface EngineeringAudit {
   nodeId: string;
+  /** Persisted work_audit event id; older audits resolve it by task, node and revision. */
+  eventId?: number;
   throughEventId?: number;
   snapshot: GitSnapshot;
   acceptanceRevision: number;

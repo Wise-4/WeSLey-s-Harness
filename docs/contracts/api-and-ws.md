@@ -43,23 +43,26 @@
 
 复用房间消息入口，字段与证据校验见[主线契约](workflow-and-mcp.md)。`taskState.mainline.reviews[].resolution` 随原房间状态更新，包含结论事件、裁决、摘要、证据、影响及核实角色。通过事件号回查原件，不新增复核轮询或独立状态接口。
 
+`mainlineView.reviews` 仅为排队中、核实中或上次缺证的开放意见下发 `{eventId,checking,canRecheck}`。`checking` 包含排队与运行中的核实，`canRecheck` 表示上次缺证后出现可查的新材料。其余意见沿用原主线记录。`room.queue_changed` 仍只包含 `{queue}`。有开放意见时，排队状态变化通过 `room.state_changed` 更新 `mainlineView`。网页无需扫描最近 60 条消息或等待定时器。核实过期时，`work_progress.stage=review_stale` 提示原因，不替代复核结论。
+
 ### 外部会话
 
 以 `/api/rooms/:id/external-session` 为基址。一个房间最多关联一条线程。入口只接受指定标识，不接受外部命令、地址、凭据或任意适配器。
 
 | 请求 | 行为 |
 | --- | --- |
-| GET 基址 | 只读本地快照 `{session?,excerpts,refreshing}`，不触发外部访问。 |
+| GET 基址 | 只读本地快照 `{session?,excerpts,refreshing}`，不触发外部访问。`refreshing: true` 表示房间已有在途读取。 |
+| GET 基址加 `?wait=1` | 只等待请求到达时已有的那次读取，结束或取消后再读当前本地快照。无在途请求时直接返回。旁观页面按需等待一次，不轮询，也不启动新的 ACP 读取。 |
 | POST 基址 | 仅接收 `{reference}`，值为 `codex://threads/<UUID>` 或 UUID。同一标识不重置快照，换绑清空旧摘录。Web 关联后主动发起首次刷新。 |
-| POST 基址加 `/refresh` | 只读拉取。并发刷新同一绑定时共享在途读取，按位置和内容去重。保留最近 12 条公开摘录。通过 `lastSuccessAt`、`lastIncrement`、`historyChanged`、`partial`、`lastError` 区分结果。读取失败可返回带错误的原快照，HTTP 200 本身不能证明读取成功。 |
+| POST 基址加 `/refresh` | 只读拉取。并发刷新同一绑定时共享在途读取，按位置和内容去重。按完整回放计数，保留最近 12 条公开摘录，每条最多 4,000 个 UTF-16 代码单元。历史超出窗口或单条正文被截断时展示相应提示。通过 `lastSuccessAt`、`lastIncrement`、`historyChanged`、`partial`、`lastError` 区分结果。读取失败可返回带错误的原快照，HTTP 200 本身不能证明读取成功。 |
 | DELETE 基址 | 解除关联并清理快照。迟到结果不能恢复旧绑定。 |
 
-非法链接返回 400。归档房间只允许查看。未关联刷新、过期绑定或归档写入返回 409。引用编号只属于这份外部快照，不是本房间的事件 ID。不触发消息发送、自动派工、记忆写入或验收通过。
+非法链接返回 400。归档房间只允许查看。未关联刷新、过期绑定或归档写入返回 409。“摘录 #”只在外部快照内定位，不能当作房间事件 ID。不触发消息发送、自动派工、记忆写入或验收通过。
 
 ### 断线补拉与通知
 
 - 房间详情和状态帧携带 `stateRevision` 与服务端投影 `mainlineView`，其中 `goal,stage,constraints,needsDecision,openReviewCount` 分别对应当前目标、阶段、有效约束、待决定标记及未决复核数。工作区活动保留原 `notice`，另带 `attention`，P0 表示需决策或失败，P1 表示阶段交付，P2 表示普通进展。存在开放方案、受阻条件或重启中断时，后续活动仍维持 P0，原事件的 notice 保留。
-- `mainlineView.acceptance` 在工程验收期间提供清单、分阶段计数和当前候选。每行只展示事项、阶段、状态、证据事件 ID。进展栏按目标、进展、拍板排列，点击事件号可定位原始审查记录。后续环境未验时本地完成不能显示为全阶段通过。
+- `mainlineView.acceptance` 在工程验收期间提供清单、分阶段计数和当前候选。每行展示事项、阶段、状态和证据。`evidenceEventIds` 指向支撑结论的记录，`observationEventId` 可定位本地逐项观测原文。进展栏按目标、进展、拍板排列。结构化清单的 `summary.blocked` 为真时，已结束任务也不能显示验收通过。后续环境未验时只显示本地完成。
 - `GET /rooms/:id` 和房间 WS 可同时携带 `afterEventId` 与 `stateRevision`，均为非负安全整数。缺一、重复或非法值返回 400。房间内的事件序号用来判定连续性，事件 ID 允许与别的房间交错。版本回退、跨房间锚点、无效锚点或缺口超过 60 条时返回尾页快照。有效增量含 `sync.mode=incremental`、锚点、截止 ID 和增量事件；无变化时事件可为空。
 - Web 先订阅再以 HTTP 补拉，中间帧缓存到快照合并后按序应用。重启时内存里的 `streamSeq` 可以回到零，不能作为持久游标。切换房间、旧响应晚到、断线补拉均保留历史窗口和已有阅读锚点。
 - `workspace.rooms_changed` 带 `{workspaceId,roomId,action}`，动作包括 `created`、`updated`、`deleted`。客户端在首屏、目录变更、重连与页面恢复可见时按需加载，普通进度不触发固定频率的列表请求。远端删除当前房间时退出该房间、关闭订阅并清理搜索与记忆来源定位。刷新工作区目录时丢弃被新操作取代的响应。

@@ -8,12 +8,20 @@ import type { RoomMainline } from "./mainline.js";
 
 export type AttentionLevel = "P0" | "P1" | "P2";
 
+export interface RoomMainlineReviewView {
+  eventId: number;
+  checking: boolean;
+  canRecheck: boolean;
+}
+
 export interface RoomMainlineView {
   goal?: string;
   stage?: string;
   constraints: string[];
   needsDecision: boolean;
   openReviewCount: number;
+  /** Only queued, active or insufficient reviews need state beyond the mainline record. */
+  reviews?: RoomMainlineReviewView[];
   acceptance?: RoomAcceptanceView;
 }
 

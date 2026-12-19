@@ -72,6 +72,7 @@ export interface ReviewRequestBinding {
   taskSourceEventId?: number;
   mandateEpoch: number;
   mainlineRevision: number;
+  mainlineKey?: string;
   evidenceEventIds: number[];
   contextEventIds: number[];
   previousResolutionEventId?: number;

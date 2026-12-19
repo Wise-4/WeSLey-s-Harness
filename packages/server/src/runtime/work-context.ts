@@ -8,6 +8,7 @@ const maxSourceBytes = 2 * 1024;
 
 interface ContextSelection {
   sourceEventIds?: number[];
+  priorityEventIds?: number[];
   throughEventId: number;
   requestEventId?: number;
   nodeId?: string;
@@ -48,6 +49,7 @@ export function publicWorkSource(event: RoomEvent): RoomEvent {
     "cardId", "optionId", "text", "id", "kind", "question", "options", "summary", "files", "verification",
     "fileReferences", "attachments", "diffReview", "mode", "acceptanceRevision", "planItemKey", "rationale", "writeScope", "dependsOn", "inputs", "base",
     "sourceEventIds", "evidenceEventIds", "snapshot", "limitations", "verdict", "coverage", "acceptedAt", "experiment", "findings",
+    "items", "environment", "previousResolutionEventId",
     "goal", "basedOnEventId", "roleId", "selectedOptionId", "unresolved", "constraints", "proposalEventId", "proposalVersion",
     "differences", "impact", "stage", "satisfied", "detail", "conditionCheckEventId", "target", "reviewEventId",
   ];
@@ -55,7 +57,7 @@ export function publicWorkSource(event: RoomEvent): RoomEvent {
   return { ...original, payload: safe };
 }
 
-function source(event: RoomEvent, mainline?: RoomMainline): WorkContextSource {
+function source(event: RoomEvent, mainline?: RoomMainline, maxBytes = maxSourceBytes): WorkContextSource {
   const current = event.id === mainline?.proposal?.eventId ? mainline.proposal : undefined;
   const selected = current?.status === "accepted" ? current.selectedOptionId : undefined;
   const data = event.kind === "work_proposed" ? event.payload as WorkProposedPayload : undefined;
@@ -63,7 +65,7 @@ function source(event: RoomEvent, mainline?: RoomMainline): WorkContextSource {
   const options = data?.options ?? (current || data ? extractProposalOptions(event.contentText ?? "") : undefined);
   const chosen = selected && options?.find(option => option.id === selected);
   const original = { eventId: event.id, kind: event.kind, actorId: event.actorId, actorType: event.actorType,
-    ...excerpt(chosen ? proposalOptionDetail(chosen) : publicText(event), maxSourceBytes) };
+    ...excerpt(chosen ? proposalOptionDetail(chosen) : publicText(event), maxBytes) };
   const proposal = current || data ? {
     eventId: event.id, version: current?.version ?? data?.proposalVersion, basedOnEventId: data?.basedOnEventId,
     status: current?.status ?? data?.status, selectedOptionId: selected,
@@ -84,6 +86,12 @@ function source(event: RoomEvent, mainline?: RoomMainline): WorkContextSource {
     ...(payload.sourceEventIds?.length && { sourceEventIds: payload.sourceEventIds }),
   } : undefined;
   const verification = event.payload as WorkContextSource["evidence"] & { code?: number };
+  // Keep the checklist readable within the 24 KiB context budget; the original event remains retrievable by id.
+  const auditItems = event.kind === "work_audit" ? verification?.items?.slice(0, 30).map(item => ({
+    index: item.index, item: excerpt(item.item, 120).text, stage: item.stage, status: item.status,
+    observation: excerpt(item.observation, 240).text,
+    ...(item.evidenceEventIds?.length && { evidenceEventIds: item.evidenceEventIds.slice(0, 8) }),
+  })) : undefined;
   const evidence = ["test_result", "commit_created", "agent_artifact", "work_audit", "technical_result"].includes(event.kind) && verification ? {
     turnId: verification.turnId, nodeId: verification.nodeId, taskSourceEventId: verification.taskSourceEventId,
     head: verification.head, tree: verification.tree, indexTree: verification.indexTree,
@@ -91,6 +99,9 @@ function source(event: RoomEvent, mainline?: RoomMainline): WorkContextSource {
     snapshot: verification.snapshot, evidenceEventIds: verification.evidenceEventIds,
     limitations: verification.limitations, verdict: verification.verdict, coverage: verification.coverage,
     kind: verification.kind, experiment: verification.experiment, findings: verification.findings,
+    ...(auditItems?.length && { items: auditItems }),
+    ...(verification.environment && { environment: verification.environment }),
+    ...(verification.previousResolutionEventId !== undefined && { previousResolutionEventId: verification.previousResolutionEventId }),
     satisfied: verification.satisfied, detail: verification.detail?.slice(0, 300), requestEventId: verification.requestEventId,
     proposalVersion: verification.proposalVersion, selectedOptionId: verification.selectedOptionId,
     proposalEventId: verification.proposalEventId, reviewEventId: verification.reviewEventId,
@@ -114,6 +125,8 @@ export function prepareWorkContext(store: Store, room: RoomRecord, selection: Co
   const organization = room.taskState.organization;
   const mainline = room.taskState.mainline;
   const taskSourceEventId = room.taskState.taskSourceEventId;
+  const priorityEventIds = [...new Set(selection.priorityEventIds ?? [])].filter(id => id <= throughEventId);
+  const prioritySet = new Set(priorityEventIds);
   // 本轮明确引用的原话优先于增量游标。引用只交付正文，不恢复旧动作或旧附件。
   const request = requestEventId && requestEventId <= throughEventId ? store.roomEvents.getEvent(room.workspaceId, requestEventId) : undefined;
   const quoted = new Set(request?.roomId === room.id && request.kind === "human_message"
@@ -126,11 +139,13 @@ export function prepareWorkContext(store: Store, room: RoomRecord, selection: Co
     mainline?.pendingConditional?.result?.eventId,
   ].filter((id): id is number => id !== undefined && id <= throughEventId));
   const sourceEventIds = [...new Set([
+    ...priorityEventIds,
     requestEventId, ...(organization?.materialEventIds?.toReversed() ?? []),
     ...quoted, ...(organization?.steeringEventIds?.toReversed() ?? []), ...(selection.sourceEventIds ?? []), taskSourceEventId,
     ...(organization?.sourceEventIds?.toReversed() ?? []),
     ...mainlineIds,
-  ].filter((id): id is number => id !== undefined && (id > afterEventId || id === requestEventId || quoted.has(id) || mainlineIds.has(id))))];
+  ].filter((id): id is number => id !== undefined && (prioritySet.has(id) || id > afterEventId || id === requestEventId ||
+    quoted.has(id) || mainlineIds.has(id))))];
   const historyIds = new Set<number>();
   const history = store.roomEvents.contextHistory(room.id, throughEventId, sourceEventIds, afterEventId).filter(event => {
     const reply = event.payload as { sideDiscussion?: boolean; requestEventId?: number; externalHistory?: boolean; historyIds?: number[] } | undefined;
@@ -144,6 +159,7 @@ export function prepareWorkContext(store: Store, room: RoomRecord, selection: Co
   });
   const byId = new Map(history.map(event => [event.id, event]));
   const pinned = sourceEventIds.flatMap(id => byId.has(id) ? [byId.get(id)!] : []);
+  const priorityEvents = priorityEventIds.flatMap(id => byId.has(id) ? [byId.get(id)!] : []);
   const recalled = afterEventId ? [] : store.roomEvents.recallContext(room.id, throughEventId, [
     ...pinned.slice(0, 4).map(publicText),
     organization?.request, organization?.assignment?.goal,
@@ -151,7 +167,7 @@ export function prepareWorkContext(store: Store, room: RoomRecord, selection: Co
     ...history.filter(event => event.kind === "agent_message" || event.kind === "briefing" || event.kind === "work_proposed").slice(-2).map(publicText),
   ].filter(Boolean).join(" "));
   const assignments = afterEventId ? [] : store.roomEvents.workAssignments(room.id, throughEventId, sourceEventIds);
-  const candidates = [...pinned, ...recalled, ...assignments, ...history.reverse()];
+  const candidates = [...pinned.filter(event => !prioritySet.has(event.id)), ...recalled, ...assignments, ...history.reverse()];
   const stoppedRequests = store.roomEvents.stoppedDialogueRequests(room.id, quoted.size ? Math.min(afterEventId, ...quoted) : afterEventId, throughEventId);
   const receipts = taskSourceEventId === undefined ? []
     : store.roomEvents.taskAttemptReceipts(room.id, taskSourceEventId, throughEventId);
@@ -160,7 +176,34 @@ export function prepareWorkContext(store: Store, room: RoomRecord, selection: Co
     version: 1, roomId: room.id, taskSourceEventId, requestEventId, throughEventId,
     sources: [] as WorkContextSource[], attempts: includedReceipts,
   };
-  let usedBytes = Buffer.byteLength(encodeContext(context));
+  const baseBytes = Buffer.byteLength(encodeContext(context));
+  let usedBytes = baseBytes;
+  const seen = new Set<number>();
+  const addSource = (event: RoomEvent, maxBytes = maxSourceBytes, compact = false, itemBudget = Number.POSITIVE_INFINITY) => {
+    if (seen.has(event.id)) return;
+    seen.add(event.id);
+    let item = source(event, mainline, maxBytes);
+    if (stoppedRequests.has(event.id)) item.stoppedBeforePrompt = true;
+    let cost = Buffer.byteLength(encodeContext(item)) + 1;
+    if (compact && cost > itemBudget) {
+      item = source(event, mainline, 160);
+      if (stoppedRequests.has(event.id)) item.stoppedBeforePrompt = true;
+      cost = Buffer.byteLength(encodeContext(item)) + 1;
+    }
+    if (compact && cost > itemBudget) {
+      item = { eventId: event.id, kind: event.kind, actorType: event.actorType, actorId: event.actorId,
+        text: excerpt(publicText(event), 160).text, truncated: true,
+        ...(stoppedRequests.has(event.id) && { stoppedBeforePrompt: true as const }) };
+      cost = Buffer.byteLength(encodeContext(item)) + 1;
+    }
+    if (usedBytes + cost > maxContextBytes) return;
+    context.sources.push(item);
+    usedBytes += cost;
+  };
+  const priorityItemBudget = priorityEvents.length
+    ? Math.max(160, Math.min(maxSourceBytes, Math.floor(Math.max(0, maxContextBytes - baseBytes - 1024) / priorityEvents.length)))
+    : maxSourceBytes;
+  for (const event of priorityEvents) addSource(event, priorityItemBudget, true, priorityItemBudget);
   // Keep a bounded allocation for actual outcomes even when the original discussion is long.
   for (const receipt of receipts.reverse()) {
     if (nodeId && receipt.nodeId !== nodeId) continue;
@@ -170,16 +213,8 @@ export function prepareWorkContext(store: Store, room: RoomRecord, selection: Co
     includedReceipts.unshift(receipt);
     usedBytes += cost;
   }
-  const seen = new Set<number>();
   for (const event of candidates) {
-    if (seen.has(event.id)) continue;
-    seen.add(event.id);
-    const item = source(event, mainline);
-    if (stoppedRequests.has(event.id)) item.stoppedBeforePrompt = true;
-    const cost = Buffer.byteLength(encodeContext(item)) + 1;
-    if (usedBytes + cost > maxContextBytes) continue;
-    context.sources.push(item);
-    usedBytes += cost;
+    addSource(event);
   }
   context.sources.sort((left, right) => left.eventId - right.eventId);
   const prompt = "<work_context>\n" +

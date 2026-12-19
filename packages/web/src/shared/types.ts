@@ -96,6 +96,7 @@ export function progressLabel(stage?: string) {
   if (stage === "ended") return "任务已结束";
   if (stage === "retargeted") return "调整交付目标";
   if (stage === "withdrawn") return "方案已撤回";
+  if (stage === "review_stale") return "复核未写回";
   return stage === "merged" ? "已整合" : stage === "conflict" ? "整合冲突" : "任务进展";
 }
 

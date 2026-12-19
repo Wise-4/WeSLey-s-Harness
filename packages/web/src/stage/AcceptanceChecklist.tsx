@@ -32,15 +32,26 @@ export function AcceptanceChecklist({ view, entries, onLocateEvent }: Acceptance
           <th scope="col">事项</th><th scope="col">阶段</th><th scope="col">状态</th><th scope="col">证据事件 ID</th>
         </tr></thead>
         <tbody>
-          {rows.map((row, index) => <tr key={index}>
-            <td>{row.item}</td>
-            <td>{acceptanceStageLabels[row.stage]}</td>
-            <td><span className="mh-acceptance-status" data-status={row.status}>{acceptanceStatusLabels[row.status]}</span></td>
-            <td>{row.evidenceEventIds.length ? row.evidenceEventIds.map(id =>
-              <button type="button" key={id} className="mh-progress-link" aria-label={"查看证据事件 #" + id}
-                onClick={() => onLocateEvent(id)}>#{id}</button>)
-              : <span className="mh-acceptance-empty" aria-label="暂无证据">—</span>}</td>
-          </tr>)}
+          {rows.map((row, index) => {
+            const observationEventId = row.observationEventId;
+            const links = [
+              ...row.evidenceEventIds.map(id => ({ key: "evidence-" + id, id, label: "证据 #" + id,
+                ariaLabel: "查看证据事件 #" + id })),
+              ...(observationEventId !== undefined ? [{ key: "observation-" + observationEventId,
+                id: observationEventId, label: "观测 #" + observationEventId,
+                ariaLabel: "查看审查观测 #" + observationEventId }] : []),
+            ];
+            return <tr key={index}>
+              <td>{row.item}</td>
+              <td>{acceptanceStageLabels[row.stage]}</td>
+              <td><span className="mh-acceptance-status" data-status={row.status}>{acceptanceStatusLabels[row.status]}</span></td>
+              <td>{links.length ? links.map((link, linkIndex) => <span key={link.key}>
+                {linkIndex > 0 && " "}
+                <button type="button" className="mh-progress-link" aria-label={link.ariaLabel}
+                  onClick={() => onLocateEvent(link.id)}>{link.label}</button>
+              </span>) : <span className="mh-acceptance-empty" aria-label="暂无证据">—</span>}</td>
+            </tr>;
+          })}
         </tbody>
       </table>
     </div> : <p className="mh-acceptance-empty">清单为空，待验。</p>}

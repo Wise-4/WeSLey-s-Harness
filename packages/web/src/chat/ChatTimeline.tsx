@@ -140,7 +140,7 @@ function RoomTimeline({ room, roles, onCancelQueued, toolbar, appearance, record
       if (activeCard && event.kind === "decision_requested" && (event.payload as DecisionCard).id === activeCard.id) {
         activeCardEvent = event;
       } else if (visibleEvents.has(event.kind) || event.id === target?.id ||
-          event.kind === "work_progress" && ["ended","withdrawn","retargeted"].includes((event.payload as {stage:string}).stage)) list.push(event);
+          event.kind === "work_progress" && ["ended","withdrawn","retargeted","review_stale"].includes((event.payload as {stage:string}).stage)) list.push(event);
     }
     if (target && target.id !== activeCardEvent?.id && !list.some(({ id }) => id === target.id)) {
       if (activeCard && target.kind === "decision_requested" && (target.payload as DecisionCard).id === activeCard.id) activeCardEvent = target;
@@ -242,13 +242,13 @@ function RoomTimeline({ room, roles, onCancelQueued, toolbar, appearance, record
         if ((narrated.has(event.id) || task && delivered.has(task)) && target?.id !== event.id) continue;
       } else if (event.kind === "briefing") {
         if (target && linked.get(event.id)?.id === target.id) continue;
-      } else continue;
+      } else if (event.kind !== "work_progress" || (event.payload as { stage: string }).stage !== "review_stale") continue;
       publicIds.add(event.id);
       entries.push(event);
     }
     const work = recordEntries.filter(entry => {
       if (Array.isArray(entry)) return true;
-      if (entry.kind === "human_message") return false;
+      if (entry.kind === "human_message" || entry.kind === "work_progress" && publicIds.has(entry.id)) return false;
       if (entry.kind === "agent_message" && entry.id !== target?.id &&
           summaries.has(entry.mandateEpoch + ":" + entry.contentText?.trim()) && !publicIds.has(entry.id)) return false;
       if (entry.kind !== "agent_message" || !publicIds.has(entry.id)) return true;
@@ -359,6 +359,14 @@ function RoomTimeline({ room, roles, onCancelQueued, toolbar, appearance, record
     return next;
   }), []);
   const historyRows = useMemo(() => entries.slice(start, end).map(event => {
+    if (event.kind === "work_progress") {
+      const notice = event.payload as { reason?: string };
+      return <div key={event.id} data-timeline-row={event.id} className="mh-timeline-row">
+        <p id={`event-${event.id}`} tabIndex={-1} role="status" className="mh-pending-coverage">
+          复核未写回 · {notice.reason ?? event.contentText}
+        </p>
+      </div>;
+    }
     const data = event.payload as { recipientRoleId?: string; authorRoleId?: string } | undefined;
     const result = linked.get(event.id);
     const author = event.kind === "technical_result" || result ? astraRole :

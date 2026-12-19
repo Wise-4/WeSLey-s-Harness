@@ -24,6 +24,12 @@ export class QueueStore {
       roomId, reviewEventId) !== undefined;
   }
 
+  queuedReviewEventIds(roomId: string): number[] {
+    return this.database.all<{ reviewEventId: number }>(`SELECT DISTINCT json_extract(input_json, '$.reviewEventId') AS reviewEventId
+      FROM room_message_queue WHERE room_id = ? AND json_extract(input_json, '$.reviewEventId') IS NOT NULL`, roomId)
+      .map(row => row.reviewEventId);
+  }
+
   hasQueuedMessage(roomId: string, id?: string): boolean {
     return (id === undefined
       ? this.database.get("SELECT 1 FROM room_message_queue WHERE room_id = ? LIMIT 1", roomId)

@@ -75,9 +75,11 @@ Astra 实现回合可调用 `save_worker_experience {nodeId,note,expectedRevisio
 
 **只读调查后的复核。** 直聊有开放或已接受的方案时，独立只读审查者可用 `report.proposalReview` 提交意见。一次 `explore` 结束后保留这项能力，续轮不再派调查。普通审查角色从本轮获准的来源读取提案，不获得主脑专属的固定主线或工程写入工具。空报告和错误分支被拒绝，不占用有效回执。条件核对只接收 `report.conditionCheck`。
 
-**定向核实。** 进展栏只对本房间当前版本的开放意见提供“让 Astra 核实”。沿用 `POST /api/rooms/:id/messages`，发送 `text`、`requestId`、`reviewEventId` 及 `proposalRef{eventId,version,selectedOptionId?}`。不可混入工程模式、附件、测试命令或手工提案。服务端按原意见及提案事件确定收件人，绑定当时的 Astra、方案版本、选项、主线修订及授权纪元。同请求键重放沿用原回执，另一请求不得重复派发同一在途意见。队列出队时重新核对绑定。
+**定向核实。** 进展栏只对本房间当前版本已登记的开放意见（`proposal_review`）提供“让 Astra 核实”。沿用 `POST /api/rooms/:id/messages`，发送 `text`、`requestId`、`reviewEventId` 及 `proposalRef{eventId,version,selectedOptionId?}`。不可混入工程模式、附件、测试命令或手工提案。服务端按原意见及提案事件确定收件人，绑定当时的 Astra、方案版本、选项、目标、有效约束、授权与纪元。另一条意见的变化不会单独使回执失效。旧队列记录没有这些绑定细节时仍按主线修订号保守校验。同请求键重放沿用原回执，另一请求不得重复派发同一在途意见。队列出队时重新核对主线，在派发前按当前可见原件更新材料。派发后只能核实已绑定且确实送达的原件。
 
-仅该只读回合可提交 `report.reviewResolution`。外层 `summary` 写结论依据，内部 `verdict` 为 `adopt`、`reject` 或 `insufficient`，另带 `evidenceEventIds` 和 `impact`。采纳、驳回至少需要一条本次实际送达、同房且可见的独立证据。工具收到报告后先保留本轮结果，正常结束且绑定有效才在房间短命令内写 `work_audit(stage=review_resolution)` 并更新原意见的 `resolution`。保留原始 `verdict`，证据不足维持开放。补充新材料后由用户再次触发，旧结论可追溯。普通文字、停止、撤回、改版或迟到均不产生工程授权。
+仅该只读回合可提交 `report.reviewResolution`。外层 `summary` 写结论依据，内部 `verdict` 为 `adopt`、`reject` 或 `insufficient`，另带 `evidenceEventIds` 和 `impact`。采纳、驳回至少需要一条本次实际送达、同房且可见的独立证据。原意见、原提案、旧结论、普通文字声明或只转引它们的消息不能单独作为依据。工具收到报告后先保留本轮结果，正常结束且绑定有效才在房间短命令内写 `work_audit(stage=review_resolution)` 并更新原意见的 `resolution`。保留原始 `verdict`，证据不足维持开放。补充新材料后由用户再次触发，旧结论可追溯。普通文字、停止、撤回、改版或迟到均不产生工程授权。
+
+新材料按实际原件判断。转引旧样本不会使其成为新证据。先按当前房间检查可见性与依据，再取最多 32 条。原意见、提案和新材料优先进入 64 条绑定及 24 KiB 的上下文预算。模型只读接收编码后的引用数据，不能用 `search_history` 检索其他房间。未实际送达的事件不可作为本次证据。
 
 **先核对后执行。** 只有 Astra 的有效核对结果可按原授权开工。显式点名 Neon 的核对限于只读，成功也不能自动开工。 条件消息先进入只读回合。有唯一有效提案时先核对并绑定本地分支和 HEAD。通过 `report.conditionCheck` 提交 `{requestEventId,proposalEventId,proposalVersion,selectedOptionId?,satisfied,evidenceEventIds?,fileChecks?,detail}`。回执落入 `work_audit{stage:"condition_check"}`。仅本次核对完成且有效、证据可读、授权与基线仍一致时，沿用原始用户事件号，经同一套开工校验进入实施。纯文字答复不能放行。Stop、前提不成立、旧版本、歧义和核对中分支变化不触发自动实施。回执只记录核对事实，单回合取消、适配器取消和提供方错误即使晚于回执也不放行。首次核对可传 `fileChecks:[{path,contains}]`，最多 12 条。路径相对主项目根目录，宿主在已绑定 HEAD 中逐项匹配非空单行原文，不执行模型提供的命令。也可引用与本轮或当前方案关联的成功测试、通过的工程审查或技术结论。肯定结论至少有一种依据。有版本和基线时核对一致性。核对中的新结果须绑定本回合，其他动作仍遵守回合起始截止点。技术判断由核对角色给出。
 
@@ -94,9 +96,9 @@ Astra 实现回合可调用 `save_worker_experience {nodeId,note,expectedRevisio
 | `mode:supplement` / `mode:steer` + `expectedEpoch` | 补材料只追加原件，后续回合可取，不撤销当前回合；强纠偏撤销旧执行，保留工作现场，原执行的验收失效。当前委托只在核对需求时，纠偏保留上一项独立交付的提交、审查树和测试记录。纪元不符返回 409。 |
 | `requestId` / `sourceEventIds`（可选） | 稳定请求键最长 120；同房间同键同参数返回既有事件或排队回执，同键改参 409。入队、接受与回执原子落库；已撤销的队列项不自动重放。显式来源上限 32 条，必须属于同房间。 |
 
-**分阶段清单。** `begin_engineering.acceptance` 接收 1–30 项。新条目为 `{item,stage}`，阶段为 `local`、`staging`、`prod`，默认本地。Astra 在已授权范围内逐项列出要求，命令与实际产物分列。范围调整和例外仍由用户决定。冻结时沿用 `acceptanceRevision`。旧版字符串兼容，未逐项核查的历史清单显示待验，不推断通过。
+**分阶段清单。** `begin_engineering.acceptance` 接收 1–30 项。新条目为 `{item,stage}`，阶段为 `local`、`staging`、`prod`，默认本地。开工时拒绝仅含预发布或生产条目的清单。Astra 在已授权范围内逐项列出要求，命令与实际产物分列。范围调整和例外仍由用户决定。冻结时沿用 `acceptanceRevision`。旧版字符串兼容，未逐项核查的历史清单显示待验，不推断通过。
 
-结构化清单的独立审查通过 `submit_audit.items` 逐项报告 `{index,status,observation,evidenceEventIds?}`。下标从 0 开始且不能重复。状态为 `pending`、`passed`、`failed`、`shelved`。服务端将实际观测与当前验收修订、任务和 Git 快照绑定到 `work_audit`。补充证据须是本房间同任务、同修订、对应候选的审查或验证记录。命令成功不能自动推断产物正确。本地至少有一项且全部通过才能给出本地通过结论，仍需 Astra 最终确认和原交付检查。预发布与生产在本地只能待验或搁置，不能用本地结论代验。换版后旧记录保留，失配行回到待验。
+结构化清单的独立审查通过 `submit_audit.items` 逐项报告 `{index,status,observation,evidenceEventIds?}`。下标从 0 开始且不能重复。状态为 `pending`、`passed`、`failed`、`shelved`。服务端将实际观测与当前验收修订、任务和 Git 快照绑定到 `work_audit`。`test_result` 记录工作树、HEAD 与索引树。历史验证事件缺少后两项时按已有字段兼容。每个 `passed` 项的 `evidenceEventIds` 须显式引用成功的 `test_result`，绑定同一房间、任务、修订和候选。验证命令的输出应能说明检查范围，实际产物仍需独立审查者逐项核对。本次审查原文用于查看逐项观测，无法独立证明通过。命令成功不能自动推断产物正确。本地至少有一项且全部通过才能给出本地通过结论，仍需 Astra 最终确认和原交付检查。预发布与生产在本地只能待验或搁置，不附本地审查事件号。换版后旧记录保留，失配行回到待验。恢复验收时，旧版缺少合格独立证据的结构化审查须重新审查。
 
 **工程授权。** Astra 的 understand 阶段可使用项目工具；Astra 可以 `explore`、记录提案或提供 `report(kind=diagnosis|poc)`。须指出证据原件和范围；POC 要有预期、观察、适用范围。`begin_engineering` 冻结验收问题和审核角色。写者以 `report(kind=change,test)` 结束实现，daemon 实测后由独立实例在专属临时工作树 `submit_audit`，覆盖功能、工程质量及性能。调查员可以写自己的探针；提交审查或接受结论时及回合结束时，私有受审目录的 HEAD、索引和内容必须与冻结候选相符。Astra 在相同 Git HEAD、索引树、工作树和验收版本下 `accept_result`；`technical_result` 与接受状态先入库，再由 Astra 直接结案。读写阶段有明确的功能拍板与返工上限。
 
@@ -133,7 +135,7 @@ V9 对支持关闭并加载的 Codex 直聊，在显式型号、同一房间、�
 
 ## 交付进展与校正（2026-12-16）
 
-- 独立审查以 `end_turn` 结束、至少报告过一个工具且全部成功、没有已登记或处理中的动作时，核对候选和私有检出后向原会话补请求一次 `submit_audit` 或 `escalate_functional`。不重放实施、验证或派单，不把文本答复提升为验收。停止、错误、候选变化、回执已确认时不重试。补交仍缺失则暂停，并保留失败节点与实际原因。
+- 独立审查以 `end_turn` 结束、至少报告过一个工具且全部成功、没有已登记或处理中的动作时，核对候选和私有检出后向原会话补请求一次 `submit_audit` 或 `escalate_functional`。补交结构化清单时仍要求 `items` 覆盖所有条目并为通过项提供本版独立证据。不重放实施、验证或派单，不把文本答复提升为验收。停止、错误、候选变化、回执已确认时不重试。补交仍缺失则暂停，并保留失败节点与实际原因。
 - `agent_message.payload` 可记录 `action`、`auditReminder`。ACP `notice.title` 作为 `LiveTurn.hostNotice` 发送，可选元数据 `_meta.queuePosition` 为正整数时显示队列位置。值为零、工具活动、思考或回合结束时停止计时。普通文本不推测队列位置，未上报时不生成耗时。
 - 任务发布时 `deliveryTarget` 保留起点分支、来源事件和原提案。仅在已验收未交付、当前目标与备选目标都位于任务起点、可以快进时允许改到同仓本地分支。未检出分支创建独立检出，目标有未提交改动时保留现场。成功后记录 `work_progress.stage=retargeted` 并更新 `deliveryTarget.version`。后续调整和合并都必须附最新 `expectedTargetVersion`，旧确认即使两端 SHA 相同也失效。
 - Astra 在未指定执行者时可获得 `implementationAdvice`。同工作区、同角色版本和实际配置的实现节点，至少三个有独立测试结果才生成。未确认配置的失败单独记为 `unconfiguredFailures`。未知、排队和宿主故障不计为测试失败。用户指定人选优先。

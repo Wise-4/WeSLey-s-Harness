@@ -18,7 +18,11 @@ import { conflict, errorMessage, system } from "./room-state.js";
 import type { WorkAuthorization } from "./work-authorization.js";
 
 export class RoomLifecycle {
-  constructor(private readonly core: RoomCore, private readonly work: WorkAuthorization) {}
+  constructor(
+    private readonly core: RoomCore,
+    private readonly work: WorkAuthorization,
+    private readonly invalidateExternalSessions: (roomIds: readonly string[]) => void,
+  ) {}
 
   async updateRoom(roomId: string, input: RoomUpdateInput): Promise<RoomRecord> {
     return this.core.queue.run(roomId, () => {
@@ -92,6 +96,7 @@ export class RoomLifecycle {
         const archivedDocs = this.core.store.memory.archiveKnowledgeDocs(docPool.map(doc => doc.docId), now);
         return { archivedRooms, archivedDocs, preview };
       });
+      this.invalidateExternalSessions(candidates.map(room => room.id));
       for (const room of candidates) {
         const current = this.core.store.rooms.getRoom(room.id);
         if (current) {
@@ -120,6 +125,7 @@ export class RoomLifecycle {
       const archivedAt = archived ? updatedAt : null;
       const stateRevision = this.core.store.rooms.setRoomArchived(roomId, archivedAt, updatedAt);
       const updated = { ...room, archivedAt, updatedAt, stateRevision };
+      if (archived) this.invalidateExternalSessions([roomId]);
       this.core.publishState(updated, archivedAt);
       if (!archived) this.core.scheduleDrain(roomId);
       return updated;
@@ -134,6 +140,7 @@ export class RoomLifecycle {
         conflict("Room is active or its processes need verification");
       }
       this.core.maintenance.add(roomId);
+      this.invalidateExternalSessions([roomId]);
       return current;
     });
     try {

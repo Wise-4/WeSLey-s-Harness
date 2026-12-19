@@ -12,102 +12,86 @@ function when(value?: number): string | undefined {
   return value ? timeFormat.format(value) : undefined;
 }
 
+type Pending = "idle" | "load" | "bind" | "refresh" | "unbind";
+type RequestOptions = NonNullable<Parameters<typeof api>[1]>;
+
 export function ExternalSession({ roomId, archived }: { roomId: string; archived: boolean }) {
   const path = roomPath(roomId) + "/external-session";
   const inputId = useId();
   const latest = useRef(0);
-  const loadSeq = useRef(0);
-  const activeMutation = useRef(false);
   const [view, setView] = useState<ExternalSessionView>();
   const [reference, setReference] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [binding, setBinding] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
-  const [unbinding, setUnbinding] = useState(false);
+  const [pending, setPending] = useState<Pending>("idle");
   const [error, setError] = useState("");
   const [copied, setCopied] = useState<string>();
   const session = view?.session;
   const excerpts = view?.excerpts ?? [];
   const latestReply = [...excerpts].reverse().find((item) => item.role === "assistant");
-  const busy = loading || binding || refreshing || unbinding;
+  const serverRefreshing = view?.refreshing === true;
   const summary = session ? "Codex · " + session.sessionId.slice(0, 8)
-    : loading ? "读取中…" : view ? "未关联" : "按需查看";
+    : pending === "load" ? "读取中…" : serverRefreshing ? "后台读取中" : view ? "未关联" : "按需查看";
+
+  async function runView(
+    kind: Exclude<Pending, "idle">,
+    task: (version: number) => Promise<ExternalSessionView | undefined>,
+  ): Promise<ExternalSessionView | undefined> {
+    const version = ++latest.current;
+    setPending(kind);
+    setError("");
+    try {
+      const next = await task(version);
+      if (version !== latest.current) return undefined;
+      if (next) setView(next);
+      return next;
+    } catch (cause) {
+      if (version === latest.current) setError(errorText(cause));
+      return undefined;
+    } finally {
+      if (version === latest.current) setPending("idle");
+    }
+  }
+
+  function requestView(
+    kind: Exclude<Pending, "idle">, requestPath: string, options: RequestOptions = {},
+  ): Promise<ExternalSessionView | undefined> {
+    return runView(kind, () => api<ExternalSessionView>(requestPath, options));
+  }
 
   async function load() {
-    if (activeMutation.current) return;
-    const seq = ++loadSeq.current;
-    const token = latest.current;
-    setLoading(true);
-    try {
-      const next = await api<ExternalSessionView>(path);
-      if (seq !== loadSeq.current || token !== latest.current) return;
-      setView(next);
-      setError("");
-    } catch (cause) {
-      if (seq === loadSeq.current && token === latest.current) setError(errorText(cause));
-    } finally {
-      if (seq === loadSeq.current) setLoading(false);
-    }
+    if (pending !== "idle") return;
+    await runView("load", async (version) => {
+      const first = await api<ExternalSessionView>(path);
+      if (version !== latest.current) return undefined;
+      setView(first);
+      if (!first.refreshing) return undefined;
+      return api<ExternalSessionView>(path + "?wait=1", { timeoutMs: 50_000 });
+    });
   }
 
   function onToggle(event: SyntheticEvent<HTMLDetailsElement>) {
     if (event.currentTarget.open) void load();
   }
 
-  async function refreshPublic(skipBindingGuard = false) {
-    if (archived || (!skipBindingGuard && binding) || refreshing || unbinding) return;
-    const token = ++latest.current;
-    activeMutation.current = true;
-    setRefreshing(true);
-    setError("");
-    try {
-      const next = await api<ExternalSessionView>(path + "/refresh", { body: {}, timeoutMs: 50_000 });
-      if (token === latest.current) setView(next);
-    } catch (cause) {
-      if (token === latest.current) setError(errorText(cause));
-    } finally {
-      if (token === latest.current) activeMutation.current = false;
-      setRefreshing(false);
+  async function refreshPublic() {
+    if (archived || pending !== "idle") return;
+    if (serverRefreshing) {
+      await requestView("load", path + "?wait=1", { timeoutMs: 50_000 });
+      return;
     }
+    await requestView("refresh", path + "/refresh", { body: {}, timeoutMs: 50_000 });
   }
 
   async function bind() {
-    if (archived || binding || refreshing || unbinding || !reference.trim()) return;
-    const token = ++latest.current;
-    activeMutation.current = true;
-    setBinding(true);
-    setError("");
-    let bound: ExternalSessionView | undefined;
-    try {
-      bound = await api<ExternalSessionView>(path, { body: { reference } });
-      if (token === latest.current) {
-        setReference("");
-        setView(bound);
-      }
-    } catch (cause) {
-      if (token === latest.current) setError(errorText(cause));
-    } finally {
-      if (token === latest.current) activeMutation.current = false;
-      setBinding(false);
-    }
-    if (bound?.session && !archived && token === latest.current) await refreshPublic(true);
+    if (archived || pending !== "idle" || !reference.trim()) return;
+    const bound = await requestView("bind", path, { body: { reference } });
+    if (!bound) return;
+    setReference("");
+    if (bound.session && !archived) await requestView("refresh", path + "/refresh", { body: {}, timeoutMs: 50_000 });
   }
 
   async function unbind() {
-    if (archived || binding || unbinding) return;
-    const token = ++latest.current;
-    activeMutation.current = true;
-    setUnbinding(true);
-    setError("");
-    try {
-      const next = await api<ExternalSessionView>(path, { method: "DELETE" });
-      if (token === latest.current) setView(next);
-    } catch (cause) {
-      if (token === latest.current) setError(errorText(cause));
-    } finally {
-      if (token === latest.current) activeMutation.current = false;
-      setUnbinding(false);
-    }
+    if (archived || pending === "bind" || pending === "unbind") return;
+    await requestView("unbind", path, { method: "DELETE" });
   }
 
   async function copy(text: string, key: string) {
@@ -127,15 +111,15 @@ export function ExternalSession({ roomId, archived }: { roomId: string; archived
       <span className="mh-external-session-summary">{summary}</span>
       <ChevronRight size={14} className="mh-external-session-chevron" />
     </summary>
-    <div className="mh-external-session-body" aria-busy={busy}>
+    <div className="mh-external-session-body" aria-busy={pending !== "idle" || serverRefreshing}>
       {!session ? <>
         <label className="mh-external-session-label" htmlFor={inputId}>Codex 线程链接或 UUID</label>
         <form className="mh-external-session-form" onSubmit={(event) => { event.preventDefault(); void bind(); }}>
           <input id={inputId} className="mh-external-session-input" value={reference}
             onChange={(event) => { setReference(event.target.value); setError(""); }}
-            placeholder="codex://threads/<UUID>" spellCheck={false} autoComplete="off" disabled={busy || archived} />
-          <button type="submit" className="mh-external-session-button" disabled={busy || archived || !reference.trim()}>
-            <Link2 size={13} />{binding ? "正在关联…" : "关联"}
+            placeholder="codex://threads/<UUID>" spellCheck={false} autoComplete="off" disabled={pending !== "idle" || archived} />
+          <button type="submit" className="mh-external-session-button" disabled={pending !== "idle" || archived || !reference.trim()}>
+            <Link2 size={13} />{pending === "bind" ? "正在关联…" : "关联"}
           </button>
         </form>
         <p className="mh-external-session-meta">
@@ -163,7 +147,7 @@ export function ExternalSession({ roomId, archived }: { roomId: string; archived
         <section className="mh-external-session-reply-block" aria-label="最新公开回复">
           <header className="mh-external-session-row">
             <strong>最新公开回复</strong>
-            {latestReply && <button type="button" className="mh-external-session-button" disabled={busy}
+            {latestReply && <button type="button" className="mh-external-session-button" disabled={pending !== "idle"}
               onClick={() => void copy(latestReply.text, "reply")}>
               {copied === "reply" ? <Check size={13}/> : <Copy size={13}/>}复制回复
             </button>}
@@ -177,20 +161,21 @@ export function ExternalSession({ roomId, archived }: { roomId: string; archived
           <ol>{excerpts.map((item) => <li key={item.id}>
             <header>
               <strong>{item.role === "assistant" ? "助手" : "用户"}</strong>
-              <small>证据 #{item.id} · 位置 {item.position + 1} · {when(item.observedAt)}</small>
+              <small>摘录 #{item.id} · 位置 {item.position + 1} · {when(item.observedAt)}</small>
               {item.truncated && <span>已截断</span>}
             </header>
             <p>{item.text}</p>
           </li>)}</ol>
         </details>}
         <div className="mh-external-session-actions">
-          <button type="button" className="mh-external-session-button" disabled={busy || archived} onClick={() => void refreshPublic()}>
-            {refreshing ? <LoaderCircle size={13} className="mh-external-session-spin"/> : <RefreshCw size={13}/>}
-            {refreshing ? "正在读取…" : "刷新公开答复"}
+          <button type="button" className="mh-external-session-button" disabled={archived || pending !== "idle"}
+            onClick={() => void refreshPublic()}>
+            {pending === "refresh" || serverRefreshing ? <LoaderCircle size={13} className="mh-external-session-spin"/> : <RefreshCw size={13}/>}
+            {pending === "refresh" ? "正在读取…" : serverRefreshing ? "等待读取结果" : "刷新公开答复"}
           </button>
-          <button type="button" className="mh-external-session-button" disabled={archived || binding || unbinding}
+          <button type="button" className="mh-external-session-button" disabled={archived || pending === "bind" || pending === "unbind"}
             onClick={() => void unbind()}>
-            <Unlink size={13}/>{unbinding ? "正在解除…" : "解除关联"}
+            <Unlink size={13}/>{pending === "unbind" ? "正在解除…" : "解除关联"}
           </button>
         </div>
         {archived && <p className="mh-external-session-meta">房间已归档，不能刷新或解除。</p>}

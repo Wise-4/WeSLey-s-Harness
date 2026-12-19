@@ -9,12 +9,14 @@ import { httpNumber, httpString, readJsonBody, respond } from "./http-common.js"
 import { readRoomDirectory, readRoomFile, roomFileError, roomFileLimits, roomFileSource, searchRoomFiles, searchRoomFilesAcross } from "./room-files.js";
 
 async function handleExternalSessionRoutes(
-  runtime: RoomRuntime, request: IncomingMessage, response: ServerResponse, parts: string[],
+  runtime: RoomRuntime, request: IncomingMessage, response: ServerResponse, url: URL, parts: string[],
 ): Promise<boolean> {
   const [, , id, action, key] = parts;
   if (!id || action !== "external-session") return false;
   if (request.method === "GET" && parts.length === 4) {
-    return respond(response, 200, runtime.externalSession(id));
+    return respond(response, 200, url.searchParams.get("wait") === "1"
+      ? await runtime.waitExternalSession(id)
+      : runtime.externalSession(id));
   }
   if (request.method === "POST" && parts.length === 4) {
     const body = await readJsonBody(request, 4096);
@@ -310,7 +312,7 @@ export async function handleRoomRoutes(
 ): Promise<boolean> {
   const [, resource, id, action, key] = parts;
   if (resource !== "rooms" || !id) return false;
-  if (action === "external-session") return handleExternalSessionRoutes(runtime, request, response, parts);
+  if (action === "external-session") return handleExternalSessionRoutes(runtime, request, response, url, parts);
   if (action === "diff-review") return handleDiffReviewRoutes(runtime, request, response, parts);
   if (action === "queue" || action === "terminal") return handleRoomQueueRoutes(runtime, request, response, parts);
   if (action === "files" || action === "proposal" || action === "handoff" || action === "history-context" ||

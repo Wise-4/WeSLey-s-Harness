@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { DecisionCard, ExecutionNode, InboxGroup, OperatorState, OrganizationState, RoleProfile, TeamConfig } from "../../packages/shared/src/index.js";
 import { HttpError, roleInput } from "../../packages/server/src/runtime/inputs.js";
+import { buildAcceptanceView } from "../../packages/server/src/runtime/acceptance.js";
 import { composeRolePrompt, RoomRuntime } from "../../packages/server/src/runtime/room-runtime.js";
 import { startDaemon } from "../../packages/server/src/index.js";
 import { Store } from "../../packages/server/src/storage/store.js";
@@ -60,6 +61,7 @@ try {
   const { ProfileDialog } = await server.ssrLoadModule("/src/settings/Profile.tsx");
   const { RoleAvatar } = await server.ssrLoadModule("/src/shared/Avatar.tsx");
   const { ExecutionTree, NodeDetails, Verification } = await server.ssrLoadModule("/src/stage/LiveStage.tsx");
+  const { RoomProgress } = await server.ssrLoadModule("/src/stage/RoomProgress.tsx");
   const { FileBrowser } = await server.ssrLoadModule("/src/stage/FileBrowser.tsx");
   const { readTheme, themes } = await server.ssrLoadModule("/src/shared/themes.ts");
   const preferences = await server.ssrLoadModule("/src/shared/preferences.ts") as ProfileModule;
@@ -151,6 +153,46 @@ try {
   const longHistory = Array.from({ length: 10_000 }, (_, index) => ({
     ...humanEvent, id: index + 1, seq: index + 1, contentText: "历史消息 " + (index + 1),
   }));
+  // 已结束的任务在换版后仍可回看历史，但新清单尚未通过。
+  const acceptance = buildAcceptanceView({ acceptance: [{ item: "核实导出文件", stage: "local" }], acceptanceRevision: 2 });
+  assert(acceptance.summary.blocked);
+  const progressRoom = {
+    ...configuredRoom, events: [], liveTurns: [], mainlineView: { stage: "done", goal: "核对导出", constraints: [], acceptance },
+    taskState: { ...configuredRoom.taskState, taskSourceEventId: humanEvent.id, organization: {
+      phase: "done", nodes: [], request: "核对导出", engineering: { stage: "accept", acceptanceRevision: 2,
+        acceptance: acceptance.rows, result: { kind: "change", summary: "上版已完成", limitations: [], evidenceEventIds: [] } },
+    } },
+  };
+  for (const [verdict, label] of [["adopt", "采纳"], ["reject", "驳回"], ["insufficient", "证据不足"]] as const) {
+    const item = { id: 7, createdAt: now, kind: "work_audit", stage: "review_resolution", verdict, taskSourceEventId: humanEvent.id };
+    const html = renderToStaticMarkup(createElement(RoomProgress, {
+      room: progressRoom, roles, plan: {}, timeline: true, milestones: { ready: true, items: [item] },
+    }));
+    assert(!html.includes("改动已验收") && !html.includes('data-tone="done"'), "失效清单不能显示验收通过");
+    assert(html.includes(label) && !html.includes("审查要求修订"), "时间线应区分定向复核结论 " + verdict);
+  }
+  // 只加载尾页时，材料可能不在前端窗口内。服务端作出的补证判断应保持有效。
+  const proposal = { eventId: 3, version: 1, title: "核对导出", status: "open" };
+  const opinion = { eventId: 4, proposalEventId: 3, roleId: "neon", verdict: "disagree", status: "open",
+    differences: ["核实文件列"], evidenceEventIds: [], resolution: { verdict: "insufficient", eventId: 5,
+      summary: "缺少样本", evidenceEventIds: [], roleId: "astra" } };
+  function renderReview(canRecheck: boolean, checking = false) {
+    return renderToStaticMarkup(createElement(RoomProgress, {
+      room: { ...configuredRoom, events: longHistory.slice(-60), hasMoreEvents: true, liveTurns: [],
+        taskState: { ...configuredRoom.taskState, mainline: { proposal, reviews: [opinion] } },
+        mainlineView: { constraints: [], openReviewCount: 1, reviews: [{ eventId: opinion.eventId, checking, canRecheck }] } },
+      plan: { preview: proposal }, timeline: false, roles,
+    }));
+  }
+  assert(renderReview(true).includes("再次让 Astra 核实"));
+  assert(!renderReview(false).includes("再次让 Astra 核实"));
+  assert.match(renderReview(true, true), /正在核实|排队中|已排队/u);
+  const staleNotice = { ...agentEvent, kind: "work_progress", actorType: "system",
+    contentText: "本次核实的方案已换版", payload: { stage: "review_stale", audience: "progress" } };
+  const stale = renderToStaticMarkup(createElement(ChatTimeline, { ...timelineProps,
+    room: { ...timelineProps.room, events: [humanEvent, staleNotice] } }));
+  assert(stale.includes("复核未写回") && stale.includes(staleNotice.contentText),
+    "主线变化导致核实失效时，用户应在消息里看到原因");
   const started = performance.now();
   const longTimeline = renderToStaticMarkup(createElement(ChatTimeline, {
     ...timelineProps, display: "timeline", room: { ...timelineProps.room, events: longHistory },
