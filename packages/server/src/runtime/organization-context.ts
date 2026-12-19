@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Delegation, ExecutionNode, GitSnapshot, OrganizationState, RoleProfile, RoomStatus, TaskState } from "@myharness/shared";
 import { createExperimentWorktree, equalSnapshot, git, GitConflictError, roomTaskFileRoot, snapshot } from "../git/git-guard.js";
 import type { Store, RoomEventInput, RoomRecord } from "../storage/store.js";
+import { validateAuditItems } from "./acceptance.js";
 import type { DeliveryService } from "./delivery-service.js";
 import type { DispatchReceipt, OrganizationAction, WorkerAssignment, WorkerExperienceInput } from "./mcp-actions.js";
 import { errorMessage, system, type RoomStateOperations } from "./room-state.js";
@@ -147,6 +148,15 @@ export class OrganizationContext {
         this.rooms.current(job);
         if (selected.type === "explore") {
           for (const task of selected.tasks) this.poolRole(job, task.roleId);
+        }
+        if (selected.type === "submit_audit" && candidate) {
+          const org = this.org(job);
+          validateAuditItems({
+            acceptance: org.engineering!.acceptance, items: selected.items, verdict: selected.verdict,
+            context: { roomId: job.roomId, workspaceId: room.workspaceId, taskSourceEventId: job.sourceEventId,
+              acceptanceRevision: org.engineering!.acceptanceRevision, candidate },
+            store: this.store,
+          });
         }
         const assigned = this.org(job).delegation;
         if (assigned && selected.type === "begin_engineering" && assigned.reviewerRoleId &&

@@ -46,6 +46,7 @@
 ### 断线补拉与通知
 
 - 房间详情和状态帧携带 `stateRevision` 与服务端投影 `mainlineView`，其中 `goal,stage,constraints,needsDecision,openReviewCount` 分别对应当前目标、阶段、有效约束、待决定标记及未决复核数。工作区活动保留原 `notice`，另带 `attention`，P0 表示需决策或失败，P1 表示阶段交付，P2 表示普通进展。存在开放方案、受阻条件或重启中断时，后续活动仍维持 P0，原事件的 notice 保留。
+- `mainlineView.acceptance` 在工程验收期间提供清单、分阶段计数和当前候选。每行只展示事项、阶段、状态、证据事件 ID。进展栏按目标、进展、拍板排列，点击事件号可定位原始审查记录。后续环境未验时本地完成不能显示为全阶段通过。
 - `GET /rooms/:id` 和房间 WS 可同时携带 `afterEventId` 与 `stateRevision`，均为非负安全整数。缺一、重复或非法值返回 400。房间内的事件序号用来判定连续性，事件 ID 允许与别的房间交错。版本回退、跨房间锚点、无效锚点或缺口超过 60 条时返回尾页快照。有效增量含 `sync.mode=incremental`、锚点、截止 ID 和增量事件；无变化时事件可为空。
 - Web 先订阅再以 HTTP 补拉，中间帧缓存到快照合并后按序应用。重启时内存里的 `streamSeq` 可以回到零，不能作为持久游标。切换房间、旧响应晚到、断线补拉均保留历史窗口和已有阅读锚点。
 - `workspace.rooms_changed` 带 `{workspaceId,roomId,action}`，动作包括 `created`、`updated`、`deleted`。客户端在首屏、目录变更、重连与页面恢复可见时按需加载，普通进度不触发固定频率的列表请求。远端删除当前房间时退出该房间、关闭订阅并清理搜索与记忆来源定位。刷新工作区目录时丢弃被新操作取代的响应。

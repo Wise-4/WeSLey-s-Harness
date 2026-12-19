@@ -230,8 +230,9 @@ class TurnAttempt {
         progress.partial = result.finalText.trimEnd();
         progress.separateContinuation = !!progress.partial;
         const reminder = prepared.mcpContext + "No audit receipt was registered. Use the existing evidence and call submit_audit now. " +
-          "Include verdict (pass or revise), summary, findings, and coverage for functional, quality and performance " +
-          "(each needs status and detail). Mark unverified checks honestly. If a product decision is required, call escalate_functional. " +
+          "Include verdict (pass or revise), summary, findings, coverage for functional, quality and performance " +
+          "(each needs status and detail), and items (index, status, observation) for every frozen checklist item. " +
+          "Mark unverified checks honestly. If a product decision is required, call escalate_functional. " +
           "Do not repeat commands, edit files, or delegate. A prose reply is not a receipt.";
         prepared.workContext.delivery.promptTextBytes += Buffer.byteLength(reminder);
         result = undefined;

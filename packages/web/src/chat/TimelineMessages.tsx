@@ -1,7 +1,7 @@
 import type { TurnActivity, TurnTiming, WorkAudit } from "@myharness/shared";
 import { BookOpen, Check, ChevronDown, CircleAlert, GitCommitHorizontal, ListChecks, PanelRight, RotateCcw, ShieldX, Square, Terminal } from "lucide-react";
 import { lazy, memo, Suspense, useState, type ReactNode } from "react";
-import { decisionTextLimit, hasExplicitRecipient, type CommandSpec, type DecisionCard, type DecisionInput,
+import { acceptanceStatusLabels, decisionTextLimit, hasExplicitRecipient, type CommandSpec, type DecisionCard, type DecisionInput,
   type MemoryUpdatedPayload, type MessageMedia, type OrganizationState, type RoleProfile } from "@myharness/shared";
 import { ActivityRail, LiveElapsed } from "../shared/ActivityRail.js";
 import { Answer, QuoteLink } from "./Answer.js";
@@ -360,6 +360,7 @@ export const TimelineEvent = memo(function TimelineEvent({ event, isReply, roles
         <MessageMarkdown text={audit.summary} roles={rolesByHandle} />
         {audit.findings.map((finding, index) => <p key={index}>{finding}</p>)}
         {Object.values(audit.coverage).map((item, index) => <p key={index}>{item.status === "unverified" && "未验证 · "}{item.detail}</p>)}
+        {audit.items?.map(item => <p key={item.index}>{acceptanceStatusLabels[item.status]} · {item.item} · {item.observation}</p>)}
       </EvidenceCard>;
     }
     case "technical_result": {

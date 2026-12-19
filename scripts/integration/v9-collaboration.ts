@@ -335,6 +335,11 @@ async function verifyShared() {
   assert.equal(selected.optionId, "A");
   assert.deepEqual(selected.constraints, ["暂不推送"]);
   assert.equal(parseWorkIntent("按方案 A 做", { proposal: { eventId: 7, version: 2, options } }).optionId, "A");
+  // UV 场景回放：逐字摘录自 docs/vision/PRODUCT-BLUEPRINT.md「回放我的原话」表（N19/N27/N67 原话摘录，仅验证解析结果）。
+  assert.equal(parseWorkIntent("现在可以了吗？").kind, "consult"); // N19
+  assert.equal(parseWorkIntent("把uv新指标也覆盖到，去把").kind, "consult"); // N27 无活动委托
+  assert.equal(parseWorkIntent("把uv新指标也覆盖到，去把", { hasActiveWork: true }).kind, "revise"); // N27 有活动工作
+  assert.equal(parseWorkIntent("okk了，现在回归主线，看一下是否还有其他问题？", { hasActiveWork: true }).kind, "consult"); // N67 有活动工作
 }
 
 async function verifyBackend() {

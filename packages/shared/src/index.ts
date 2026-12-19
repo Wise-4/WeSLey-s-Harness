@@ -10,7 +10,10 @@ export { delegationIntent, branchNameIssue } from "./delegation.js";
 export type { Delegation } from "./delegation-contract.js";
 export { conversationApproval, dialogueText, parseWorkIntent, requestsReadOnly } from "./conversation-work.js";
 export * from "./mainline.js";
-export type { EngineeringAudit, EngineeringCoverage, EngineeringCoverageItem, EngineeringResult, EngineeringState } from "./engineering.js";
+export type { AcceptanceConclusion, AcceptanceEntry, AcceptanceItem, AcceptanceRow, AcceptanceStage, AcceptanceStageSummary,
+  AcceptanceStatus, AcceptanceSummary, EngineeringAudit, EngineeringAuditItem, EngineeringCoverage, EngineeringCoverageItem,
+  EngineeringResult, EngineeringState, RoomAcceptanceView } from "./engineering.js";
+export { acceptanceStageLabels, acceptanceStatusLabels, isStructuredAcceptance, normalizeAcceptance, summarizeAcceptance } from "./engineering.js";
 export { findRoleMentions, maskRoleMentionCode, isRoleHandle, normalizeRoleHandle, roleHandlePattern, type RoleMention } from "./mentions.js";
 export { hasExplicitRecipient, resolveMessageRoutePreview, type MessageRouteInput, type MessageRoutePreview, type RoomConversationRouting, type RoomResumeInput } from "./message-route.js";
 export { parsePatch, type PatchFile, type PatchLine } from "./patch.js";

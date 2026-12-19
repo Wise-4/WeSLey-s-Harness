@@ -1,7 +1,7 @@
 import type { RoleProfile } from "./roles.js";
 import type { CommandSpec, GitSnapshot, RoomStatus } from "./primitives.js";
 import type { WorktreeSetup, WorkspaceRecord } from "./workspace.js";
-import type { EngineeringState } from "./engineering.js";
+import type { EngineeringState, RoomAcceptanceView } from "./engineering.js";
 import type { RoomConversationRouting } from "./message-route.js";
 import type { Delegation } from "./delegation-contract.js";
 import type { RoomMainline } from "./mainline.js";
@@ -14,6 +14,7 @@ export interface RoomMainlineView {
   constraints: string[];
   needsDecision: boolean;
   openReviewCount: number;
+  acceptance?: RoomAcceptanceView;
 }
 
 export interface RoomSyncCursor {

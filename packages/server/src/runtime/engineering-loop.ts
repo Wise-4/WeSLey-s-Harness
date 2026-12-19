@@ -3,6 +3,7 @@ import { workerFeedbackSampleSize, type CommandSpec, type EngineeringAudit, type
 import { commitAudited, diff, equalSnapshot, git, GitConflictError, snapshot, temporaryDirectory } from "../git/git-guard.js";
 import { workerSelectionEvidence } from "../storage/worker-attribution.js";
 import type { Store } from "../storage/store.js";
+import { checklistAcceptanceError, validateAuditItems } from "./acceptance.js";
 import type { DeliveryService } from "./delivery-service.js";
 import type { DirectTurn } from "./direct-turn.js";
 import type { OrganizationAction } from "./mcp-actions.js";
@@ -152,7 +153,8 @@ export class EngineeringLoop extends OrganizationContext {
       const authorized = this.isAuthorizedTask(job);
       const instructions = understanding
         ? "You are Astra, the engineering owner. Understand the operator's original goal and constraints, investigate causes, and propose or verify the smallest useful solution. Use the project tools within the operator's stated scope. A discussion or request for a plan is authorization to investigate. Use report with kind diagnosis or poc for an evidence-backed result, propose_work for a proposal awaiting authorization, or begin_engineering for authorized code changes. Do not turn a discussion into implementation. You may call explore for independent research." +
-          (authorized ? " This task is already authorized. Do not call propose_work for the same scope; call begin_engineering with acceptance criteria and the requested reviewer instead." : "")
+          (authorized ? " This task is already authorized. Do not call propose_work for the same scope; call begin_engineering with acceptance criteria and the requested reviewer instead." : "") +
+          " When calling begin_engineering, freeze a short checklist as {item, stage} entries where stage is local, staging or prod. Make each item independently verifiable and separate the regression command from the final user artifacts. Local items are required for local acceptance; staging/prod items stay pending for later environments and are never verified locally. Keep the operator's original scope and exceptions; omit versions, commits and environment IDs because Straw binds them."
         : "You are Astra, the engineering owner. Implement the authorized acceptance criteria in this task worktree or delegate independent writing tasks. Assign one owner to shared interfaces and state changes, choose reviewers independently, and resolve ordinary engineering conflicts yourself. " +
           "Call assign_workers for missing delegated work. Once the required worker changes are integrated and the candidate is ready, call report with kind change and a regression command for the combined tree, even if the workers wrote every change. The daemon runs the command and starts the independent audit. " +
           "Every implementation turn must finish with an accepted Straw action. A plain-text progress update leaves the implementation paused. Use escalate_functional only for material product choices.";
@@ -319,7 +321,8 @@ export class EngineeringLoop extends OrganizationContext {
         "You are an independent reviewer with a private checkout of the exact candidate below. You may run checks here. Keep temporary test artifacts outside the candidate tree or clean them up before submitting your verdict. Read the operator's original request and acceptance criteria before inspecting the code. Review functional behavior, unnecessary defensive code and performance. Cite concrete findings; mark missing performance comparisons unverified. A worker's own success claim is reference material. Use submit_audit to return a verdict and the evidence for each dimension. Product ambiguities may use escalate_functional.",
         org.request, encodeContext({ acceptance: engine.acceptance, acceptanceRevision: engine.acceptanceRevision }),
         encodeContext(evidence), patch.slice(0, 48000),
-        "Required final step: call the active Straw submit_audit tool with verdict, summary, findings, and coverage for functional, quality, performance (each with status and detail). Plain text alone leaves the task paused.",
+        "The frozen checklist is provided above in order (index 0-based; plain strings are local items). For every item include submit_audit.items: {index, status: pending|passed|failed|shelved, observation}. A command exiting 0 only proves the command ran; inspect the actual exported files or user artifacts before passing an item. Staging and prod items cannot be passed or failed from local evidence; mark them pending or shelved. Cite evidenceEventIds only for real same-room, same-version work_audit or test_result events, or omit them to bind this audit event. A pass requires every local item passed with evidence.",
+        "Required final step: call the active Straw submit_audit tool with verdict, summary, findings, coverage for functional, quality, performance (each with status and detail), and items for every frozen checklist item. Plain text alone leaves the task paused.",
       ].join("\n\n");
       const { action, throughEventId } = await this.turn(job, reviewer, prompt, ["submit_audit", "escalate_functional"], undefined, { candidate: current });
       if (action?.type === "escalate_functional") {
@@ -335,9 +338,16 @@ export class EngineeringLoop extends OrganizationContext {
         this.setNode(job,reviewer,{status:"completed",endedAt:Date.now(),summary:"New material arrived; review will be refreshed."});
         return;
       }
+      const items = validateAuditItems({
+        acceptance: engine.acceptance, items: action.items, verdict: action.verdict,
+        context: { roomId: job.roomId, workspaceId: room.workspaceId, taskSourceEventId: job.sourceEventId,
+          acceptanceRevision: engine.acceptanceRevision, candidate: current },
+        store: this.store,
+      });
       const audit: EngineeringAudit = {
         nodeId: reviewer, throughEventId, snapshot: current, acceptanceRevision: engine.acceptanceRevision,
         verdict: action.verdict, summary: action.summary, findings: action.findings, coverage: action.coverage,
+        ...(items && { items }), environment: "local",
       };
       this.setNode(job, reviewer, { status: "completed", endedAt: Date.now(), summary: action.summary });
       this.update(job, { engineering: { ...this.engineering(job), stage: "accept", audit } }, undefined, undefined,
@@ -365,6 +375,7 @@ export class EngineeringLoop extends OrganizationContext {
 
     const prompt = [
       "You are Astra, responsible for the final engineering decision. The daemon ran the regression command and an independent session reviewed this exact candidate. Inspect their evidence and limitations. Accept using accept_result only when the original goal is met. Use escalate_functional for an unresolved product decision. Run any additional checks in your private checkout and leave the candidate tree intact for acceptance.",
+      "Local checklist items must already be passed with evidence before acceptance. Staging and prod items remain pending for later environments and do not block local closure; never claim they were verified locally.",
       "In the operator's language give the outcome, cause, verified behavior and remaining uncertainties in the acceptance summary. The operator may read it directly.",
       "Include an evidence-based lesson in accept_result when useful, especially failed approaches, when the result stops applying and the next check.",
       org.request, encodeContext({ acceptance: engine.acceptance, acceptanceRevision: engine.acceptanceRevision }), encodeContext(evidence), encodeContext(audit),
@@ -378,6 +389,10 @@ export class EngineeringLoop extends OrganizationContext {
     if (action?.type !== "accept_result") throw new Error("Astra must record the engineering acceptance");
     const actual = await snapshot(cwd);
     if (!equalSnapshot(actual, current)) throw new GitConflictError("The candidate changed during acceptance; verify it again");
+    const auditEvent = job.sourceEventId === undefined ? undefined
+      : this.store.roomEvents.workAuditEvent(job.roomId, job.sourceEventId, audit.nodeId, engine.acceptanceRevision);
+    const checklistGap = checklistAcceptanceError({ acceptance: engine.acceptance, audit, auditEventId: auditEvent?.id });
+    if (checklistGap) throw new Error(checklistGap);
     const dispatchEventId = org.diffReview?.eventId;
     if (dispatchEventId !== undefined) {
       const base = this.store.diffReviews.diffReviewBaseHead(job.roomId, dispatchEventId);
@@ -386,7 +401,6 @@ export class EngineeringLoop extends OrganizationContext {
     }
     const verification = this.verificationEvent(job, evidence, engine.acceptanceRevision);
     if (!verification) throw new Error("The accepted candidate has no matching verification event");
-    const auditEvent = this.store.roomEvents.workAuditEvent(job.roomId, job.sourceEventId!, audit.nodeId, engine.acceptanceRevision);
     if (!auditEvent) throw new Error("The independent review has no matching audit event");
     if (this.newerMaterial(job,throughEventId) || this.newerMaterial(job,audit.throughEventId)) {
       this.setEngineering(job,{stage:"audit",audit:undefined});

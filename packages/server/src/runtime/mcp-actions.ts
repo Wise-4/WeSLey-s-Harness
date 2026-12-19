@@ -31,13 +31,23 @@ const lesson = z.object({
   cause: point.optional(), attempts: z.array(point).max(4).optional(), reuse: point.optional(),
   invalidWhen: z.array(point).max(4).optional(), next: point.optional(),
 }).strict().optional().describe("When useful, distill the evidenced cause, failed attempts, reusable method, invalidation conditions and next check. Omit unknowns, credentials and permissions.");
+const acceptanceEntry = z.union([
+  textField,
+  z.object({ item: textField, stage: z.enum(["local", "staging", "prod"]).default("local") }).strict(),
+]);
+const auditItem = z.object({
+  index: z.number().int().nonnegative().max(29),
+  status: z.enum(["pending", "passed", "failed", "shelved"]),
+  observation: textField,
+  evidenceEventIds: z.array(z.number().int().positive()).max(20).optional(),
+}).strict();
 
 export const actionSchemas = {
   explore: taskBatch,
   assign_workers: z.object({ tasks: z.array(workerAssignment).min(1).max(100) }).strict(),
   resolve_worker: z.object({ planItemKey: textField, test: testCommand }).strict(),
   begin_engineering: z.object({
-    acceptance: z.array(textField).min(1).max(30), reviewerRoleId: textField,
+    acceptance: z.array(acceptanceEntry).min(1).max(30), reviewerRoleId: textField,
   }).strict(),
   propose_work: z.object({
     summary: textField, sourceEventIds: z.array(z.number().int().positive()).max(100).optional(),
@@ -89,6 +99,7 @@ export const actionSchemas = {
       quality: z.object({ status: z.enum(["passed", "not_applicable", "unverified"]), detail: textField }).strict(),
       performance: z.object({ status: z.enum(["passed", "not_applicable", "unverified"]), detail: textField }).strict(),
     }).strict(),
+    items: z.array(auditItem).max(30).optional(),
   }).strict(),
   accept_result: z.object({ summary: textField, lesson }).strict(),
 };
@@ -97,11 +108,11 @@ export const actionDescriptions = {
   resolve_worker: "Confirm a manually integrated conflicting plan item. Supply a real regression command for the integrated parent candidate.",
   assign_workers: "Every editing task requires a stable planItemKey, writeScope (relative paths or named ownership units), rationale and optional dependsOn keys. Dispatch isolated editing tasks. A role may be used more than once. An optional test command runs in that worker's worktree. " +
     "Set reworkOf to a prior worker node ID only for a follow-up to that worker's assignment.",
-  begin_engineering: "Begin authorized implementation in the isolated task worktree. Freeze its acceptance criteria and choose a configured independent review role.",
+  begin_engineering: "Begin authorized implementation in the isolated task worktree. Freeze the checklist and choose a configured independent review role. Prefer acceptance entries {item, stage} where stage is local, staging or prod; plain strings remain local. Split independently verifiable outcomes: separate the regression command from final user artifacts. Local items are required for local acceptance; staging/prod items stay pending for later environments and are never verified locally. Keep the operator's original scope and exceptions; omit versions, commits and environment IDs because Straw binds them.",
   propose_work: "Record a concrete proposal and its source events for the operator to authorize later. Use worktree ONLY for existing checkouts. For a new branch set baseBranch and newBranch separately. Bind explicitly requested workers and reviewer by roster ID in workerRoleIds and reviewerRoleId. For a revision include basedOnEventId and keep the previous version intact. Put long A/B choices in options so the operator can bind the exact option without relying on a truncated preview. Include goal, unresolved differences and explicit operator constraints when present. selectedOptionId is only a recommendation; the operator chooses separately.",
   report: "Report a result. Engineering changes require a local verification command (program and argv). A diagnosis or POC includes public event evidence and explicit limitations. When reviewing a proposal, include proposalReview with the exact proposalEventId, verdict, differences and evidence instead of replacing the current proposal. In a directed review turn only, include reviewResolution with verdict (adopt, reject or insufficient), evidenceEventIds and optional impact; put the rationale in summary and never cite the conclusion as its own evidence. For a conditional work check, include conditionCheck bound to the original request, proposal version, satisfied result, related result IDs or fileChecks (repo-relative path and exact single-line contains text at the pinned commit), and detail. The report only records the check receipt; the host releases work only after a normal successful turn and a fresh recheck.",
   escalate_functional: "Escalate a functional decision. Give the concrete question and distinct options with stable IDs.",
-  submit_audit: "Submit independent review of this exact candidate and acceptance revision. Cover functionality, code restraint, and performance, marking anything unverified. A pass requires functional evidence and no open findings.",
+  submit_audit: "Submit independent review of this exact candidate and acceptance revision. Cover functionality, code restraint, and performance, marking anything unverified. Give items for every frozen checklist item: {index, status: pending|passed|failed|shelved, observation} plus optional evidenceEventIds. Inspect the actual files or exported artifacts; a command exiting 0 never proves artifact content by itself. Cite only real same-room, same-version work_audit or test_result events, or omit evidenceEventIds to bind this audit event. Do not pass or fail staging/prod items from local evidence. A pass requires all local items passed with evidence, functional coverage and no open findings.",
   accept_result: "Accept the same verified candidate after its independent audit has passed. The daemon will recheck evidence and publish once.",
 };
 export type OrganizationAction = {

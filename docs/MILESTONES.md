@@ -379,3 +379,8 @@ macOS 运行 Node.js 24.10.0、pnpm 11.9.0。类型检查通过，Web 主入口 
 
 - 进展栏可将已登记的方案异议交给 Astra 只读核实。原意见和结论分别保留，证据不足时允许补充材料后重新核实。
 - 临时 Git、SQLite 和 ACP/MCP 专项 `directed-review` 覆盖采纳、驳回、缺证再核、幂等、跨房间拒绝、Stop 和换版晚到。Chrome 核对按钮、原件定位与刷新后结论。`pnpm typecheck`、Web 构建（376.45 kB）、`v9-conversation-browser` 和 `v7-parallel-chat-queue` 通过。
+
+## 2026-12-19 · 2B 分阶段验收与三行主线
+
+- 新任务可冻结四字段清单，右栏先展示目标、进展和待决定事项。独立审查逐项给出观测并回链证据，本地通过不代替其他环境的验收。
+- `acceptance-checklist` 在临时 Git 仓库执行两次命令，退出码均为 0。首次 CSV 缺列，审查要求返工，补列后本地 2/2，预发布和生产保留待验。验证跨版本失效、无效引用、旧字符串兼容和重启。`pnpm typecheck`、构建（376.45 kB）、`astra-workbench-browser`、`v9-conversation-browser`、`v9-collaboration`、`v9-work-plan`、`v9-publication-recovery` 与 `directed-review` 通过。保留旧版标题语义与时间线固定概览。UV 仅回放可核对的摘录及已有派生用例，未将摘要当作九条历史原话。

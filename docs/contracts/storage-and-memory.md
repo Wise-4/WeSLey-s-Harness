@@ -36,6 +36,8 @@
 
 [StoreDatabase](../../packages/server/src/storage/store-database.ts) 管理连接、语句缓存及嵌套事务。启动时在同一连接执行[原位迁移](../../packages/server/src/storage/store-migrations.ts)，由各领域模块共用。服务端和集成脚本经 `store.rooms`、`store.roomEvents`、`store.queue`、`store.sessions`、`store.memory` 等只读领域对象访问；跨领域写入仍使用 `store.transaction`。运行时命令排序不写入消息队列。
 
+工程验收清单随原房间工程状态保存。逐项结果以该版本实际 `work_audit` 事件为依据，不另建验收表。缺失或版本不匹配的审查记录不提供通过证据。
+
 定向复核沿用队列的原始输入和请求回执。排队时保存提案版本、原意见、有效材料与授权绑定。处置历史保存在 `work_audit`，当前结论随房间主线一起持久化。
 
 `room_message_queue` 按房间和插入序号保存 FIFO。队列预览只返回 `id,text,roleIds,createdAt`，完整输入（含图片、文件引用、审阅提交与验证命令）留在 SQLite。每间上限 16 项，图片 Base64 累计上限 24 MiB。出队、写入 `human_message` 和更新房间任务状态在同一事务中完成。恢复检查结束并建立 MCP 入口后，可运行的队列继续消费；暂停、待拍板和进程复检中的房间等待恢复。显式房间 Stop 清空队列，单回合 Stop 和 daemon 关停保留队列。

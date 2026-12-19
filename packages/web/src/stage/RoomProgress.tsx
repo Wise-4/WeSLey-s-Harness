@@ -1,7 +1,8 @@
 import { ArrowUpRight, Check, ChevronRight, Circle, CircleAlert, CircleCheck, FileCode2, GitBranch, GitBranchPlus, GitCommitHorizontal, GitMerge,
   History, ListChecks, LoaderCircle, MessageCircle, Play, RefreshCw, ShieldCheck } from "lucide-react";
 import { useMemo, useState } from "react";
-import type { ExecutionNode, RoleProfile, RoomProposal, WorkMilestone, TurnTiming, WorkContextDelivery } from "@myharness/shared";
+import { acceptanceStageLabels, acceptanceStatusLabels, normalizeAcceptance } from "@myharness/shared";
+import type { ExecutionNode, RoleProfile, RoomAcceptanceView, RoomProposal, WorkMilestone, TurnTiming, WorkContextDelivery } from "@myharness/shared";
 import type { RoomDirectory } from "../shared/use-room-directory.js";
 import { errorText } from "../shared/api.js";
 import type { ProposalView } from "../shared/use-proposal.js";
@@ -10,6 +11,7 @@ import { RoleAvatar } from "../shared/Avatar.js";
 import { LiveElapsed } from "../shared/ActivityRail.js";
 import { latestReceipt, latestTool, liveStatus } from "./work-progress.js";
 import { Review } from "./Review.js";
+import { AcceptanceChecklist } from "./AcceptanceChecklist.js";
 import { progressLabel, statusLabels, type ConfigOption, type MessageDraft, type RoomDetail } from "../shared/types.js";
 import "../styles/progress.css";
 
@@ -141,6 +143,21 @@ const stages = { queued: "排队中", running: "进行中", committed: "待整�
 const coverage = { functional: "功能", quality: "工程质量", performance: "性能" };
 const verdict = { passed: "已通过", not_applicable: "不适用", unverified: "未验证" };
 
+function acceptanceProgress(view: RoomAcceptanceView, done: boolean) {
+  const counts = view.stages.map(stage => acceptanceStageLabels[stage.stage] + " " + stage.passed + "/" + stage.total);
+  const localDone = done && view.structured && view.summary.localTotal > 0 && view.summary.localPassed === view.summary.localTotal;
+  const firstLater = view.rows.find(row => row.stage !== "local" && row.status !== "passed");
+  const gap = view.summary.gap ?? (localDone && firstLater
+    ? acceptanceStageLabels[firstLater.stage] + acceptanceStatusLabels[firstLater.status] + " 1 项" : undefined);
+  if (localDone && firstLater) {
+    const rest = view.stages.filter(stage => stage.stage !== "local")
+      .map(stage => acceptanceStageLabels[stage.stage] + " " + stage.passed + "/" + stage.total);
+    return { text: "本地完成（" + view.summary.localPassed + "/" + view.summary.localTotal + "）" + (rest.length ? " · " + rest.join(" · ") : ""),
+      gap, localOnlyComplete: true };
+  }
+  return { text: counts.join(" · "), gap, localOnlyComplete: false };
+}
+
 const milestoneTime = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
 
 function milestoneTitle(item: WorkMilestone) {
@@ -234,8 +251,12 @@ function Work({ room, roles, busy, onModel, onResume, onEndTask, onDiff, onDeliv
   const current = engine ? phases[engine.stage] : statusLabels[room.status];
   const decision = org.decision;
   const blocked = room.status === "needs_check" || room.status === "stopping";
+  const acceptanceView = room.mainlineView?.acceptance;
+  const localOnlyComplete = done && !!acceptanceView?.structured && acceptanceView.summary.localTotal > 0 &&
+    acceptanceView.summary.localPassed === acceptanceView.summary.localTotal &&
+    acceptanceView.rows.some(row => row.stage !== "local" && row.status !== "passed");
   const title = blocked ? statusLabels[room.status] : decision ? "需要你决定" : paused ? result ? "结论已保存，简报中断" : "主任务已暂停"
-    : done ? result?.kind === "change" ? "改动已验收" : "已完成" : current;
+    : done ? localOnlyComplete ? "本地完成" : result?.kind === "change" ? "改动已验收" : "已完成" : current;
   const source = org.conversationPlanEventId ?? state.taskSourceEventId;
   const delivery = result?.commit && result.commit === state.finalCommitSha ? state.deliveryTarget : undefined;
   const branch = delivery?.defaultBranch ?? org.target?.defaultBranch;
@@ -268,7 +289,7 @@ function Work({ room, roles, busy, onModel, onResume, onEndTask, onDiff, onDeliv
   const commit = result?.commit;
   const delivered = !!commit && state.deliveredTaskSha === commit;
   const summary = result?.summary ?? org.briefing?.summary;
-  const acceptance = engine?.acceptance ?? [];
+  const acceptanceItems = normalizeAcceptance(engine?.acceptance ?? []).map(item => item.item);
   const stopReason = state.pauseReason?.split("\nACP stderr:")[0];
   const failed = paused && org.nodes.findLast(n => n.workerStage === "failed" || n.status === "failed");
   const failureReply = failed && room.events.findLast(e=>e.kind==="agent_message" && e.actorId===failed.roleId &&
@@ -286,8 +307,8 @@ function Work({ room, roles, busy, onModel, onResume, onEndTask, onDiff, onDeliv
     : engine?.stage === "understand" ? "先核对问题和验收条件。" : undefined;
   return <section className="mh-current-work" aria-label="当前任务">
     <div className="mh-work-overview">
-    <header className="mh-progress-heading" data-tone={paused || decision || blocked ? "warning" : done ? "done" : undefined}>
-      {paused || decision || blocked ? <CircleAlert size={16} /> : done ? <CircleCheck size={16} /> : <ListChecks size={16} />}
+    <header className="mh-progress-heading" data-tone={paused || decision || blocked ? "warning" : done && !localOnlyComplete ? "done" : undefined}>
+      {paused || decision || blocked ? <CircleAlert size={16} /> : done && !localOnlyComplete ? <CircleCheck size={16} /> : <ListChecks size={16} />}
       <span>{title}</span>
       {source && <button type="button" className="mh-progress-link" onClick={() => onLocateEvent(source)}>
         {org.conversationPlanEventId ? "查看方案" : "查看委托"} <ArrowUpRight size={14} /></button>}
@@ -304,7 +325,7 @@ function Work({ room, roles, busy, onModel, onResume, onEndTask, onDiff, onDeliv
       {state.taskSourceEventId && <button type="button" className="mh-end-task" disabled={busy || !!engine?.publishing}
         onClick={onEndTask}>{result ? "结束简报" : "结束任务"}</button>}
     </div>}
-    {(summary || !state.mainline?.goal) && <h2 className="mh-work-goal">{firstMessageLine(summary || acceptance[0] || org.assignment?.goal || org.request)}</h2>}
+    {(summary || !state.mainline?.goal) && <h2 className="mh-work-goal">{firstMessageLine(summary || acceptanceItems[0] || org.assignment?.goal || org.request)}</h2>}
     {(branch || base) && <div className="mh-work-branch" aria-label="任务基线">
       <GitBranch size={14} /><span>{branch ?? "任务基线"}</span>
       {base && <code title={base}>{base.slice(0, 8)}</code>}
@@ -325,9 +346,6 @@ function Work({ room, roles, busy, onModel, onResume, onEndTask, onDiff, onDeliv
     </div>}
     </div>
     {timeline ? <WorkTimeline milestones={milestones} onLocateEvent={onLocateEvent} /> : <>
-    {acceptance.length > 1 && <details><summary>查看 {acceptance.length} 项验收条件</summary>
-      <ol>{acceptance.map((item, i) => <li key={i}>{item}</li>)}</ol>
-    </details>}
     {latestMaterial && <button type="button" className="mh-progress-link" onClick={() => onLocateEvent(latestMaterial)}>
       查看最近补充 <ArrowUpRight size={14} /></button>}
     {!done && workers.length > 0 && <div className="mh-progress-section">
@@ -443,6 +461,26 @@ export function RoomProgress(props: ProgressProps) {
   const running = active && !org.decision && !room.taskState.processCheck && ["discussing","coding","auditing"].includes(room.status);
   const note = running ? (summary?.constraints.at(-1) ?? org.operatorConstraints?.at(-1)) : preview?.unresolved?.[0];
   const stageLabel = summary?.stage ? mainlineStages[summary.stage] ?? summary.stage : phases[org?.engineering?.stage ?? "understand"];
+  const acceptance = summary?.acceptance;
+  const checklistEntries = org?.engineering?.acceptance;
+  const taskDone = summary?.stage === "done" || org?.phase === "done";
+  const acceptanceStats = acceptance?.structured && acceptance.rows.length ? acceptanceProgress(acceptance, taskDone) : undefined;
+  const progressText = acceptanceStats?.text ?? stageLabel;
+  const firstGap = acceptanceStats?.gap;
+  const processCheck = room.taskState.processCheck || room.status === "needs_check";
+  const pausedRoom = room.status === "paused" || room.status === "interrupted_on_restart";
+  const needsUser = !!summary?.needsDecision || !!preview || !!processCheck || pausedRoom && !!firstGap;
+  const decisionReason = processCheck ? "进程复检"
+    : preview ? (preview.options && preview.options.length > 1 && !chosen ? "待选方案" : "待确认方案")
+    : checking ? "待核对前提"
+    : check?.status === "blocked" ? "条件未满足"
+    : org?.decision || room.status === "awaiting_approval" ? "待决问题"
+    : summary?.needsDecision ? "待决定"
+    : pausedRoom && firstGap ? firstGap
+    : pausedRoom ? "任务已暂停" : undefined;
+  const goalText = headline || org?.request || org?.assignment?.goal || room.title;
+  // 时间线使用原有的固定概览，切回任务清单后显示主线与验收项。
+  const timelineOnly = props.timeline && !!org && !preview && !running;
   const details = <><Activity room={room} roles={roles} onRecords={props.onRecords}/>
     {error && <p className="mh-inspector-error" role="alert">{error} <button type="button" className="mh-progress-link" onClick={reload}>重试</button></p>}
     {loading ? <p className="mh-inspector-empty" role="status">正在核对当前方案…</p>
@@ -455,13 +493,17 @@ export function RoomProgress(props: ProgressProps) {
         </header>}
   </>;
   return <div className="mh-progress">
-    {headline && <section className="mh-mainline" aria-label="需求主线">
+    {!timelineOnly && (headline || acceptance || checklistEntries?.length) && <section className="mh-mainline" aria-label="需求主线">
       <header className="mh-progress-heading">
         <ListChecks size={15}/><span>{checking ? "正在核对前提" : check?.status === "blocked" ? "条件未满足"
           : preview ? "当前方案" : summary?.needsDecision ? "需要你决定" : running ? "Astra · " + stageLabel : "需求主线"}</span>
         {sourceEventId && <button className="mh-progress-link" type="button" onClick={()=>onLocateEvent(sourceEventId)}>查看原文<ArrowUpRight size={13}/></button>}
       </header>
-      <h2 className="mh-work-goal">{firstMessageLine(headline)}</h2>
+      {(org || preview || acceptance || checklistEntries?.length) ? <dl className="mh-mainline-facts" aria-label="本轮概览">
+        <div><dt>目标</dt><dd><h2 className="mh-work-goal">{firstMessageLine(goalText)}</h2></dd></div>
+        <div><dt>进展</dt><dd>{progressText}{firstGap && <em>{firstGap}</em>}</dd></div>
+        <div><dt>拍板</dt><dd data-decision={needsUser ? "needed" : undefined}>{needsUser ? "需要你拍板 · " + (decisionReason ?? "待决定") : "无需拍板"}</dd></div>
+      </dl> : headline && <h2 className="mh-work-goal">{firstMessageLine(headline)}</h2>}
       {note && <small>{firstMessageLine(note)}</small>}
       {checking && <p>{check.premises.join("，")}</p>}
       {preview && !chosen && preview.options?.map(opt=><p key={opt.id}><b>{opt.id}</b>{firstMessageLine(opt.label)}</p>)}
@@ -469,6 +511,7 @@ export function RoomProgress(props: ProgressProps) {
         onSend={props.onSend} onLocateEvent={onLocateEvent} />
         : openReviewCount > 0 && sourceEventId ? <button type="button" className="mh-progress-link"
           onClick={()=>onLocateEvent(sourceEventId)}>复核意见 · {openReviewCount} 条待处理<ChevronRight size={14}/></button> : null}
+      <AcceptanceChecklist view={acceptance} entries={checklistEntries} onLocateEvent={onLocateEvent} />
       {preview && <button type="button" className="mh-progress-link mh-settings-toggle" aria-expanded={showDetails}
         onClick={()=>setDetails(!showDetails)}><ChevronRight size={14}/>{showDetails ? "收起执行设置" : "方案详情与分支设置"}</button>}
     </section>}

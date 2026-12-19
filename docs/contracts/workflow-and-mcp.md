@@ -36,7 +36,7 @@ ID 对应已注册角色。`neonRoleId` 可省略，指定时须与 `astraRoleId
 | begin_engineering | Astra 确定验收条件 | `{acceptance,reviewerRoleId}` |
 | assign_workers | 工程派工 | `{tasks:[{roleId,task,planItemKey,writeScope,rationale,dependsOn?,test?,reworkOf?}]}` |
 | resolve_worker | Astra 处理冲突 | `{planItemKey,test}`，验证整合后的父任务树 |
-| submit_audit | 独立审查 | `{verdict,summary,findings,coverage}` |
+| submit_audit | 独立审查 | `{verdict,summary,findings,coverage,items?}` |
 | accept_result | Astra 验收 | `{summary,lesson?}`，重查验收版本和候选树 |
 | report | 结果、提案复核或条件核对 | `{kind,summary,test?,evidenceEventIds?,limitations?,experiment?,lesson?,proposalReview?,conditionCheck?,reviewResolution?}`，代码变更必须运行验证命令；复核提案时传 `{proposalEventId,verdict,differences?,evidenceEventIds?,impact?}` |
 | escalate_functional | 确需操作者决定的回合 | `{question,options:[{id,label}]}`，至少两个不同选项 |
@@ -93,6 +93,10 @@ Astra 实现回合可调用 `save_worker_experience {nodeId,note,expectedRevisio
 | 给 Astra 的明确执行短句 | 普通直聊的 `go`、「按这个方案派人继续」等明确指令引用该房间 Astra 已记录的方案，原请求与执行回执一起落库。旧直聊可用成功回答明确方案问题的回复接续。可追加「，目标工作树：feat/branch」消解歧义。对话中出现的疑问、引用和显式只读继续按直聊处理。已暂停的同一工程沿用任务来源、计划项和工作树；未确认的写入仍先核对。 |
 | `mode:supplement` / `mode:steer` + `expectedEpoch` | 补材料只追加原件，后续回合可取，不撤销当前回合；强纠偏撤销旧执行，保留工作现场，原执行的验收失效。当前委托只在核对需求时，纠偏保留上一项独立交付的提交、审查树和测试记录。纪元不符返回 409。 |
 | `requestId` / `sourceEventIds`（可选） | 稳定请求键最长 120；同房间同键同参数返回既有事件或排队回执，同键改参 409。入队、接受与回执原子落库；已撤销的队列项不自动重放。显式来源上限 32 条，必须属于同房间。 |
+
+**分阶段清单。** `begin_engineering.acceptance` 接收 1–30 项。新条目为 `{item,stage}`，阶段为 `local`、`staging`、`prod`，默认本地。Astra 在已授权范围内逐项列出要求，命令与实际产物分列。范围调整和例外仍由用户决定。冻结时沿用 `acceptanceRevision`。旧版字符串兼容，未逐项核查的历史清单显示待验，不推断通过。
+
+结构化清单的独立审查通过 `submit_audit.items` 逐项报告 `{index,status,observation,evidenceEventIds?}`。下标从 0 开始且不能重复。状态为 `pending`、`passed`、`failed`、`shelved`。服务端将实际观测与当前验收修订、任务和 Git 快照绑定到 `work_audit`。补充证据须是本房间同任务、同修订、对应候选的审查或验证记录。命令成功不能自动推断产物正确。本地至少有一项且全部通过才能给出本地通过结论，仍需 Astra 最终确认和原交付检查。预发布与生产在本地只能待验或搁置，不能用本地结论代验。换版后旧记录保留，失配行回到待验。
 
 **工程授权。** Astra 的 understand 阶段可使用项目工具；Astra 可以 `explore`、记录提案或提供 `report(kind=diagnosis|poc)`。须指出证据原件和范围；POC 要有预期、观察、适用范围。`begin_engineering` 冻结验收问题和审核角色。写者以 `report(kind=change,test)` 结束实现，daemon 实测后由独立实例在专属临时工作树 `submit_audit`，覆盖功能、工程质量及性能。调查员可以写自己的探针；提交审查或接受结论时及回合结束时，私有受审目录的 HEAD、索引和内容必须与冻结候选相符。Astra 在相同 Git HEAD、索引树、工作树和验收版本下 `accept_result`；`technical_result` 与接受状态先入库，再由 Astra 直接结案。读写阶段有明确的功能拍板与返工上限。
 

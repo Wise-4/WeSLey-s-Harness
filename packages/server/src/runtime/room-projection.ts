@@ -1,4 +1,5 @@
-import { activeMainlineConstraints, type RoomConversation, type RoomConversationRouting, type RoomDisplayState,
+import { activeMainlineConstraints, type EngineeringAudit, type GitSnapshot, type RoomAcceptanceView,
+  type RoomConversation, type RoomConversationRouting, type RoomDisplayState,
   type RoomHistoryContext, type RoomMainlineView, type RoomStateChanged, type RoomSync, type RoomSyncCursor,
   type WsEnvelope, type WorkspaceProject,
 } from "@myharness/shared";
@@ -6,6 +7,7 @@ import type { AttachmentStore } from "../storage/attachments.js";
 import { attachmentIdPattern } from "../storage/attachments.js";
 import type { RoomEvent, RoomRecord, Store, WorkspaceRecord } from "../storage/store.js";
 import { HttpError } from "../errors.js";
+import { buildAcceptanceView } from "./acceptance.js";
 import type { DeliveryService } from "./delivery-service.js";
 import type { Handoffs } from "./handoff.js";
 import type { Organization, VerificationHistory } from "./organization.js";
@@ -231,7 +233,38 @@ export class RoomProjection {
     const openReviewCount = proposal && (open || proposal.status === "accepted")
       ? (mainline?.reviews.filter(review => review.status === "open" && review.proposalEventId === proposal.eventId).length ?? 0)
       : 0;
-    return { ...(goal && { goal }), stage, constraints, needsDecision, openReviewCount };
+    const acceptance = this.acceptanceView(room);
+    return { ...(goal && { goal }), stage, constraints, needsDecision, openReviewCount, ...(acceptance && { acceptance }) };
+  }
+
+  private acceptanceView(room: RoomRecord): RoomAcceptanceView | undefined {
+    const org = room.taskState.organization;
+    const engine = org?.engineering;
+    if (!engine) return undefined;
+    const candidate: GitSnapshot | undefined = engine.result?.snapshot ?? (org?.evidence
+      ? { head: org.evidence.head, indexTree: org.evidence.indexTree, worktreeTree: org.evidence.tree } : undefined);
+    const current = engine.audit;
+    const valid = !!current && !!candidate && current.acceptanceRevision === engine.acceptanceRevision &&
+      current.snapshot.head === candidate.head && current.snapshot.indexTree === candidate.indexTree &&
+      current.snapshot.worktreeTree === candidate.worktreeTree;
+    let audit: EngineeringAudit | undefined;
+    let auditEventId: number | undefined;
+    const taskSourceEventId = room.taskState.taskSourceEventId;
+    if (valid && current && candidate && taskSourceEventId !== undefined) {
+      const row = this.source.store.roomEvents.workAuditEvent(room.id, taskSourceEventId,
+        current.nodeId, engine.acceptanceRevision);
+      const event = row && this.source.store.roomEvents.getEvent(room.workspaceId, row.id);
+      const payload = event?.kind === "work_audit" ? event.payload as (EngineeringAudit & { taskSourceEventId?: number }) | undefined : undefined;
+      if (event && payload && payload.taskSourceEventId === taskSourceEventId && payload.nodeId === current.nodeId &&
+          payload.acceptanceRevision === engine.acceptanceRevision && payload.verdict === current.verdict &&
+          payload.snapshot && payload.snapshot.head === candidate.head && payload.snapshot.indexTree === candidate.indexTree &&
+          payload.snapshot.worktreeTree === candidate.worktreeTree && Array.isArray(payload.findings) && payload.coverage) {
+        audit = payload;
+        auditEventId = event.id;
+      }
+    }
+    return buildAcceptanceView({ acceptance: engine.acceptance, acceptanceRevision: engine.acceptanceRevision,
+      audit, candidate, auditEventId });
   }
 
   conversation(room: RoomRecord): RoomConversation | undefined {

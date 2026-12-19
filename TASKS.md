@@ -9,7 +9,7 @@
 [施工图](docs/plans/phase-2-review-and-acceptance.md) · [产品依据](docs/vision/PRODUCT-BLUEPRINT.md#roadmap)
 
 - [x] **[2A · 定向复核](docs/plans/phase-2-review-and-acceptance.md#2a)**　你主动引用，Astra 只读核查并写回原意见。缺证、停止或换版不得开工。
-- [ ] **[2B · 极简验收](docs/plans/phase-2-review-and-acceptance.md#2b)**　Astra 拟定四字段清单，你决定范围和例外。右栏三行先看目标、进展、待决定事项。
+- [x] **[2B · 极简验收](docs/plans/phase-2-review-and-acceptance.md#2b)**　Astra 拟定四字段清单，你决定范围和例外。右栏三行先看目标、进展、待决定事项。
 - [ ] **[2C · 外部会话](docs/plans/phase-2-review-and-acceptance.md#2c)**　按需只读关联一个 Codex 线程，保留 DSH 兼容边界。首版只交付 Codex。
 
 ## 后续阶段
