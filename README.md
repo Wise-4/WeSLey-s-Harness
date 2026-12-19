@@ -28,7 +28,7 @@ pnpm dev
 
 | 我想了解 | 入口 |
 | --- | --- |
-| 当前在做什么、下一步施工清单 | [当前任务列表](TASKS.md) · [Phase 1 地基施工图](docs/plans/phase-1-foundation.md) · [Phase 2 待审草案](docs/plans/phase-2-review-and-acceptance.md) |
+| 当前在做什么、下一步施工清单 | [当前任务列表](TASKS.md) · [Phase 1 地基施工图](docs/plans/phase-1-foundation.md) · [Phase 2 施工图](docs/plans/phase-2-review-and-acceptance.md) |
 | 产品为什么存在、长期演进蓝图 | [产品理念与架构蓝图](docs/vision/PRODUCT-BLUEPRINT.md) |
 | Agent 研发规范、架构红线与契约 | [研发规范](AGENTS.md) · [架构总览](docs/architecture/OVERVIEW.md) · [现行契约](docs/contracts/README.md) |
 | 日常操作、配置与记忆检索机制 | [使用与配置](docs/guides/OPERATIONS.md) · [记忆与检索](docs/architecture/MEMORY-RETRIEVAL.md) |
