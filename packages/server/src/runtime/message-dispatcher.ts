@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import {
   delegationIntent, dialogueText, hasExplicitRecipient, parseWorkIntent, requestsReadOnly, resolveMessageRoutePreview, resolveProposalOption,
-  type MessageImage, type MessageInput, type MessageMedia, type RoomConversation, type RoomFileReference, type RoomQueueItem, type WorkIntent,
+  type MessageImage, type MessageInput, type MessageMedia, type ReviewRequestBinding, type RoomConversation, type RoomFileReference,
+  type RoomQueueItem, type WorkIntent,
 } from "@myharness/shared";
 import { HttpError } from "../errors.js";
 import type { RoomRecord } from "../storage/store.js";
@@ -15,6 +16,7 @@ import type { RoomCore } from "./room-core.js";
 import { roomFileError } from "./room-files.js";
 import { conflict, errorMessage, system } from "./room-state.js";
 import type { WorkAuthorization } from "./work-authorization.js";
+import { directedReviewPrompt, resolveDirectedReview, type DirectedReviewTarget } from "./directed-review.js";
 
 type PrepareOutcome =
   | { kind: "done"; result: MessageResult; after?: () => Promise<void> }
@@ -25,7 +27,8 @@ type QueueStep =
   | { kind: "stop" }
   | { kind: "invalid"; opening: RoomRecord; headId: string; message: string; side: boolean }
   | { kind: "head"; opening: RoomRecord; head: { id: string; input: string }; input: MessageInput; route: MessageRoute;
-      queuedConversation?: QueuedConversation; queuedTarget?: { taskSourceEventId?: number }; side: boolean; routed: RoutedMessage };
+      queuedConversation?: QueuedConversation; queuedTarget?: { taskSourceEventId?: number };
+      queuedReviewBinding?: ReviewRequestBinding; side: boolean; routed: RoutedMessage };
 
 export class MessageDispatcher {
   constructor(
@@ -83,14 +86,15 @@ export class MessageDispatcher {
     const existing = replayMessage(this.core.store, roomId, input);
     if (existing) return { kind: "done", result: existing };
     if (input.mode === "queue" && !this.core.isClosing() && this.core.steering.has(roomId) && room.status !== "needs_check") {
-      return { kind: "done", result: this.enqueue(room, input, this.messageRoute(room, input).route) };
+      const routed = this.messageRoute(room, input);
+      return { kind: "done", result: this.enqueue(room, input, routed.route, routed.review) };
     }
     this.core.available(room);
     const routed = this.messageRoute(room, input);
     const needsMedia = !!input.fileReferences?.length || !!input.attachments?.length || !!input.reviewTaskHead;
     if (needsMedia) {
       if (!routed.approval && input.mode !== "steer" && input.mode !== "supplement" && this.shouldQueue(room, routed.route, input)) {
-        return { kind: "done", result: this.enqueue(room, input, routed.route) };
+        return { kind: "done", result: this.enqueue(room, input, routed.route, routed.review) };
       }
       return { kind: "media", opening: room };
     }
@@ -128,6 +132,15 @@ export class MessageDispatcher {
   private attemptDispatch(room: RoomRecord, input: MessageInput, routed: RoutedMessage, media: MessageMedia,
     queuedId?: string, onRecord?: () => void, queuedConversation?: QueuedConversation): DispatchOutcome {
     const { route, proposal, intent: workIntent } = routed;
+    if (input.reviewEventId !== undefined) {
+      if (!routed.review) conflict("复核绑定已失效，请重新查看当前方案。");
+      if (queuedId === undefined) {
+        if (this.shouldQueue(room, route, input)) return { kind: "done", result: this.enqueue(room, input, route, routed.review) };
+      } else if (this.queueBlockedByTurn(room, route, input)) {
+        return { kind: "done" };
+      }
+      return this.dispatchReview(room, input, routed.review, media, queuedId, onRecord);
+    }
     const natural = input.mode === undefined && queuedId === undefined && !input.handoff && !input.reviewTaskHead;
     if (natural && workIntent.kind === "stop") return this.handleStopMessage(room, input, media, routed, onRecord);
     const pendingDecision = room.taskState.organization?.phase === "decision" && !!room.taskState.organization.decision;
@@ -159,7 +172,7 @@ export class MessageDispatcher {
     if (queuedId !== undefined) {
       if (this.queueBlockedByTurn(room, route, input)) return { kind: "done" };
     } else if (!routed.approval && this.shouldQueue(room, route, input)) {
-      return { kind: "done", result: this.enqueue(room, input, route) };
+      return { kind: "done", result: this.enqueue(room, input, route, routed.review) };
     }
     const role = this.core.role(route.roleId);
     const selected = this.core.projection.conversation(room);
@@ -216,6 +229,29 @@ export class MessageDispatcher {
     const { event, next } = accepted;
     if (focus) this.work.runConversation(next, focus, input.text, previous, directAccess);
     return { kind: "done", result: event };
+  }
+
+  private dispatchReview(room: RoomRecord, input: MessageInput, target: DirectedReviewTarget, media: MessageMedia,
+    queuedId?: string, onRecord?: () => void): DispatchOutcome {
+    const binding = target.binding;
+    const sourceEventIds = [...new Set(binding.contextEventIds)];
+    let focus: RoomConversation | undefined;
+    const accepted = this.core.recordMessage(room, input, {
+      ...media, mode: "consult", taskSourceEventId: binding.taskSourceEventId, sourceEventIds,
+      recipientRoleId: target.astraRoleId, directAccess: "readonly", reviewEventId: binding.reviewEventId,
+      proposalRef: input.proposalRef, reviewBinding: binding, requestId: input.requestId,
+    }, id => {
+      focus = { roleId: target.astraRoleId, requestEventId: id, anchorEventId: id };
+      const showDiscussion = room.status === "idle" ||
+        !hasUnfinishedTask(room.taskState) && ["interrupted_on_restart", "paused"].includes(room.status);
+      return this.core.updatedRoom(room, showDiscussion ? "discussing" : room.status, {
+        ...room.taskState, ...(showDiscussion && { pauseReason: undefined }),
+      });
+    }, queuedId, onRecord);
+    if (!accepted || !focus) return { kind: "done" };
+    this.work.runConversation(accepted.next, focus, directedReviewPrompt(target, accepted.event.id), undefined,
+      "readonly", true, undefined, binding);
+    return { kind: "done", result: accepted.event };
   }
 
   private handleStopMessage(room: RoomRecord, input: MessageInput, media: MessageMedia, routed: RoutedMessage, onRecord?: () => void): DispatchOutcome {
@@ -277,7 +313,9 @@ export class MessageDispatcher {
     return true;
   }
 
-  private messageRoute(room: RoomRecord, input: MessageInput, queuedRoute?: MessageRoute): RoutedMessage {
+  private messageRoute(room: RoomRecord, input: MessageInput, queuedRoute?: MessageRoute,
+    queuedReviewBinding?: ReviewRequestBinding): RoutedMessage {
+    if (input.reviewEventId !== undefined) return this.reviewRoute(room, input, queuedReviewBinding);
     let route = queuedRoute ?? this.preview(room, input);
     if (queuedRoute && !this.core.store.roles.getRole(queuedRoute.roleId)) conflict("排队消息的接收角色已更改，请重新选择。");
     if (route.kind === "invalid") throw new HttpError(route.status, route.message);
@@ -341,7 +379,24 @@ export class MessageDispatcher {
     return { route, proposal: currentProposal, intent, approval };
   }
 
+  private reviewRoute(room: RoomRecord, input: MessageInput, existingBinding?: ReviewRequestBinding): RoutedMessage {
+    const target = resolveDirectedReview(this.core.store, room, input, existingBinding);
+    if (this.reviewBusy(room, target.reviewEvent.id, existingBinding)) conflict("该复核意见正在核实或已排队，请等待完成。");
+    this.core.role(target.astraRoleId);
+    return {
+      route: { kind: "direct", roleId: target.astraRoleId },
+      intent: { kind: "readonly", constraints: [], readOnly: true }, approval: false, review: target,
+    };
+  }
+
+  private reviewBusy(room: RoomRecord, reviewEventId: number, queuedBinding?: ReviewRequestBinding): boolean {
+    if (this.core.roomJobs(room.id).some(job => job.reviewBinding?.reviewEventId === reviewEventId)) return true;
+    if (queuedBinding) return false;
+    return this.core.store.queue.hasQueuedReview(room.id, reviewEventId);
+  }
+
   private busy(room: RoomRecord, route: MessageRoute, input: MessageInput): boolean {
+    if (input.reviewEventId !== undefined) return !this.reviewCanRun(room) || this.core.store.queue.hasQueuedMessage(room.id);
     const jobs = this.core.roomJobs(room.id);
     if (route.kind === "team") return jobs.length > 0;
     if (this.consult(route, input)) return jobs.some(j => j.side && j.roleIds.has(route.roleId));
@@ -351,22 +406,31 @@ export class MessageDispatcher {
 
   private shouldQueue(room: RoomRecord, route: MessageRoute, input: MessageInput): boolean {
     if (input.mode === "queue") return room.status !== "idle" || this.core.roomJobs(room.id).length > 0 || this.core.store.queue.hasQueuedMessage(room.id);
+    if (input.reviewEventId !== undefined) return !this.reviewCanRun(room) || this.core.store.queue.hasQueuedMessage(room.id);
     return this.busy(room, route, input) || (route.kind === "team" || input.mode === "work" ? this.core.store.queue.hasQueuedMessage(room.id)
       : this.core.drainingQueues.get(room.id)?.roleId === route.roleId);
   }
 
-  private canDrain(room: RoomRecord, side = false): boolean {
+  private reviewCanRun(room: RoomRecord): boolean {
     if (room.archivedAt != null || this.core.isClosing() || this.core.maintenance.has(room.id) || this.core.previousProcessIds(room).length) return false;
+    if (this.core.roomJobs(room.id).length || room.taskState.organization?.decision) return false;
+    return !["stopping", "needs_check", "awaiting_approval"].includes(room.status);
+  }
+
+  private canDrain(room: RoomRecord, side = false, review = false): boolean {
+    if (room.archivedAt != null || this.core.isClosing() || this.core.maintenance.has(room.id) || this.core.previousProcessIds(room).length) return false;
+    if (review) return this.reviewCanRun(room);
     if (side) return room.status !== "stopping" && room.status !== "needs_check";
     return !room.taskState.organization?.decision && ["idle", "discussing", "coding", "auditing"].includes(room.status);
   }
 
   private queueBlockedByTurn(room: RoomRecord, route: MessageRoute, input: MessageInput): boolean {
     if (input.mode === "queue") return room.status !== "idle" || this.core.roomJobs(room.id).length > 0;
+    if (input.reviewEventId !== undefined) return !this.reviewCanRun(room);
     return this.busy(room, route, input);
   }
 
-  private enqueue(room: RoomRecord, input: MessageInput, route: MessageRoute): MessageResult {
+  private enqueue(room: RoomRecord, input: MessageInput, route: MessageRoute, review?: DirectedReviewTarget): MessageResult {
     const roomId = room.id;
     const usage = this.core.store.queue.queueUsage(roomId);
     if (usage.size >= maximumQueueSize) conflict("Room message queue is full");
@@ -375,12 +439,14 @@ export class MessageDispatcher {
     const item = { id: randomUUID(), text: input.text, roleIds: [route.roleId], createdAt: Date.now() };
     const direct = this.consult(route, input);
     // 显式排在本轮之后的独立消息只绑定收件人。自动排队的追问仍需核对原委托。
-    const target = direct && input.mode !== "queue" ? { taskSourceEventId: room.taskState.taskSourceEventId } : undefined;
+    const target = direct && input.mode !== "queue" && input.reviewEventId === undefined
+      ? { taskSourceEventId: room.taskState.taskSourceEventId } : undefined;
     const queuedConversation: QueuedConversation | undefined = route.kind === "team" || direct
-      ? { selected: this.core.projection.conversation(room) ?? null, access: requestsReadOnly(input.text) ? "readonly" : "edit" } : undefined;
+      ? { selected: this.core.projection.conversation(room) ?? null,
+        access: input.reviewEventId !== undefined || requestsReadOnly(input.text) ? "readonly" : "edit" } : undefined;
     this.core.store.transaction(() => {
       this.core.store.queue.enqueueMessage(roomId, item, JSON.stringify({ ...input, ...(target && { queuedTarget: target }),
-        queuedRoute: route, queuedConversation }), imageBytes);
+        queuedRoute: route, queuedConversation, ...(review && { queuedReviewBinding: review.binding }) }), imageBytes);
       writeReceipt(this.core.store, roomId, input, { queued: true, item });
     });
     this.core.publishQueue(roomId);
@@ -439,16 +505,19 @@ export class MessageDispatcher {
     if (!room) return { kind: "stop" };
     const head = this.core.store.queue.queueHead(roomId);
     if (!head) return { kind: "stop" };
-    const { queuedTarget, queuedRoute, queuedConversation, ...input } = JSON.parse(head.input) as QueuedMessageInput;
+    const { queuedTarget, queuedRoute, queuedConversation, queuedReviewBinding, ...input } = JSON.parse(head.input) as QueuedMessageInput;
     const side = queuedRoute.kind === "direct" && input.mode !== "queue" && input.mode !== "work";
-    if (!this.canDrain(room, side)) return { kind: "stop" };
+    const review = input.reviewEventId !== undefined;
+    if (!this.canDrain(room, side, review)) return { kind: "stop" };
     const stale = queuedTarget && room.taskState.taskSourceEventId !== queuedTarget.taskSourceEventId;
     if (!stale && this.queueBlockedByTurn(room, queuedRoute, input)) return { kind: "stop" };
     drain.roleId = queuedRoute.roleId;
     if (stale) return { kind: "invalid", opening: room, headId: head.id, message: "排队期间原委托已变更，此消息未派发。", side };
+    if (review && !queuedReviewBinding) return { kind: "invalid", opening: room, headId: head.id, message: "复核绑定缺失，请重新发起。", side };
     try {
-      const routed = this.messageRoute(room, input, queuedRoute);
-      return { kind: "head", opening: room, head, input, route: queuedRoute, queuedConversation, queuedTarget, side, routed };
+      const routed = this.messageRoute(room, input, queuedRoute, queuedReviewBinding);
+      return { kind: "head", opening: room, head, input, route: queuedRoute, queuedConversation, queuedTarget,
+        queuedReviewBinding, side, routed };
     } catch (error) {
       if (error instanceof HttpError) return { kind: "invalid", opening: room, headId: head.id, message: error.message, side };
       throw error;
@@ -473,12 +542,13 @@ export class MessageDispatcher {
   private attemptQueued(step: Extract<QueueStep, { kind: "head" }>, files: MessageImage[], onRecord: () => void): DispatchOutcome {
     const roomId = step.opening.id;
     const room = this.core.getRoom(roomId);
-    if (!this.core.store.queue.hasQueuedMessage(roomId, step.head.id) || !this.canDrain(room, step.side)) return { kind: "done" };
+    if (!this.core.store.queue.hasQueuedMessage(roomId, step.head.id) ||
+        !this.canDrain(room, step.side, step.input.reviewEventId !== undefined)) return { kind: "done" };
     if (messageContextChanged(step.opening, room)) return { kind: "done" };
     if (step.queuedTarget && room.taskState.taskSourceEventId !== step.queuedTarget.taskSourceEventId) {
       conflict("排队期间原委托已变更，此消息未派发。");
     }
-    const routed = this.messageRoute(room, step.input, step.route);
+    const routed = this.messageRoute(room, step.input, step.route, step.queuedReviewBinding);
     if (this.queueBlockedByTurn(room, step.route, step.input)) return { kind: "done" };
     const media = { ...(files?.length && { attachments: files }), ...(step.input.fileReferences?.length && { fileReferences: step.input.fileReferences }) };
     return this.attemptDispatch(room, step.input, routed, media, step.head.id, onRecord, step.queuedConversation);

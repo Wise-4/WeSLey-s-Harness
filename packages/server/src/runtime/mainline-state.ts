@@ -1,5 +1,6 @@
 import { activeMainlineConstraints, extractProposalOptions, type OrganizationState, type MainlineConstraint,
-  type MainlineProposal, type MainlineReview, type ProposalReviewInput, type RoomMainline, type WorkProposedPayload } from "@myharness/shared";
+  type MainlineProposal, type MainlineReview, type MainlineReviewResolution, type ProposalReviewInput,
+  type ReviewResolutionInput, type RoomMainline, type WorkAudit, type WorkProposedPayload } from "@myharness/shared";
 import type { RoomEvent, RoomRecord, Store } from "../storage/store.js";
 
 export function normalizeMainline(mainline?: RoomMainline): RoomMainline {
@@ -71,8 +72,10 @@ function reviewStatus(mainline: RoomMainline | undefined, input: ProposalReviewI
 }
 
 export function reviewSnapshot(mainline: RoomMainline | undefined, event: RoomEvent, input: ProposalReviewInput, roleId: string): MainlineReview {
+  const proposal = mainline?.proposal?.eventId === input.proposalEventId ? mainline.proposal : undefined;
   return {
-    eventId: event.id, proposalEventId: input.proposalEventId, roleId, verdict: input.verdict,
+    eventId: event.id, proposalEventId: input.proposalEventId, proposalVersion: input.proposalVersion ?? proposal?.version,
+    roleId, verdict: input.verdict,
     status: reviewStatus(mainline, input), createdAt: event.createdAt,
     differences: (input.differences ?? []).slice(0, 2).map(item => item.slice(0, 200)),
     impact: input.impact?.slice(0, 200), evidenceEventIds: input.evidenceEventIds?.slice(0, 8) ?? [],
@@ -84,6 +87,30 @@ export function recordMainlineReview(mainline: RoomMainline | undefined, event: 
   const review = reviewSnapshot(current, event, input, roleId);
   if (review.status !== "open") return { mainline: current, review };
   return { mainline: nextMainline(current, { reviews: [...current.reviews, review] }, event.id, event.createdAt), review };
+}
+
+export function recordMainlineReviewResolution(mainline: RoomMainline | undefined, event: RoomEvent,
+  input: Extract<WorkAudit, { stage: "review_resolution" }>) {
+  const current = normalizeMainline(mainline);
+  const proposal = current.proposal;
+  if (!proposal || proposal.eventId !== input.proposalEventId || proposal.version !== input.proposalVersion ||
+      !["open", "accepted"].includes(proposal.status)) return { applied: false as const, mainline: current };
+  const index = current.reviews.findIndex(review => review.eventId === input.reviewEventId &&
+    review.proposalEventId === proposal.eventId && review.status === "open");
+  if (index < 0) return { applied: false as const, mainline: current };
+  const original = current.reviews[index]!;
+  if (!original.resolution && input.previousResolutionEventId !== undefined) return { applied: false as const, mainline: current };
+  if (original.resolution && (original.resolution.verdict !== "insufficient" ||
+      input.previousResolutionEventId !== original.resolution.eventId)) return { applied: false as const, mainline: current };
+  const status: MainlineReview["status"] = input.verdict === "adopt" ? "adopted" : input.verdict === "reject" ? "rejected" : "open";
+  const resolution: MainlineReviewResolution = {
+    eventId: event.id, verdict: input.verdict as ReviewResolutionInput["verdict"],
+    summary: event.contentText ?? "", evidenceEventIds: [...new Set(input.evidenceEventIds)].slice(0, 50),
+    ...(input.impact && { impact: input.impact }), roleId: input.roleId, createdAt: event.createdAt,
+  };
+  const review: MainlineReview = { ...original, status, resolution };
+  const reviews = current.reviews.map((item, currentIndex) => currentIndex === index ? review : item);
+  return { applied: true as const, mainline: nextMainline(current, { reviews }, event.id, event.createdAt), review };
 }
 
 export function markMainlineProposal(mainline: RoomMainline | undefined, eventId: number,

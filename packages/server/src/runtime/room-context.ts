@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import type {
-  delegationIntent, MessageInput, MessageMedia, RoomConversation, RoomQueueItem, RoomStatus, TaskState, WorkIntent,
+  delegationIntent, MessageInput, MessageMedia, ReviewRequestBinding, RoomConversation, RoomQueueItem, RoomStatus, TaskState, WorkIntent,
 } from "@myharness/shared";
 import type { RoomEvent, RoomRecord, Store } from "../storage/store.js";
+import type { DirectedReviewTarget } from "./directed-review.js";
 import type { CurrentProposal } from "./work-proposals.js";
 import { conflict } from "./room-state.js";
 import type { resolveMessageRoutePreview } from "@myharness/shared";
@@ -10,13 +11,14 @@ import type { resolveMessageRoutePreview } from "@myharness/shared";
 export type MessageResult = RoomEvent | { queued: true; item: RoomQueueItem };
 export type MessageRoute = Extract<ReturnType<typeof resolveMessageRoutePreview>, { roleId: string }>;
 export type CheckedAuthorization = { eventId: number; checkEventId: number };
-export type RoutedMessage = { route: MessageRoute; proposal?: CurrentProposal; intent: WorkIntent; approval: boolean };
+export type RoutedMessage = { route: MessageRoute; proposal?: CurrentProposal; intent: WorkIntent; approval: boolean; review?: DirectedReviewTarget };
 export type QueuedConversation = { selected: RoomConversation | null; access?: "edit" | "readonly" };
 export type QueueDrain = { rerun: boolean; roleId?: string; finished: Promise<void> };
 export type QueuedMessageInput = MessageInput & {
   queuedRoute: MessageRoute;
   queuedConversation?: QueuedConversation;
   queuedTarget?: { taskSourceEventId?: number };
+  queuedReviewBinding?: ReviewRequestBinding;
 };
 export type ProcessCheck = NonNullable<TaskState["processCheck"]>;
 
@@ -82,7 +84,8 @@ export function messageContextChanged(opening: RoomRecord, current: RoomRecord):
 
 function requestDigest(input: MessageInput): string {
   return createHash("sha256").update(JSON.stringify([input.text, input.mode, input.expectedEpoch, input.test,
-    input.reviewTaskHead, input.attachments, input.fileReferences, input.sourceEventIds, ...(input.recipient ? [input.recipient] : []),
+    input.reviewTaskHead, input.attachments, input.fileReferences, input.sourceEventIds,
+    ...(input.reviewEventId !== undefined ? [input.reviewEventId] : []), ...(input.recipient ? [input.recipient] : []),
     ...(input.recipientRoleId ? [{ roleId: input.recipientRoleId }] : []),
     ...(input.handoff ? [{ handoff: input.handoff }] : []),
     ...(input.proposalRef ? [{ proposalRef: input.proposalRef }] : []),

@@ -374,3 +374,8 @@ macOS 运行 Node.js 24.10.0、pnpm 11.9.0。类型检查通过，Web 主入口 
 - `pnpm typecheck` 与 Web 构建通过，主入口 376.45 kB，gzip 120.13 kB。首次 `pnpm p2:accept --serial` 全部 74 项通过，983.78 秒。额外的未用声明检查发现一处多余形参，移除后 shared、server、web 三包严格检查通过。
 - 静态检查覆盖 192 个生产模块，未发现环路、跨包相对导入或反向依赖。相对 `5b812c1` 生产源码 +661 / −232，净增 429 行。相对存档基线总计净增 4,157 行，净缩减目标仍未达标。未实测 Windows 或商用模型答复质量。
 - 最终移除未用参数后重新执行 `pnpm typecheck`、`pnpm p2:accept --serial`，**74/74 通过，0 失败，并发 1，997.60 秒**。构建主入口 376.45 kB，gzip 120.13 kB。保留原 73 项的顺序并加入 `review-web-browser`。
+
+## 2026-12-19 · 2A 同房间定向复核
+
+- 进展栏可将已登记的方案异议交给 Astra 只读核实。原意见和结论分别保留，证据不足时允许补充材料后重新核实。
+- 临时 Git、SQLite 和 ACP/MCP 专项 `directed-review` 覆盖采纳、驳回、缺证再核、幂等、跨房间拒绝、Stop 和换版晚到。Chrome 核对按钮、原件定位与刷新后结论。`pnpm typecheck`、Web 构建（376.45 kB）、`v9-conversation-browser` 和 `v7-parallel-chat-queue` 通过。

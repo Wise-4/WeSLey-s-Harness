@@ -65,8 +65,16 @@ export class TurnToolState {
     const onAction = context.options.onAction;
     if (!onAction) throw new Error("No orchestration action is available");
     context.checkHandoff(action);
+    if (action.type === "report" && action.reviewResolution && !context.options.reviewBinding) {
+      throw new Error("report.reviewResolution is only available in a directed review turn");
+    }
+    if (context.options.reviewBinding && (action.type !== "report" || !action.reviewResolution ||
+        action.proposalReview || action.conditionCheck)) {
+      throw new Error("A directed review turn only accepts report.reviewResolution");
+    }
     const ids = action.type === "report" ? [
-      ...action.evidenceEventIds ?? [], ...action.proposalReview?.evidenceEventIds ?? [], ...action.conditionCheck?.evidenceEventIds ?? [],
+      ...action.evidenceEventIds ?? [], ...action.proposalReview?.evidenceEventIds ?? [],
+      ...action.reviewResolution?.evidenceEventIds ?? [], ...action.conditionCheck?.evidenceEventIds ?? [],
       ...(action.proposalReview ? [action.proposalReview.proposalEventId] : []),
     ] : action.type === "propose_work" ? [...action.sourceEventIds ?? [], ...(action.basedOnEventId ? [action.basedOnEventId] : [])] : undefined;
     if (action.type === "assign_workers" && (current.taskState.organization?.materialEventIds?.at(-1) ?? 0) > context.memoryThrough) {

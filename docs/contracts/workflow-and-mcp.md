@@ -38,7 +38,7 @@ ID 对应已注册角色。`neonRoleId` 可省略，指定时须与 `astraRoleId
 | resolve_worker | Astra 处理冲突 | `{planItemKey,test}`，验证整合后的父任务树 |
 | submit_audit | 独立审查 | `{verdict,summary,findings,coverage}` |
 | accept_result | Astra 验收 | `{summary,lesson?}`，重查验收版本和候选树 |
-| report | 结果、提案复核或条件核对 | `{kind,summary,test?,evidenceEventIds?,limitations?,experiment?,lesson?,proposalReview?,conditionCheck?}`，代码变更必须运行验证命令；复核提案时传 `{proposalEventId,verdict,differences?,evidenceEventIds?,impact?}` |
+| report | 结果、提案复核或条件核对 | `{kind,summary,test?,evidenceEventIds?,limitations?,experiment?,lesson?,proposalReview?,conditionCheck?,reviewResolution?}`，代码变更必须运行验证命令；复核提案时传 `{proposalEventId,verdict,differences?,evidenceEventIds?,impact?}` |
 | escalate_functional | 确需操作者决定的回合 | `{question,options:[{id,label}]}`，至少两个不同选项 |
 
 Astra 名册包含 `id,handle,model,eligibleForAssignment,routing?`，可派角色另带 `performance,experience`。角色管理可设置 `routing.capabilityLabel`（最多 120 字符）及 `routing.cost`（included / metered）。角色自身的执行指令通过其 ACP 回合加载。
@@ -74,6 +74,10 @@ Astra 实现回合可调用 `save_worker_experience {nodeId,note,expectedRevisio
 **直接开工。** 发送普通消息时可同时传 `proposalRef:{eventId,version?,selectedOptionId?}` 和 `requestId`。无需先下载分支列表。服务端独立核对原话、目标与方案。选择 A 时仅用 A 的完整内容和共用限制确定执行范围与 Git 目标。选项按 ID 精确匹配。proposal 与 proposalRef 同时提交时，事件号、版本或选择冲突一律返回 409。旧方案、失效提交、互斥选项不明确、并发冲突不启动任务。按原始请求摘要去重，重试同一请求返回原回执，同键参数不一致返回 409。独立角色的无关只读直聊可继续，写入中、接手中或已有主工程时不并发开第二份工程。消息里的明确补充和纠偏复用原机制。已授权范围重复提案时提醒一次，仍无实际实施则暂停。
 
 **只读调查后的复核。** 直聊有开放或已接受的方案时，独立只读审查者可用 `report.proposalReview` 提交意见。一次 `explore` 结束后保留这项能力，续轮不再派调查。普通审查角色从本轮获准的来源读取提案，不获得主脑专属的固定主线或工程写入工具。空报告和错误分支被拒绝，不占用有效回执。条件核对只接收 `report.conditionCheck`。
+
+**定向核实。** 进展栏只对本房间当前版本的开放意见提供“让 Astra 核实”。沿用 `POST /api/rooms/:id/messages`，发送 `text`、`requestId`、`reviewEventId` 及 `proposalRef{eventId,version,selectedOptionId?}`。不可混入工程模式、附件、测试命令或手工提案。服务端按原意见及提案事件确定收件人，绑定当时的 Astra、方案版本、选项、主线修订及授权纪元。同请求键重放沿用原回执，另一请求不得重复派发同一在途意见。队列出队时重新核对绑定。
+
+仅该只读回合可提交 `report.reviewResolution`。外层 `summary` 写结论依据，内部 `verdict` 为 `adopt`、`reject` 或 `insufficient`，另带 `evidenceEventIds` 和 `impact`。采纳、驳回至少需要一条本次实际送达、同房且可见的独立证据。工具收到报告后先保留本轮结果，正常结束且绑定有效才在房间短命令内写 `work_audit(stage=review_resolution)` 并更新原意见的 `resolution`。保留原始 `verdict`，证据不足维持开放。补充新材料后由用户再次触发，旧结论可追溯。普通文字、停止、撤回、改版或迟到均不产生工程授权。
 
 **先核对后执行。** 只有 Astra 的有效核对结果可按原授权开工。显式点名 Neon 的核对限于只读，成功也不能自动开工。 条件消息先进入只读回合。有唯一有效提案时先核对并绑定本地分支和 HEAD。通过 `report.conditionCheck` 提交 `{requestEventId,proposalEventId,proposalVersion,selectedOptionId?,satisfied,evidenceEventIds?,fileChecks?,detail}`。回执落入 `work_audit{stage:"condition_check"}`。仅本次核对完成且有效、证据可读、授权与基线仍一致时，沿用原始用户事件号，经同一套开工校验进入实施。纯文字答复不能放行。Stop、前提不成立、旧版本、歧义和核对中分支变化不触发自动实施。回执只记录核对事实，单回合取消、适配器取消和提供方错误即使晚于回执也不放行。首次核对可传 `fileChecks:[{path,contains}]`，最多 12 条。路径相对主项目根目录，宿主在已绑定 HEAD 中逐项匹配非空单行原文，不执行模型提供的命令。也可引用与本轮或当前方案关联的成功测试、通过的工程审查或技术结论。肯定结论至少有一种依据。有版本和基线时核对一致性。核对中的新结果须绑定本回合，其他动作仍遵守回合起始截止点。技术判断由核对角色给出。
 

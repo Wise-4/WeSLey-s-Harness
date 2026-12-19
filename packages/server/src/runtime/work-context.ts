@@ -49,7 +49,7 @@ export function publicWorkSource(event: RoomEvent): RoomEvent {
     "fileReferences", "attachments", "diffReview", "mode", "acceptanceRevision", "planItemKey", "rationale", "writeScope", "dependsOn", "inputs", "base",
     "sourceEventIds", "evidenceEventIds", "snapshot", "limitations", "verdict", "coverage", "acceptedAt", "experiment", "findings",
     "goal", "basedOnEventId", "roleId", "selectedOptionId", "unresolved", "constraints", "proposalEventId", "proposalVersion",
-    "differences", "impact", "stage", "satisfied", "detail", "conditionCheckEventId", "target",
+    "differences", "impact", "stage", "satisfied", "detail", "conditionCheckEventId", "target", "reviewEventId",
   ];
   const safe = Object.fromEntries(Object.entries(payload).filter(([key]) => allowed.includes(key)));
   return { ...original, payload: safe };
@@ -93,6 +93,8 @@ function source(event: RoomEvent, mainline?: RoomMainline): WorkContextSource {
     kind: verification.kind, experiment: verification.experiment, findings: verification.findings,
     satisfied: verification.satisfied, detail: verification.detail?.slice(0, 300), requestEventId: verification.requestEventId,
     proposalVersion: verification.proposalVersion, selectedOptionId: verification.selectedOptionId,
+    proposalEventId: verification.proposalEventId, reviewEventId: verification.reviewEventId,
+    roleId: verification.roleId, impact: verification.impact?.slice(0, 300),
     ...(event.kind === "test_result" && { exitCode: verification.exitCode ??
       (verification.timedOut ? -1 : verification.code), timedOut: !!verification.timedOut }),
     ...(event.kind === "commit_created" ? { commit: event.contentText } : { commit: verification.commit }),

@@ -63,6 +63,11 @@ export const actionSchemas = {
       evidenceEventIds: z.array(z.number().int().positive()).max(50).optional(),
       impact: textField.optional(),
     }).strict().optional(),
+    reviewResolution: z.object({
+      verdict: z.enum(["adopt", "reject", "insufficient"]),
+      evidenceEventIds: z.array(z.number().int().positive()).max(50).default([]),
+      impact: textField.optional(),
+    }).strict().optional(),
     conditionCheck: z.object({
       requestEventId: z.number().int().positive(),
       proposalEventId: z.number().int().positive(),
@@ -94,7 +99,7 @@ export const actionDescriptions = {
     "Set reworkOf to a prior worker node ID only for a follow-up to that worker's assignment.",
   begin_engineering: "Begin authorized implementation in the isolated task worktree. Freeze its acceptance criteria and choose a configured independent review role.",
   propose_work: "Record a concrete proposal and its source events for the operator to authorize later. Use worktree ONLY for existing checkouts. For a new branch set baseBranch and newBranch separately. Bind explicitly requested workers and reviewer by roster ID in workerRoleIds and reviewerRoleId. For a revision include basedOnEventId and keep the previous version intact. Put long A/B choices in options so the operator can bind the exact option without relying on a truncated preview. Include goal, unresolved differences and explicit operator constraints when present. selectedOptionId is only a recommendation; the operator chooses separately.",
-  report: "Report a result. Engineering changes require a local verification command (program and argv). A diagnosis or POC includes public event evidence and explicit limitations. When reviewing a proposal, include proposalReview with the exact proposalEventId, verdict, differences and evidence instead of replacing the current proposal. For a conditional work check, include conditionCheck bound to the original request, proposal version, satisfied result, related result IDs or fileChecks (repo-relative path and exact single-line contains text at the pinned commit), and detail. The report only records the check receipt; the host releases work only after a normal successful turn and a fresh recheck.",
+  report: "Report a result. Engineering changes require a local verification command (program and argv). A diagnosis or POC includes public event evidence and explicit limitations. When reviewing a proposal, include proposalReview with the exact proposalEventId, verdict, differences and evidence instead of replacing the current proposal. In a directed review turn only, include reviewResolution with verdict (adopt, reject or insufficient), evidenceEventIds and optional impact; put the rationale in summary and never cite the conclusion as its own evidence. For a conditional work check, include conditionCheck bound to the original request, proposal version, satisfied result, related result IDs or fileChecks (repo-relative path and exact single-line contains text at the pinned commit), and detail. The report only records the check receipt; the host releases work only after a normal successful turn and a fresh recheck.",
   escalate_functional: "Escalate a functional decision. Give the concrete question and distinct options with stable IDs.",
   submit_audit: "Submit independent review of this exact candidate and acceptance revision. Cover functionality, code restraint, and performance, marking anything unverified. A pass requires functional evidence and no open findings.",
   accept_result: "Accept the same verified candidate after its independent audit has passed. The daemon will recheck evidence and publish once.",

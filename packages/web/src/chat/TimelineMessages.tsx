@@ -346,6 +346,14 @@ export const TimelineEvent = memo(function TimelineEvent({ event, isReply, roles
         Icon={ListChecks} title="条件核对" result={audit.satisfied ? "前提满足" : "前提未满足"}>
         <MessageMarkdown text={audit.detail} roles={rolesByHandle} />
       </EvidenceCard>;
+      if (audit.stage === "review_resolution") {
+        const author = roles.get(audit.roleId);
+        return <EvidenceCard event={event} focused={focused} Icon={ListChecks} author={author} title="定向复核"
+          result={{ adopt: "采纳", reject: "驳回", insufficient: "证据不足" }[audit.verdict]}>
+          {event.contentText && <MessageMarkdown text={event.contentText} roles={rolesByHandle} />}
+          {audit.impact && <MessageMarkdown text={audit.impact} roles={rolesByHandle} />}
+        </EvidenceCard>;
+      }
       return <EvidenceCard event={event} focused={focused} Icon={ListChecks} title="独立审查"
         result={audit.verdict === "pass" ? "通过" : "需修订"} tone={audit.verdict === "pass" ? "good" : "warn"}>
         <code className="mh-commit-sha" title={audit.snapshot.worktreeTree}>审查树 {audit.snapshot.worktreeTree.slice(0, 9)} · 验收版本 {audit.acceptanceRevision}</code>

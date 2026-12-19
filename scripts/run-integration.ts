@@ -19,6 +19,7 @@ const tests = [
   "v9-single-lead", "v9-team-editor-browser", "v9-acp-recovery", "v9-model-picker-browser",
   "v9-first-response", "astra-workbench-browser", "astra-memory-browser", "astra-recall",
   "astra-preferences", "astra-handoff", "astra-handoff-browser", "astra-reading-browser", "ux-room-switch-browser", "ux-chat-timeline-browser",
+  "directed-review",
   "operator-state", "room-sync", "live-diff-watch", "review-web-browser", "vector-single-writer",
 ];
 const root = fileURLToPath(new URL("../", import.meta.url));

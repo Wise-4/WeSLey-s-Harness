@@ -42,6 +42,44 @@ export class RoomEventStore {
       .map(decodeEvent);
   }
 
+  newReviewMaterialEventIds(roomId: string, afterId: number, proposalEventId?: number, taskSourceEventId?: number, limit = 32): number[] {
+    const rows = this.database.all<{ id: number }>(`
+      SELECT id FROM events
+      WHERE room_id = ? AND id > ? AND kind IN ('test_result','technical_result','commit_created','work_audit','human_message')
+        AND (
+          (kind = 'human_message'
+            AND json_extract(payload_json, '$.reviewEventId') IS NULL
+            AND (
+              (json_type(payload_json, '$.attachments') = 'array' AND json_array_length(payload_json, '$.attachments') > 0) OR
+              (json_type(payload_json, '$.fileReferences') = 'array' AND json_array_length(payload_json, '$.fileReferences') > 0) OR
+              (json_type(payload_json, '$.sourceEventIds') = 'array' AND json_array_length(payload_json, '$.sourceEventIds') > 0) OR
+              json_extract(payload_json, '$.mode') = 'supplement'
+            )
+          )
+          OR (kind = 'work_audit'
+            AND COALESCE(json_extract(payload_json, '$.stage'), '') NOT IN ('proposal_review','review_resolution')
+            AND (
+              (? IS NOT NULL AND json_extract(payload_json, '$.proposalEventId') = ?) OR
+              (? IS NOT NULL AND (json_extract(payload_json, '$.taskSourceEventId') = ? OR json_extract(payload_json, '$.requestEventId') = ?))
+            )
+          )
+          OR (kind IN ('test_result','technical_result','commit_created')
+            AND (
+              (? IS NOT NULL AND json_extract(payload_json, '$.proposalEventId') = ?) OR
+              (? IS NOT NULL AND (json_extract(payload_json, '$.taskSourceEventId') = ? OR json_extract(payload_json, '$.requestEventId') = ?))
+            )
+          )
+        )
+      ORDER BY id DESC LIMIT ?
+    `, roomId, afterId,
+      proposalEventId ?? null, proposalEventId ?? null,
+      taskSourceEventId ?? null, taskSourceEventId ?? null, taskSourceEventId ?? null,
+      proposalEventId ?? null, proposalEventId ?? null,
+      taskSourceEventId ?? null, taskSourceEventId ?? null, taskSourceEventId ?? null,
+      limit);
+    return rows.map(row => row.id).sort((left, right) => left - right);
+  }
+
   roomEventPage(roomId: string, beforeId: number | undefined, limit: number): RoomHistoryPage {
     const rows = beforeId === undefined
       ? this.database.all<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? ORDER BY id DESC LIMIT ?`, roomId, limit + 1)

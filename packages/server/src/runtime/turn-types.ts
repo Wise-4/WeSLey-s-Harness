@@ -1,4 +1,4 @@
-import type { LiveTurn, StopTurnResult } from "@myharness/shared";
+import type { LiveTurn, ReviewRequestBinding, StopTurnResult } from "@myharness/shared";
 import type { AcpClient } from "../acp/acp-client.js";
 import type { AcpLease } from "../acp/acp-session-pool.js";
 import type { createTaskWorktree } from "../git/git-guard.js";
@@ -21,6 +21,8 @@ export interface Job {
   handoff?: HandoffRequest;
   roomId: string;
   sourceEventId?: number;
+  reviewBinding?: ReviewRequestBinding;
+  deliveredEventIds?: Set<number>;
   side?: boolean;
   epoch: number;
   readOnlySide?: boolean;

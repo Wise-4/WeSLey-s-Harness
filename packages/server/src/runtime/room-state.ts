@@ -11,6 +11,7 @@ export interface RoomStateOperations {
   job(id: string): Job | undefined;
   active(job: Job): boolean;
   current(job: Job): RoomRecord;
+  runCommand<T>(roomId: string, command: () => T | Promise<T>): Promise<T>;
   available(room: RoomRecord): void;
   releaseMaintenance(roomId: string): void;
   change(room: RoomRecord, status: RoomStatus, patch: Partial<TaskState>, event?: RoomEventInput, persist?: () => void): RoomRecord;

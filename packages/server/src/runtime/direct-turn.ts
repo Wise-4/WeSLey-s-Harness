@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
-import type { RoleProfile, WorkProposedPayload } from "@myharness/shared";
+import type { ReviewRequestBinding, ReviewResolutionInput, RoleProfile, WorkAudit, WorkProposedPayload } from "@myharness/shared";
 import { createExperimentWorktree, git, snapshot } from "../git/git-guard.js";
 import type { DeliveryService } from "./delivery-service.js";
 import type { OrganizationAction } from "./mcp-actions.js";
-import { nextMainline, recordMainlineProposal, recordMainlineReview } from "./mainline-state.js";
+import { nextMainline, recordMainlineProposal, recordMainlineReview, recordMainlineReviewResolution } from "./mainline-state.js";
+import { StaleDirectedReviewError, validateDirectedReviewBinding, validateReviewResolutionEvidence, type DirectedReviewTarget } from "./directed-review.js";
 import { bounded, OrganizationContext, type QueueWorkers } from "./organization-context.js";
 import { errorMessage, system, type RoomStateOperations } from "./room-state.js";
 import type { TurnOptions, TurnRunner } from "./turn-runner.js";
@@ -18,17 +19,19 @@ export class DirectTurn extends OrganizationContext {
   }
 
   async direct(job: Job, role: RoleProfile, prompt: string,
-    { access = "edit", allowActions = true, conditionCheck = false }: { access?: "edit" | "readonly"; allowActions?: boolean; conditionCheck?: boolean } = {}) {
+    { access = "edit", allowActions = true, conditionCheck = false, reviewBinding }: {
+      access?: "edit" | "readonly"; allowActions?: boolean; conditionCheck?: boolean; reviewBinding?: ReviewRequestBinding;
+    } = {}) {
     await this.delivery.checkTaskWorktree(job);
     const room = this.rooms.current(job);
     const team = room.taskState.team;
     const canPropose = allowActions && !!team;
     const lead = team?.astraRoleId === role.id || team?.neonRoleId === role.id;
-    const canProposeWork = canPropose && (lead || access === "edit");
+    const canProposeWork = !reviewBinding && canPropose && (lead || access === "edit");
     const reviewable = (status?: string) => status === "open" || status === "accepted";
     const hasReviewableProposal = reviewable(room.taskState.mainline?.proposal?.status);
     const turnActions = (investigate: boolean, status?: string): OrganizationAction["type"][] => {
-      if (conditionCheck) return ["report"];
+      if (conditionCheck || reviewBinding) return ["report"];
       const result: OrganizationAction["type"][] = [];
       if (investigate) result.push("explore");
       if (canProposeWork) result.push("propose_work");
@@ -38,8 +41,10 @@ export class DirectTurn extends OrganizationContext {
     const actions = turnActions(true, room.taskState.mainline?.proposal?.status);
     const workspace = this.rooms.projectWorkspace(room);
     const cwd = workspace.repoRoot;
-    const options: TurnOptions = { tier: "direct", conclusion: true, personalDialogue: true, dialogueSession: true };
+    const options: TurnOptions = { tier: "direct", conclusion: true, personalDialogue: true, dialogueSession: true,
+      ...(reviewBinding && { reviewBinding }) };
     let action: OrganizationAction | undefined;
+    let pendingReview: { resolution: ReviewResolutionInput; summary: string } | undefined;
     const addTools: TurnOptions = canPropose ? {
       actions,
       onAction: async (selected, checkTurn) => {
@@ -49,10 +54,20 @@ export class DirectTurn extends OrganizationContext {
           if (!canProposeWork) throw new Error("propose_work is not available in this read-only conversation");
         } else if (selected.type === "report") {
           if (conditionCheck) {
-            if (!selected.conditionCheck || selected.proposalReview) throw new Error("This turn only accepts report.conditionCheck");
+            if (!selected.conditionCheck || selected.proposalReview || selected.reviewResolution) throw new Error("This turn only accepts report.conditionCheck");
             await this.recordConditionCheck(job, selected, role.id, checkTurn);
+          } else if (reviewBinding) {
+            if (!selected.reviewResolution || selected.proposalReview || selected.conditionCheck) {
+              throw new Error("This turn only accepts report.reviewResolution for the bound review");
+            }
+            const room = this.rooms.current(job);
+            if (role.id !== room.taskState.team?.astraRoleId) throw new Error("Only the current Astra may resolve a directed review");
+            validateDirectedReviewBinding(this.store, room, reviewBinding);
+            validateReviewResolutionEvidence(this.store, room, reviewBinding, selected.reviewResolution.evidenceEventIds ?? [],
+              selected.reviewResolution.verdict, job.epoch, job.deliveredEventIds ?? new Set(), job.sourceEventId);
+            pendingReview = { resolution: selected.reviewResolution, summary: selected.summary };
           } else {
-            if (!selected.proposalReview || selected.conditionCheck) {
+            if (!selected.proposalReview || selected.conditionCheck || selected.reviewResolution) {
               throw new Error("This turn only accepts report.proposalReview for the current proposal");
             }
             const current = this.rooms.current(job).taskState.mainline?.proposal;
@@ -77,7 +92,10 @@ export class DirectTurn extends OrganizationContext {
       ? "When reviewing the current proposal use report with proposalReview and the exact proposalEventId; never replace the current proposal with an old opinion. "
       : "";
     const exploreGuidance = "For independent investigation use explore with these available role IDs: " + JSON.stringify(investigators) + "\n\n";
-    const guidance = projectContext + (conditionCheck
+    const directedReviewGuidance = reviewBinding
+      ? "This is a directed read-only review turn. Verify only the bound objection and return report.reviewResolution with verdict, evidenceEventIds and impact. Adopt or reject requires independent evidence visible in this turn. Do not edit files, dispatch work, begin engineering, publish, or start another review.\n\n"
+      : "";
+    const guidance = directedReviewGuidance + projectContext + (reviewBinding ? "" : conditionCheck
       ? "This turn verifies a conditional work request in read-only mode. Do not edit files or propose work. Use report.conditionCheck with the original requestEventId, proposalEventId, proposalVersion, satisfied, detail and evidence for every premise. Use fileChecks with exact repository paths and single-line literal snippets at the pinned commit, or verified evidenceEventIds for this proposal. Missing evidence means no implementation.\n\n"
       : canProposeWork
         ? "Work in the current conversation. A prior turn's tool limits do not describe this turn. " +
@@ -92,6 +110,12 @@ export class DirectTurn extends OrganizationContext {
         : canPropose ? "This is a read-only conversation. Do not edit files, execute work, or propose work. " + reviewGuidance + exploreGuidance
         : "");
     let reply = await this.turns.runRole(job, role, cwd, access, prompt, { ...options, ...addTools, instructions: guidance });
+    if (reviewBinding) {
+      if (pendingReview && this.rooms.active(job) && !job.unverified) {
+        await this.rooms.runCommand(job.roomId, () => this.commitReviewResolution(job, role.id, reviewBinding, pendingReview!));
+      }
+      return;
+    }
     if (action?.type === "explore") {
       const scene = await snapshot(cwd, workspace.settings?.symlinkFiles);
       const reports = await bounded(action.tasks, team!.maxConcurrency, async ({ roleId, task }) => {
@@ -211,6 +235,7 @@ export class DirectTurn extends OrganizationContext {
     const evidenceEventIds = visible.filter(id => id !== review.proposalEventId);
     const payload = {
       stage: "proposal_review", proposalEventId: review.proposalEventId, verdict: review.verdict,
+      proposalVersion: current.version,
       differences: review.differences ?? [], evidenceEventIds, impact: review.impact, roleId,
       taskSourceEventId: job.sourceEventId,
     };
@@ -221,6 +246,37 @@ export class DirectTurn extends OrganizationContext {
         if (!org || org.phase === "done" || recorded.status !== "open" || org.conversationPlanEventId !== review.proposalEventId) return { mainline };
         return { mainline, organization: { ...org, materialEventIds: [...org.materialEventIds ?? [], event.id] } };
       });
+  }
+
+  private commitReviewResolution(job: Job, roleId: string, binding: ReviewRequestBinding,
+    pending: { resolution: ReviewResolutionInput; summary: string }) {
+    if (!this.rooms.active(job) || job.unverified) return;
+    let target: DirectedReviewTarget;
+    let evidenceEventIds: number[];
+    try {
+      const room = this.rooms.current(job);
+      target = validateDirectedReviewBinding(this.store, room, binding);
+      evidenceEventIds = validateReviewResolutionEvidence(this.store, room, binding, pending.resolution.evidenceEventIds ?? [],
+        pending.resolution.verdict, job.epoch, job.deliveredEventIds ?? new Set(), job.sourceEventId);
+    } catch (error) {
+      if (error instanceof StaleDirectedReviewError) return;
+      throw error;
+    }
+    const room = this.rooms.current(job);
+    const prior = target.review.resolution;
+    if (target.review.status !== "open" || prior && (prior.verdict !== "insufficient" || prior.eventId !== binding.previousResolutionEventId)) return;
+    const payload: Extract<WorkAudit, { stage: "review_resolution" }> = {
+      stage: "review_resolution", roleId, reviewEventId: target.review.eventId,
+      proposalEventId: target.proposal.eventId, proposalVersion: target.proposal.version,
+      verdict: pending.resolution.verdict, evidenceEventIds,
+      ...(pending.resolution.impact && { impact: pending.resolution.impact }),
+      ...(binding.taskSourceEventId !== undefined && { taskSourceEventId: binding.taskSourceEventId }),
+      ...(binding.previousResolutionEventId !== undefined && { previousResolutionEventId: binding.previousResolutionEventId }),
+    };
+    this.rooms.appendWithState(room, room.status, system("work_audit", pending.summary, payload), event => {
+      const result = recordMainlineReviewResolution(room.taskState.mainline, event, payload);
+      return result.applied ? { mainline: result.mainline } : {};
+    });
   }
 
   private async recordConditionCheck(job: Job, action: Extract<OrganizationAction, { type: "report" }>, roleId: string, checkTurn: () => void) {

@@ -38,6 +38,7 @@ pnpm p2:accept
 | `wave3-room-search.ts` | SQLite 旧库回填和增量索引、跨工作区隔离、归档写入 409、恢复输入、直达归档原文与相邻消息、二次跳转、Worker 按需启停、取消旧请求和失败后显式重试 |
 | `wave3-primary-sessions.ts` | 换端口跨波次的 ACP 会话 ID、只读终审隔离、稳定工作树切换、跨波次配置更新与旧目录保护、Chromium 手动重置 |
 | `node --import tsx scripts/integration/room-command-queue.ts` | 异步屏障验证同房间命令顺序、跨房间并行、重叠批次排序、异常隔离和空闲回收，验证删除与解归档互斥、旁聊退出未确认时的主任务撤销 |
+| `directed-review` | 临时仓库与真实 ACP/MCP 回合验证定向采纳、驳回、补证再核、重复提交、停止和换版晚到 |
 | `operator-state` | 默认团队、已读游标、迁移、并发冲突、删除与重启 |
 | `room-sync` | HTTP/WS 游标补拉、版本回退、跨房间边界、目录变化、通知分级、WS 初始化与单连接发送故障隔离、文件接口失效房间和同源校验 |
 | `live-diff-watch` | 编码中真实工作树的变化与删除、合并刷新、订阅隔离、重连与监听释放 |

@@ -40,13 +40,43 @@ export interface MainlineProposal extends ProposalReference {
 export interface MainlineReview {
   eventId: number;
   proposalEventId: number;
+  proposalVersion?: number;
   roleId: string;
   verdict: "agree" | "disagree" | "uncertain";
   differences: string[];
   evidenceEventIds: number[];
   impact?: string;
   status: "open" | "adopted" | "rejected" | "superseded";
+  resolution?: MainlineReviewResolution;
   createdAt: number;
+}
+
+export interface MainlineReviewResolution {
+  eventId: number;
+  verdict: ReviewResolutionInput["verdict"];
+  summary: string;
+  evidenceEventIds: number[];
+  impact?: string;
+  roleId: string;
+  createdAt: number;
+}
+
+export interface ReviewRequestBinding {
+  reviewEventId: number;
+  reviewRoleId: string;
+  reviewVerdict: MainlineReview["verdict"];
+  astraRoleId: string;
+  proposalEventId: number;
+  proposalVersion: number;
+  selectedOptionId?: string;
+  taskSourceEventId?: number;
+  mandateEpoch: number;
+  mainlineRevision: number;
+  evidenceEventIds: number[];
+  contextEventIds: number[];
+  previousResolutionEventId?: number;
+  differences: string[];
+  impact?: string;
 }
 
 export interface PendingConditional {
@@ -110,14 +140,25 @@ export interface WorkProposedPayload {
 
 export interface ProposalReviewInput {
   proposalEventId: number;
+  proposalVersion?: number;
   verdict: "agree" | "disagree" | "uncertain";
   differences?: string[];
   evidenceEventIds?: number[];
   impact?: string;
 }
 
+export interface ReviewResolutionInput {
+  verdict: "adopt" | "reject" | "insufficient";
+  evidenceEventIds?: number[];
+  impact?: string;
+}
+
 export type WorkAudit = (import("./engineering.js").EngineeringAudit & { stage?: undefined })
   | (ProposalReviewInput & { stage: "proposal_review"; roleId: string })
+  | (ReviewResolutionInput & {
+    stage: "review_resolution"; roleId: string; reviewEventId: number; proposalEventId: number;
+    proposalVersion: number; evidenceEventIds: number[]; impact?: string; taskSourceEventId?: number; previousResolutionEventId?: number;
+  })
   | { stage: "condition_check"; satisfied: boolean; detail: string; proposalEventId: number; evidenceEventIds: number[] };
 
 export interface WorkIntentContext {
@@ -211,9 +252,13 @@ export function mainlineSummary(mainline?: RoomMainline) {
       unresolved: proposal.unresolved?.slice(0, 6).map(item => item.slice(0, 200)),
     },
     reviews: mainline.reviews.filter(r => r.status === "open" && r.proposalEventId === proposal?.eventId).slice(-4)
-      .map(({ eventId, proposalEventId, roleId, verdict, differences, evidenceEventIds, impact }) => ({
-        eventId, proposalEventId, roleId, verdict, differences: differences.slice(0, 2).map(item => item.slice(0, 200)),
-        evidenceEventIds: evidenceEventIds.slice(0, 8), impact: impact?.slice(0, 200),
+      .map(({ eventId, proposalEventId, proposalVersion, roleId, verdict, differences, evidenceEventIds, impact, status, resolution }) => ({
+        eventId, proposalEventId, proposalVersion, roleId, verdict, status,
+        differences: differences.slice(0, 2).map(item => item.slice(0, 200)), evidenceEventIds: evidenceEventIds.slice(0, 8),
+        impact: impact?.slice(0, 200), resolution: resolution && {
+          eventId: resolution.eventId, verdict: resolution.verdict, summary: resolution.summary.slice(0, 320),
+          evidenceEventIds: resolution.evidenceEventIds.slice(0, 8), impact: resolution.impact?.slice(0, 200), roleId: resolution.roleId,
+        },
       })),
     authorization: authorization && {
       requestEventId: authorization.requestEventId, taskSourceEventId: authorization.taskSourceEventId,

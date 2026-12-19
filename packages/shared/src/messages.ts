@@ -55,6 +55,7 @@ export type MessageDelivery =
 export type MessageInput = MessageRouteInput & MessageDelivery & {
   proposal?: ProposalApproval;
   proposalRef?: ProposalReference;
+  reviewEventId?: number;
   handoff?: HandoffSelection;
   requestId?: string;
   sourceEventIds?: number[];

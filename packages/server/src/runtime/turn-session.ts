@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { mainlineSummary, type AcpConfigOptionView, type AgentToolActivity, type HandoffReceipt, type LiveTurn, type MessageMedia,
-  type RoleProfile, type TaskState, type WorkerExperience } from "@myharness/shared";
+  type ReviewRequestBinding, type RoleProfile, type TaskState, type WorkerExperience } from "@myharness/shared";
 import { AcpClient, AcpProviderError, type AcpCapabilitiesNormalized, type AcpPromptOptions } from "../acp/acp-client.js";
 import type { AcpLease, AcpPoolKey, AcpSessionPool } from "../acp/acp-session-pool.js";
 import { roleLaunchArgs } from "../acp/launch-args.js";
@@ -29,6 +29,7 @@ export interface TurnOptions {
   nodeId?: string;
   instanceId?: string;
   actions?: OrganizationAction["type"][];
+  reviewBinding?: ReviewRequestBinding;
   onAction?: (action: OrganizationAction, checkTurn: () => void) => DispatchReceipt | Promise<DispatchReceipt>;
   onToolActivity?: (activity: AgentToolActivity) => void;
   checkAuditCandidate?: () => Promise<void>;
@@ -413,6 +414,7 @@ export async function prepareTurnPrompt(deps: PromptDeps, input: PreparePromptIn
     nodeId: options.worker?.taskKind === "implementation" ? options.worker.nodeId : undefined,
     afterEventId: dialogueCursor, dialogueRoleId: role.id, externalReader: owner && !job.handoff,
   });
+  if (options.reviewBinding) job.deliveredEventIds = new Set(workContext.delivery.eventIds);
   const latestMaterial = contextRoom.taskState.organization?.materialEventIds?.at(-1);
   if (!job.side && latestMaterial && latestMaterial > dialogueCursor && !workContext.delivery.eventIds.includes(latestMaterial)) {
     throw new Error("最新补充材料未能投递，请先核对原件。");

@@ -50,6 +50,10 @@ export interface WorkContextSource {
     requestEventId?: number;
     proposalVersion?: number;
     selectedOptionId?: string;
+    proposalEventId?: number;
+    reviewEventId?: number;
+    roleId?: string;
+    impact?: string;
   };
 }
 

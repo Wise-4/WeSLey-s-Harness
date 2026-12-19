@@ -320,7 +320,7 @@ export function processAcknowledgementInput(value: unknown): PreviousProcessAckn
 
 export function messageInput(value: unknown): MessageInput {
   const data = object(value);
-  if (Object.keys(data).some((key) => !["text", "attachments", "fileReferences", "test", "reviewTaskHead", "mode", "expectedEpoch", "requestId", "sourceEventIds", "recipient", "recipientRoleId", "proposal", "proposalRef", "handoff"].includes(key))) {
+  if (Object.keys(data).some((key) => !["text", "attachments", "fileReferences", "test", "reviewTaskHead", "mode", "expectedEpoch", "requestId", "sourceEventIds", "recipient", "recipientRoleId", "proposal", "proposalRef", "reviewEventId", "handoff"].includes(key))) {
     throw new HttpError(400, "Unsupported message field");
   }
   const attachments = mediaInputs(data.attachments, messageMediaLimits.images, "attachments", (item): MessageImageInput => {
@@ -341,6 +341,7 @@ export function messageInput(value: unknown): MessageInput {
   const reviewTaskHead = optional(data.reviewTaskHead, "review task commit");
   if (reviewTaskHead && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(reviewTaskHead)) throw new HttpError(400, "Invalid review task commit");
   if (data.requestId !== undefined && (typeof data.requestId !== "string" || !/^[a-zA-Z0-9_.:-]{1,120}$/u.test(data.requestId))) throw new HttpError(400, "Invalid requestId");
+  const reviewEventId = data.reviewEventId === undefined ? undefined : number(data.reviewEventId, "reviewEventId");
   const refs = data.sourceEventIds;
   if (refs !== undefined && (!Array.isArray(refs) || refs.length > 32 || refs.some(n => !Number.isSafeInteger(n) || n <= 0))) throw new HttpError(400, "Invalid sourceEventIds");
   if (data.recipient !== undefined && data.recipient !== "team") throw new HttpError(400, "Invalid recipient");
@@ -385,8 +386,15 @@ export function messageInput(value: unknown): MessageInput {
       throw new HttpError(409, "方案引用的事件、版本或选项不一致。");
     }
   }
+  if (reviewEventId !== undefined && (!data.requestId || !proposalRef || proposalRef.version === undefined ||
+      data.mode !== undefined || data.expectedEpoch !== undefined || data.proposal !== undefined || data.handoff !== undefined ||
+      data.reviewTaskHead !== undefined || data.test !== undefined || data.sourceEventIds !== undefined || data.attachments !== undefined ||
+      data.fileReferences !== undefined || data.recipient !== undefined)) {
+    throw new HttpError(400, "复核请求只接受 requestId、reviewEventId 与完整 proposalRef，不能混用其他模式或附件。");
+  }
   const input = { text, attachments, fileReferences, reviewTaskHead, proposal, recipientRoleId, recipient: data.recipient as "team" | undefined, test: command(data.test), requestId: data.requestId as string | undefined,
-    sourceEventIds: refs === undefined ? undefined : [...new Set(refs as number[])], ...(proposalRef && { proposalRef }) };
+    sourceEventIds: refs === undefined ? undefined : [...new Set(refs as number[])], ...(proposalRef && { proposalRef }),
+    ...(reviewEventId !== undefined && { reviewEventId }) };
   if (data.mode === "steer") return { ...input, mode: "steer", expectedEpoch: number(data.expectedEpoch, "expectedEpoch") };
   if (data.mode === "supplement") return { ...input, mode: "supplement", expectedEpoch: number(data.expectedEpoch, "expectedEpoch") };
   if ((data.mode !== undefined && data.mode !== "queue" && data.mode !== "work" && data.mode !== "consult") || data.expectedEpoch !== undefined) {

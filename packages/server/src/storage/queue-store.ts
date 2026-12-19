@@ -19,6 +19,11 @@ export class QueueStore {
     return this.database.get("SELECT id, input_json AS input FROM room_message_queue WHERE room_id = ? ORDER BY position LIMIT 1", roomId);
   }
 
+  hasQueuedReview(roomId: string, reviewEventId: number): boolean {
+    return this.database.get("SELECT 1 FROM room_message_queue WHERE room_id = ? AND json_extract(input_json, '$.reviewEventId') = ? LIMIT 1",
+      roomId, reviewEventId) !== undefined;
+  }
+
   hasQueuedMessage(roomId: string, id?: string): boolean {
     return (id === undefined
       ? this.database.get("SELECT 1 FROM room_message_queue WHERE room_id = ? LIMIT 1", roomId)

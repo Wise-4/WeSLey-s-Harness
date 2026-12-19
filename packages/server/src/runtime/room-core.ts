@@ -71,6 +71,7 @@ export class RoomCore implements RoomStateOperations {
       job: (id: string) => this.roomJobs(id)[0],
       active: (job: Job) => this.active(job),
       current: (job: Job) => this.current(job),
+      runCommand: this.runCommand.bind(this),
       available: (room: RoomRecord) => this.available(room),
       releaseMaintenance: (id: string) => this.releaseMaintenance(id),
       change: this.change.bind(this),
@@ -180,6 +181,8 @@ export class RoomCore implements RoomStateOperations {
     if (!this.active(job)) throw new Error("Room authorization was revoked");
     return this.getRoom(job.roomId);
   }
+
+  runCommand<T>(roomId: string, command: () => T | Promise<T>): Promise<T> { return this.queue.run(roomId, command); }
 
   blocksWork(room: RoomRecord): boolean {
     return this.roomJobs(room.id).some(job => !job.readOnlySide || job.roleIds.has(room.taskState.team!.astraRoleId));

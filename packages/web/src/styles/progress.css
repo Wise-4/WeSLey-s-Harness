@@ -312,6 +312,18 @@
   .mh-plan-headline { font-size: 20px; }
   .mh-progress .mh-message-markdown { font-size: 15px; }
 }
+.mh-review {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 10px 0 12px;
+  border-top: 1px solid var(--line);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.mh-review .mh-progress-heading { flex-wrap: wrap; row-gap: 4px; }
+.mh-review > .button { justify-self: start; }
+.mh-review p, .mh-review small { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .mh-pending-coverage { color: var(--warning); }
 
 .mh-target-tabs { display:grid; grid-template-columns:1fr 1fr; gap:4px; padding:3px; background:var(--control); border-radius:9px; }

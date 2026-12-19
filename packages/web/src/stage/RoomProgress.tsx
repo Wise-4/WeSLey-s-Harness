@@ -9,6 +9,7 @@ import { firstMessageLine, MessageMarkdown } from "../chat/MessageMarkdown.js";
 import { RoleAvatar } from "../shared/Avatar.js";
 import { LiveElapsed } from "../shared/ActivityRail.js";
 import { latestReceipt, latestTool, liveStatus } from "./work-progress.js";
+import { Review } from "./Review.js";
 import { progressLabel, statusLabels, type ConfigOption, type MessageDraft, type RoomDetail } from "../shared/types.js";
 import "../styles/progress.css";
 
@@ -436,6 +437,7 @@ export function RoomProgress(props: ProgressProps) {
   const summary = room.mainlineView;
   const headline = preview?.title || chosen?.label || summary?.goal || current?.title || mainline?.goal?.title || (checking ? check.premises[0] : undefined);
   const openIssues = mainline?.reviews.filter(item => item.status === "open" && item.proposalEventId === current?.eventId);
+  const currentReviews = mainline?.reviews.filter(item => item.proposalEventId === current?.eventId);
   const openReviewCount = summary?.openReviewCount ?? openIssues?.length ?? 0;
   const sourceEventId = current?.eventId ?? mainline?.proposal?.eventId ?? mainline?.goal?.sourceEventId;
   const running = active && !org.decision && !room.taskState.processCheck && ["discussing","coding","auditing"].includes(room.status);
@@ -463,8 +465,8 @@ export function RoomProgress(props: ProgressProps) {
       {note && <small>{firstMessageLine(note)}</small>}
       {checking && <p>{check.premises.join("，")}</p>}
       {preview && !chosen && preview.options?.map(opt=><p key={opt.id}><b>{opt.id}</b>{firstMessageLine(opt.label)}</p>)}
-      {openIssues?.length ? openIssues.map(issue=><button type="button" className="mh-progress-link" key={issue.eventId}
-        onClick={()=>onLocateEvent(issue.eventId)}>复核意见 · {firstMessageLine(issue.impact ?? issue.differences[0] ?? "待核实")}<ChevronRight size={14}/></button>)
+      {current && currentReviews?.length ? <Review room={room} roles={roles} proposal={current} reviews={currentReviews}
+        onSend={props.onSend} onLocateEvent={onLocateEvent} />
         : openReviewCount > 0 && sourceEventId ? <button type="button" className="mh-progress-link"
           onClick={()=>onLocateEvent(sourceEventId)}>复核意见 · {openReviewCount} 条待处理<ChevronRight size={14}/></button> : null}
       {preview && <button type="button" className="mh-progress-link mh-settings-toggle" aria-expanded={showDetails}

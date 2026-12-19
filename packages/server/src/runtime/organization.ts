@@ -1,4 +1,4 @@
-import type { ExecutionNode, OrganizationState, RoleProfile } from "@myharness/shared";
+import type { ExecutionNode, OrganizationState, ReviewRequestBinding, RoleProfile } from "@myharness/shared";
 import type { RoomRecord, Store } from "../storage/store.js";
 import type { DeliveryService } from "./delivery-service.js";
 import { DirectTurn } from "./direct-turn.js";
@@ -38,8 +38,8 @@ export class Organization {
   }
 
   async direct(job: Job, role: RoleProfile, prompt: string,
-    { access = "edit", allowActions = true, conditionCheck = false }: { access?: "edit" | "readonly"; allowActions?: boolean; conditionCheck?: boolean } = {}) {
-    return this.directTurn.direct(job, role, prompt, { access, allowActions, conditionCheck });
+    { access = "edit", allowActions = true, conditionCheck = false, reviewBinding }: { access?: "edit" | "readonly"; allowActions?: boolean; conditionCheck?: boolean; reviewBinding?: ReviewRequestBinding } = {}) {
+    return this.directTurn.direct(job, role, prompt, { access, allowActions, conditionCheck, reviewBinding });
   }
 
   async run(job: Job) {

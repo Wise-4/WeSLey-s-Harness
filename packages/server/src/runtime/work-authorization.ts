@@ -1,6 +1,6 @@
 import {
   activeMainlineConstraints, delegationIntent, dialogueText, proposalOptionDetail,
-  type Delegation, type MessageInput, type MessageMedia, type OrganizationState, type RoomConversation,
+  type Delegation, type MessageInput, type MessageMedia, type OrganizationState, type ReviewRequestBinding, type RoomConversation,
   type RoomProposal, type WorkIntent,
 } from "@myharness/shared";
 import { HttpError } from "../errors.js";
@@ -33,24 +33,27 @@ export class WorkAuthorization {
   constructor(private readonly core: RoomCore) {}
 
   runConversation(room: RoomRecord, focus: RoomConversation, prompt: string, previous?: RoomConversation,
-    access: "edit" | "readonly" = "edit", allowActions = true, check?: WorkIntent) {
+    access: "edit" | "readonly" = "edit", allowActions = true, check?: WorkIntent, reviewBinding?: ReviewRequestBinding) {
     const role = this.core.role(focus.roleId);
     const request = this.core.store.roomEvents.getEvent(room.workspaceId, focus.requestEventId);
     const { handoff, handoffWorkspaceOnly } = (request?.payload ?? {}) as { handoff?: MessageInput["handoff"] | true; handoffWorkspaceOnly?: boolean };
     if (handoff && role.id !== room.taskState.team?.astraRoleId) conflict("接手任务的主脑已更换。");
-    const history = this.core.store.roomEvents.conversationReplies(room.id, focus);
-    const sources = [...new Set([focus.anchorEventId, ...(previous ? [previous.requestEventId] : []),
-      ...history.flatMap(reply => [reply.requestEventId, reply.id])])];
+    const history = reviewBinding ? [] : this.core.store.roomEvents.conversationReplies(room.id, focus);
+    const sources = reviewBinding
+      ? [...new Set([focus.anchorEventId, ...reviewBinding.contextEventIds])]
+      : [...new Set([focus.anchorEventId, ...(previous ? [previous.requestEventId] : []),
+        ...history.flatMap(reply => [reply.requestEventId, reply.id])])];
     let completed = false;
     const finished = this.core.begin(room, async job => {
-      job.readOnlySide = access === "readonly" && !check && !handoff &&
+      job.reviewBinding = reviewBinding;
+      job.readOnlySide = !!reviewBinding || access === "readonly" && !check && !handoff &&
         !(request?.payload as MessageInput)?.sourceEventIds?.length && !/复核|审查|评审|review/iu.test(prompt);
       if (handoff) {
         job.handoff = { query: dialogueText(request!.contentText!, role.handle), selection: handoff === true ? undefined : handoff, workspaceOnly: handoffWorkspaceOnly };
         await this.core.organization.direct(job, role, prompt, { access: "readonly", allowActions: false });
       } else {
         job.conversationEventIds = sources;
-        await this.core.organization.direct(job, role, prompt, { access, allowActions, conditionCheck: !!check });
+        await this.core.organization.direct(job, role, prompt, { access, allowActions, conditionCheck: !!check, reviewBinding });
         completed = this.core.active(job) && !job.unverified;
       }
     }, [role.id], focus.requestEventId, true);
