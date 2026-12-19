@@ -43,6 +43,19 @@
 
 复用房间消息入口，字段与证据校验见[主线契约](workflow-and-mcp.md)。`taskState.mainline.reviews[].resolution` 随原房间状态更新，包含结论事件、裁决、摘要、证据、影响及核实角色。通过事件号回查原件，不新增复核轮询或独立状态接口。
 
+### 外部会话
+
+以 `/api/rooms/:id/external-session` 为基址。一个房间最多关联一条线程。入口只接受指定标识，不接受外部命令、地址、凭据或任意适配器。
+
+| 请求 | 行为 |
+| --- | --- |
+| GET 基址 | 只读本地快照 `{session?,excerpts,refreshing}`，不触发外部访问。 |
+| POST 基址 | 仅接收 `{reference}`，值为 `codex://threads/<UUID>` 或 UUID。同一标识不重置快照，换绑清空旧摘录。Web 关联后主动发起首次刷新。 |
+| POST 基址加 `/refresh` | 只读拉取。并发刷新同一绑定时共享在途读取，按位置和内容去重。保留最近 12 条公开摘录。通过 `lastSuccessAt`、`lastIncrement`、`historyChanged`、`partial`、`lastError` 区分结果。读取失败可返回带错误的原快照，HTTP 200 本身不能证明读取成功。 |
+| DELETE 基址 | 解除关联并清理快照。迟到结果不能恢复旧绑定。 |
+
+非法链接返回 400。归档房间只允许查看。未关联刷新、过期绑定或归档写入返回 409。引用编号只属于这份外部快照，不是本房间的事件 ID。不触发消息发送、自动派工、记忆写入或验收通过。
+
 ### 断线补拉与通知
 
 - 房间详情和状态帧携带 `stateRevision` 与服务端投影 `mainlineView`，其中 `goal,stage,constraints,needsDecision,openReviewCount` 分别对应当前目标、阶段、有效约束、待决定标记及未决复核数。工作区活动保留原 `notice`，另带 `attention`，P0 表示需决策或失败，P1 表示阶段交付，P2 表示普通进展。存在开放方案、受阻条件或重启中断时，后续活动仍维持 P0，原事件的 notice 保留。

@@ -39,6 +39,6 @@
 
 ## 回归与完成条件
 
-- 保留[蓝图原话回放](../vision/PRODUCT-BLUEPRINT.md#roadmap)的九个位置。N13/N16 同一委派、N19 问状态、N27 改范围、N67 回主线、N101 长答复、未选项说“去吧”、选 A 并禁止推送、停止但保留方案。摘要、助手答复和派生例句分别标注，原件缺失不能报九条原话全过。
+- 保留[蓝图原话回放](../vision/PRODUCT-BLUEPRINT.md#回放我的原话当前代码究竟识别了什么)的九个位置。N13/N16 同一委派、N19 问状态、N27 改范围、N67 回主线、N101 长答复、未选项说“去吧”、选 A 并禁止推送、停止但保留方案。摘要、助手答复和派生例句分别标注，原件缺失不能报九条原话全过。
 - 各步独立本地提交，同步对应契约。用临时 Git、SQLite、ACP 子进程和 Chrome 串行验证。运行 `pnpm typecheck`、`pnpm --filter @myharness/web build`（主入口 < 500 kB）和受影响专项，最后执行 `pnpm p2:accept --serial`。
 - 真正省下几次转述、查岗和重审，按[真实委托](../vision/PRODUCT-BLUEPRINT.md#measure)记录。自动化通过不代表已测得节省比例。

@@ -11,6 +11,10 @@
 
 行内批注统一保存在 `diff_review_notes`。前端从房间批注接口加载、按版本提交和交办，聊天草稿单独保留。工作区记忆查询统一使用 `GET /memory?scope=workspace&workspaceId=…&query=…`，手动记录使用 `POST /memory/notes`。
 
+### 外部只读快照
+
+`room_external_sessions` 以 `room_id` 为主键，删房级联清理。`generation` 用于在途结果的条件提交，`snapshot_json` 保存绑定、回放摘要、最近成功时间、错误与有限公开摘录。与房间消息、搜索和长期记忆分离。仅守护进程主连接写入。读取在队列外进行，结果提交时再核对房间、归档及绑定。解除后清空快照内容并保留代次，防止同一线程重新绑定后误收旧结果。
+
 ### 工作经验
 
 - `GET /memory/cases?workspaceId=…&beforeId=…&limit=…&archive=active|archived|all` 返回 `{cases:TaskMemory[],beforeId?}`，按最新来源事件倒序，仅一个工作区。`archive` 默认 `active`，已归档来源的工作经验不出现在默认列表，可切换查看；自动接手是显式历史请求，仍可检索已归档任务并标注。默认 12，范围 1–50，`beforeId` 是排除式游标。字段以 [TaskMemory](../../packages/shared/src/memory.ts) 为准。`taskEventId` 绑定该次委托，`sourceEventId` 绑定当前原件，档案和任务分别管理。

@@ -10,6 +10,8 @@ import { inspectRepository } from "../git/git-guard.js";
 import type { RoomRecord, WorkspaceRecord } from "../storage/store.js";
 import type { Store } from "../storage/store.js";
 import type { McpBridgeContract } from "./mcp-actions.js";
+import { ExternalSessionService } from "./external-session-service.js";
+import { codexExternalSessionReader, type ExternalSessionReader } from "./external-session-reader.js";
 import { RoomCore } from "./room-core.js";
 import { RoomLifecycle } from "./room-lifecycle.js";
 import { RoomReview } from "./room-review.js";
@@ -37,8 +39,10 @@ export class RoomRuntime {
   readonly delivery: RoomCore["delivery"];
   readonly terminal: RoomCore["terminal"];
   readonly operatorState: OperatorStateService;
+  readonly externalSessions: ExternalSessionService;
 
-  constructor(readonly store: Store, dataDir: string, mcp: McpBridgeContract) {
+  constructor(readonly store: Store, dataDir: string, mcp: McpBridgeContract,
+    externalSessionReader: ExternalSessionReader = codexExternalSessionReader) {
     let messages: MessageDispatcher | undefined;
     this.core = new RoomCore(store, dataDir, mcp, (roomId) => messages?.drainQueue(roomId));
     this.work = new WorkAuthorization(this.core);
@@ -53,6 +57,12 @@ export class RoomRuntime {
     this.delivery = this.core.delivery;
     this.terminal = this.core.terminal;
     this.operatorState = new OperatorStateService(store, (change) => this.broadcast("operator.state_changed", change));
+    this.externalSessions = new ExternalSessionService({
+      store: store.externalSessions,
+      getRoom: (roomId) => this.core.getRoom(roomId),
+      run: (roomId, command) => this.core.queue.run(roomId, command),
+      reader: externalSessionReader,
+    });
   }
 
   subscribe(listener: (event: WsEnvelope) => void) {
@@ -359,6 +369,11 @@ export class RoomRuntime {
   cancelQueued(roomId: string, id?: string) { return this.messages.cancelQueued(roomId, id); }
   pendingProposal(roomId: string) { return this.work.pendingProposal(roomId); }
 
+  externalSession(roomId: string) { return this.externalSessions.view(roomId); }
+  bindExternalSession(roomId: string, reference: unknown) { return this.externalSessions.bind(roomId, reference); }
+  refreshExternalSession(roomId: string) { return this.externalSessions.refresh(roomId); }
+  unbindExternalSession(roomId: string) { return this.externalSessions.unbind(roomId); }
+
   updateRoom(roomId: string, input: RoomUpdateInput): Promise<RoomRecord> { return this.lifecycle.updateRoom(roomId, input); }
   archivePreview(before: number, workspaceId?: string, roomIds?: string[], docIds?: string[]) {
     return this.lifecycle.archivePreview(before, workspaceId, roomIds, docIds);
@@ -366,8 +381,15 @@ export class RoomRuntime {
   archiveHistory(input: { before: number; workspaceId?: string; roomIds?: string[]; docIds?: string[] }) {
     return this.lifecycle.archiveHistory(input);
   }
-  setRoomArchived(roomId: string, archived: boolean): Promise<RoomRecord> { return this.lifecycle.setRoomArchived(roomId, archived); }
-  deleteRoom(roomId: string): Promise<DeleteResult> { return this.lifecycle.deleteRoom(roomId); }
+  async setRoomArchived(roomId: string, archived: boolean): Promise<RoomRecord> {
+    const room = await this.lifecycle.setRoomArchived(roomId, archived);
+    if (archived) this.externalSessions.invalidate(roomId);
+    return room;
+  }
+  deleteRoom(roomId: string): Promise<DeleteResult> {
+    this.externalSessions.invalidate(roomId);
+    return this.lifecycle.deleteRoom(roomId);
+  }
   dismissNotice(roomId: string): Promise<RoomRecord> { return this.lifecycle.dismissNotice(roomId); }
   recheckProcesses(roomId: string, acknowledgement?: Parameters<RoomLifecycle["recheckProcesses"]>[1]): Promise<RoomRecord> {
     return this.lifecycle.recheckProcesses(roomId, acknowledgement);
@@ -380,5 +402,8 @@ export class RoomRuntime {
   stop(roomId: string): Promise<RoomRecord> { return this.lifecycle.stop(roomId); }
   stopTurn(roomId: string, turnId: string) { return this.lifecycle.stopTurn(roomId, turnId); }
   recover(): Promise<void> { return this.lifecycle.recover(); }
-  close(): Promise<void> { return this.lifecycle.close(); }
+  async close(): Promise<void> {
+    await this.externalSessions.close();
+    await this.lifecycle.close();
+  }
 }

@@ -21,6 +21,7 @@ const tests = [
   "astra-preferences", "astra-handoff", "astra-handoff-browser", "astra-reading-browser", "ux-room-switch-browser", "ux-chat-timeline-browser",
   "directed-review",
   "acceptance-checklist",
+  "external-session",
   "operator-state", "room-sync", "live-diff-watch", "review-web-browser", "vector-single-writer",
 ];
 const root = fileURLToPath(new URL("../", import.meta.url));

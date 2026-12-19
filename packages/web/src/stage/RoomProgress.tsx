@@ -12,6 +12,7 @@ import { LiveElapsed } from "../shared/ActivityRail.js";
 import { latestReceipt, latestTool, liveStatus } from "./work-progress.js";
 import { Review } from "./Review.js";
 import { AcceptanceChecklist } from "./AcceptanceChecklist.js";
+import { ExternalSession } from "./ExternalSession.js";
 import { progressLabel, statusLabels, type ConfigOption, type MessageDraft, type RoomDetail } from "../shared/types.js";
 import "../styles/progress.css";
 
@@ -147,8 +148,12 @@ function acceptanceProgress(view: RoomAcceptanceView, done: boolean) {
   const counts = view.stages.map(stage => acceptanceStageLabels[stage.stage] + " " + stage.passed + "/" + stage.total);
   const localDone = done && view.structured && view.summary.localTotal > 0 && view.summary.localPassed === view.summary.localTotal;
   const firstLater = view.rows.find(row => row.stage !== "local" && row.status !== "passed");
-  const gap = view.summary.gap ?? (localDone && firstLater
-    ? acceptanceStageLabels[firstLater.stage] + acceptanceStatusLabels[firstLater.status] + " 1 项" : undefined);
+  const pending = view.rows.filter(row => row.status !== "passed");
+  const first = pending.find(row => row.stage === "local" && row.status === "failed")
+    ?? pending.find(row => row.stage === "local" && row.status === "pending")
+    ?? pending.find(row => row.stage === "local")
+    ?? pending[0];
+  const gap = first ? acceptanceStatusLabels[first.status] + " · " + (first.item.length > 30 ? first.item.slice(0, 30) + "…" : first.item) : undefined;
   if (localDone && firstLater) {
     const rest = view.stages.filter(stage => stage.stage !== "local")
       .map(stage => acceptanceStageLabels[stage.stage] + " " + stage.passed + "/" + stage.total);
@@ -542,5 +547,6 @@ export function RoomProgress(props: ProgressProps) {
         </button>;
       })}
     </details>}
+    <ExternalSession roomId={room.id} archived={room.archivedAt != null} />
   </div>;
 }

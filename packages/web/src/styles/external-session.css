@@ -1,0 +1,121 @@
+.mh-external-session {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.mh-external-session > summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 13px;
+  list-style: none;
+}
+.mh-external-session > summary::-webkit-details-marker { display: none; }
+.mh-external-session-summary { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mh-external-session-chevron { margin-inline-start: auto; transition: transform .15s ease; }
+.mh-external-session[open] > summary .mh-external-session-chevron { transform: rotate(90deg); }
+.mh-external-session-body { display: grid; gap: 10px; margin-top: 10px; }
+.mh-external-session-label { color: var(--muted); font-size: var(--fs-meta); }
+.mh-external-session-form { display: grid; gap: 7px; }
+.mh-external-session-input {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--outline);
+  border-radius: var(--radius-sm);
+  background: var(--canvas);
+  color: var(--text);
+  padding: 8px 10px;
+  font: 12px var(--mono);
+}
+.mh-external-session-row, .mh-external-session-actions, .mh-external-session-reply-block > header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-width: 0;
+}
+.mh-external-session-source {
+  border: 1px solid var(--outline);
+  border-radius: var(--radius-xs);
+  padding: 1px 6px;
+  color: var(--accent-ink);
+  font-size: var(--fs-meta);
+}
+.mh-external-session-ref {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-size: 12px;
+}
+.mh-external-session-button, .mh-external-session-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border: 1px solid var(--outline);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  padding: 5px 8px;
+  font-size: var(--fs-meta);
+  line-height: 1.2;
+}
+.mh-external-session-icon { padding: 4px; }
+.mh-external-session-button:is(:hover, :focus-visible), .mh-external-session-icon:is(:hover, :focus-visible) {
+  color: var(--accent-ink);
+  border-color: var(--accent);
+}
+.mh-external-session-meta, .mh-external-session-excerpts summary, .mh-external-session-excerpts small {
+  color: var(--muted);
+  font-size: var(--fs-meta);
+}
+.mh-external-session-error, .mh-external-session-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  font-size: var(--fs-meta);
+  line-height: 1.5;
+}
+.mh-external-session-error { color: var(--danger); }
+.mh-external-session-warning { color: var(--warning); }
+.mh-external-session-reply-block { display: grid; gap: 6px; min-width: 0; }
+.mh-external-session-reply-block > header strong { font-size: var(--fs-meta); }
+.mh-external-session-reply {
+  margin: 0;
+  padding: 9px 10px;
+  border-inline-start: 2px solid var(--accent-ink);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 180px;
+  overflow: auto;
+}
+.mh-external-session-excerpts summary { cursor: pointer; }
+.mh-external-session-excerpts summary span { margin-inline-start: 4px; color: var(--faint); font-family: var(--mono); }
+.mh-external-session-excerpts ol { display: grid; gap: 9px; margin: 9px 0 0; padding: 0; list-style: none; }
+.mh-external-session-excerpts li { display: grid; gap: 4px; padding-top: 8px; border-top: 1px solid var(--line); }
+.mh-external-session-excerpts li header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; }
+.mh-external-session-excerpts li header strong { font-size: var(--fs-meta); }
+.mh-external-session-excerpts li header span { color: var(--warning); font-size: 11px; }
+.mh-external-session-excerpts li p {
+  margin: 0;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.mh-external-session-spin { animation: mh-external-session-spin 1s linear infinite; }
+@keyframes mh-external-session-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .mh-external-session-spin { animation: none; }
+  .mh-external-session-chevron { transition: none; }
+}

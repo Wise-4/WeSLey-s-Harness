@@ -5,7 +5,7 @@
 - `pnpm probe:memory` 验证 `node:sqlite` FTS5 的中文短词、英文函数名与工作区隔离。
 - `pnpm probe:git-proc` 在临时 Git 仓库验证干净的 `HEAD` worktree、临时索引快照回退和三代进程树强清。
 - `pnpm probe:acp` 通过 SDK 真连 `agy acp` 与锁定版本的 Codex ACP。有已认证的 `claude` 时也测 Claude Agent ACP。探针使用临时工作目录和合成消息，需要本机登录和可用的模型配额。
-- `pnpm probe:acp --read <thread-id>` 只用 Codex ACP 的 `_session/read` 回放指定线程并输出文本块数量，不打印正文、不加载写会话、不发送提示。它验证本地读取能力，外部材料不会自动进入工作台。
+- `pnpm probe:acp --read <thread-id>` 只用 Codex ACP 的 `_session/read` 回放指定线程并输出文本块数量，不打印正文、不加载写会话、不发送提示。它只验证本地读取能力。工作台的只读入口见[外部会话](../../docs/contracts/api-and-ws.md#外部会话)，须由用户在房间里明确关联。
 
 `agy` 和可选的 `claude` 默认从 `PATH` 启动。可用 `MYHARNESS_AGY_EXECUTABLE` 和 `MYHARNESS_CLAUDE_EXECUTABLE` 指定路径，Windows 上请指向原生 `.exe`。npm ACP 适配器由 Node.js 直接运行各自的 JavaScript 入口。
 

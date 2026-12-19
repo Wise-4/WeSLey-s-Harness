@@ -40,6 +40,7 @@ pnpm p2:accept
 | `node --import tsx scripts/integration/room-command-queue.ts` | 异步屏障验证同房间命令顺序、跨房间并行、重叠批次排序、异常隔离和空闲回收，验证删除与解归档互斥、旁聊退出未确认时的主任务撤销 |
 | `directed-review` | 临时仓库与真实 ACP/MCP 回合验证定向采纳、驳回、补证再核、重复提交、停止和换版晚到 |
 | `acceptance-checklist` | 真实导出缺列与修复、逐项证据、环境边界、版本变更、重启和旧文本清单 |
+| `external-session` | 指定线程只读回放、公开文本过滤、限量摘录、重读与增量、失败保留、归档与解绑、超时和进程回收 |
 | `operator-state` | 默认团队、已读游标、迁移、并发冲突、删除与重启 |
 | `room-sync` | HTTP/WS 游标补拉、版本回退、跨房间边界、目录变化、通知分级、WS 初始化与单连接发送故障隔离、文件接口失效房间和同源校验 |
 | `live-diff-watch` | 编码中真实工作树的变化与删除、合并刷新、订阅隔离、重连与监听释放 |

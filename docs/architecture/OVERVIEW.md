@@ -46,6 +46,12 @@ flowchart LR
 
 [App](../../packages/web/src/app/App.tsx) 组装布局、工作区与房间操作。聊天模块提供时间线、当前活动和历史记录三块内容，由 [AppWorkbench](../../packages/web/src/app/AppWorkbench.tsx) 放入主区和工作台。检查器只上报记录区是否展开，聊天组件持有记录定位所需的本地引用。虚拟滚动、阅读锚点和分页仍由 [时间线窗口](../../packages/web/src/chat/use-timeline-window.ts) 维护。
 
+### 从意见到验收
+
+- [定向复核](../../packages/server/src/runtime/directed-review.ts)沿用房间消息和只读回合，复核角色只提交本轮对应的结论。[进展栏](../../packages/web/src/stage/RoomProgress.tsx)从房间主线读取原意见、结论和证据引用。
+- [验收清单](../../packages/server/src/runtime/acceptance.ts)用候选快照和验收修订核对独立审查事件，投影到 `mainlineView.acceptance`。新旧版本和不同环境的结论不能混用。
+- [外部会话](../../packages/server/src/runtime/external-session-service.ts)只在用户要求时调用 [Codex 读取器](../../packages/server/src/runtime/external-session-reader.ts)。缓存与房间事件隔离，外部文字没有消息发送、授权或记忆写入能力。DSH 仅有读取接口的兼容边界。
+
 ### 房间的写入顺序
 
 [RoomRuntime](../../packages/server/src/runtime/room-runtime.ts) 连接 [命令队列](../../packages/server/src/runtime/room-queue.ts)、[消息分发](../../packages/server/src/runtime/message-dispatcher.ts)、[委托授权](../../packages/server/src/runtime/work-authorization.ts)、[房间生命周期](../../packages/server/src/runtime/room-lifecycle.ts) 和 [状态投影](../../packages/server/src/runtime/room-projection.ts)。附件、Git 和进程等待放在短命令外，返回后再核对房间与授权。跨房间批量归档一次登记目标房间的顺序，事务开始前重新核对资格。

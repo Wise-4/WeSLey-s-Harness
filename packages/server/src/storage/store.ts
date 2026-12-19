@@ -1,4 +1,5 @@
 import { DiffReviewStore } from "./diff-review-store.js";
+import { ExternalSessionStore } from "./external-session-store.js";
 import { MemoryStore } from "./memory-store.js";
 import { OperatorStore } from "./operator-store.js";
 import { QueueStore } from "./queue-store.js";
@@ -25,6 +26,7 @@ export class Store {
   readonly workers: WorkerStore;
   readonly rooms: RoomStore;
   readonly diffReviews: DiffReviewStore;
+  readonly externalSessions: ExternalSessionStore;
   readonly queue: QueueStore;
   readonly roomEvents: RoomEventStore;
   readonly sessions: RoomSessionStore;
@@ -45,6 +47,7 @@ export class Store {
     this.workers = new WorkerStore(this.database);
     this.rooms = new RoomStore(this.database, this.workspaces);
     this.diffReviews = new DiffReviewStore(this.database);
+    this.externalSessions = new ExternalSessionStore(this.database);
     this.queue = new QueueStore(this.database);
     this.roomEvents = new RoomEventStore(this.database, this.tasks, this.hooks);
     this.sessions = new RoomSessionStore(this.database);

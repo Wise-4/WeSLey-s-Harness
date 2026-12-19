@@ -8,6 +8,31 @@ import { messageBodyLimit } from "../storage/attachments.js";
 import { httpNumber, httpString, readJsonBody, respond } from "./http-common.js";
 import { readRoomDirectory, readRoomFile, roomFileError, roomFileLimits, roomFileSource, searchRoomFiles, searchRoomFilesAcross } from "./room-files.js";
 
+async function handleExternalSessionRoutes(
+  runtime: RoomRuntime, request: IncomingMessage, response: ServerResponse, parts: string[],
+): Promise<boolean> {
+  const [, , id, action, key] = parts;
+  if (!id || action !== "external-session") return false;
+  if (request.method === "GET" && parts.length === 4) {
+    return respond(response, 200, runtime.externalSession(id));
+  }
+  if (request.method === "POST" && parts.length === 4) {
+    const body = await readJsonBody(request, 4096);
+    if (!body || typeof body !== "object" || Array.isArray(body)) throw new HttpError(400, "Expected a JSON object");
+    const input = body as Record<string, unknown>;
+    const keys = Object.keys(input);
+    if (keys.length !== 1 || keys[0] !== "reference") throw new HttpError(400, "Only reference is accepted");
+    return respond(response, 200, await runtime.bindExternalSession(id, input.reference));
+  }
+  if (request.method === "POST" && key === "refresh" && parts.length === 5) {
+    return respond(response, 200, await runtime.refreshExternalSession(id));
+  }
+  if (request.method === "DELETE" && parts.length === 4) {
+    return respond(response, 200, await runtime.unbindExternalSession(id));
+  }
+  return false;
+}
+
 async function handleDiffReviewRoutes(
   runtime: RoomRuntime, request: IncomingMessage, response: ServerResponse, parts: string[],
 ): Promise<boolean> {
@@ -285,6 +310,7 @@ export async function handleRoomRoutes(
 ): Promise<boolean> {
   const [, resource, id, action, key] = parts;
   if (resource !== "rooms" || !id) return false;
+  if (action === "external-session") return handleExternalSessionRoutes(runtime, request, response, parts);
   if (action === "diff-review") return handleDiffReviewRoutes(runtime, request, response, parts);
   if (action === "queue" || action === "terminal") return handleRoomQueueRoutes(runtime, request, response, parts);
   if (action === "files" || action === "proposal" || action === "handoff" || action === "history-context" ||

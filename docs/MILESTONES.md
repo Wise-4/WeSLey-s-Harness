@@ -384,3 +384,16 @@ macOS 运行 Node.js 24.10.0、pnpm 11.9.0。类型检查通过，Web 主入口 
 
 - 新任务可冻结四字段清单，右栏先展示目标、进展和待决定事项。独立审查逐项给出观测并回链证据，本地通过不代替其他环境的验收。
 - `acceptance-checklist` 在临时 Git 仓库执行两次命令，退出码均为 0。首次 CSV 缺列，审查要求返工，补列后本地 2/2，预发布和生产保留待验。验证跨版本失效、无效引用、旧字符串兼容和重启。`pnpm typecheck`、构建（376.45 kB）、`astra-workbench-browser`、`v9-conversation-browser`、`v9-collaboration`、`v9-work-plan`、`v9-publication-recovery` 与 `directed-review` 通过。保留旧版标题语义与时间线固定概览。UV 仅回放可核对的摘录及已有派生用例，未将摘要当作九条历史原话。
+
+## 2026-12-19 · 2C Codex 外部会话只读关联
+
+- 每个房间可关联一条 Codex 线程，按需读取公开文字、查看来源或解除关联。仅为 DSH 保留读取接口。进展摘要同时显示首个未通过事项名称。
+- `external-session` 验证跨线程隔离、归档、读取失败、超时回收和换绑或解除后晚到。使用隔离的 Codex 配置与真实线程实测，首次读到 2 条，追加一轮后读到 4 条，新增数为 2。Chrome 贴一次链接，连续读取三次无重复，刷新页面保留关联，解除后清空。外部回复中的“去吧，开始执行”未触发派工。
+
+<a id="phase-2-acceptance"></a>
+## 2026-12-19 · Phase 2 全量验收
+
+- `pnpm typecheck` 与 `pnpm --filter @myharness/web build` 通过。主入口 376.45 kB，gzip 120.13 kB。三包额外启用 `noUnusedLocals` 和 `noUnusedParameters` 检查通过。
+- `pnpm p2:accept --serial` **77/77 通过，0 失败，并发 1，1012.30 秒**。保留原 74 项，新增 `directed-review`、`acceptance-checklist`、`external-session`。另在同一构建用 Chrome 核对三条操作路径。
+- 相对 `2c9e13c`，生产源码 +2,215 / −82，净增 2,133 行。扫描 shared、server、web 共 201 个生产模块，未见循环依赖、跨包相对导入或反向分层依赖。ACP、Git、进程监管和时间线虚拟滚动基础模块未改动。
+- 使用 macOS、隔离临时目录、真实 SQLite、Git 和 ACP 子进程。预发布和生产仅检查状态隔离，未连接真实环境。未实机验证 Windows、DSH 读取或九条完整历史原话，未量化日常节省时间。

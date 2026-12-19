@@ -352,6 +352,11 @@ export const schema = `
   CREATE TRIGGER IF NOT EXISTS memory_fts_delete AFTER DELETE ON memory_items BEGIN
     INSERT INTO memory_fts (memory_fts, rowid, indexed_text) VALUES ('delete', old.id, old.indexed_text);
   END;
+  CREATE TABLE IF NOT EXISTS room_external_sessions (
+    room_id TEXT PRIMARY KEY NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    generation INTEGER NOT NULL DEFAULT 0,
+    snapshot_json TEXT NOT NULL
+  );
 `;
 
 // Add these columns in place so FTS5's external-content rowids remain stable.
