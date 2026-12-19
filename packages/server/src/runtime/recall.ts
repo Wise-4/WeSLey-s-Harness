@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
 import type { MemoryContext, MemoryScopeFilter, ScopedMemoryHit, SemanticState } from "@myharness/shared";
+import type { VectorCandidate } from "../storage/memory-store.js";
 import type { Store } from "../storage/store.js";
 import { visibleMemory } from "../storage/knowledge.js";
 import { sensitive, privateMaterial, reusableHistory } from "../storage/memory-safety.js";
@@ -44,6 +45,9 @@ export class Recall {
   get semanticQueries() { return this.serial; }
   private readonly pending = new Map<number,Pending>();
   private refresh?: NodeJS.Immediate;
+  private readyWaiters: Array<() => void> = [];
+  private changeRevision = 0;
+  private changedFrom: number | null = null;
 
   constructor(private readonly store: Store, dataDir: string) {
     this.dir = process.env.MYHARNESS_EMBEDDING_DIR ?? join(dataDir, "models", "bge-small-zh-v1.5");
@@ -53,39 +57,126 @@ export class Recall {
   private start() {
     const { store, dir } = this;
     this.state = "indexing";
+    this.changeRevision = 0;
+    this.changedFrom = null;
     const worker = this.worker = new Worker(new URL("./semantic-worker.mjs", import.meta.url), {
       workerData: { dir, path: store.dbPath, sensitive: privateMaterial.source, reusableHistory }, execArgv: [],
     });
-    worker.on("message", ({ id, ids, state }) => {
+    worker.on("message", message => this.onWorkerMessage(worker, message));
+    worker.on("error", error => {
       if (worker !== this.worker) return;
-      if (state) this.state = state;
-      else this.pending.get(id)?.(ids);
+      console.warn("本地语义索引不可用，仍可全文检索", error.message);
+      this.detach("unavailable");
+      void worker.terminate();
     });
-    worker.on("error", error => console.warn("本地语义索引不可用，仍可全文检索", error.message));
     worker.on("exit", () => {
       if (worker === this.worker) this.detach("unavailable");
     });
     worker.unref();
-    let from = Infinity;
     store.onKnowledgeChange = id => {
-      if (id) from = Math.min(from, id);
+      if (!this.worker) return;
+      this.changeRevision++;
+      if (id !== undefined) this.changedFrom = this.changedFrom === null ? id : Math.min(this.changedFrom, id);
       this.refresh ??= setImmediate(() => {
         this.refresh = undefined;
-        this.worker?.postMessage({ sync: true, from });
-        from = Infinity;
+        this.sendSync();
       });
     };
     return worker;
+  }
+
+  private sendSync() {
+    if (this.refresh) {
+      clearImmediate(this.refresh);
+      this.refresh = undefined;
+    }
+    const worker = this.worker;
+    if (!worker) return;
+    const from = this.changedFrom;
+    this.changedFrom = null;
+    try {
+      worker.postMessage({ type: "sync", from, revision: this.changeRevision });
+    } catch (error) {
+      console.warn("本地语义索引不可用，仍可全文检索", error instanceof Error ? error.message : String(error));
+      this.detach("unavailable");
+      void worker.terminate();
+    }
+  }
+
+  private onWorkerMessage(worker: Worker, message: unknown) {
+    if (worker !== this.worker || !message || typeof message !== "object") return;
+    const data = message as Record<string, unknown>;
+    if (data.type === "ready") {
+      if (!Number.isSafeInteger(data.revision)) return;
+      if (data.revision === this.changeRevision) {
+        if (this.state === "indexing") this.state = "ready";
+        const waiters = this.readyWaiters;
+        this.readyWaiters = [];
+        for (const send of waiters) send();
+      } else if (typeof data.revision === "number" && data.revision < this.changeRevision) {
+        this.sendSync();
+      }
+      return;
+    }
+    if (data.type === "vectors") {
+      if (!Number.isSafeInteger(data.batchId) || !Array.isArray(data.entries) || data.entries.length > 8) {
+        this.detach("unavailable");
+        void worker.terminate();
+        return;
+      }
+      let result;
+      try {
+        result = this.store.memory.storeVectors(data.entries as VectorCandidate[]);
+      } catch (error) {
+        console.warn("本地语义索引不可用，仍可全文检索", error instanceof Error ? error.message : String(error));
+        this.detach("unavailable");
+        void worker.terminate();
+        return;
+      }
+      try {
+        worker.postMessage({ type: "stored", batchId: data.batchId, ok: result.rejected === 0 });
+      } catch (error) {
+        console.warn("本地语义索引不可用，仍可全文检索", error instanceof Error ? error.message : String(error));
+        this.detach("unavailable");
+        void worker.terminate();
+      }
+      return;
+    }
+    if (data.type === "query-result") {
+      if (!Number.isSafeInteger(data.id) || !Array.isArray(data.ids)) return;
+      const resolve = this.pending.get(data.id as number);
+      if (!resolve) return;
+      const ids = data.ids;
+      if (ids.length > 24) {
+        resolve([]);
+        return;
+      }
+      if (!ids.every(id => Number.isSafeInteger(id) && (id as number) > 0)) {
+        resolve([]);
+        return;
+      }
+      resolve(ids as number[]);
+      return;
+    }
+    if (data.type === "error") {
+      console.warn("本地语义索引不可用，仍可全文检索", typeof data.message === "string" ? data.message : "worker error");
+      this.detach("unavailable");
+      void worker.terminate();
+    }
   }
 
   private detach(state: SemanticState) {
     this.state = state;
     this.worker = undefined;
     clearTimeout(this.idle);
+    this.idle = undefined;
     this.store.onKnowledgeChange = undefined;
     clearImmediate(this.refresh);
     this.refresh = undefined;
-    for (const resolve of this.pending.values()) resolve([]);
+    this.changedFrom = null;
+    for (const resolve of [...this.pending.values()]) resolve([]);
+    this.pending.clear();
+    this.readyWaiters = [];
   }
 
   async close() {
@@ -97,7 +188,14 @@ export class Recall {
   private async nearest(query: Query) {
     // 精确查询、发送消息和打开界面都不启动模型。仅第一条语义查询等待冷加载。
     const cold = this.state === "standby";
-    const worker = this.worker ?? this.start();
+    let worker: Worker;
+    try {
+      worker = this.worker ?? this.start();
+    } catch (error) {
+      console.warn("本地语义索引不可用，仍可全文检索", error instanceof Error ? error.message : String(error));
+      this.detach("unavailable");
+      return [];
+    }
     clearTimeout(this.idle);
     this.idle = setTimeout(() => {
       this.detach("standby");
@@ -105,16 +203,36 @@ export class Recall {
     }, 180_000).unref();
     const id = ++this.serial;
     return new Promise<number[]>(resolve => {
-      const timer = setTimeout(() => finish([]), cold ? 1200 : 300);
+      let settled = false;
+      let waiter: (() => void) | undefined;
+      let timer: NodeJS.Timeout;
       const finish = (ids: number[]) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         this.pending.delete(id);
+        if (waiter) this.readyWaiters = this.readyWaiters.filter(send => send !== waiter);
         resolve(ids);
       };
+      timer = setTimeout(() => finish([]), cold ? 1200 : 300);
       this.pending.set(id, finish);
-      const send = () => { if (this.pending.has(id)) worker.postMessage({ id, ...query }); };
-      if (cold) worker.once("message", send);
-      else send();
+      const send = () => {
+        if (!this.pending.has(id) || worker !== this.worker) return;
+        try {
+          worker.postMessage({ type: "query", id, ...query });
+        } catch (error) {
+          console.warn("本地语义索引不可用，仍可全文检索", error instanceof Error ? error.message : String(error));
+          this.detach("unavailable");
+          void worker.terminate();
+          finish([]);
+        }
+      };
+      if (cold) {
+        waiter = send;
+        this.readyWaiters.push(waiter);
+      } else {
+        send();
+      }
     });
   }
 

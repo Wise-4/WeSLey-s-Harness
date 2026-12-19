@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import type { Page } from "playwright";
 import { startDaemon } from "../../packages/server/src/index.js";
 import { Store } from "../../packages/server/src/storage/store.js";
-import type { WorkerExecutionSnapshot } from "../../packages/shared/src/index.js";
+import type { OperatorState, TeamConfig, WorkerExecutionSnapshot } from "../../packages/shared/src/index.js";
 import { launchTestBrowser } from "./fixtures/test-browser.js";
 
 const web = new URL("../../packages/web/", import.meta.url);
@@ -64,7 +64,7 @@ async function verifyWorkerHistory(page: Page, roomId: string, roleId: string) {
   assert(await history.isHidden());
 }
 
-async function verify(page: Page, repoRoot: string, url: string, origin: string) {
+async function verify(page: Page, repoRoot: string, url: string, origin: string): Promise<TeamConfig> {
   async function register(path: string, body: object): Promise<string> {
     const response = await fetch(url + "/api/" + path, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
@@ -98,7 +98,16 @@ async function verify(page: Page, repoRoot: string, url: string, origin: string)
   assert.equal(await button("保存默认团队").isDisabled(), false);
   await team.getByRole("spinbutton").fill("7");
   await button("保存默认团队").click();
-  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("myharness.team.default")!)), solo);
+  await team.waitFor({ state: "hidden" });
+  const operatorState = async () => {
+    const response = await fetch(url + "/api/operator-state");
+    assert.equal(response.status, 200);
+    return await response.json() as OperatorState;
+  };
+  const savedDefault = await operatorState();
+  assert.deepEqual(savedDefault.defaultTeam, solo);
+  assert.equal(savedDefault.teamRevision, 1);
+  assert.equal(await page.evaluate(() => localStorage.getItem("myharness.team.default")), null);
 
   await page.getByTitle("新建房间").click();
   await page.getByRole("textbox", { name: "房间名称" }).fill("Team test");
@@ -142,6 +151,7 @@ async function verify(page: Page, repoRoot: string, url: string, origin: string)
   await button("取消").click();
   await verifyWorkerHistory(page, roomId!, astraRoleId);
   assert.deepEqual(errors, []);
+  return solo;
 }
 
 const root = await realpath(await mkdtemp(join(tmpdir(), "myharness-team-editor-")));
@@ -153,17 +163,27 @@ try {
   await run("git", ["init", "--initial-branch=main", "--template=", repo]);
   await run("git", ["-C", repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
     "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "initial"]);
-  const daemon = await startDaemon(join(root, "v9"), 0);
+  const dataDir = join(root, "v9");
+  let solo: TeamConfig | undefined;
+  const daemon = await startDaemon(dataDir, 0);
   try {
     const proxy = { target: daemon.url, changeOrigin: true, headers: { origin: daemon.url } };
     const server = await preview({ root: fileURLToPath(web), configFile: false,
       preview: { host: "127.0.0.1", port: 0, proxy: { "/api": proxy, "/ws": { ...proxy, ws: true } } } });
     try {
       const page = await browser.newPage();
-      await verify(page, repo, daemon.url, server.resolvedUrls.local[0]);
+      solo = await verify(page, repo, daemon.url, server.resolvedUrls.local[0]);
       await page.close();
     } finally { await server.close(); }
   } finally { await daemon.close(); }
+  const reopened = await startDaemon(dataDir, 0);
+  try {
+    const response = await fetch(reopened.url + "/api/operator-state");
+    assert.equal(response.status, 200);
+    const state = await response.json() as OperatorState;
+    assert.deepEqual(state.defaultTeam, solo);
+    assert.equal(state.teamRevision, 1);
+  } finally { await reopened.close(); }
   console.log("PASS V9 Astra-only defaults, dual leads and back, Unicode name, versioned worker history");
 } finally {
   await browser?.close();

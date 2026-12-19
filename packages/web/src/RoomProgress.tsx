@@ -135,6 +135,7 @@ function Plan({ proposal, plan, busy, roles, room, onSend, onLocateEvent, onEndT
 }
 
 const phases = { understand: "分析与方案", implement: "实现与整合", verify: "回归验证", audit: "独立审查", accept: "Astra 验收", communicate: "整理结论" };
+const mainlineStages: Record<string, string> = { ...phases, ...statusLabels, astra: "分析与方案", review: "复核", decision: "待决定", done: "已完成", archived: "已归档" };
 const stages = { queued: "排队中", running: "进行中", committed: "待整合", merged: "已整合", conflict: "存在冲突", interrupted: "中断", failed: "失败" };
 const coverage = { functional: "功能", quality: "工程质量", performance: "性能" };
 const verdict = { passed: "已通过", not_applicable: "不适用", unverified: "未验证" };
@@ -432,10 +433,14 @@ export function RoomProgress(props: ProgressProps) {
   const checking = check?.status === "pending";
   const current = preview ?? (active && mainline?.proposal?.eventId === org.conversationPlanEventId ? mainline?.proposal : undefined);
   const chosen = active ? current?.options?.find(item => item.id === org.selectedOptionId) : undefined;
-  const headline = chosen?.label || current?.title || mainline?.goal?.title || (checking ? check.premises[0] : undefined);
+  const summary = room.mainlineView;
+  const headline = preview?.title || chosen?.label || summary?.goal || current?.title || mainline?.goal?.title || (checking ? check.premises[0] : undefined);
   const openIssues = mainline?.reviews.filter(item => item.status === "open" && item.proposalEventId === current?.eventId);
+  const openReviewCount = summary?.openReviewCount ?? openIssues?.length ?? 0;
+  const sourceEventId = current?.eventId ?? mainline?.proposal?.eventId ?? mainline?.goal?.sourceEventId;
   const running = active && !org.decision && !room.taskState.processCheck && ["discussing","coding","auditing"].includes(room.status);
-  const note = running ? org.operatorConstraints?.at(-1) : preview?.unresolved?.[0];
+  const note = running ? (summary?.constraints.at(-1) ?? org.operatorConstraints?.at(-1)) : preview?.unresolved?.[0];
+  const stageLabel = summary?.stage ? mainlineStages[summary.stage] ?? summary.stage : phases[org?.engineering?.stage ?? "understand"];
   const details = <><Activity room={room} roles={roles} onRecords={props.onRecords}/>
     {error && <p className="mh-inspector-error" role="alert">{error} <button type="button" className="mh-progress-link" onClick={reload}>重试</button></p>}
     {loading ? <p className="mh-inspector-empty" role="status">正在核对当前方案…</p>
@@ -451,15 +456,17 @@ export function RoomProgress(props: ProgressProps) {
     {headline && <section className="mh-mainline" aria-label="需求主线">
       <header className="mh-progress-heading">
         <ListChecks size={15}/><span>{checking ? "正在核对前提" : check?.status === "blocked" ? "条件未满足"
-          : preview ? "当前方案" : running ? "Astra · " + phases[org.engineering?.stage ?? "understand"] : "需求主线"}</span>
-        {current && <button className="mh-progress-link" type="button" onClick={()=>onLocateEvent(current.eventId)}>查看原文<ArrowUpRight size={13}/></button>}
+          : preview ? "当前方案" : summary?.needsDecision ? "需要你决定" : running ? "Astra · " + stageLabel : "需求主线"}</span>
+        {sourceEventId && <button className="mh-progress-link" type="button" onClick={()=>onLocateEvent(sourceEventId)}>查看原文<ArrowUpRight size={13}/></button>}
       </header>
       <h2 className="mh-work-goal">{firstMessageLine(headline)}</h2>
       {note && <small>{firstMessageLine(note)}</small>}
       {checking && <p>{check.premises.join("，")}</p>}
       {preview && !chosen && preview.options?.map(opt=><p key={opt.id}><b>{opt.id}</b>{firstMessageLine(opt.label)}</p>)}
-      {openIssues?.map(issue=><button type="button" className="mh-progress-link" key={issue.eventId}
-        onClick={()=>onLocateEvent(issue.eventId)}>复核意见 · {firstMessageLine(issue.impact ?? issue.differences[0] ?? "待核实")}<ChevronRight size={14}/></button>)}
+      {openIssues?.length ? openIssues.map(issue=><button type="button" className="mh-progress-link" key={issue.eventId}
+        onClick={()=>onLocateEvent(issue.eventId)}>复核意见 · {firstMessageLine(issue.impact ?? issue.differences[0] ?? "待核实")}<ChevronRight size={14}/></button>)
+        : openReviewCount > 0 && sourceEventId ? <button type="button" className="mh-progress-link"
+          onClick={()=>onLocateEvent(sourceEventId)}>复核意见 · {openReviewCount} 条待处理<ChevronRight size={14}/></button> : null}
       {preview && <button type="button" className="mh-progress-link mh-settings-toggle" aria-expanded={showDetails}
         onClick={()=>setDetails(!showDetails)}><ChevronRight size={14}/>{showDetails ? "收起执行设置" : "方案详情与分支设置"}</button>}
     </section>}

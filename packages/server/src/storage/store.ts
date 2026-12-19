@@ -1,5 +1,6 @@
 import { DiffReviewStore } from "./diff-review-store.js";
 import { MemoryStore } from "./memory-store.js";
+import { OperatorStore } from "./operator-store.js";
 import { QueueStore } from "./queue-store.js";
 import { RoleStore } from "./role-store.js";
 import { RoomEventStore } from "./room-event-store.js";
@@ -28,6 +29,7 @@ export class Store {
   readonly roomEvents: RoomEventStore;
   readonly sessions: RoomSessionStore;
   readonly memory: MemoryStore;
+  readonly operatorState: OperatorStore;
 
   constructor(readonly dbPath: string) {
     this.database = new StoreDatabase(dbPath);
@@ -47,6 +49,7 @@ export class Store {
     this.roomEvents = new RoomEventStore(this.database, this.tasks, this.hooks);
     this.sessions = new RoomSessionStore(this.database);
     this.memory = new MemoryStore(this.database, this.hooks);
+    this.operatorState = new OperatorStore(this.database);
   }
 
   get onKnowledgeChange(): StoreHooks["onKnowledgeChange"] {

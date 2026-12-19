@@ -30,13 +30,13 @@ flowchart LR
 | 分层 | 核心模块 | 当前职责 | 备注（Phase 1 演进） |
 | --- | --- | --- | --- |
 | **共享层** `packages/shared/src/` | [index.ts](../../packages/shared/src/index.ts) · [mainline.ts](../../packages/shared/src/mainline.ts) · [room.ts](../../packages/shared/src/room.ts) · [conversation-work.ts](../../packages/shared/src/conversation-work.ts) · [delegation.ts](../../packages/shared/src/delegation.ts) | 跨端类型、主线契约、对话意图与委派纯函数（零 Node 依赖） | 包内直接依赖领域模块，跨包统一经 `@myharness/shared`，公共原语位于 `primitives.ts` |
-| **传输层** `packages/server/src/transport/` | [http-server.ts](../../packages/server/src/transport/http-server.ts) · [mcp-bridge.ts](../../packages/server/src/transport/mcp-bridge.ts) · [role-presets.ts](../../packages/server/src/transport/role-presets.ts) · [room-files.ts](../../packages/server/src/transport/room-files.ts) | REST 路由、WS 推送、当轮 MCP 令牌桥接、安全文件浏览与角色预设探测 | HTTP 按资源分发，WS 升级与订阅独立 |
+| **传输层** `packages/server/src/transport/` | [http-server.ts](../../packages/server/src/transport/http-server.ts) · [mcp-bridge.ts](../../packages/server/src/transport/mcp-bridge.ts) · [role-presets.ts](../../packages/server/src/transport/role-presets.ts) · [room-files.ts](../../packages/server/src/transport/room-files.ts) | REST 路由、WS 推送、当轮 MCP 令牌桥接、安全文件浏览与角色预设探测 | [本机访问策略](../../packages/server/src/transport/access-guard.ts) 与 [通知分级](../../packages/server/src/transport/attention-router.ts) 独立 |
 | **编排层** `packages/server/src/runtime/` | [room-runtime.ts](../../packages/server/src/runtime/room-runtime.ts) · [organization.ts](../../packages/server/src/runtime/organization.ts) · [mainline-state.ts](../../packages/server/src/runtime/mainline-state.ts) · [work-proposals.ts](../../packages/server/src/runtime/work-proposals.ts) · [work-plan.ts](../../packages/server/src/runtime/work-plan.ts) | 消息分发、主线维护、提案核对、多阶段工程调度、并行派工、独立审查与发布 | 按房间串行提交命令，耗时操作在队列外进行 |
 | **执行与上下文** `packages/server/src/runtime/` | [turn-runner.ts](../../packages/server/src/runtime/turn-runner.ts) · [work-context.ts](../../packages/server/src/runtime/work-context.ts) · [permission-policy.ts](../../packages/server/src/runtime/permission-policy.ts) · [delivery-service.ts](../../packages/server/src/runtime/delivery-service.ts) | 单回合执行、上下文裁剪、工具权限门禁、Git 交付协调 | 回合按会话准备、MCP、超时、执行与退出核验拆分 |
 | **记忆与检索** `packages/server/src/runtime/` & `storage/` | [retention.ts](../../packages/server/src/runtime/retention.ts) · [turn-memory.ts](../../packages/server/src/runtime/turn-memory.ts) · [recall.ts](../../packages/server/src/runtime/recall.ts) · [task-memory.ts](../../packages/server/src/runtime/task-memory.ts) · [handoff.ts](../../packages/server/src/runtime/handoff.ts) · [memory-profiles.ts](../../packages/server/src/storage/memory-profiles.ts) | 偏好/事实沉淀、本轮权限召回、工作经验聚合、跨会话只读接手 | 详见 [MEMORY-RETRIEVAL.md](MEMORY-RETRIEVAL.md)；待收口为 SQLite 单真相 |
 | **持久化层** `packages/server/src/storage/` | [store.ts](../../packages/server/src/storage/store.ts) · [schema.ts](../../packages/server/src/storage/schema.ts) · [task-index.ts](../../packages/server/src/storage/task-index.ts) · [knowledge.ts](../../packages/server/src/storage/knowledge.ts) | SQLite 建表、原位迁移、事件/房间/队列/知识/工作经验读写 | 各领域使用同一个 StoreDatabase 和事务 |
 | **底层基础设施（稳固，保持）** | [acp/](../../packages/server/src/acp/acp-session-pool.ts) · [git/](../../packages/server/src/git/git-guard.ts) · [process/](../../packages/server/src/process/process-supervisor.ts) | ACP stdio 会话池、Git Worktree 隔离与防脏树保护、跨平台进程树强杀 | **已验证稳固的核心地基，重构期严禁推倒重写** |
-| **前端工作台** `packages/web/src/` | [App.tsx](../../packages/web/src/App.tsx) · [ChatTimeline.tsx](../../packages/web/src/ChatTimeline.tsx) · [Composer.tsx](../../packages/web/src/Composer.tsx) · [Inspector.tsx](../../packages/web/src/Inspector.tsx) · [RoomProgress.tsx](../../packages/web/src/RoomProgress.tsx) · [use-room.ts](../../packages/web/src/use-room.ts) · [use-timeline-window.ts](../../packages/web/src/use-timeline-window.ts) | 三栏工作台、虚拟时间线（稳固）、进展与 Diff 审阅、WS 状态同步 | 待按业务域分目录、拔除定时轮询、收敛全局样式前缀 |
+| **前端工作台** `packages/web/src/` | [App.tsx](../../packages/web/src/App.tsx) · [ChatTimeline.tsx](../../packages/web/src/ChatTimeline.tsx) · [Composer.tsx](../../packages/web/src/Composer.tsx) · [Inspector.tsx](../../packages/web/src/Inspector.tsx) · [RoomProgress.tsx](../../packages/web/src/RoomProgress.tsx) · [use-room.ts](../../packages/web/src/use-room.ts) · [use-timeline-window.ts](../../packages/web/src/use-timeline-window.ts) | 三栏工作台、虚拟时间线（稳固）、进展与 Diff 审阅、WS 状态同步 | 已接入服务端游标与文件变化订阅，待按业务域分目录 |
 
 ---
 
@@ -53,7 +53,7 @@ flowchart LR
 1. **房间主线与授权闭环**：[mainline-state.ts](../../packages/server/src/runtime/mainline-state.ts) 与来源事件在同一 SQLite 事务写入 `TaskState.mainline`（保存目标、有效约束、现行方案、未决复核、当轮授权和条件核对）。[work-proposals.ts](../../packages/server/src/runtime/work-proposals.ts) 校验候选版本与 Git 基线；正式执行由授权纪元（`mandateEpoch`）和验收版本（`acceptanceRevision`）双重保护，防止过期回执或旧操作越权写入。
 2. **隔离执行与真实交付**：[delivery-service.ts](../../packages/server/src/runtime/delivery-service.ts) 与 [git-guard.ts](../../packages/server/src/git/git-guard.ts) 为任务创建受管 worktree，并行子任务从冻结基线独立执行后收回本地 Git 对象合并；守护进程核验验证前后的 HEAD、索引与工作树快照一致，独立审查在私有检出上进行，本地合入默认分支必须经 `git merge-tree` 预检与用户显式确认。
 3. **会话与恢复**：直聊会话记在 `room_dialogue_sessions`，工程写者记在 `room_role_sessions`；独立审查与并行子实例使用隔离会话，不污染写者检查点。主动停止先撤销当轮 MCP 令牌，再通过 [process-supervisor.ts](../../packages/server/src/process/process-supervisor.ts) 核验进程树退出（POSIX 独立进程组 / Windows `taskkill /T /F`）。
-4. **前端渲染与状态同步**：[use-timeline-window.ts](../../packages/web/src/use-timeline-window.ts) 维护虚拟滚动与像素锚点；房间与工作区各用独立 WS 接收增量帧。详见 [api-and-ws.md](../contracts/api-and-ws.md)。
+4. **前端渲染与状态同步**：[use-timeline-window.ts](../../packages/web/src/use-timeline-window.ts) 维护虚拟滚动与像素锚点；房间与工作区各用独立 WS 接收增量帧。断线后使用事件 ID 和持久状态版本补拉；目录变化与可见任务 Diff 通过订阅通知。已读与默认团队由服务端存储。详见 [api-and-ws.md](../contracts/api-and-ws.md)。
 
 ---
 
@@ -70,7 +70,7 @@ flowchart LR
    - 模块体积警戒线：重构后核心业务文件原则上控制在 **600 行以内**，单函数不超过 150 行。
 3. **每房间串行命令队列与单写者存储**
    - 对同一房间的状态变更命令（消息入队、授权、纠偏、停止、恢复、交付）统一进入每房间串行队列，替代分散的手动乐观重读检查。
-   - 守护进程主连接为 SQLite **唯一写者**；禁止子进程/Worker 直接打开第二条可写 `DatabaseSync` 连接（如 `semantic-worker.mjs` 仅负责计算，由主进程统一落库）。
+   - 守护进程主连接为 SQLite **唯一写者**；禁止子进程/Worker 直接打开第二条可写 `DatabaseSync` 连接。语义线程只读扫描与计算，主连接复核后落库。
 4. **SQLite 唯一真相的极简三层记忆演进**
    - 记忆演进收敛为三层：**L1 活主线（目标/约束/验收矩阵/证据指针）**、**L2 经验证经验（仅在验收或分歧裁决后沉淀）**、**L3 偏好与项目规则（数据库表行历史替代磁盘字节偏移撤销）**。逐步淘汰磁盘 Markdown 双写真相。
 5. **面向未来手机同步的 5 条低成本地基约束**

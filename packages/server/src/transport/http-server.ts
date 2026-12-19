@@ -6,6 +6,7 @@ import { bindAddress, errorResponse, pathSegments, respond, validateRequest, typ
 import { handleDeliveryRoutes } from "./http-delivery-routes.js";
 import { handleMaintenanceRoutes } from "./http-maintenance-routes.js";
 import { handleMemoryRoutes } from "./http-memory-routes.js";
+import { handleOperatorRoutes } from "./http-operator-routes.js";
 import { handleRoleRoutes } from "./http-role-routes.js";
 import { handleRoomRoutes } from "./http-room-routes.js";
 import { createHttpRealtime } from "./http-websocket.js";
@@ -36,6 +37,9 @@ async function handleApi(
     case "maintenance":
     case "instructions":
       handled = await handleMaintenanceRoutes(runtime, request, response, url, parts);
+      break;
+    case "operator-state":
+      handled = await handleOperatorRoutes(runtime, request, response, parts);
       break;
     case "workspaces":
       handled = usesWorkspaceDelivery(parts)

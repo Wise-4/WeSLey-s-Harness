@@ -32,6 +32,21 @@
 
 房间写接口先完整解析请求体，再按[房间命令顺序](workflow-and-mcp.md#同房间命令顺序)提交。返回的成功响应对应已接收的状态或入队回执。批量归档在所有涉及房间的前序命令完成后统一复核并提交，不阻塞其他房间。
 
+### 已读状态与默认团队
+
+- `GET /operator-state` 返回 `{readActivity,defaultTeam,teamRevision}`。已读游标按房间 ID 索引，使用属于该房间的可见活动事件 ID。默认团队未设置时为 `null`。
+- `PATCH /operator-state` 接受 `{readActivity?,defaultTeam?,expectedTeamRevision?,importLegacy?}`。常规团队变更携带期望版本，旧版本返回 409。游标只前进，当前端状态落后时不会回退服务端记录。响应包含推进的游标及当前团队和版本。
+- 首次打开可带 `importLegacy:true` 导入现有浏览器的值。已有服务端团队版本时不覆盖，旧游标按房间取最大有效值。仅在成功后清理旧浏览器键。实际变更通过 `workspaceActivity=all` 连接的 `operator.state_changed` 发出。
+
+### 断线补拉与通知
+
+- 房间详情和状态帧携带 `stateRevision` 与服务端投影 `mainlineView`，其中 `goal,stage,constraints,needsDecision,openReviewCount` 分别对应当前目标、阶段、有效约束、待决定标记及未决复核数。工作区活动保留原 `notice`，另带 `attention`，P0 表示需决策或失败，P1 表示阶段交付，P2 表示普通进展。
+- `GET /rooms/:id` 和房间 WS 可同时携带 `afterEventId` 与 `stateRevision`，均为非负安全整数。缺一、重复或非法值返回 400。房间内的事件序号用来判定连续性，事件 ID 允许与别的房间交错。版本回退、跨房间锚点、无效锚点或缺口超过 60 条时返回尾页快照。有效增量含 `sync.mode=incremental`、锚点、截止 ID 和增量事件；无变化时事件可为空。
+- Web 先订阅再以 HTTP 补拉，中间帧缓存到快照合并后按序应用。重启时内存里的 `streamSeq` 可以回到零，不能作为持久游标。切换房间、旧响应晚到、断线补拉均保留历史窗口和已有阅读锚点。
+- `workspace.rooms_changed` 带 `{workspaceId,roomId,action}`，动作包括 `created`、`updated`、`deleted`。客户端在首屏、目录变更、重连与页面恢复可见时按需加载，普通进度不触发固定频率的列表请求。
+- 房间连接可发送 `{"type":"diff.watch","enabled":true}` 订阅当前受管工作树，传 `false` 取消。只在编码期间共享文件监听器。控制帧 `diff.invalidated` 使用 `seq:0` 与 `payload.mandateEpoch`，不消耗业务序号。客户端按需请求 `GET /rooms/:id/diffs?source=task`。系统无法监听时附 `unavailable:true`。仅此时前台可见的编码中 Diff 临时按 4.5 秒刷新，恢复监听、隐藏、离开或结束编码即停止。原 `diff.updated` 帧继续携带完整结果。
+- HTTP 与 WS 握手使用同一[本机访问策略](../../packages/server/src/transport/access-guard.ts)，只接受原有回环主机和同源请求。此阶段未开启局域网访问。
+
 ### Web 客户端
 
 对话窗口只呈现用户输入、公开答复、必要的附件与对话操作。历史提案、后台执行、回归、审批、记忆和错误记录归工作面板。技术结果有同一委托的最终简报时，优先展示对应答复，原始证据可从记录打开。当前回合、接手预览、待拍板和消息队列在工作面板呈现。切换布局不提交请求或修改事件顺序。
@@ -43,7 +58,7 @@
 
 执行树按节点 ID 区分同一角色的并行实例。新派单保留不可变的 `goal`。隔离编辑子任务的 `workerStage`、最近公开活动 `progress` 和产出 `commit` 随房间任务状态持久化；旧记录缺少字段时仍可读取。阶段包括 queued、running、committed、merged、conflict、interrupted 和 failed。committed 表示已有可核验的子任务产出，merged 表示改动已应用于主任务工作树。重连到同一数据目录时读取原房间；独立数据目录各自管理房间。
 
-工作台使用 `taskState.inboxGroup` 分组，在 Diff & 交付按 `organization.nodes[].parentId` 投影执行树。房间快照的 `agentParticipants` 按角色汇总发言数和最近活动时间，包含已翻出消息窗口的参与者。Web 结合实时回合与当前节点展示参与角色。节点详情渲染 Markdown 并折叠长文本。独立子任务 Diff 复用 `GET /rooms/:id/nodes/:nodeId/diff`。文件页复用目录、搜索和预览 API，支持主仓库与任务工作区切换及独立预览。当前拍板卡以快照为准，已选项从成功决策生成的 `human_message` 事件的 `cardId`、可选的 `optionId` 与 `text` 恢复。浏览器保存的新房间默认团队在创建成功后通过现有 `PATCH /rooms/:id` 应用。
+工作台使用 `taskState.inboxGroup` 分组，在 Diff & 交付按 `organization.nodes[].parentId` 投影执行树。房间快照的 `agentParticipants` 按角色汇总发言数和最近活动时间，包含已翻出消息窗口的参与者。Web 结合实时回合与当前节点展示参与角色。节点详情渲染 Markdown 并折叠长文本。独立子任务 Diff 复用 `GET /rooms/:id/nodes/:nodeId/diff`。文件页复用目录、搜索和预览 API，支持主仓库与任务工作区切换及独立预览。当前拍板卡以快照为准，已选项从成功决策生成的 `human_message` 事件的 `cardId`、可选的 `optionId` 与 `text` 恢复。服务端在创建房间的同一操作中使用当前默认团队，已有房间保持自己的团队。
 
 - `GET /rooms/:id/agent-history?roleId=…&scope=task|room&nodeId=…&beforeId=…&limit=…` 返回按事件 ID 倒序的 `{entries,beforeId?}`，默认 12 条，上限 30。nodeId 只用于当前任务，区分同角色并行实例。taskSourceEventId 将同一任务的多次恢复连在一起。旧记录缺少归属时仍可按角色查看。
 - `GET /rooms/:id/agent-history/:eventId` 返回公开正文及已记录的工具摘要，`/diff` 按房间解析保留的子任务或验证引用。新事件 `agent_assigned`、`agent_artifact` 和对应节点状态在同一事务落库。`test_result` 记录可归属的节点。实时回合和首个增量帧可携带 nodeId、requestEventId。

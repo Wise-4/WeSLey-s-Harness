@@ -38,6 +38,10 @@ pnpm p2:accept
 | `wave3-room-search.ts` | SQLite 旧库回填和增量索引、跨工作区隔离、归档写入 409、恢复输入、直达归档原文与相邻消息、二次跳转、Worker 按需启停、取消旧请求和失败后显式重试 |
 | `wave3-primary-sessions.ts` | 换端口跨波次的 ACP 会话 ID、只读终审隔离、稳定工作树切换、跨波次配置更新与旧目录保护、Chromium 手动重置 |
 | `node --import tsx scripts/integration/room-command-queue.ts` | 异步屏障验证同房间命令顺序、跨房间并行、重叠批次排序、异常隔离和空闲回收 |
+| `operator-state` | 默认团队、已读游标、迁移、并发冲突、删除与重启 |
+| `room-sync` | HTTP/WS 游标补拉、版本回退、跨房间边界、目录变化、通知分级和同源校验 |
+| `live-diff-watch` | 编码中真实工作树的变化与删除、合并刷新、订阅隔离、重连与监听释放 |
+| `vector-single-writer` | 真实 SQLite 的写回和原文校验，固定向量只测落库。实际模型另用 `scripts/probes/probe-recall.ts` |
 | `pnpm probe:acp` | 连接本机已认证订阅 CLI，验证实际适配器能力 |
 
 普通集成测试使用本地确定性 ACP 子进程、隔离的 Git 仓库和 SQLite。商业模型探针与 Windows 桌面实机验收单独记录。

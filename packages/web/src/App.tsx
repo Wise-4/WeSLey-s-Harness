@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeftRight, GripVertical, Type } from "lucide-react";
 import { AlertTriangle, ArrowLeft, Check, ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleAlert, Command, Ellipsis, FolderGit2, FolderOpen, GitBranch, GitMerge, Menu, MessageSquare, Network, PanelLeftOpen, PanelRight, Play, RefreshCw, RotateCcw, Search, Square, Terminal, X } from "lucide-react";
-import { isRoomActivity, type DecisionInput, type DeleteResult, type GitSnapshot, type PreviousProcessAcknowledgement, type RoleProfile,
+import { isRoomActivity, type DecisionInput, type DeleteResult, type GitSnapshot, type OperatorStateChange, type PreviousProcessAcknowledgement, type RoleProfile,
   type DeliveryPreview, type DeliveryResult, type RoomActivityUpdate, type RoomResumeInput, type RoomStatus, type StopTurnResult, type TeamConfig, type WorkspaceSettingsUpdate, type WsEnvelope } from "@myharness/shared";
 import type { SearchSelection } from "./RoomSearch.js";
 import { api, ApiError, errorText, roomPath, workspacePath, workspaceRooms } from "./api.js";
@@ -9,7 +9,7 @@ import type { ChatDisplay, CollapseAllSignal } from "./timeline-types.js";
 import type { ComposerHandle } from "./Composer.js";
 import type { StageRequest } from "./Inspector.js";
 import type { DialogRequest } from "./dialog-types.js";
-import { readDefaultTeam, readOperatorProfile, readPreference, readPreferenceObject, readSidebarCollapsed,
+import { readOperatorProfile, readPreference, readPreferenceObject, readSidebarCollapsed,
   saveOperatorProfile, savePreference, saveSidebarCollapsed, type OperatorProfile } from "./preferences.js";
 import { RoomNotificationButtons, RoomNotificationToast, useRoomNotifications } from "./RoomNotifications.js";
 import { forgetRoomDraft } from "./room-drafts.js";
@@ -19,6 +19,7 @@ import { roomHeadline, statusLabels, type MemorySource, type MessageDraft, type 
   type RoomDetail, type RoomEvent, type RoomSummary, type Workspace } from "./types.js";
 import { useRoom } from "./use-room.js";
 import { useProposal } from "./use-proposal.js";
+import { useOperatorState } from "./use-operator-state.js";
 
 const chatDisplayKey = "myharness.v8.chat-display";
 const chatDisplays: ReadonlyArray<{ id: ChatDisplay; label: string; title: string }> = [
@@ -42,16 +43,6 @@ const Inspector = lazy(() => import("./Inspector.js").then(({ Inspector }) => ({
 const CommandPalette = lazy(() => import("./CommandPalette.js"));
 const TerminalDrawer = lazy(() => import("./TerminalDrawer.js"));
 interface Selection { workspaceId?: string; roomId?: string; archived?: boolean; searchResult?: boolean }
-const readActivityKey = "myharness.rooms.read-activity";
-
-function readRoomActivity(): Record<string, number> {
-  const activity: Record<string, number> = {};
-  for (const [id, value] of Object.entries(readPreferenceObject(readActivityKey))) {
-    if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) activity[id] = value;
-  }
-  return activity;
-}
-
 type ObservedActivity = RoomActivityUpdate & { received: number };
 
 function mergeRoomActivity(room: RoomSummary, activity: ObservedActivity | undefined, after = 0): RoomSummary {
@@ -260,7 +251,9 @@ export function App() {
   const [roomsError, setRoomsError] = useState("");
   const [roomsAttempt, setRoomsAttempt] = useState(0);
   const roomListRevision = useRef(0);
-  const [readActivity, setReadActivity] = useState(readRoomActivity);
+  const roomListSync = useRef<{ reload(): void; cancel(): void } | undefined>(undefined);
+  const operatorState = useOperatorState();
+  const { readActivity, markRead, refresh: refreshOperatorState, applyChange: applyOperatorStateChange } = operatorState;
   const [dialog, setDialog] = useState<DialogRequest>();
   // 收窄时保留显式打开的工作面板。操作抽屉不改变桌面的开合状态。
   const [desktopPanel, setDesktopPanel] = useState<boolean>();
@@ -324,6 +317,34 @@ export function App() {
   const documentTitle = room?.title ?? selectedRoom?.title;
   const notifications = useRoomNotifications(roomId, documentTitle ? `${documentTitle} · Straw` : "Straw", readActivity, openRoomNotice);
   const observeRoomActivity = useEffectEvent(notifications.observe);
+  const refreshWorkspaceCatalog = useEffectEvent(async () => {
+    if (!catalogReady) {
+      setCatalogAttempt((value) => value + 1);
+      return;
+    }
+    try {
+      setWorkspaces(await api<Workspace[]>("/workspaces"));
+    } catch {
+      // Keep the current catalog while the daemon is unreachable.
+    }
+  });
+  const onActivityReconnect = useEffectEvent(() => {
+    void refreshOperatorState();
+    void refreshWorkspaceCatalog();
+    setRoomsAttempt((value) => value + 1);
+  });
+  const onOperatorStateChange = useEffectEvent((change: OperatorStateChange) => {
+    applyOperatorStateChange(change);
+  });
+  const onWorkspaceRoomsChanged = useEffectEvent((workspace: string, room: string, action?: string) => {
+    if (action === "deleted" && room) {
+      workspaceActivity.current.delete(room);
+      setRoomLists((current) => current?.workspaceId === workspace && current.rooms.some(({ id }) => id === room)
+        ? { ...current, rooms: current.rooms.filter(({ id }) => id !== room) } : current);
+    }
+    if (workspace !== workspaceId) return;
+    setRoomsAttempt((value) => value + 1);
+  });
   const busy = !!room?.openingHistory || !!roomId && busyRooms.has(roomId);
   const visibleRoom = useRef(roomId);
 
@@ -349,15 +370,12 @@ export function App() {
     if (!roomId || !observedActivity) return;
     const read = () => {
       if (document.visibilityState === "hidden") return;
-      setReadActivity((current) => observedActivity > (current[roomId] ?? 0) ? { ...current, [roomId]: observedActivity } : current);
+      markRead(roomId, observedActivity);
     };
     read();
     document.addEventListener("visibilitychange", read);
     return () => document.removeEventListener("visibilitychange", read);
-  }, [roomId, observedActivity]);
-  useEffect(() => {
-    savePreference(readActivityKey, readActivity);
-  }, [readActivity]);
+  }, [roomId, observedActivity, markRead]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -379,6 +397,8 @@ export function App() {
     let retry: number | undefined;
     let socket: WebSocket | undefined;
     let closed = false;
+    let opened = false;
+    let failed = false;
     function connectActivity() {
       const url = new URL("/ws", window.location.href);
       url.protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -386,6 +406,11 @@ export function App() {
       const client = new WebSocket(url);
       socket = client;
       const sequences = new Map<string, number>();
+      client.onopen = () => {
+        if (opened || failed) onActivityReconnect();
+        opened = true;
+        failed = false;
+      };
       client.onmessage = ({ data }) => {
         if (closed || socket !== client || typeof data !== "string") return;
         let envelope: WsEnvelope;
@@ -395,6 +420,15 @@ export function App() {
         if (envelope?.type === "workspace.removed") {
           const removed = (envelope.payload as { workspaceId?: string } | undefined)?.workspaceId;
           if (removed) setWorkspaces((current) => current.filter(({ id }) => id !== removed));
+          return;
+        }
+        if (envelope?.type === "workspace.rooms_changed") {
+          const payload = envelope.payload as { workspaceId?: string; roomId?: string; action?: string } | undefined;
+          if (payload?.workspaceId) onWorkspaceRoomsChanged(payload.workspaceId, payload.roomId ?? "", payload.action);
+          return;
+        }
+        if (envelope?.type === "operator.state_changed") {
+          onOperatorStateChange(envelope.payload as OperatorStateChange);
           return;
         }
         if (envelope?.type !== "workspace.room_activity") return;
@@ -411,6 +445,7 @@ export function App() {
         } : current);
       };
       client.onclose = () => {
+        failed = true;
         if (!closed && socket === client) retry = window.setTimeout(connectActivity, 4000);
       };
     }
@@ -424,12 +459,32 @@ export function App() {
   }, [catalogReady]);
 
   useEffect(() => {
+    const restore = () => {
+      if (document.visibilityState === "hidden") {
+        roomListSync.current?.cancel();
+        return;
+      }
+      void refreshWorkspaceCatalog();
+      roomListSync.current?.reload();
+    };
+    document.addEventListener("visibilitychange", restore);
+    return () => document.removeEventListener("visibilitychange", restore);
+  }, []);
+
+  useEffect(() => {
     setRoomsError("");
-    if (!workspaceId) return;
+    if (!workspaceId) {
+      roomListSync.current = undefined;
+      return;
+    }
     let request: AbortController | undefined;
-    let timer: number | undefined;
+    let pendingReload = false;
     function load() {
-      if (request || document.visibilityState === "hidden") return;
+      if (document.visibilityState === "hidden" || request) {
+        pendingReload = true;
+        return;
+      }
+      pendingReload = false;
       const controller = new AbortController();
       const revision = roomListRevision.current;
       const activityAtStart = receivedActivity.current;
@@ -443,24 +498,28 @@ export function App() {
         }
       }).catch((error: unknown) => {
         if (!controller.signal.aborted && roomListRevision.current === revision) setRoomsError(errorText(error));
-      }).finally(() => { if (request === controller) request = undefined; });
+      }).finally(() => {
+        if (request === controller) request = undefined;
+        if (pendingReload && !controller.signal.aborted) load();
+      });
     }
-    function updatePolling() {
-      window.clearInterval(timer);
-      if (document.visibilityState === "hidden") {
+    function reload() {
+      pendingReload = true;
+      load();
+    }
+    roomListSync.current = {
+      reload,
+      cancel() {
+        pendingReload = false;
         request?.abort();
         request = undefined;
-        return;
-      }
-      load();
-      timer = window.setInterval(load, 5700);
-    }
-    updatePolling();
-    document.addEventListener("visibilitychange", updatePolling);
+      },
+    };
+    reload();
     return () => {
+      if (roomListSync.current?.reload === reload) roomListSync.current = undefined;
       request?.abort();
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", updatePolling);
+      pendingReload = false;
     };
   }, [workspaceId, archivesOpen, roomsAttempt]);
 
@@ -671,16 +730,7 @@ export function App() {
 
   async function createRoom(title: string, projectRoot?: string) {
     if (!workspaceId) return;
-    let created = await api<RoomSummary>(workspaceRooms(workspaceId), { body: { title, projectRoot } });
-    const team = readDefaultTeam();
-    if (team) {
-      try {
-        created = await api<RoomSummary>(roomPath(created.id), { method: "PATCH", body: { team } });
-      } catch (error) {
-        setAlert({ tone: "error", roomId: created.id, text: `房间已创建，应用默认团队失败。 ${errorText(error)}`,
-          action: { label: "配置团队", run: () => setDialog({ kind: "team", room: created }) } });
-      }
-    }
+    const created = await api<RoomSummary>(workspaceRooms(workspaceId), { body: { title, projectRoot } });
     setRoomLists((current) => ({
       workspaceId, includesArchive: current?.workspaceId === workspaceId && current.includesArchive,
       rooms: [created, ...(current?.workspaceId === workspaceId ? current.rooms.filter(({ id }) => id !== created.id) : [])],
@@ -1115,6 +1165,8 @@ export function App() {
         {profileOpen && <ProfileDialog profile={profile} onClose={() => setProfileOpen(false)}
           onSave={(next) => { setProfile(saveOperatorProfile(next)); setProfileOpen(false); }} />}
         {dialog && <Dialogs dialog={dialog} roles={roles} presets={presets} workspaces={workspaces} workspace={workspace} room={room} onClose={() => setDialog(undefined)}
+            operatorStateReady={operatorState.ready} defaultTeam={operatorState.defaultTeam} teamRevision={operatorState.teamRevision}
+            onSaveDefaultTeam={operatorState.saveDefaultTeam}
             onRegisterWorkspace={registerWorkspace} onCreateRoom={createRoom} onSaveRole={saveRole} onOverrideRole={overrideRole} onResetRoleSession={resetRoleSession}
             onRenameRoom={renameRoom} onDeleteRoom={deleteRoom} onDeleteRole={deleteRole}
             onDetachProcesses={async (id, acknowledgement) => {

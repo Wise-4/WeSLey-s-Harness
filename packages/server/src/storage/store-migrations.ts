@@ -53,6 +53,7 @@ export function migrateStore(database: StoreDatabase): void {
     const roomFields = new Set(database.prepare("PRAGMA table_info(rooms)").all().map(({ name }) => name));
     if (!roomFields.has("archived_at")) database.exec("ALTER TABLE rooms ADD COLUMN archived_at INTEGER");
     if (!roomFields.has("project_root")) database.exec("ALTER TABLE rooms ADD COLUMN project_root TEXT");
+    if (!roomFields.has("state_revision")) database.exec("ALTER TABLE rooms ADD COLUMN state_revision INTEGER NOT NULL DEFAULT 0");
     database.exec(`UPDATE rooms SET project_root = (SELECT repo_root FROM workspaces WHERE id = rooms.workspace_id)
       WHERE project_root IS NULL`);
     database.exec(`INSERT INTO workspace_projects (workspace_id, repo_root, name, default_branch, settings_json, position, created_at)

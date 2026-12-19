@@ -19,3 +19,4 @@ export * from "./work-context.js";
 export * from "./worker-evidence.js";
 export * from "./memory-evidence.js";
 export * from "./task-memory.js";
+export * from "./operator-state.js";

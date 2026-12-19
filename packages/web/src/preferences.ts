@@ -1,5 +1,3 @@
-import type { TeamConfig } from "@myharness/shared";
-
 export interface OperatorProfile {
   name: string;
   avatar?: string;
@@ -7,7 +5,6 @@ export interface OperatorProfile {
 
 const operatorProfileKey = "myharness.operator.profile";
 const sidebarCollapsedKey = "myharness.sidebar.collapsed";
-const defaultTeamKey = "myharness.team.default";
 
 export const defaultOperatorProfile: OperatorProfile = { name: "你" };
 
@@ -28,6 +25,13 @@ export function savePreference(key: string, value: string | number | boolean | o
   try {
     localStorage.setItem(key, typeof value === "object" ? JSON.stringify(value) : String(value));
   } catch {
+    // Preferences stay in memory for this page when storage is unavailable.
+  }
+}
+
+export function removePreference(key: string): void {
+  try { localStorage.removeItem(key); }
+  catch {
     // Preferences stay in memory for this page when storage is unavailable.
   }
 }
@@ -59,18 +63,4 @@ export function readSidebarCollapsed(): boolean {
 
 export function saveSidebarCollapsed(collapsed: boolean): void {
   savePreference(sidebarCollapsedKey, collapsed ? "1" : "0");
-}
-
-export function readDefaultTeam(): TeamConfig | undefined {
-  const { neonRoleId, astraRoleId, subagentRoleIds, maxConcurrency } = readPreferenceObject(defaultTeamKey);
-  if (neonRoleId !== undefined && (typeof neonRoleId !== "string" || !neonRoleId || neonRoleId === astraRoleId)) return;
-  if (typeof astraRoleId === "string" && astraRoleId && Array.isArray(subagentRoleIds) &&
-    subagentRoleIds.every((id) => typeof id === "string") && typeof maxConcurrency === "number" && Number.isSafeInteger(maxConcurrency) && maxConcurrency > 0) {
-    return { ...(neonRoleId && { neonRoleId }), astraRoleId, subagentRoleIds, maxConcurrency };
-  }
-}
-
-export function saveDefaultTeam(team: TeamConfig): void {
-  // The settings dialog must report a failed save for future rooms.
-  localStorage.setItem(defaultTeamKey, JSON.stringify(team));
 }

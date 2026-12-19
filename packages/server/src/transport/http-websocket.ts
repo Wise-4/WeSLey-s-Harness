@@ -1,34 +1,22 @@
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
-import { isRoomActivity, type RoomActivityUpdate, type RoomEvent, type RoomRecord, type RoomStateChanged, type WsEnvelope } from "@myharness/shared";
+import { isRoomActivity, type RoomActivityUpdate, type RoomEvent, type RoomStateChanged, type RoomSyncCursor,
+  type WorkspaceRoomsChanged, type WsEnvelope } from "@myharness/shared";
 import { HttpError } from "../errors.js";
+import { resolveRoomEventSync } from "../runtime/room-projection.js";
 import type { RoomRuntime } from "../runtime/room-runtime.js";
-import { errorResponse, maxBodySize, rejectUpgrade, validateRequest } from "./http-common.js";
-
-const expectedPauses = new Set(["Stopped by operator", "Turn stopped by operator", "Turn restored", "Daemon is shutting down"]);
-
-function activityNotice(room: RoomRecord, event?: RoomEvent): RoomActivityUpdate["notice"] {
-  switch (event?.kind) {
-    case "decision_requested": return "approval";
-    case "briefing":
-      return room.taskState.organization?.evidence && room.taskState.finalCommitSha ? "delivery" : "completed";
-    case "quota_exhausted": return "failure";
-    case "agent_message": {
-      const turn = event.payload as { sideDiscussion?: boolean; stopReason?: string } | undefined;
-      if (turn?.sideDiscussion && turn.stopReason === "end_turn") return "reply";
-      break;
-    }
-    case "paused":
-      if ((event.payload as { sideDiscussion?: boolean } | undefined)?.sideDiscussion) return "reply_failed";
-      if ((room.status === "paused" || room.status === "needs_check") && !expectedPauses.has(event.contentText ?? "")) return "failure";
-  }
-}
+import { validateRequest } from "./access-guard.js";
+import { AttentionRouter } from "./attention-router.js";
+import { DiffWatchHub } from "./diff-watch.js";
+import { errorResponse, httpNumber, maxBodySize, rejectUpgrade } from "./http-common.js";
 
 export function createHttpRealtime(runtime: RoomRuntime, getPort: () => number) {
   const sockets = new WebSocketServer({ noServer: true, maxPayload: maxBodySize });
   const subscriptions = new Map<WebSocket, string>();
   const workspaceSubscriptions = new Map<WebSocket, string | null>();
+  const attention = new AttentionRouter();
+  const diffWatch = new DiffWatchHub(runtime);
   let unsubscribe: (() => void) | undefined;
 
   function upgrade(request: IncomingMessage, socket: Duplex, head: Buffer): void {
@@ -42,16 +30,42 @@ export function createHttpRealtime(runtime: RoomRuntime, getPort: () => number) 
       if ((workspaceActivity !== null && !allWorkspaces) || Number(!!roomId) + Number(!!workspaceId) + Number(allWorkspaces) !== 1) {
         throw new HttpError(400, "Specify exactly one roomId, workspaceId, or workspaceActivity=all");
       }
+      const afterValues = url.searchParams.getAll("afterEventId");
+      const revisionValues = url.searchParams.getAll("stateRevision");
+      if ((afterValues.length === 0) !== (revisionValues.length === 0)) {
+        throw new HttpError(400, "afterEventId and stateRevision must be provided together");
+      }
+      let cursor: RoomSyncCursor | undefined;
+      if (afterValues.length) {
+        if (!roomId) throw new HttpError(400, "Room cursors require roomId");
+        if (afterValues.length !== 1 || revisionValues.length !== 1) throw new HttpError(400, "Duplicate room sync cursor");
+        cursor = {
+          afterEventId: httpNumber(afterValues[0]!, "afterEventId", 0),
+          stateRevision: httpNumber(revisionValues[0]!, "stateRevision", 0),
+        };
+      }
       const room = roomId ? runtime.getRoom(roomId) : undefined;
       if (workspaceId && !runtime.store.workspaces.getWorkspace(workspaceId)) throw new HttpError(404, "Workspace not found");
       sockets.handleUpgrade(request, socket, head, (client) => {
         client.on("error", () => client.terminate());
         if (room) {
           subscriptions.set(client, room.id);
-          client.once("close", () => subscriptions.delete(client));
+          const release = () => {
+            subscriptions.delete(client);
+            diffWatch.unsubscribe(room.id, client);
+          };
+          client.once("close", release);
+          client.once("error", release);
+          diffWatch.listen(room.id, client);
           const current = runtime.getRoom(room.id);
+          const synced = cursor ? resolveRoomEventSync(runtime.store, current, cursor) : undefined;
           const initial: WsEnvelope = { type: "room.state_changed", roomId: room.id, seq: 0, ts: Date.now(),
-            payload: { ...runtime.roomState(current), archivedAt: current.archivedAt } };
+            payload: {
+              ...runtime.roomState(current), archivedAt: current.archivedAt,
+              ...(synced && { sync: synced.sync, events: synced.events,
+                ...(synced.historyContext && { historyContext: synced.historyContext }),
+                ...(synced.hasMoreEvents !== undefined && { hasMoreEvents: synced.hasMoreEvents }) }),
+            } };
           client.send(JSON.stringify(initial));
         } else {
           workspaceSubscriptions.set(client, allWorkspaces ? null : workspaceId);
@@ -72,9 +86,32 @@ export function createHttpRealtime(runtime: RoomRuntime, getPort: () => number) 
     unsubscribe = runtime.subscribe((envelope) => {
       let encoded: string | undefined;
       if (envelope.type === "workspace.removed") {
+        const workspaceId = (envelope.payload as { workspaceId?: string }).workspaceId;
+        if (workspaceId) {
+          for (const roomId of new Set(subscriptions.values())) {
+            if (runtime.store.rooms.getRoom(roomId)?.workspaceId === workspaceId) diffWatch.dropRoom(roomId);
+          }
+        }
         const frame = JSON.stringify(envelope);
         for (const client of subscriptions.keys()) if (client.readyState === WebSocket.OPEN) client.send(frame);
         for (const client of workspaceSubscriptions.keys()) if (client.readyState === WebSocket.OPEN) client.send(frame);
+        return;
+      }
+      if (envelope.type === "workspace.rooms_changed") {
+        const payload = envelope.payload as WorkspaceRoomsChanged;
+        if (payload.action === "deleted") diffWatch.dropRoom(payload.roomId);
+        else if (payload.action === "updated") diffWatch.reconcile(payload.roomId);
+        const frame = JSON.stringify(envelope);
+        for (const [client, workspaceId] of workspaceSubscriptions) {
+          if ((workspaceId === null || workspaceId === payload.workspaceId) && client.readyState === WebSocket.OPEN) client.send(frame);
+        }
+        return;
+      }
+      if (envelope.type === "operator.state_changed") {
+        const frame = JSON.stringify(envelope);
+        for (const [client, workspaceId] of workspaceSubscriptions) {
+          if (workspaceId === null && client.readyState === WebSocket.OPEN) client.send(frame);
+        }
         return;
       }
       for (const [client, roomId] of subscriptions) {
@@ -82,17 +119,20 @@ export function createHttpRealtime(runtime: RoomRuntime, getPort: () => number) 
           client.send(encoded ??= JSON.stringify(envelope));
         }
       }
+      if (envelope.type === "room.state_changed" && envelope.roomId) diffWatch.reconcile(envelope.roomId);
       if (!workspaceSubscriptions.size) return;
       const event = envelope.type === "event.appended" ? envelope.payload as RoomEvent : undefined;
       if (envelope.type !== "room.state_changed" && (!event || !isRoomActivity(event))) return;
       const room = runtime.store.rooms.getRoom(envelope.roomId);
       if (!room) return;
       const summary = envelope.type === "room.state_changed" ? envelope.payload as RoomStateChanged : runtime.roomSummary(room);
+      const routed = attention.route(room, event);
       const activity: WsEnvelope<RoomActivityUpdate> = {
         ...envelope, type: "workspace.room_activity",
         payload: { workspaceId: room.workspaceId, title: room.title, status: room.status, inboxGroup: summary.taskState.inboxGroup, displayState: summary.displayState,
+          mainlineView: summary.mainlineView ?? runtime.roomSummary(room).mainlineView,
           archivedAt: room.archivedAt ?? null, updatedAt: Math.max(room.updatedAt, event?.createdAt ?? 0),
-          lastActivityId: event?.id, notice: activityNotice(room, event) },
+          lastActivityId: event?.id, ...routed },
       };
       let activityFrame: string | undefined;
       for (const [client, workspaceId] of workspaceSubscriptions) {
@@ -107,6 +147,7 @@ export function createHttpRealtime(runtime: RoomRuntime, getPort: () => number) 
     runtime.store.onCandidatesChanged = undefined;
     unsubscribe?.();
     unsubscribe = undefined;
+    diffWatch.close();
     for (const client of sockets.clients) client.terminate();
     sockets.close();
   }

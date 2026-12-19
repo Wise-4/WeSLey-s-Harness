@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { dialogueText, type KnowledgeDoc, type KnowledgeDocIndex, type MemoryCandidate, type MemoryContext,
   type MemoryProfileEvidence, type MemoryScopeFilter, type MemorySectionResult, type MemorySectionSelector,
   type RoomEvent, type ScopedMemoryHit } from "@myharness/shared";
@@ -28,6 +28,20 @@ const knowledgeDocColumns = `doc.id AS docId, doc.scope, doc.workspace_id AS wor
   doc.content_hash AS contentHash, doc.updated_at AS updatedAt, doc.archived_at AS archivedAt,
   (SELECT COUNT(*) FROM memory_items WHERE doc_id = doc.id) AS sectionCount`;
 const memoryPageSize = (limit: number) => Math.max(0, Math.min(100, limit));
+
+export interface VectorCandidate {
+  kind: "item" | "event";
+  sourceId: number;
+  model: string;
+  digest: string;
+  dimensions: number;
+  embedding: Float32Array;
+}
+
+export interface VectorStoreResult {
+  accepted: number;
+  rejected: number;
+}
 
 export class MemoryStore {
   constructor(private readonly database: StoreDatabase, private readonly hooks: StoreHooks) { }
@@ -330,6 +344,39 @@ export class MemoryStore {
     const visible = visibleMemory(context, "all", "item");
     return !!this.database.statement(`DELETE FROM memory_items AS item WHERE item.id = ? AND ${visible.sql}
       AND (item.doc_id IS NULL OR item.doc_id NOT LIKE ?)`).run(id, ...visible.values, memoryProfileDocPrefix + "%").changes;
+  }
+
+  // Worker 只计算向量；主连接在同一事务内重新核对当前原文与可复用条件后再写缓存。
+  storeVectors(candidates: readonly VectorCandidate[]): VectorStoreResult {
+    for (const candidate of candidates) {
+      if (!candidate || !Number.isSafeInteger(candidate.sourceId) || candidate.sourceId <= 0 ||
+          (candidate.kind !== "item" && candidate.kind !== "event") ||
+          typeof candidate.model !== "string" || !candidate.model || typeof candidate.digest !== "string" ||
+          !Number.isSafeInteger(candidate.dimensions) || candidate.dimensions <= 0 ||
+          !(candidate.embedding instanceof Float32Array) || candidate.embedding.length !== candidate.dimensions) {
+        throw new Error("Invalid memory vector candidate");
+      }
+    }
+    if (!candidates.length) return { accepted: 0, rejected: 0 };
+    return this.database.transaction(() => {
+      const insert = this.database.statement(`INSERT OR REPLACE INTO memory_vectors(kind, source_id, model, digest, dimensions, embedding)
+        VALUES (?, ?, ?, ?, ?, ?)`);
+      let accepted = 0, rejected = 0;
+      for (const candidate of candidates) {
+        const source = candidate.kind === "item"
+          ? this.database.get<{ text: string }>("SELECT substr(title || char(10) || raw_text, 1, 2048) AS text FROM memory_items WHERE id = ?", candidate.sourceId)
+          : this.database.get<{ text: string }>(`SELECT substr(e.content_text, 1, 2048) AS text FROM events AS e
+            WHERE e.id = ? AND ${reusableHistory}`, candidate.sourceId);
+        if (!source || sensitive(source.text) || createHash("sha256").update(source.text).digest("hex") !== candidate.digest) {
+          rejected++;
+          continue;
+        }
+        const embedding = new Uint8Array(candidate.embedding.buffer, candidate.embedding.byteOffset, candidate.embedding.byteLength);
+        insert.run(candidate.kind, candidate.sourceId, candidate.model, candidate.digest, candidate.dimensions, embedding);
+        accepted++;
+      }
+      return { accepted, rejected };
+    });
   }
 
   searchScopedMemory(context: MemoryContext, query: string, scope: MemoryScopeFilter, limit = 20, offset = 0,

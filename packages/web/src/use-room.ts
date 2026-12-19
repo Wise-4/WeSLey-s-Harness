@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { appendTurnChunk, isRoomActivity, type AgentChunk, type DecisionCard, type DecisionInput, type DiffSourceResult, type LiveTurn,
-  type MemoryUndonePayload, type RoomHistoryContext, type RoomQueueItem, type RoomStateChanged, type TerminalState, type TurnProgress, type WsEnvelope } from "@myharness/shared";
+  type MemoryUndonePayload, type RoomHistoryContext, type RoomQueueItem, type RoomStateChanged, type RoomSyncCursor,
+  type TerminalState, type TurnProgress, type WsEnvelope } from "@myharness/shared";
 import { api, ApiError, errorText, openHistory, roomEventsPath, roomPath } from "./api.js";
+import { LiveDiffWatcher, type DiffInvalidatedPayload } from "./live-diff.js";
 import type { GitDiff, RoomDetail, RoomEvent, RoomHistoryPage } from "./types.js";
 import { timelinePosition } from "./use-timeline-window.js";
 
@@ -16,6 +18,44 @@ type LoadHistory = (target?: number | "after" | "latest", signal?: AbortSignal) 
 function mergeContext(a?: RoomHistoryPage["historyContext"], b?: RoomHistoryPage["historyContext"]) {
   if (!a || !b) return a ?? b;
   return { answers: [...a.answers ?? [], ...b.answers ?? []], undone: [...a.undone ?? [], ...b.undone ?? []] };
+}
+
+function snapshotCursor(room: RoomDetail | undefined, roomId: string): RoomSyncCursor | undefined {
+  if (!room || room.id !== roomId || room.openingHistory) return undefined;
+  const stateRevision = room.stateRevision;
+  if (typeof stateRevision !== "number" || !Number.isSafeInteger(stateRevision) || stateRevision < 0) return undefined;
+  const afterEventId = room.events.at(-1)?.id ?? 0;
+  if (!Number.isSafeInteger(afterEventId) || afterEventId < 0) return undefined;
+  return { afterEventId, stateRevision };
+}
+
+function snapshotPath(roomId: string, cursor?: RoomSyncCursor): string {
+  const query = new URLSearchParams({ includeDiff: "false" });
+  if (cursor) {
+    query.set("afterEventId", String(cursor.afterEventId));
+    query.set("stateRevision", String(cursor.stateRevision));
+  }
+  return roomPath(roomId) + "?" + query;
+}
+
+function canMergeIncremental(previous: RoomDetail, snapshot: RoomDetail, requested?: RoomSyncCursor): boolean {
+  const sync = snapshot.sync;
+  if (!sync || sync.mode !== "incremental" || snapshot.id !== previous.id) return false;
+  if (requested?.afterEventId !== sync.afterEventId) return false;
+  if (previous.stateRevision === undefined || snapshot.stateRevision === undefined ||
+      !Number.isSafeInteger(previous.stateRevision) || !Number.isSafeInteger(snapshot.stateRevision) ||
+      snapshot.stateRevision < previous.stateRevision || snapshot.streamSeq < previous.streamSeq) return false;
+  if (!Number.isSafeInteger(sync.throughEventId) || sync.throughEventId < (sync.afterEventId ?? 0)) return false;
+  const tail = previous.events.at(-1);
+  if (sync.afterEventId !== (tail?.id ?? 0)) return false;
+  let sequence = tail?.seq ?? 0;
+  if (tail && !Number.isSafeInteger(sequence)) return false;
+  for (const event of snapshot.events) {
+    if (event.roomId !== snapshot.id || !Number.isSafeInteger(event.id) || event.id <= (sync.afterEventId ?? 0)) return false;
+    if (!Number.isSafeInteger(event.seq) || event.seq !== sequence + 1) return false;
+    sequence = event.seq;
+  }
+  return (snapshot.events.at(-1)?.id ?? sync.afterEventId) === sync.throughEventId;
 }
 
 // 仅保留旧窗口里已知的答复和撤销，缺口两侧都没有结果的记录才需要补查。
@@ -87,18 +127,43 @@ export function retainHistory(previous: RoomDetail | undefined, snapshot: RoomDe
   return next;
 }
 
+function mergeRoomSnapshot(previous: RoomDetail | undefined, snapshot: RoomDetail, requested?: RoomSyncCursor): RoomDetail {
+  if (!previous) return snapshot;
+  if (!canMergeIncremental(previous, snapshot, requested)) return retainHistory(previous, snapshot);
+  const archivedChanged = (previous.archivedAt ?? null) !== (snapshot.archivedAt ?? null);
+  const taskLocationChanged = previous.taskState.mandateEpoch !== snapshot.taskState.mandateEpoch ||
+    previous.taskState.taskBranch !== snapshot.taskState.taskBranch ||
+    previous.taskState.worktreePath !== snapshot.taskState.worktreePath ||
+    previous.taskState.baseCommitSha !== snapshot.taskState.baseCommitSha ||
+    previous.taskState.finalCommitSha !== snapshot.taskState.finalCommitSha;
+  return {
+    ...previous, ...snapshot,
+    events: [...previous.events, ...snapshot.events],
+    hasMoreEvents: previous.hasMoreEvents,
+    history: previous.history,
+    historyContext: mergeContext(previous.historyContext, snapshot.historyContext),
+    diff: archivedChanged || taskLocationChanged ? undefined : snapshot.diff ?? previous.diff,
+  };
+}
+
 export function roomUpdate(view: RoomDetail, envelope: WsEnvelope): RoomDetail {
+  if (envelope.roomId && envelope.roomId !== view.id) return view;
+  if (envelope.type === "workspace.rooms_changed" || envelope.type === "operator.state_changed") return view;
+  if (envelope.type === "event.appended" && (envelope.payload as RoomEvent | undefined)?.roomId &&
+      (envelope.payload as RoomEvent).roomId !== view.id) return view;
   if (envelope.seq <= view.streamSeq) return view;
   const next = { ...view, streamSeq: envelope.seq };
   switch (envelope.type) {
     case "room.state_changed": {
-      const { status, taskState, displayState, archivedAt, hasActiveJob, activeRoleIds, activeTurnIds,
+      const { status, taskState, displayState, mainlineView, stateRevision, archivedAt, hasActiveJob, activeRoleIds, activeTurnIds,
         conversationRoleId, resumeTarget, organizationResumeRoleId } = envelope.payload as RoomStateChanged;
+      if (stateRevision !== undefined && view.stateRevision !== undefined && stateRevision < view.stateRevision) return view;
       const clear = taskState.mandateEpoch !== view.taskState.mandateEpoch;
       const changedTeam = taskState.team?.astraRoleId !== view.taskState.team?.astraRoleId ||
         taskState.team?.neonRoleId !== view.taskState.team?.neonRoleId;
       const liveTurns = activeTurnIds ? view.liveTurns.filter(({ turnId }) => activeTurnIds.includes(turnId)) : clear ? [] : view.liveTurns;
-      return { ...next, status, taskState, displayState, updatedAt: Math.max(view.updatedAt, envelope.ts),
+      return { ...next, status, taskState, displayState, mainlineView: mainlineView ?? view.mainlineView,
+        ...(stateRevision !== undefined && { stateRevision }), updatedAt: Math.max(view.updatedAt, envelope.ts),
         conversationRoleId, resumeTarget, organizationResumeRoleId, ...(clear || changedTeam ? { hasProposal: undefined } : {}),
         ...(hasActiveJob !== undefined && { hasActiveJob }),
         ...(archivedAt !== undefined && { archivedAt }),
@@ -147,6 +212,8 @@ export function roomUpdate(view: RoomDetail, envelope: WsEnvelope): RoomDetail {
       return { ...next, pendingMemoryCount: (envelope.payload as { count: number }).count };
     case "diff.updated":
       return { ...next, diff: envelope.payload as GitDiff };
+    case "diff.invalidated":
+      return { ...next, diff: undefined };
     default: return next;
   }
 }
@@ -160,7 +227,9 @@ export function useRoom(id: string | undefined, watchDiff: boolean, target?: { r
   const forgetActiveRoom = useRef<((roomId: string) => void) | undefined>(undefined);
   const terminalSequence = useRef(0);
   const refreshRef = useRef<((force: boolean) => void) | undefined>(undefined);
-  const refreshDiffRef = useRef<((signal: AbortSignal) => Promise<void>) | undefined>(undefined);
+  const watchDiffRef = useRef(watchDiff);
+  watchDiffRef.current = watchDiff;
+  const liveDiffRef = useRef<LiveDiffWatcher | undefined>(undefined);
   const refresh = useCallback(() => refreshRef.current?.(true), []);
   const forgetRoom = useCallback((roomId: string) => {
     cache.current.delete(roomId);
@@ -238,18 +307,25 @@ export function useRoom(id: string | undefined, watchDiff: boolean, target?: { r
       request?.abort();
       const controller = new AbortController();
       request = controller;
-      void api<RoomDetail>(roomPath(id!) + "?includeDiff=false", { signal: controller.signal }).then((snapshot) => {
+      const cursor = snapshotCursor(current, id!);
+      void (async () => {
+        let snapshot = await api<RoomDetail>(snapshotPath(id!, cursor), { signal: controller.signal });
+        if (disposed || request !== controller) return;
+        if (cursor && snapshot.sync?.mode === "incremental" && (!current || !canMergeIncremental(current, snapshot, cursor))) {
+          snapshot = await api<RoomDetail>(snapshotPath(id!), { signal: controller.signal });
+        }
         if (disposed || request !== controller) return;
         const last = current?.events.at(-1);
-        current = frames.reduce(roomUpdate, retainHistory(current, snapshot));
+        current = frames.reduce(roomUpdate, mergeRoomSnapshot(current, snapshot, cursor));
         frames = [];
         synced = socket?.readyState === WebSocket.OPEN;
         setError("");
         publish();
-        if (current.history && (retryContext || last && snapshot.events[0]!.seq > last.seq + 1)) {
+        const first = snapshot.events[0];
+        if (current.history && (retryContext || (last && snapshot.sync?.mode !== "incremental" && first && first.seq > last.seq + 1))) {
           void refreshContext(current.history, current.events);
         }
-      }).catch((failure: unknown) => {
+      })().catch((failure: unknown) => {
         if (disposed || request !== controller) return;
         setError(errorText(failure));
         if (failure instanceof ApiError && failure.status === 404) {
@@ -268,7 +344,10 @@ export function useRoom(id: string | undefined, watchDiff: boolean, target?: { r
           }, 2000);
         }
       }).finally(() => {
-        if (request === controller) request = undefined;
+        if (request === controller) {
+          request = undefined;
+          if (!disposed) liveDiff.sync();
+        }
       });
     }
 
@@ -329,6 +408,15 @@ export function useRoom(id: string | undefined, watchDiff: boolean, target?: { r
       publish();
     }
 
+    const liveDiff = new LiveDiffWatcher({
+      isEligible: () => !disposed && watchDiffRef.current && current?.status === "coding" && !!current.taskState.worktreePath,
+      canRefresh: () => !disposed && synced && !request && !!current && current.status === "coding" && !!current.taskState.worktreePath,
+      currentMandateEpoch: () => current?.taskState.mandateEpoch,
+      refresh: (signal) => refreshDiff(signal),
+    });
+    liveDiff.start();
+    liveDiffRef.current = liveDiff;
+
     function refreshSoon() {
       if (scheduled !== undefined) return;
       scheduled = window.setTimeout(() => {
@@ -343,10 +431,12 @@ export function useRoom(id: string | undefined, watchDiff: boolean, target?: { r
       url.searchParams.set("roomId", id!);
       const client = new WebSocket(url);
       socket = client;
+      liveDiff.attach(client);
       client.onopen = () => {
         if (disposed || socket !== client) return;
         delay = 400;
         setConnection("online");
+        liveDiff.sync();
         window.clearTimeout(scheduled);
         scheduled = undefined;
         frames = [];
@@ -360,7 +450,12 @@ export function useRoom(id: string | undefined, watchDiff: boolean, target?: { r
         } catch {
           return;
         }
-        if (envelope.roomId !== id || !envelope.seq) return;
+        if (envelope.roomId !== id) return;
+        if (envelope.type === "diff.invalidated") {
+          liveDiff.invalidated(envelope.payload as DiffInvalidatedPayload);
+          return;
+        }
+        if (!envelope.seq) return;
         if (envelope.type === "diff.updated") diffRevision++;
         if (envelope.type === "terminal.updated") {
           setTerminalUpdate({ roomId: id!, seq: ++terminalSequence.current, state: envelope.payload as TerminalState });
@@ -376,6 +471,7 @@ export function useRoom(id: string | undefined, watchDiff: boolean, target?: { r
         } else if (current && envelope.seq > current.streamSeq) {
           current = roomUpdate(current, envelope);
           publish();
+          liveDiff.sync();
         }
         if (envelope.type === "event.appended") {
           const kind = (envelope.payload as RoomEvent).kind;
@@ -384,6 +480,7 @@ export function useRoom(id: string | undefined, watchDiff: boolean, target?: { r
       };
       client.onclose = () => {
         if (disposed || socket !== client) return;
+        liveDiff.detach(client);
         socket = undefined;
         synced = false;
         frames = [];
@@ -400,7 +497,8 @@ export function useRoom(id: string | undefined, watchDiff: boolean, target?: { r
       disposed = true;
       if (save && current) rememberRoom(cache.current, current);
       refreshRef.current = undefined;
-      refreshDiffRef.current = undefined;
+      liveDiff.dispose();
+      liveDiffRef.current = undefined;
       historyRef.current = undefined;
       forgetActiveRoom.current = undefined;
       historyRequest?.abort();
@@ -416,7 +514,6 @@ export function useRoom(id: string | undefined, watchDiff: boolean, target?: { r
       }
     }
     refreshRef.current = replaceSnapshot;
-    refreshDiffRef.current = refreshDiff;
     historyRef.current = loadPage;
     forgetActiveRoom.current = (roomId) => {
       if (roomId !== id) return;
@@ -444,35 +541,7 @@ export function useRoom(id: string | undefined, watchDiff: boolean, target?: { r
   }, [id]);
 
   useEffect(() => {
-    if (!watchDiff || !room?.taskState.worktreePath || room.status !== "coding") return;
-    let request: AbortController | undefined;
-    let timer: number | undefined;
-    function poll() {
-      const refreshDiff = refreshDiffRef.current;
-      if (!refreshDiff || request || document.visibilityState === "hidden") return;
-      const controller = new AbortController();
-      request = controller;
-      void refreshDiff(controller.signal).catch(() => {}).finally(() => {
-        if (request === controller) request = undefined;
-      });
-    }
-    function updatePolling(event?: Event) {
-      window.clearInterval(timer);
-      if (document.visibilityState === "hidden") {
-        request?.abort();
-        request = undefined;
-        return;
-      }
-      if (event) poll();
-      timer = window.setInterval(poll, 4500);
-    }
-    updatePolling();
-    document.addEventListener("visibilitychange", updatePolling);
-    return () => {
-      request?.abort();
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", updatePolling);
-    };
+    liveDiffRef.current?.sync();
   }, [id, room?.status, room?.taskState.worktreePath, watchDiff]);
 
   return { room, connection, error, refresh, forgetRoom, loadHistory,

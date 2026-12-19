@@ -2,6 +2,7 @@ import { decisionTextLimit, diffReviewBatchLimit, diffReviewBodyLimit, imageMime
   operatorInstructionsLimit, routingCapabilityLimit, workerExperienceLimit, type CommandSpec, type DecisionInput, type DiffAnchor, type OperatorInstructions,
   type GitSnapshot, type ImageMimeType, type MemoryProfileTarget, type MessageInput, type MessageImageInput, type PreviousProcessAcknowledgement, type RoleInput, type RoomFileReference,
   type RoomRenameInput, type OverrideInput, type RoomUpdateInput, type SpeedTier, type WorkspaceSettingsUpdate } from "@myharness/shared";
+import type { OperatorStatePatch, TeamConfig } from "@myharness/shared";
 import { mappedPathKey, validMappedPath } from "../git/worktree-environment.js";
 import { HttpError } from "../errors.js";
 
@@ -54,6 +55,13 @@ function promptText(value: unknown): string {
 function revision(value: unknown): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
     throw new HttpError(400, "expectedRevision must be a nonnegative integer");
+  }
+  return value;
+}
+
+function teamRevision(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new HttpError(400, "expectedTeamRevision must be a nonnegative integer");
   }
   return value;
 }
@@ -194,6 +202,18 @@ export function roomInput(value: unknown): RoomRenameInput & { projectRoot?: str
   return { title: required(data.title, "title"), ...(data.projectRoot !== undefined && { projectRoot: required(data.projectRoot, "projectRoot") }) };
 }
 
+export function teamConfigInput(value: unknown): TeamConfig {
+  const team = object(value);
+  const neonRoleId = optional(team.neonRoleId, "neonRoleId");
+  const astraRoleId = required(team.astraRoleId, "astraRoleId");
+  const subagentRoleIds = strings(team.subagentRoleIds, "subagentRoleIds");
+  if (neonRoleId === astraRoleId || new Set(subagentRoleIds).size !== subagentRoleIds.length) {
+    throw new HttpError(400, "Choose distinct leads and avoid duplicate execution roles");
+  }
+  return { neonRoleId, astraRoleId, subagentRoleIds,
+    maxConcurrency: team.maxConcurrency === undefined ? 10 : number(team.maxConcurrency, "maxConcurrency") };
+}
+
 export function roomUpdateInput(value: unknown): RoomUpdateInput {
   const data = object(value);
   const title = optional(data.title, "title");
@@ -201,15 +221,33 @@ export function roomUpdateInput(value: unknown): RoomUpdateInput {
     if (!title) throw new HttpError(400, "Expected title or team");
     return { title };
   }
-  const team = object(data.team);
-  const neonRoleId = optional(team.neonRoleId, "neonRoleId");
-  const astraRoleId = required(team.astraRoleId, "astraRoleId");
-  const subagentRoleIds = strings(team.subagentRoleIds, "subagentRoleIds");
-  if (neonRoleId === astraRoleId || new Set(subagentRoleIds).size !== subagentRoleIds.length) {
-    throw new HttpError(400, "Choose distinct leads and avoid duplicate execution roles");
+  return { title, team: teamConfigInput(data.team) };
+}
+
+export function operatorStateInput(value: unknown): OperatorStatePatch {
+  const data = object(value);
+  const importLegacy = data.importLegacy;
+  if (importLegacy !== undefined && typeof importLegacy !== "boolean") {
+    throw new HttpError(400, "importLegacy must be a boolean");
   }
-  return { title, team: { neonRoleId, astraRoleId, subagentRoleIds,
-    maxConcurrency: team.maxConcurrency === undefined ? 10 : number(team.maxConcurrency, "maxConcurrency") } };
+  let readActivity: Record<string, number> | undefined;
+  if (data.readActivity !== undefined) {
+    const cursors = object(data.readActivity);
+    readActivity = {};
+    for (const [roomId, cursor] of Object.entries(cursors)) {
+      if (!roomId || roomId.includes("\0") || typeof cursor !== "number" || !Number.isSafeInteger(cursor) || cursor <= 0) {
+        throw new HttpError(400, "readActivity must map room IDs to positive activity event IDs");
+      }
+      readActivity[roomId] = cursor;
+    }
+  }
+  const defaultTeam = data.defaultTeam === undefined ? undefined : data.defaultTeam === null ? null : teamConfigInput(data.defaultTeam);
+  const expectedTeamRevision = data.expectedTeamRevision === undefined ? undefined : teamRevision(data.expectedTeamRevision);
+  if (!importLegacy && defaultTeam !== undefined && expectedTeamRevision === undefined) {
+    throw new HttpError(400, "expectedTeamRevision is required when saving the default team");
+  }
+  if (readActivity === undefined && defaultTeam === undefined) throw new HttpError(400, "Expected readActivity or defaultTeam");
+  return { readActivity, defaultTeam, expectedTeamRevision, importLegacy };
 }
 
 export function decisionInput(value: unknown): DecisionInput {

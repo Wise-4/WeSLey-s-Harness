@@ -91,6 +91,7 @@ export const schema = `
     title TEXT NOT NULL,
     status TEXT NOT NULL,
     mandate_epoch INTEGER NOT NULL,
+    state_revision INTEGER NOT NULL DEFAULT 0,
     task_branch TEXT,
     worktree_path TEXT,
     base_commit_sha TEXT,
@@ -100,6 +101,17 @@ export const schema = `
     archived_at INTEGER,
     UNIQUE (id, workspace_id)
   );
+  CREATE TABLE IF NOT EXISTS operator_read_activity (
+    room_id TEXT PRIMARY KEY NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    event_id INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS operator_team_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    team_json TEXT,
+    revision INTEGER NOT NULL DEFAULT 0
+  );
+  INSERT INTO operator_team_state (id, team_json, revision) VALUES (1, NULL, 0) ON CONFLICT (id) DO NOTHING;
   CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     room_id TEXT NOT NULL,

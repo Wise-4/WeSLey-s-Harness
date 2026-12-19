@@ -1,5 +1,6 @@
-import type {
-  RoomConversation, RoomConversationRouting, RoomDisplayState, RoomStateChanged, WsEnvelope, WorkspaceProject,
+import { activeMainlineConstraints, type RoomConversation, type RoomConversationRouting, type RoomDisplayState,
+  type RoomHistoryContext, type RoomMainlineView, type RoomStateChanged, type RoomSync, type RoomSyncCursor,
+  type WsEnvelope, type WorkspaceProject,
 } from "@myharness/shared";
 import type { AttachmentStore } from "../storage/attachments.js";
 import { attachmentIdPattern } from "../storage/attachments.js";
@@ -29,24 +30,60 @@ export interface ProjectionSource {
   emit(roomId: string, type: WsEnvelope["type"], payload: unknown): void;
 }
 
+export interface RoomEventSyncResult {
+  events: RoomEvent[];
+  historyContext?: RoomHistoryContext;
+  hasMoreEvents?: boolean;
+  hasNewerEvents?: boolean;
+  sync: RoomSync;
+}
+
+export function resolveRoomEventSync(store: Store, room: RoomRecord, cursor?: RoomSyncCursor): RoomEventSyncResult {
+  const events = store.roomEvents;
+  const throughEventId = events.roomEventCursor(room.id);
+  const snapshot = (): RoomEventSyncResult => {
+    const page = events.roomEventPage(room.id, undefined, 60);
+    return { ...page, sync: { mode: "snapshot", throughEventId } };
+  };
+  if (!cursor) return snapshot();
+  if (cursor.stateRevision > (room.stateRevision ?? 0) || cursor.afterEventId > throughEventId) return snapshot();
+  if (cursor.afterEventId > 0) {
+    const anchor = events.getEvent(room.workspaceId, cursor.afterEventId);
+    if (!anchor || anchor.roomId !== room.id) return snapshot();
+  }
+  const page = events.roomEventWindow(room.id, cursor.afterEventId, 60, false);
+  if (!page || page.hasNewerEvents) return snapshot();
+  const last = page.events.at(-1)?.id ?? cursor.afterEventId;
+  if (last !== throughEventId) return snapshot();
+  return {
+    events: page.events,
+    ...(page.historyContext && { historyContext: page.historyContext }),
+    sync: { mode: "incremental", afterEventId: cursor.afterEventId, throughEventId },
+  };
+}
+
 export class RoomProjection {
   constructor(private readonly source: ProjectionSource) {}
 
-  roomSummary<T extends RoomRecord>(room: T, projection = this.conversationRouting(room, undefined, false)): T & { displayState?: RoomDisplayState } {
-    if (projection.displayState) return { ...room, displayState: projection.displayState };
-    return room;
+  roomSummary<T extends RoomRecord>(room: T, projection = this.conversationRouting(room, undefined, false)):
+    T & { displayState?: RoomDisplayState; mainlineView: RoomMainlineView; stateRevision: number } {
+    return {
+      ...room, stateRevision: room.stateRevision ?? 0, mainlineView: this.mainlineView(room),
+      ...(projection.displayState && { displayState: projection.displayState }),
+    };
   }
 
   roomState(room: RoomRecord, jobs = this.source.roomJobs(room.id).filter(job => this.source.active(job, room.taskState.mandateEpoch))): RoomStateChanged {
     const projection = this.conversationRouting(room, jobs);
     return {
-      status: room.status, taskState: room.taskState, ...projection,
+      status: room.status, taskState: room.taskState, stateRevision: room.stateRevision ?? 0,
+      mainlineView: this.mainlineView(room), ...projection,
       hasActiveJob: jobs.length > 0 || ["discussing", "coding", "auditing", "stopping"].includes(room.status),
       activeRoleIds: this.activeRoles(room, jobs), activeTurnIds: jobs.flatMap(job => [...job.liveTurns.keys()]),
     };
   }
 
-  async readRoom(roomId: string, includeDiff = true) {
+  async readRoom(roomId: string, includeDiff = true, cursor?: RoomSyncCursor) {
     const room = this.source.getRoom(roomId);
     const openingDiff = includeDiff ? await this.source.delivery.taskDiff(room) : undefined;
     const latest = this.source.getRoom(roomId);
@@ -55,13 +92,13 @@ export class RoomProjection {
       latest.taskState.baseCommitSha === room.taskState.baseCommitSha &&
       latest.taskState.finalCommitSha === room.taskState.finalCommitSha ? openingDiff : undefined;
     const jobs = this.source.roomJobs(roomId).filter((job) => this.source.active(job, latest.taskState.mandateEpoch));
-    const page = this.source.store.roomEvents.roomEventPage(roomId, undefined, 60);
+    const synced = resolveRoomEventSync(this.source.store, latest, cursor);
     const hasProposal = !!latest.taskState.team && !!this.source.proposals.current(latest);
     const workspace = this.source.workspace(latest.workspaceId);
     return {
       ...latest, projectRoot: this.source.project(latest).repoRoot,
       projects: workspace.projects?.map(({ settings: _settings, ...project }) => project),
-      ...this.roomState(latest, jobs), ...page, hasProposal, agentParticipants: this.source.store.roomEvents.agentParticipants(roomId),
+      ...this.roomState(latest, jobs), ...synced, hasProposal, agentParticipants: this.source.store.roomEvents.agentParticipants(roomId),
       sessions: this.source.store.sessions.listRoomRoleSessions(roomId), diff: currentDiff,
       queue: this.source.store.queue.queueItems(roomId), pendingMemoryCount: this.source.store.memory.candidateCount(latest.workspaceId),
       streamSeq: this.source.sequences.get(roomId) ?? 0,
@@ -163,13 +200,38 @@ export class RoomProjection {
   }
 
   publishState(room: RoomRecord, archivedAt?: number | null): void {
-    this.source.emit(room.id, "room.state_changed", { ...this.roomState(room), ...(archivedAt !== undefined && { archivedAt }) });
+    const current = this.source.store.rooms.getRoom(room.id) ?? room;
+    this.source.emit(room.id, "room.state_changed", { ...this.roomState(current), ...(archivedAt !== undefined && { archivedAt }) });
   }
 
   publishQueue(roomId: string) {
     const queue = this.source.store.queue.queueItems(roomId);
     this.source.emit(roomId, "room.queue_changed", { queue });
     return queue;
+  }
+
+  mainlineView(room: RoomRecord): RoomMainlineView {
+    const { organization: org, mainline } = room.taskState;
+    const active = !!org && org.phase !== "done" && mainline?.authorization?.status === "active" &&
+      mainline.authorization.taskSourceEventId === room.taskState.taskSourceEventId;
+    const proposal = mainline?.proposal;
+    const current = active && proposal?.eventId === org?.conversationPlanEventId ? proposal : undefined;
+    const chosen = active ? current?.options?.find(item => item.id === org?.selectedOptionId) : undefined;
+    const check = mainline?.pendingConditional;
+    const open = proposal?.status === "open";
+    const goal = chosen?.label ?? current?.title ?? (open ? proposal?.title : undefined) ??
+      (check?.status === "pending" ? check.premises[0] : undefined) ?? mainline?.goal?.title;
+    const stage = room.archivedAt != null ? "archived"
+      : room.status === "needs_check" || room.status === "stopping" || room.status === "awaiting_approval" ? room.status
+      : org?.decision ? "decision"
+      : org?.phase === "done" ? "done"
+      : org?.engineering?.stage ?? org?.phase ?? room.status;
+    const constraints = activeMainlineConstraints(mainline).slice(-10).map(({ text }) => text);
+    const needsDecision = !!org?.decision || room.status === "awaiting_approval" || open || check?.status === "blocked";
+    const openReviewCount = proposal && (open || proposal.status === "accepted")
+      ? (mainline?.reviews.filter(review => review.status === "open" && review.proposalEventId === proposal.eventId).length ?? 0)
+      : 0;
+    return { ...(goal && { goal }), stage, constraints, needsDecision, openReviewCount };
   }
 
   conversation(room: RoomRecord): RoomConversation | undefined {

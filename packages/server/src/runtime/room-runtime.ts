@@ -15,6 +15,7 @@ import { RoomLifecycle } from "./room-lifecycle.js";
 import { RoomReview } from "./room-review.js";
 import { requireUnarchived } from "./room-context.js";
 import { MessageDispatcher } from "./message-dispatcher.js";
+import { OperatorStateService } from "./operator-state.js";
 import { roomFileError, validateRoomFileReference } from "./room-files.js";
 import { conflict, errorMessage } from "./room-state.js";
 import { acpConfigKeys } from "./turn-runner.js";
@@ -35,6 +36,7 @@ export class RoomRuntime {
   readonly handoffs: RoomCore["handoffs"];
   readonly delivery: RoomCore["delivery"];
   readonly terminal: RoomCore["terminal"];
+  readonly operatorState: OperatorStateService;
 
   constructor(readonly store: Store, dataDir: string, mcp: McpBridgeContract) {
     let messages: MessageDispatcher | undefined;
@@ -50,6 +52,7 @@ export class RoomRuntime {
     this.handoffs = this.core.handoffs;
     this.delivery = this.core.delivery;
     this.terminal = this.core.terminal;
+    this.operatorState = new OperatorStateService(store, (change) => this.broadcast("operator.state_changed", change));
   }
 
   subscribe(listener: (event: WsEnvelope) => void) {
@@ -249,7 +252,7 @@ export class RoomRuntime {
     const now = Date.now();
     const room: RoomRecord = {
       id, workspaceId, projectRoot: project.repoRoot, title, status: "idle", createdAt: now, updatedAt: now, archivedAt: null,
-      taskState: { roomId: id, mandateEpoch: 0, inboxGroup: "idle", team: this.store.roles.defaultTeam() },
+      taskState: { roomId: id, mandateEpoch: 0, inboxGroup: "idle", team: this.operatorState.newRoomTeam() },
     };
     this.store.rooms.createRoom(room);
     return room;
@@ -267,6 +270,7 @@ export class RoomRuntime {
     });
     if (assigned) conflict("Role is still assigned to a running or unfinished task");
     await this.changeRole(roleId, () => this.store.roles.deleteRole(roleId));
+    this.operatorState.roleDeleted(roleId);
     return { id: roleId, deleted: true };
   }
 
@@ -334,8 +338,8 @@ export class RoomRuntime {
     return this.core.projection.roomState(room, jobs);
   }
 
-  async readRoom(roomId: string, includeDiff = true) {
-    return this.core.projection.readRoom(roomId, includeDiff);
+  async readRoom(roomId: string, includeDiff = true, cursor?: Parameters<RoomCore["projection"]["readRoom"]>[2]) {
+    return this.core.projection.readRoom(roomId, includeDiff, cursor);
   }
 
   getMemorySource(workspaceId: string, eventId: number) {

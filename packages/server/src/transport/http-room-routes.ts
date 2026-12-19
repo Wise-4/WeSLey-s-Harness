@@ -155,7 +155,20 @@ async function handleRoomReadRoutes(
     return respond(response, 200, runtime.roomMilestones(id, after, task === null ? undefined : httpNumber(task, "taskId", 1)));
   }
   if (get && parts.length === 3) {
-    return respond(response, 200, await runtime.readRoom(id, url.searchParams.get("includeDiff") !== "false"));
+    const afterValues = url.searchParams.getAll("afterEventId");
+    const revisionValues = url.searchParams.getAll("stateRevision");
+    if ((afterValues.length === 0) !== (revisionValues.length === 0)) {
+      throw new HttpError(400, "afterEventId and stateRevision must be provided together");
+    }
+    let cursor;
+    if (afterValues.length) {
+      if (afterValues.length !== 1 || revisionValues.length !== 1) throw new HttpError(400, "Duplicate room sync cursor");
+      cursor = {
+        afterEventId: httpNumber(afterValues[0]!, "afterEventId", 0),
+        stateRevision: httpNumber(revisionValues[0]!, "stateRevision", 0),
+      };
+    }
+    return respond(response, 200, await runtime.readRoom(id, url.searchParams.get("includeDiff") !== "false", cursor));
   }
   if (get && action === "attachments" && key && parts.length === 5) {
     const { mimeType, bytes } = await runtime.readAttachment(id, key);
@@ -199,14 +212,29 @@ async function handleRoomMutationRoutes(
   if (!id) return false;
   const post = request.method === "POST";
   if (request.method === "PATCH" && parts.length === 3) {
+    const before = runtime.getRoom(id);
     const input = roomUpdateInput(await readJsonBody(request));
-    return respond(response, 200, await runtime.updateRoom(id, input));
+    const updated = await runtime.updateRoom(id, input);
+    const current = runtime.getRoom(id);
+    if (input.title !== undefined && updated.title !== before.title) {
+      runtime.broadcast("workspace.rooms_changed", { workspaceId: current.workspaceId, roomId: id, action: "updated" });
+    }
+    return respond(response, 200, runtime.roomSummary(current));
   }
   if (request.method === "DELETE" && parts.length === 3) {
-    return respond(response, 200, await runtime.deleteRoom(id));
+    const room = runtime.getRoom(id);
+    const deleted = await runtime.deleteRoom(id);
+    runtime.broadcast("workspace.rooms_changed", { workspaceId: room.workspaceId, roomId: id, action: "deleted" });
+    return respond(response, 200, deleted);
   }
   if (post && parts.length === 4 && (action === "archive" || action === "restore")) {
-    return respond(response, 200, await runtime.setRoomArchived(id, action === "archive"));
+    const before = runtime.getRoom(id);
+    await runtime.setRoomArchived(id, action === "archive");
+    const current = runtime.getRoom(id);
+    if ((before.archivedAt ?? null) !== (current.archivedAt ?? null)) {
+      runtime.broadcast("workspace.rooms_changed", { workspaceId: current.workspaceId, roomId: id, action: "updated" });
+    }
+    return respond(response, 200, runtime.roomSummary(current));
   }
   if (post && action === "turns" && key && subAction === "stop" && parts.length === 6) {
     return respond(response, 200, await runtime.stopTurn(id, key));

@@ -302,3 +302,11 @@ macOS 运行 Node.js 24.10.0、pnpm 11.9.0。类型检查通过，Web 主入口 
 - 房间命令按 roomId 串行。批量归档同时预约涉及的房间，队列只接收短操作。通过实际暂停、迟到的条件核对、同纪元并发纠偏、审批和附件 I/O 中的取消/归档验证边界。交付在维护期间保持原 Git 保护，命令队列串行登记和提交结果。
 - Store 仅保留连接、迁移、领域对象、回调和事务。119 个不同名称的转发方法移除，按类型调整 715 处引用。177 种原 SQL 文本及出现次数相同。服务端业务模块均低于 600 行，函数均不超过 150 行。保留受保护的 acp-client.ts 与 git-guard.ts。
 - 最终 `pnpm typecheck` 和 Web 构建（356.07 kB）通过，源码依赖零环。串行 14 项通过：room-command-queue、v1-storage-git、v4-knowledge-memory、ux-multi-project-workspace、v9-operator-messages、v9-work-plan、v9-publication-recovery、wave2-worker-recovery、wave3-steering、wave3-decision、v7-durable-message-queue、v9-collaboration、p2-git-delivery、wave3-room-search。
+
+## 2026-12-19 · P1-5 跨端同步与向量单写者
+
+- 主连接原位增加房间状态版本、已读游标和默认团队。旧浏览器成功迁移后清理旧键，第二个浏览器不覆盖已有配置。WS 重连按事件 ID 与状态版本补拉，超窗或锚点无效回到快照。主线摘要、回环访问检查和通知分级由服务端提供。
+- 两个隔离 Chrome 上下文和临时 Git/SQLite、真实 ACP 协议子进程，验证创建、改名、删除、归档、恢复、已读和默认团队联动。断网期间重启临时守护进程，重连后两条回复均可见且无重复。跨端用例先通过，再移除房间列表定时器。
+- 编码中打开任务 Diff，静置 11.86 秒，房间列表与 Diff 分别从 2、2 次自动 GET 降至 0、0 次。实际修改受管文件后页面显示变化。连续写入 18 次，每次间隔 170 ms，延后真实 HTTP 响应 520 ms，修复在途请求被反复取消的问题。复测期间拉取 5 次，写入中可见，最终内容与文件一致。仅在 OS 监听失败且页面可见时临时降级至 4.5 秒更新，未注入 OS 级故障。
+- 语义线程只读，主连接核对原文后写。临时目录同一量化模型 `Xenova/bge-small-zh-v1.5@75c43b0` 和同一语料（指纹 `cf760e09986`），变更前后 60 个查询的全文和按需语义路径各 60/60 返回相同 ID 与顺序。跨项目排除、删除、在途删除、增量更新及截止游标均通过。
+- `pnpm typecheck`、Web 主入口 364.58 kB、14 项串行集成通过，包括新增 operator-state、room-sync、live-diff-watch、vector-single-writer 和原有通知、切房、团队、接手、审批、历史与 Diff 审阅等用例。

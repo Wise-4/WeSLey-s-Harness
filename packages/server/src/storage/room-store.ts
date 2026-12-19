@@ -5,7 +5,7 @@ import type { StoreDatabase } from "./store-database.js";
 import type { WorkspaceStore } from "./workspace-store.js";
 
 const roomColumns = `id, workspace_id AS workspaceId, project_root AS projectRoot, title, status, task_state_json AS taskStateJson,
-  created_at AS createdAt, updated_at AS updatedAt, archived_at AS archivedAt`;
+  created_at AS createdAt, updated_at AS updatedAt, archived_at AS archivedAt, state_revision AS stateRevision`;
 type RoomRow = Omit<RoomRecord, "taskState"> & { taskStateJson: string };
 
 function decodeRoom({ taskStateJson, projectRoot, ...fields }: RoomRow): RoomRecord {
@@ -59,7 +59,8 @@ export class RoomStore {
     return row && decodeRoom(row);
   }
 
-  createRoom({ id, workspaceId, projectRoot, title, status, taskState, createdAt, updatedAt, archivedAt }: RoomRecord): void {
+  createRoom(room: RoomRecord): void {
+    const { id, workspaceId, projectRoot, title, status, taskState, createdAt, updatedAt, archivedAt } = room;
     if (workspaceId === globalMemoryWorkspace) throw new Error("Reserved workspace ID");
     const root = projectRoot ?? this.workspaces.workspaceProjects(workspaceId)[0]?.repoRoot ??
       this.database.get<{ repoRoot: string }>("SELECT repo_root AS repoRoot FROM workspaces WHERE id = ?", workspaceId)?.repoRoot;
@@ -68,22 +69,27 @@ export class RoomStore {
       .run(id, workspaceId, root ?? null, title, status, taskState.mandateEpoch,
         taskState.taskBranch ?? null, taskState.worktreePath ?? null, taskState.baseCommitSha ?? null,
         JSON.stringify(taskState), createdAt, updatedAt, archivedAt ?? null);
+    room.stateRevision = 0;
   }
 
-  updateRoom({ id, title, status, taskState, updatedAt }: RoomRecord): void {
-    this.database.statement(`UPDATE rooms SET title = ?, status = ?, mandate_epoch = ?, task_branch = ?,
-      worktree_path = ?, base_commit_sha = ?, task_state_json = ?, updated_at = ? WHERE id = ?`)
-      .run(title, status, taskState.mandateEpoch, taskState.taskBranch ?? null,
-        taskState.worktreePath ?? null, taskState.baseCommitSha ?? null, JSON.stringify(taskState), updatedAt, id);
+  updateRoom(room: RoomRecord): void {
+    const row = this.database.get<{ stateRevision: number }>(`UPDATE rooms SET title = ?, status = ?, mandate_epoch = ?, task_branch = ?,
+      worktree_path = ?, base_commit_sha = ?, task_state_json = ?, updated_at = ?, state_revision = state_revision + 1
+      WHERE id = ? RETURNING state_revision AS stateRevision`, room.title, room.status, room.taskState.mandateEpoch,
+      room.taskState.taskBranch ?? null, room.taskState.worktreePath ?? null, room.taskState.baseCommitSha ?? null,
+      JSON.stringify(room.taskState), room.updatedAt, room.id);
+    if (row) room.stateRevision = row.stateRevision;
   }
 
-  setRoomArchived(id: string, archivedAt: number | null, updatedAt: number): void {
-    this.database.statement("UPDATE rooms SET archived_at = ?, updated_at = ? WHERE id = ?").run(archivedAt, updatedAt, id);
+  setRoomArchived(id: string, archivedAt: number | null, updatedAt: number): number {
+    const row = this.database.get<{ stateRevision: number }>(`UPDATE rooms SET archived_at = ?, updated_at = ?,
+      state_revision = state_revision + 1 WHERE id = ? RETURNING state_revision AS stateRevision`, archivedAt, updatedAt, id);
+    return row?.stateRevision ?? 0;
   }
 
   archiveRooms(roomIds: readonly string[], archivedAt: number): number {
     if (!roomIds.length) return 0;
-    return Number(this.database.statement(`UPDATE rooms SET archived_at = ?, updated_at = ?
+    return Number(this.database.statement(`UPDATE rooms SET archived_at = ?, updated_at = ?, state_revision = state_revision + 1
       WHERE archived_at IS NULL AND id IN (SELECT value FROM json_each(?))`).run(archivedAt, archivedAt, JSON.stringify(roomIds)).changes);
   }
 

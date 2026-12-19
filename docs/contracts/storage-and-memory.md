@@ -1,9 +1,13 @@
 # 现行契约 · 存储、队列、工作经验与记忆
 
 > **状态**：反映当前代码实现（As-Is）。返回 [契约索引](README.md) · [记忆与检索](../architecture/MEMORY-RETRIEVAL.md)  
-> **演进提示**：磁盘 Markdown 双写与子进程双连接直写向量表计划在 [Phase 1](../plans/phase-1-foundation.md#p1-5-mobile-ready-and-memory-groundwork) 起收口为 SQLite 唯一真相。
+> 向量索引由守护进程主连接写入。现有 Markdown 偏好和项目事实仍按下文维护。
 
 ## 存储与知识
+
+- `rooms.state_revision` 原位添加，初始为 0。房间更新和归档递增该值。状态版本、事件游标和主线版本使用不同的计数范围。
+- `operator_read_activity` 以 `room_id` 为主键，房间删除时级联清理。单行 `operator_team_state` 记录默认团队 JSON 及修订号。新建房间优先取有效的服务端默认值，删除角色时清理相关引用。
+- 语义线程以 `readOnly` 和 `PRAGMA query_only` 访问索引源和检索结果，每批最多 8 项。主连接在同一事务复核当前原文、可复用范围和摘要后写入 `memory_vectors`，再确认批次。迟到结果不可复活已删除、已更新或已撤销的资料。
 
 行内批注统一保存在 `diff_review_notes`。前端从房间批注接口加载、按版本提交和交办，聊天草稿单独保留。工作区记忆查询统一使用 `GET /memory?scope=workspace&workspaceId=…&query=…`，手动记录使用 `POST /memory/notes`。
 

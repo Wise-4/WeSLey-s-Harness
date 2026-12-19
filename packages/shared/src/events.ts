@@ -153,13 +153,16 @@ export interface WsEnvelope<T = unknown> {
     | "room.state_changed"
     | "room.queue_changed"
     | "memory.candidates"
+    | "operator.state_changed"
     | "workspace.room_activity"
+    | "workspace.rooms_changed"
     | "workspace.removed"
     | "terminal.updated"
     | "event.appended"
     | "turn.progress"
     | "agent.chunk"
-    | "diff.updated";
+    | "diff.updated"
+    | "diff.invalidated";
   roomId: string;
   seq: number;
   ts: number;

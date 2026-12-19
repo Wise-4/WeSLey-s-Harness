@@ -6,7 +6,6 @@ import { implementationAdvice, routingCapabilityLimit, speedTierValues, suggeste
   type WorkerOutcome } from "@myharness/shared";
 import { api, ApiError, errorText, workspacePath } from "./api.js";
 import { avatarGlyph, avatarPresets, RoleAvatar } from "./Avatar.js";
-import { readDefaultTeam, saveDefaultTeam } from "./preferences.js";
 import { roleOptions, type ConfigOption, type OverrideInput, type RolePreset, type RoomDetail, type RoomSummary,
   type Workspace } from "./types.js";
 import type { DialogsProps } from "./dialog-types.js";
@@ -463,13 +462,16 @@ export function RoleManager({ roles, presets, roleId, workspace, room, actions, 
   );
 }
 
-export function TeamSettings({ room, roles, actions, onSave }: {
+export function TeamSettings({ room, roles, actions, onSave, defaultTeam = null, teamRevision = 0,
+  operatorStateReady = true, onSaveDefaultTeam }: {
   room?: RoomSummary & Pick<RoomDetail, "hasActiveJob" | "queue">;
   roles: RoleProfile[]; actions: FormActions; onSave: DialogsProps["onSaveTeam"];
+  defaultTeam?: TeamConfig | null; teamRevision?: number; operatorStateReady?: boolean;
+  onSaveDefaultTeam?(team: TeamConfig, expectedTeamRevision: number): Promise<void>;
 }) {
   const [scope, setScope] = useState(room ? "room" : "default");
   const target = scope === "room" ? room : undefined;
-  const saved = target?.taskState.team ?? readDefaultTeam() ?? suggestedTeam(roles);
+  const saved = target?.taskState.team ?? defaultTeam ?? suggestedTeam(roles);
   const org = target?.taskState.organization;
   const locked = target?.hasActiveJob || target?.queue?.length || org && org.phase !== "done";
   return <>
@@ -479,11 +481,15 @@ export function TeamSettings({ room, roles, actions, onSave }: {
       <button type="button" aria-pressed={scope === "default"} disabled={actions.pending}
         onClick={() => { setScope("default"); actions.clearError(); }}>新房间默认</button>
     </div>}
-    <TeamForm key={scope} saved={saved} roles={roles} actions={actions} locked={!!locked} isDefault={!target}
+    {!target && !operatorStateReady
+      ? <p className="harness-dialog-body harness-dialog-hint">正在加载默认团队…</p>
+      : <TeamForm key={target ? "room" : `default:${teamRevision}:${defaultTeam ? JSON.stringify(defaultTeam) : ""}`}
+      saved={saved} roles={roles} actions={actions} locked={!!locked} isDefault={!target}
       onSave={async (team) => {
         if (target) await onSave(target.id, team);
-        else saveDefaultTeam(team);
-      }} />
+        else if (onSaveDefaultTeam) await onSaveDefaultTeam(team, teamRevision);
+        else throw new Error("默认团队保存不可用。");
+      }} />}
   </>;
 }
 
@@ -501,7 +507,7 @@ function TeamForm({ saved, roles, actions, isDefault, locked, onSave }: {
   return <form className="harness-dialog-body" onSubmit={actions.submit((data) => onSave({
     ...(neon && { neonRoleId: neon }), astraRoleId: astra, subagentRoleIds, maxConcurrency: Number(field(data, "maxConcurrency")),
   }))}>
-    {isDefault && <p className="harness-dialog-hint">应用于此浏览器创建的新房间。</p>}
+    {isDefault && <p className="harness-dialog-hint">应用于之后新建的房间。</p>}
     {locked && <p className="harness-dialog-hint">当前任务和排队消息处理完后可更改房间团队。</p>}
     {[owner, reception].map(({ label, value, set, other, required }) =>
       <label className="harness-field" key={label}>{label}

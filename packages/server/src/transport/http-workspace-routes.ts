@@ -59,7 +59,8 @@ export async function handleWorkspaceRoutes(
     if (post) {
       const input = roomInput(await readJsonBody(request));
       const created = await runtime.createRoom(id, input.title, input.projectRoot);
-      return respond(response, 201, created);
+      runtime.broadcast("workspace.rooms_changed", { workspaceId: id, roomId: created.id, action: "created" });
+      return respond(response, 201, runtime.roomSummary(runtime.getRoom(created.id)));
     }
   }
   if (get && action === "room-search" && parts.length === 4) {

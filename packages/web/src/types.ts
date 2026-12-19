@@ -1,5 +1,5 @@
 import type { AcpConfigOptionView, AgentParticipant, DiffReviewVersion, LiveTurn, OverrideInput, RoomHistoryPage, RoomHistoryContext, WorkspaceProject,
-  RoleProfile, RoomConversationRouting, RoomDisplayState, RoomEvent, RoomQueueItem, RoomRecord, RoomStatus } from "@myharness/shared";
+  RoleProfile, RoomConversationRouting, RoomDisplayState, RoomEvent, RoomQueueItem, RoomRecord, RoomStatus, RoomSync } from "@myharness/shared";
 
 export type { LiveTurn, OverrideInput, RoomEvent, RoomHistoryPage };
 export type { MessageInput as MessageDraft, RoleInput, WorkspaceRecord as Workspace } from "@myharness/shared";
@@ -64,6 +64,7 @@ export interface RoomDetail extends RoomSummary, RoomConversationRouting {
   activeRoleIds?: string[];
   queue?: RoomQueueItem[];
   hasMoreEvents?: boolean;
+  sync?: RoomSync;
 }
 
 export function roleOptions(room: RoomDetail | undefined, role: RoleProfile, preset?: RolePreset, model?: string): ConfigOption[] {

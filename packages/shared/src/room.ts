@@ -6,6 +6,33 @@ import type { RoomConversationRouting } from "./message-route.js";
 import type { Delegation } from "./delegation-contract.js";
 import type { RoomMainline } from "./mainline.js";
 
+export type AttentionLevel = "P0" | "P1" | "P2";
+
+export interface RoomMainlineView {
+  goal?: string;
+  stage?: string;
+  constraints: string[];
+  needsDecision: boolean;
+  openReviewCount: number;
+}
+
+export interface RoomSyncCursor {
+  afterEventId: number;
+  stateRevision: number;
+}
+
+export interface RoomSync {
+  mode: "snapshot" | "incremental";
+  afterEventId?: number;
+  throughEventId: number;
+}
+
+export interface WorkspaceRoomsChanged {
+  workspaceId: string;
+  roomId: string;
+  action: "created" | "updated" | "deleted";
+}
+
 export interface RoomQueueItem {
   id: string;
   text: string;
@@ -26,10 +53,12 @@ export interface RoomActivityUpdate {
   status: RoomStatus;
   inboxGroup: InboxGroup;
   displayState?: RoomDisplayState;
+  mainlineView?: RoomMainlineView;
   updatedAt: number;
   archivedAt?: number | null;
   lastActivityId?: number;
   notice?: "approval" | "completed" | "delivery" | "failure" | "reply" | "reply_failed";
+  attention?: AttentionLevel;
 }
 
 export interface RoomRenameInput {
@@ -213,12 +242,18 @@ export interface RoomRecord {
   createdAt: number;
   updatedAt: number;
   archivedAt?: number | null;
+  /** Monotonic metadata revision persisted by RoomStore. */
+  stateRevision?: number;
+  /** Derived by the server projection; never persisted with the room. */
+  mainlineView?: RoomMainlineView;
 }
 
 export interface RoomStateChanged extends RoomConversationRouting {
   status: RoomStatus;
   taskState: TaskState;
   displayState?: RoomDisplayState;
+  mainlineView?: RoomMainlineView;
+  stateRevision?: number;
   archivedAt?: number | null;
   hasActiveJob?: boolean;
   activeRoleIds?: string[];

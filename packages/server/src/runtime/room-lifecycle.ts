@@ -94,7 +94,10 @@ export class RoomLifecycle {
       });
       for (const room of candidates) {
         const current = this.core.store.rooms.getRoom(room.id);
-        if (current) this.core.emit(room.id, "room.state_changed", { ...this.core.projection.roomState(current), archivedAt: current.archivedAt ?? null });
+        if (current) {
+          this.core.emit(room.id, "room.state_changed", { ...this.core.projection.roomState(current), archivedAt: current.archivedAt ?? null });
+          this.core.broadcast("workspace.rooms_changed", { workspaceId: current.workspaceId, roomId: current.id, action: "updated" });
+        }
       }
       return result;
     });
@@ -113,8 +116,8 @@ export class RoomLifecycle {
       }
       const updatedAt = Date.now();
       const archivedAt = archived ? updatedAt : null;
-      this.core.store.rooms.setRoomArchived(roomId, archivedAt, updatedAt);
-      const updated = { ...room, archivedAt, updatedAt };
+      const stateRevision = this.core.store.rooms.setRoomArchived(roomId, archivedAt, updatedAt);
+      const updated = { ...room, archivedAt, updatedAt, stateRevision };
       this.core.publishState(updated, archivedAt);
       if (!archived) this.core.scheduleDrain(roomId);
       return updated;

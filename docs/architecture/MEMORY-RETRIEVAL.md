@@ -1,6 +1,6 @@
 # 现行记忆与检索机制（As-Is）
 
-> **演进提示**：本文描述**当前代码**的实际存储与检索实现。按 [Phase 1 地基施工图](../plans/phase-1-foundation.md#p1-5-mobile-ready-and-memory-groundwork) 规划，后续将逐步收口为 SQLite 唯一真相的三层极简记忆模型（活主线 / 经验证经验 / 规则与偏好），移除磁盘 Markdown 双写与子进程双连接直写。
+> **演进提示**：本文描述**当前代码**的实际存储与检索实现。按 [Phase 1 地基施工图](../plans/phase-1-foundation.md#p1-5-mobile-ready-and-memory-groundwork) 规划，后续将逐步收口为 SQLite 唯一真相的三层极简记忆模型（活主线 / 经验证经验 / 规则与偏好），磁盘 Markdown 双写留待后续阶段。向量线程已切为只读，索引回写与原文复核由守护进程主连接在同一事务内完成。
 
 [入门](../../README.md) · [架构总览](OVERVIEW.md) · [日常设置](../guides/OPERATIONS.md) · [原始调研和 24 题旧实验](../history/MEMORY-RESEARCH.md)
 

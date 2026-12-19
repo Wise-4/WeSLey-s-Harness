@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { DecisionCard, ExecutionNode, InboxGroup, OrganizationState, RoleProfile, TeamConfig } from "../../packages/shared/src/index.js";
+import type { DecisionCard, ExecutionNode, InboxGroup, OperatorState, OrganizationState, RoleProfile, TeamConfig } from "../../packages/shared/src/index.js";
 import { HttpError, roleInput } from "../../packages/server/src/runtime/inputs.js";
 import { composeRolePrompt, RoomRuntime } from "../../packages/server/src/runtime/room-runtime.js";
 import { startDaemon } from "../../packages/server/src/index.js";
@@ -20,8 +20,6 @@ interface TestStorage {
 interface ProfileModule {
   readOperatorProfile(): { name: string; avatar?: string };
   saveOperatorProfile(profile: { name: string; avatar?: string }): { name: string; avatar?: string };
-  readDefaultTeam(): TeamConfig | undefined;
-  saveDefaultTeam(team: TeamConfig): void;
   readSidebarCollapsed(): boolean;
   saveSidebarCollapsed(collapsed: boolean): void;
 }
@@ -105,13 +103,15 @@ try {
   assert(settings.includes("解说与复检 Neon（可选）") && settings.includes("负责人 Astra") && settings.includes("执行池"));
   assert(settings.includes('value="20"') && settings.includes("保存团队") && settings.includes("新房间默认"));
   assert(settings.includes("留空 = 由 astra 从全部角色中自主选择"));
-  const renderDefaults = () => renderToStaticMarkup(createElement(Dialogs, { dialog: { kind: "team" }, roles, onClose: () => {} }));
+  const renderDefaults = (defaultTeam: TeamConfig | null = null, teamRevision = 0) => renderToStaticMarkup(createElement(Dialogs, {
+    dialog: { kind: "team" }, roles, onClose: () => {}, operatorStateReady: true, defaultTeam, teamRevision,
+  }));
   assert(renderDefaults().includes('value="10"'));
   assert(!renderDefaults().includes('type="checkbox" checked'));
   assert.match(renderDefaults(), /<button class="button primary" type="submit">保存默认团队<\/button>/u);
-  preferences.saveDefaultTeam(team);
-  assert.deepEqual(preferences.readDefaultTeam(), team);
-  assert(renderDefaults().includes('value="20"'));
+  assert(renderDefaults(team, 1).includes('value="20"'));
+  const pendingDefaults = renderToStaticMarkup(createElement(Dialogs, { dialog: { kind: "team" }, roles, onClose: () => {}, operatorStateReady: false }));
+  assert(pendingDefaults.includes("正在加载默认团队") && !pendingDefaults.includes("保存默认团队"));
 
   const humanEvent: RoomEvent = {
     id: 1, roomId: "room", workspaceId: "ws", seq: 1, kind: "human_message", actorType: "human",
@@ -267,11 +267,16 @@ try {
 
   data = await mkdtemp(join(tmpdir(), "myharness-v4-prism-"));
   daemon = await startDaemon(data, 0);
-  async function request(path: string, body: unknown) {
+  async function request(path: string, body: unknown, method: "POST" | "PATCH" = "POST") {
     const response = await fetch(daemon!.url + "/api" + path, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(10_000),
+      method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(10_000),
     });
-    return { status: response.status, body: await response.json() as { rolePrompt?: string } };
+    return { status: response.status, body: await response.json() as { id?: string; rolePrompt?: string; defaultTeam?: TeamConfig | null; teamRevision?: number } };
+  }
+  async function readOperatorState() {
+    const response = await fetch(daemon!.url + "/api/operator-state", { signal: AbortSignal.timeout(10_000) });
+    assert.equal(response.status, 200);
+    return await response.json() as OperatorState;
   }
   const created = await request("/roles", { handle: "空提示", displayName: "空提示", acpCommand: process.execPath, acpArgs: [], rolePrompt: "" });
   assert.equal(created.status, 201);
@@ -280,6 +285,22 @@ try {
   assert.equal(rejected.status, 400);
   const dismissMissing = await request("/rooms/missing-room/dismiss-notice", {});
   assert.equal(dismissMissing.status, 404);
+  const teamRoles = await Promise.all(["astra", "neon", "worker"].map(handle => request("/roles", {
+    handle, displayName: handle, acpCommand: process.execPath, acpArgs: [], rolePrompt: "",
+  })));
+  assert(teamRoles.every(({ status }) => status === 201));
+  const persistedTeam: TeamConfig = { neonRoleId: teamRoles[1]!.body.id!, astraRoleId: teamRoles[0]!.body.id!,
+    subagentRoleIds: [teamRoles[2]!.body.id!], maxConcurrency: 20 };
+  const savedTeam = await request("/operator-state", { defaultTeam: persistedTeam, expectedTeamRevision: 0 }, "PATCH");
+  assert.equal(savedTeam.status, 200);
+  assert.deepEqual(savedTeam.body.defaultTeam, persistedTeam);
+  assert.equal(savedTeam.body.teamRevision, 1);
+  assert.deepEqual((await readOperatorState()).defaultTeam, persistedTeam);
+  await daemon!.close();
+  daemon = await startDaemon(data, 0);
+  const restartedTeam = await readOperatorState();
+  assert.deepEqual(restartedTeam.defaultTeam, persistedTeam);
+  assert.equal(restartedTeam.teamRevision, 1);
 
   // Direct conversations have no resumable organization: a daemon restart must
   // return them to idle instead of pinning a permanent interrupted banner.

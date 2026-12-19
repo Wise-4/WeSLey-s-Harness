@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { RotateCcw } from "lucide-react";
+import type { TeamConfig } from "@myharness/shared";
 import { applyReading, readingKeys, readingOptions, readingPreferences, type Reading } from "./themes.js";
 import { roleOptions } from "./types.js";
 import "./navigation.css";
@@ -9,6 +10,13 @@ import type { DialogsProps } from "./dialog-types.js";
 import { WorkspacePicker, WorkspaceSettingsForm } from "./WorkspaceSettings.js";
 import { TeamSettings, RoleManager, matchingPreset, ModelFields } from "./RoleSettings.js";
 import { WorktreeManager, DeliveryForm } from "./WorktreeDelivery.js";
+
+type OperatorDialogsProps = DialogsProps & {
+  defaultTeam?: TeamConfig | null;
+  teamRevision?: number;
+  operatorStateReady?: boolean;
+  onSaveDefaultTeam?(team: TeamConfig, expectedTeamRevision: number): Promise<void>;
+};
 
 function ReadingSettings({ close }: { close(): void }) {
   const [settings, setSettings] = useState(() => readingPreferences());
@@ -42,7 +50,8 @@ function ReadingSettings({ close }: { close(): void }) {
 function DialogView({ dialog, roles, presets, workspaces, workspace, room, onClose, onRegisterWorkspace, onCreateRoom, onRenameRoom, onDeleteRoom, onDetachProcesses, onSaveTeam,
   onSaveWorkspace, onOpenDirectory, onWorktreeRemoved, onManageWorktrees, onConfirmDelivery, onEndTask,
   onSaveRole, onDeleteRole, onRequestDeleteRole, onOverrideRole, onResetRoleSession, onHistoryArchived,
-  onDeleteWorkspace, onRestoreWorkspace, onLoadRemovedWorkspaces, removedWorkspaces }: DialogsProps) {
+  onDeleteWorkspace, onRestoreWorkspace, onLoadRemovedWorkspaces, removedWorkspaces,
+  defaultTeam, teamRevision, operatorStateReady, onSaveDefaultTeam }: OperatorDialogsProps) {
   const [modelLoading, setModelLoading] = useState(false);
   const [retryEpoch, setRetryEpoch] = useState<number>();
   const [pending, setPending] = useState(false);
@@ -201,7 +210,8 @@ function DialogView({ dialog, roles, presets, workspaces, workspace, room, onClo
   }
 
   if (dialog.kind === "team") return <Modal title="团队配置" context={dialog.room?.title} actions={actions}>
-    <TeamSettings room={room?.id === dialog.room?.id ? room : dialog.room} roles={roles} actions={actions} onSave={onSaveTeam} />
+    <TeamSettings room={room?.id === dialog.room?.id ? room : dialog.room} roles={roles} actions={actions} onSave={onSaveTeam}
+      defaultTeam={defaultTeam} teamRevision={teamRevision} operatorStateReady={operatorStateReady} onSaveDefaultTeam={onSaveDefaultTeam} />
   </Modal>;
 
   if (dialog.kind === "roles") {
@@ -257,7 +267,7 @@ function DialogView({ dialog, roles, presets, workspaces, workspace, room, onClo
 
 }
 
-export function Dialogs(props: DialogsProps) {
+export function Dialogs(props: OperatorDialogsProps) {
   const { dialog } = props;
   const key = "roleId" in dialog ? dialog.roleId : "room" in dialog ? dialog.room?.id : "workspace" in dialog ? dialog.workspace.id : undefined;
   return <DialogView key={`${dialog.kind}:${key ?? ""}`} {...props} />;
