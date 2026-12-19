@@ -108,10 +108,10 @@ async function verify(): Promise<void> {
     const store = new Store(join(data, "data.sqlite"));
     let source: RoomEvent;
     try {
-      source = store.appendEvent(clean, { kind: "agent_message", actorType: "agent", actorId: role.id, contentText: "空表结论" });
-      store.putRoomRoleSession({ roomId: clean.id, roleId: role.id, profileVersion: 1, lastSeenEventId: source.id,
+      source = store.roomEvents.appendEvent(clean, { kind: "agent_message", actorType: "agent", actorId: role.id, contentText: "空表结论" });
+      store.sessions.putRoomRoleSession({ roomId: clean.id, roleId: role.id, profileVersion: 1, lastSeenEventId: source.id,
         sessionStatus: "idle", updatedAt: 1 });
-      store.indexMemory({ workspaceId: workspace.id, sourceEventId: source.id, sourceKind: "conclusion", title: "导出空表", rawText: "空表处理已验证" });
+      store.memory.indexMemory({ workspaceId: workspace.id, sourceEventId: source.id, sourceKind: "conclusion", title: "导出空表", rawText: "空表处理已验证" });
     } finally {
       store.close();
     }

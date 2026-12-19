@@ -448,8 +448,8 @@ async function verify() {
     // This isolated persisted state reproduces the process-verification gate without leaving an orphan OS process.
     const local = new Store(join(data,"data.sqlite"));
     try {
-      const stored = local.getRoom(choice.id)!;
-      local.updateRoom({...stored,status:"needs_check",taskState:{...stored.taskState,
+      const stored = local.rooms.getRoom(choice.id)!;
+      local.rooms.updateRoom({...stored,status:"needs_check",taskState:{...stored.taskState,
         processCheck:{status:"awaiting_approval",recoveryId:randomUUID(),pauseReason:"Fixture: pending process verification"}}});
     } finally {local.close();}
     const gated = await read(choice.id); assert.equal(gated.status,"needs_check"); assert.equal(gated.displayState,undefined);
@@ -472,7 +472,7 @@ async function verify() {
         ["@astra 请只读检查", "direct", ids.astra!, "edit"],
         ["@astra 修改说明", "direct", ids.astra!, "edit"],
       ] as const) {
-        saved.enqueueMessage(oldQueueRoom.id, {id:randomUUID(),text,roleIds:[roleId],createdAt:Date.now()},
+        saved.queue.enqueueMessage(oldQueueRoom.id, {id:randomUUID(),text,roleIds:[roleId],createdAt:Date.now()},
           JSON.stringify({ text, mode:kind === "neon" || access ? "queue" : undefined, queuedRoute:{kind,roleId},
             ...(kind === "direct" && {queuedConversation:{selected:null,access}}) }), 0);
       }

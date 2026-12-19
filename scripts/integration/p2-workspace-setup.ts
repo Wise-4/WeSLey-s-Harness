@@ -37,9 +37,9 @@ function migratedWorkspace(path: string) {
   old.close();
   const store = new Store(path);
   try {
-    assert.equal(store.getWorkspace("legacy")?.settings, undefined);
-    store.putWorkspace({ ...store.getWorkspace("legacy")!, settings: { symlinkFiles: [".env"] } });
-    assert.deepEqual(store.listWorkspaces()[0]?.settings, { symlinkFiles: [".env"] });
+    assert.equal(store.workspaces.getWorkspace("legacy")?.settings, undefined);
+    store.workspaces.putWorkspace({ ...store.workspaces.getWorkspace("legacy")!, settings: { symlinkFiles: [".env"] } });
+    assert.deepEqual(store.workspaces.listWorkspaces()[0]?.settings, { symlinkFiles: [".env"] });
   } finally { store.close(); }
 }
 

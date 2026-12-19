@@ -288,18 +288,18 @@ try {
   const runtime = new RoomRuntime(recoveryStore, recoveryDir, new McpBridge());
   const at = Date.now();
   try {
-    recoveryStore.putWorkspace({ id: "recover-ws", name: "Recovery", repoRoot: recoveryDir, defaultBranch: "main", createdAt: at });
-    recoveryStore.createRoom({
+    recoveryStore.workspaces.putWorkspace({ id: "recover-ws", name: "Recovery", repoRoot: recoveryDir, defaultBranch: "main", createdAt: at });
+    recoveryStore.rooms.createRoom({
       id: "recover-room", workspaceId: "recover-ws", title: "直聊恢复", status: "discussing", createdAt: at, updatedAt: at,
       taskState: { roomId: "recover-room", mandateEpoch: 1, inboxGroup: "running" },
     });
     await runtime.recover();
-    const recovered = recoveryStore.getRoom("recover-room")!;
+    const recovered = recoveryStore.rooms.getRoom("recover-room")!;
     assert.equal(recovered.status, "idle");
     assert.equal(recovered.taskState.pauseReason, undefined);
-    assert.equal(recoveryStore.roomEventPage("recover-room", undefined, 10).events.filter(({ kind }) => kind === "restart_detected").length, 1);
-    recoveryStore.updateRoom({ ...recovered, status: "paused", taskState: { ...recovered.taskState, pauseReason: "boom" }, updatedAt: Date.now() });
-    const dismissed = runtime.dismissNotice("recover-room");
+    assert.equal(recoveryStore.roomEvents.roomEventPage("recover-room", undefined, 10).events.filter(({ kind }) => kind === "restart_detected").length, 1);
+    recoveryStore.rooms.updateRoom({ ...recovered, status: "paused", taskState: { ...recovered.taskState, pauseReason: "boom" }, updatedAt: Date.now() });
+    const dismissed = await runtime.dismissNotice("recover-room");
     assert.equal(dismissed.status, "idle");
     assert.equal(dismissed.taskState.pauseReason, undefined);
   } finally {

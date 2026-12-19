@@ -32,19 +32,19 @@ function room(id: string, title: string, workspaceId = "exports") {
   const record: RoomRecord = { id, title, workspaceId, status: "idle", createdAt: now, updatedAt: now,
     taskState: { roomId: id, mandateEpoch: 1, inboxGroup: "idle",
       team: { astraRoleId: "lead", subagentRoleIds: [], maxConcurrency: 2 } } };
-  store.createRoom(record);
+  store.rooms.createRoom(record);
   return record;
 }
 function ask(owner: RoomRecord, contentText: string) {
-  return store.appendEvent(owner, { kind: "human_message", actorType: "human", actorId: "operator", contentText });
+  return store.roomEvents.appendEvent(owner, { kind: "human_message", actorType: "human", actorId: "operator", contentText });
 }
 function answer(owner: RoomRecord, contentText: string, handoff?: HandoffReceipt, actorId = "lead") {
-  return store.appendEvent(owner, { kind: "agent_message", actorType: "agent", actorId, contentText,
+  return store.roomEvents.appendEvent(owner, { kind: "agent_message", actorType: "agent", actorId, contentText,
     payload: { sideDiscussion: true, stopReason: "end_turn", handoff } });
 }
 function diagnosis(owner: RoomRecord, goal: string, summary: string) {
   const taskSourceEventId = ask(owner, goal).id;
-  return store.appendEvent(owner, { kind: "technical_result", actorType: "system", actorId: "daemon", contentText: summary,
+  return store.roomEvents.appendEvent(owner, { kind: "technical_result", actorType: "system", actorId: "daemon", contentText: summary,
     payload: { kind: "diagnosis", summary, taskSourceEventId, evidenceEventIds: [taskSourceEventId], limitations: [], acceptedAt: now } });
 }
 
@@ -61,7 +61,7 @@ try {
     await mkdir(repoRoot);
     await git(repoRoot, "init", "--initial-branch=main", "--template=");
     await commitFile(repoRoot, "check.mjs", "export const pageSize = 20;\n");
-    store.putWorkspace({ id, name, repoRoot, defaultBranch: "main", createdAt: now });
+    store.workspaces.putWorkspace({ id, name, repoRoot, defaultBranch: "main", createdAt: now });
   }
   const repo = join(root, "exports");
   const commit = await git(repo, "rev-parse", "HEAD"), tree = await git(repo, "rev-parse", "HEAD^{tree}");
@@ -70,7 +70,7 @@ try {
   await commitFile(repo, "current.txt", "changed since acceptance\n");
   const currentHead = await git(repo, "rev-parse", "HEAD");
   for (const [id, handle] of [["lead", "astra"], ["old", "retired"]] as const) {
-    store.putRole({ id, handle, displayName: id === "lead" ? "Astra" : "前任", rolePrompt: "",
+    store.roles.putRole({ id, handle, displayName: id === "lead" ? "Astra" : "前任", rolePrompt: "",
       acpCommand: process.execPath, acpArgs: ["--import", import.meta.resolve("tsx"),
         fileURLToPath(new URL("./astra-handoff.ts", import.meta.url)), "--peer", attempts],
       profileVersion: 1, defaultAccess: "discuss" });
@@ -86,26 +86,26 @@ try {
   const scope = { taskSourceEventId: question.id, acceptanceRevision: 2 };
   const actor = { actorId: "daemon", actorType: "system" as const };
   const snapshot = { head: commit, worktreeTree: tree, indexTree: tree };
-  store.appendEvent(history, { kind: "human_message", actorType: "human", actorId: "operator",
+  store.roomEvents.appendEvent(history, { kind: "human_message", actorType: "human", actorId: "operator",
     contentText: "按 ID 逐条核对。", payload: { ...scope, mode: "steer" } });
-  const progress = store.appendEvent(history, { ...actor, kind: "work_progress", contentText: "已确认排序字段存在重复值。",
+  const progress = store.roomEvents.appendEvent(history, { ...actor, kind: "work_progress", contentText: "已确认排序字段存在重复值。",
     payload: { ...scope, stage: "implement", audience: "progress" } });
-  store.appendEvent(history, { ...actor, kind: "work_progress", contentText: "固定样本已通过。",
+  store.roomEvents.appendEvent(history, { ...actor, kind: "work_progress", contentText: "固定样本已通过。",
     payload: { ...scope, nodeId: "static", planItemKey: "static", stage: "merged" } });
-  store.appendEvent(history, { ...actor, kind: "agent_assigned", contentText: "补测写入中的数据。",
+  store.roomEvents.appendEvent(history, { ...actor, kind: "agent_assigned", contentText: "补测写入中的数据。",
     payload: { ...scope, nodeId: "dynamic", planItemKey: "dynamic" } });
-  const evidence = store.appendEvent(history, { ...actor, kind: "test_result", payload: { ...scope, tree, command, code: 0 } });
-  const audit = store.appendEvent(history, { ...actor, kind: "work_audit", payload: { ...scope, snapshot,
+  const evidence = store.roomEvents.appendEvent(history, { ...actor, kind: "test_result", payload: { ...scope, tree, command, code: 0 } });
+  const audit = store.roomEvents.appendEvent(history, { ...actor, kind: "work_audit", payload: { ...scope, snapshot,
     nodeId: "review", verdict: "pass", summary: "固定样本通过", findings: [], coverage: {} } });
   const summary = "固定时间和唯一 ID 后，三页记录无遗漏。";
-  const source = store.appendEvent(history, { ...actor, kind: "technical_result", contentText: summary, payload: {
+  const source = store.roomEvents.appendEvent(history, { ...actor, kind: "technical_result", contentText: summary, payload: {
     ...scope, summary, commit, snapshot, kind: "change", acceptedAt: now, evidenceEventIds: [evidence.id, audit.id],
     limitations: ["尚未验证并发写入。"], lesson: { cause: "同毫秒的记录顺序不固定。", attempts: ["只调大分页数量仍会遗漏。"],
       reuse: "增加唯一 ID 作为第二排序键。", next: "在当前版本复测三页 ID。" },
   } });
   const other = diagnosis(foreign, "复核订单跨页排序的边界", "订单只测过固定数据。");
   for (let n = 0; n < 65; n++) ask(foreign, "订单补充材料 " + n);
-  store.setRoomArchived(foreign.id, now, now);
+  store.rooms.setRoomArchived(foreign.id, now, now);
   await runtime.handoffs.memory.ready();
   const previous = ask(history, "报表按时间倒序。");
   const proposal = ask(history, "报表按时间和唯一 ID 倒序。");
@@ -113,7 +113,7 @@ try {
   runtime.memoryProfiles.upsert(history, "lead", { target: "facts", section: "业务规则", key, action: "upsert",
     content: previous.contentText!, reason: "确认排序", provenance: { kind: "explicit", sourceEventId: previous.id, quote: previous.contentText! } });
   const entry = runtime.memoryProfiles.read("facts", history.workspaceId).evidence![0]!;
-  store.proposeMemory(key, proposal.contentText!, "修正项目排序规则", proposal, "facts",
+  store.memory.proposeMemory(key, proposal.contentText!, "修正项目排序规则", proposal, "facts",
     { section: entry.section, content: entry.content, updateEventId: entry.updateEventId });
   const local = store.tasks.bySource(source.id)!;
   const remote = store.tasks.bySource(other.id)!;
@@ -127,8 +127,8 @@ try {
   const ambiguous = answer(origin, "找到了两项分页排查。", choices).id;
   const archived = answer(archive, "旧讨论也关联了两个来源。", choices).id;
   const inProgress = answer(busy, "当前有任务。", choices).id;
-  store.updateRoom({ ...busy, status: "coding" });
-  store.setRoomArchived(archive.id, now, now);
+  store.rooms.updateRoom({ ...busy, status: "coding" });
+  store.rooms.setRoomArchived(archive.id, now, now);
 
   http = await startHttpServer(runtime, (token, request, response) => mcp.handle(token, request, response));
   mcp.setBaseUrl(http.url);
@@ -311,8 +311,8 @@ try {
   assert.equal(attempt.servers, 0);
   assert.equal(attempt.resumed, false);
   assert(attempt.prompt.includes(remote.goal) && !attempt.prompt.includes(draft));
-  assert.equal(store.getRoom(origin.id)!.taskState.organization, undefined);
-  assert.equal(store.getRoom(origin.id)!.taskState.mandateEpoch, 1);
+  assert.equal(store.rooms.getRoom(origin.id)!.taskState.organization, undefined);
+  assert.equal(store.rooms.getRoom(origin.id)!.taskState.mandateEpoch, 1);
 
   await memory.click();
   const candidate = page.locator(".mh-pending-memory");
@@ -430,7 +430,7 @@ try {
   await page.getByRole("region", { name: "任务接手" }).getByText(local.goal).waitFor({ timeout: 15_000 });
   assert(firstText.has(naturalTurn));
   assert.equal(await previewCard.count(), 0);
-  const natural = store.listRoomEventsByKind(empty.id, "human_message");
+  const natural = store.roomEvents.listRoomEventsByKind(empty.id, "human_message");
   assert.equal(natural.length, 1);
   assert.equal(natural[0]!.contentText, questionText);
   assert.equal((natural[0]!.payload as { directAccess: string }).directAccess, "readonly");
@@ -457,7 +457,7 @@ try {
   // 本房间旧方案仍能手动核对，但接手其他任务后的授权短句不能套用旧版本。
   const billing = room("billing", "本月缴费");
   const request = ask(billing, "拟一份缴费提醒方案");
-  const proposalEvent = store.appendEvent(billing, { kind: "work_proposed", actorId: "lead", actorType: "agent",
+  const proposalEvent = store.roomEvents.appendEvent(billing, { kind: "work_proposed", actorId: "lead", actorType: "agent",
     contentText: "缴费日前一天提醒。", payload: { scope: "dialogue", requestEventId: request.id, sourceEventIds: [request.id] } });
   // 只截住 mode=work 以核对按钮请求体；接手与短句继续走真实只读链路。
   await page.route("**/rooms/billing/messages", route => route.request().postDataJSON().mode === "work"
@@ -475,7 +475,7 @@ try {
   for (const text of ["go", "执行"]) {
     if (text === "执行") {
       // 把刚才的接手记录推到快照窗口外。重新打开时仍按服务端判定，不能从最近几条消息猜授权。
-      for (let n = 0; n < 65; n++) store.appendEvent(billing, { kind: "agent_message", actorType: "agent",
+      for (let n = 0; n < 65; n++) store.roomEvents.appendEvent(billing, { kind: "agent_message", actorType: "agent",
         actorId: "old", contentText: "其他进度 " + n, payload: { audience: "progress" } });
       await page.reload();
       await editor.waitFor();
@@ -497,7 +497,7 @@ try {
     await previewCard.getByText(remote.goal).waitFor();
     await handoffs.first().getByText(remote.goal).waitFor({ timeout: 15_000 });
     assert.notEqual(await handoffs.first().getAttribute("data-handoff-reply"), previousReply);
-    assert.equal(store.getRoom(billing.id)!.taskState.organization, undefined);
+    assert.equal(store.rooms.getRoom(billing.id)!.taskState.organization, undefined);
   }
   await plan.getByText(proposalEvent.contentText!).waitFor();
   await plan.getByRole("button", { name: "查看原文" }).click();
@@ -519,8 +519,8 @@ try {
   await page.getByRole("region", { name: "任务接手" }).getByText(local.goal).waitFor();
   assert.equal(await previewCard.count(), 0);
   assert.equal(await page.locator(".mh-timeline").getByText(remote.goal).count(), 0);
-  assert.equal(store.listRoomEventsByKind(empty.id, "human_message").length, 1);
-  assert.equal(store.listRoomEventsByKind(empty.id, "agent_message").length, 1);
+  assert.equal(store.roomEvents.listRoomEventsByKind(empty.id, "human_message").length, 1);
+  assert.equal(store.roomEvents.listRoomEventsByKind(empty.id, "agent_message").length, 1);
   const previews = requests.filter(path => path.includes("/handoff?preparedId="));
   assert.equal(previews.length, 7);
   assert.equal(new Set(previews).size, previews.length);

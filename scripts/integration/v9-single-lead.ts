@@ -221,10 +221,10 @@ async function verify() {
     await git("-c", "commit.gpgsign=false", "commit", "-m", "fixture");
     const initial = await git("rev-parse", "HEAD");
     const seed = new Store(join(data,"data.sqlite"));
-    seed.putWorkspace({id:"other",name:"历史项目",repoRoot:join(root,"prior"),defaultBranch:"main",createdAt:1});
-    seed.createRoom({id:"prior",workspaceId:"other",title:"旧案",status:"idle",createdAt:1,updatedAt:1,
+    seed.workspaces.putWorkspace({id:"other",name:"历史项目",repoRoot:join(root,"prior"),defaultBranch:"main",createdAt:1});
+    seed.rooms.createRoom({id:"prior",workspaceId:"other",title:"旧案",status:"idle",createdAt:1,updatedAt:1,
       taskState:{roomId:"prior",mandateEpoch:0,inboxGroup:"idle"}});
-    const foreign = seed.appendEvent(seed.getRoom("prior")!,{kind:"human_message",actorId:"operator",actorType:"human",
+    const foreign = seed.roomEvents.appendEvent(seed.rooms.getRoom("prior")!,{kind:"human_message",actorId:"operator",actorType:"human",
       contentText:"类似输出核验 " + original});
     assert.equal(foreign.id,1);
     seed.close();

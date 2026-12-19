@@ -48,13 +48,13 @@ async function waitReady(engine: Recall) {
 }
 
 try {
-  for (const id of ["sample","foreign"]) store.putWorkspace({id,name:id,repoRoot:join(home,id),defaultBranch:"main",createdAt:0});
+  for (const id of ["sample","foreign"]) store.workspaces.putWorkspace({id,name:id,repoRoot:join(home,id),defaultBranch:"main",createdAt:0});
   for (const [key,title,rawText,ask] of entries) {
-    const id=store.indexMemory({workspaceId:"sample",sourceKind:"imported",title:key+" "+title,rawText});
+    const id=store.memory.indexMemory({workspaceId:"sample",sourceKind:"imported",title:key+" "+title,rawText});
     queries.push({kind:"identifier",text:key,expected:id},{kind:"keyword",text:title,expected:id},{kind:"paraphrase",text:ask,expected:id});
   }
   for (const text of absent) queries.push({kind:"absent",text,expected:null});
-  const hidden=store.indexMemory({workspaceId:"foreign",sourceKind:"imported",title:"其他项目",rawText:absent[0]!});
+  const hidden=store.memory.indexMemory({workspaceId:"foreign",sourceKind:"imported",title:"其他项目",rawText:absent[0]!});
   const start=performance.now(), initialRSS=process.memoryUsage.rss();
   recall=new Recall(store,home);
   const cold=await recall.search(visible,"releaseWorker","workspace",3);
@@ -71,7 +71,7 @@ try {
     const entriesByStrategy: Record<string,{ids:number[];elapsedMs:number;semantic:boolean;bytes:number}>={};
     for (const method of ["fts","onDemand","both"]) {
       const count=recall.semanticQueries, before=performance.now();
-      const hits = method==="fts" ? store.searchScopedMemory(visible,text,"workspace",3)
+      const hits = method==="fts" ? store.memory.searchScopedMemory(visible,text,"workspace",3)
         : await recall.search(visible,text,"workspace",3,0,Number.MAX_SAFE_INTEGER,method==="both");
       const ids=hits.map(h=>h.id);
       assert(!ids.includes(hidden));
@@ -86,17 +86,17 @@ try {
     assert.equal(metadata[0]!.n,entries.length+1);
     const id=queries[0]!.expected!;
     const updating = recall.search(visible,"deliveryTarget","workspace",3,0,Number.MAX_SAFE_INTEGER,true);
-    assert(store.deleteMemoryItem(visible,id));
+    assert(store.memory.deleteMemoryItem(visible,id));
     assert(!(await updating).some(item => item.id===id));
     assert.equal(db.prepare("SELECT count(*) n FROM memory_vectors WHERE kind='item' AND source_id=?").get(id)!.n,0);
     assert(!(await recall.search(visible,"哪一个分支可以交付","workspace",3)).some(h=>h.id===id));
     // 覆写旧 ID，并在更新后追加入库，验证两种更新都能独立生效。
     const room={id:"r",workspaceId:"sample",title:"sample",status:"idle" as const,createdAt:1,updatedAt:1,
       taskState:{roomId:"r",mandateEpoch:0,inboxGroup:"idle" as const}};
-    store.createRoom(room);
-    const request=store.appendEvent(room,{kind:"human_message",actorId:"operator",actorType:"human",contentText:"什么时间开始核对回执？"});
+    store.rooms.createRoom(room);
+    const request=store.roomEvents.appendEvent(room,{kind:"human_message",actorId:"operator",actorType:"human",contentText:"什么时间开始核对回执？"});
     const item={...visible,sourceEventId:request.id,title:"新资料",sourceKind:"plan" as const};
-    const changed=store.indexMemory({...item,rawText:"旧说明"});
+    const changed=store.memory.indexMemory({...item,rawText:"旧说明"});
     async function digest(id:number,expected:string) {
       const hash=createHash("sha256").update(item.title+"\n"+expected).digest("hex");
       const read=db.prepare("SELECT digest FROM memory_vectors WHERE kind='item' AND source_id=?");
@@ -107,9 +107,9 @@ try {
       assert.fail("Unexpected vector digest for "+id);
     }
     await digest(changed,"旧说明");
-    const appended=store.indexMemory({...item,sourceEventId:undefined,rawText:"新增说明"});
+    const appended=store.memory.indexMemory({...item,sourceEventId:undefined,rawText:"新增说明"});
     await digest(appended,"新增说明");
-    assert.equal(store.indexMemory({...item,rawText:"修订后"}),changed);
+    assert.equal(store.memory.indexMemory({...item,rawText:"修订后"}),changed);
     await digest(changed,"修订后");
     assert(!(await recall.search(visible,"修订后","workspace",10,0,request.id-1,true)).some(h=>h.id===changed));
     console.log(JSON.stringify({fingerprint,coldSearchMs,readyMs,initialRSS,standbyRSS,readyRSS,metadata,result,

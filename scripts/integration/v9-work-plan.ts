@@ -439,18 +439,18 @@ async function verify() {
     assert.equal((await git("rev-parse", "HEAD")).stdout.trim(), mainHead);
     assert.equal(await readFile(join(repo, "main.txt"), "utf8"), "local edit to preserve");
     const store = new Store(join(data, "data.sqlite"));
-    const bindings = store.workAssignments(room.id,store.roomEventCursor(room.id),[source!]);
+    const bindings = store.roomEvents.workAssignments(room.id,store.roomEvents.roomEventCursor(room.id),[source!]);
     const cBinding = bindings.find(e => (e.payload as { planItemKey:string }).planItemKey === "c");
     assert.equal(cBinding?.kind,"work_inputs_bound");
     assert.deepEqual((cBinding!.payload as {inputs:unknown[]}).inputs,boundInputs);
-    assert.equal(store.workAssignments(room.id,source!,[source!]).length,0);
+    assert.equal(store.roomEvents.workAssignments(room.id,source!,[source!]).length,0);
     const childResults = allRoomEvents(store, room.id).filter(e => e.kind === "test_result" && (e.payload as { nodeId?: string }).nodeId === b.id);
-    const archivedPlan = store.getRoom(room.id)!;
-    const nextRequest = store.appendEvent(archivedPlan,{kind:"human_message",actorType:"human",actorId:"operator",contentText:"Explain C's inputs from the previous job"});
+    const archivedPlan = store.rooms.getRoom(room.id)!;
+    const nextRequest = store.roomEvents.appendEvent(archivedPlan,{kind:"human_message",actorType:"human",actorId:"operator",contentText:"Explain C's inputs from the previous job"});
     const subsequent: RoomRecord = {...archivedPlan,taskState:{...archivedPlan.taskState,taskSourceEventId:nextRequest.id,
       organization:{flowVersion:9,request:nextRequest.contentText!,phase:"astra",nodes:[],revisionCount:0,sourceEventIds:[source!]} }};
-    store.updateRoom(subsequent);
-    const later = prepareWorkContext(store,store.getRoom(room.id)!,{requestEventId:nextRequest.id,throughEventId:nextRequest.id});
+    store.rooms.updateRoom(subsequent);
+    const later = prepareWorkContext(store,store.rooms.getRoom(room.id)!,{requestEventId:nextRequest.id,throughEventId:nextRequest.id});
     assert(later.delivery.eventIds.includes(cBinding!.id) && boundInputs.every(input=>later.prompt.includes(input.commit)));
     const selection = await api<Room>("/workspaces/" + ws.id + "/rooms", 201, "POST", { title: "Target selection" });
     const selectionPath = "/rooms/" + selection.id;
@@ -468,7 +468,7 @@ async function verify() {
       ["待核实 feat/old、fix/unrelated 是否已合入。\n已定位到 `feat/existing` 工作树。\n" +
         join(target, "check.mjs") + "\n" + join(repo, "main.txt"), "feat/existing"],
     ] as const) {
-      store.appendEvent(selection, { kind: "work_proposed", actorType: "agent", actorId: roles.astra!,
+      store.roomEvents.appendEvent(selection, { kind: "work_proposed", actorType: "agent", actorId: roles.astra!,
         contentText: summary, payload: { scope: "dialogue" } });
       const { proposal } = await api<{ proposal: RoomProposal }>(selectionPath + "/proposal", 200);
       assert.equal(proposal.suggestedBranch, expected, summary);

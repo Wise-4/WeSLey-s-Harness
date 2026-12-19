@@ -30,18 +30,18 @@ async function createRoom(workspaceId: string, name: string, title: string) {
   const repoRoot = join(root, workspaceId);
   await mkdir(repoRoot);
   await promisify(execFile)("git", ["init", "--initial-branch=main", "--template="], { cwd: repoRoot });
-  store.putWorkspace({ id: workspaceId, name, repoRoot, defaultBranch: "main", createdAt: now });
+  store.workspaces.putWorkspace({ id: workspaceId, name, repoRoot, defaultBranch: "main", createdAt: now });
   const id = "room-" + workspaceId;
   const room: RoomRecord = { id, workspaceId, title, status: "idle", createdAt: now, updatedAt: now,
     taskState: { roomId: id, mandateEpoch: 1, inboxGroup: "idle", team: { astraRoleId: "astra", subagentRoleIds: [], maxConcurrency: 5 } } };
-  store.createRoom(room);
+  store.rooms.createRoom(room);
   return room;
 }
 function question(room: RoomRecord, text: string) {
-  return store.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: text });
+  return store.roomEvents.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: text });
 }
 try {
-  store.putRole({ id: "astra", handle: "astra", displayName: "Astra", rolePrompt: "", acpCommand: process.execPath,
+  store.roles.putRole({ id: "astra", handle: "astra", displayName: "Astra", rolePrompt: "", acpCommand: process.execPath,
     acpArgs: [], profileVersion: 1, defaultAccess: "discuss" });
   const origin = await createRoom("exports", "报表工作区", "导出报表漏数");
   const foreign = await createRoom("orders", "订单工作区", "分页约束讨论");
@@ -51,14 +51,14 @@ try {
     ["翻页时如何检查漏单？", "先固定订单集合，逐页比对 ID，再分别统计重复和遗漏。"],
   ]) {
     question(foreign, questionText!);
-    store.appendEvent(foreign, { kind: "agent_message", actorId: "astra", actorType: "agent", contentText: reply,
+    store.roomEvents.appendEvent(foreign, { kind: "agent_message", actorId: "astra", actorType: "agent", contentText: reply,
       payload: { sideDiscussion: true, stopReason: "end_turn" } });
   }
   for (let i = 0; i < 80; i++) question(foreign, "后续样本 " + i);
-  store.setRoomArchived(foreign.id, now, now);
+  store.rooms.setRoomArchived(foreign.id, now, now);
   const local = question(origin, "对照报告先给结论，再给验证细节。");
-  store.proposeMemory("brief-first", content, "几次交付都先查看了结论，随后才核对验证记录。这也可能只适用于本项目。", local);
-  store.proposeMemory("short-first", "默认省略命令输出。", "最近几次对话都只查看了验证摘要。", local);
+  store.memory.proposeMemory("brief-first", content, "几次交付都先查看了结论，随后才核对验证记录。这也可能只适用于本项目。", local);
+  store.memory.proposeMemory("short-first", "默认省略命令输出。", "最近几次对话都只查看了验证摘要。", local);
   runtime.memoryProfiles.upsert(origin, "astra", { target: "facts", action: "upsert", key: "report-format", section: "报表",
     content: local.contentText, reason: "项目报表约束", provenance: { kind: "explicit", sourceEventId: local.id, quote: local.contentText } });
   for (const [questionText, reply] of [
@@ -70,12 +70,12 @@ try {
     ["历史项目里有没有类似问题？", "可以先找同样按创建时间分页的项目，核对当时的排序约束。"],
   ]) {
     question(origin, questionText!);
-    store.appendEvent(origin, { kind: "agent_message", actorId: "astra", actorType: "agent", contentText: reply,
+    store.roomEvents.appendEvent(origin, { kind: "agent_message", actorId: "astra", actorType: "agent", contentText: reply,
       payload: { sideDiscussion: true, stopReason: "end_turn" } });
   }
   const hit = { workspaceId: foreign.workspaceId, workspaceName: "订单工作区", roomId: foreign.id,
     sourceEventId: original.id, title: "分页排序要求", id: 1, snippet: "", createdAt: now };
-  const message = store.appendEvent(origin, { kind: "agent_message", actorId: "astra", actorType: "agent",
+  const message = store.roomEvents.appendEvent(origin, { kind: "agent_message", actorId: "astra", actorType: "agent",
     contentText: "订单列表也遇到过同一秒有多条记录的情况。可以参考当时的排序要求。",
     payload: { sideDiscussion: true, memorySources: [hit, hit] } });
   for (let i = 0; i < 14; i++) question(origin, "补充材料 " + i);
@@ -120,10 +120,10 @@ try {
   assert.equal(await badge.count(), 1);
   await page.locator(".mh-candidate-count").filter({ hasText: "2" }).waitFor();
   const sibling = { ...origin, id: "sibling", taskState: { ...origin.taskState,roomId:"sibling" } };
-  store.createRoom(sibling);
-  store.proposeMemory("sibling","按工作区汇总","另一房间的候选",question(sibling,"按工作区汇总"));
+  store.rooms.createRoom(sibling);
+  store.memory.proposeMemory("sibling","按工作区汇总","另一房间的候选",question(sibling,"按工作区汇总"));
   await page.locator(".mh-candidate-count").filter({hasText:"3"}).waitFor();
-  runtime.retention.resolve(sibling,store.candidates(sibling.workspaceId).find(c=>c.key==="sibling")!.id,"dismiss");
+  runtime.retention.resolve(sibling,store.memory.candidates(sibling.workspaceId).find(c=>c.key==="sibling")!.id,"dismiss");
   await page.locator(".mh-candidate-count").filter({hasText:"2"}).waitFor();
   assert((await badge.innerText()).includes("订单工作区"));
   assert(!requests.some(item => item.path.includes("/memory/candidates") || item.path.includes("/workspaces/orders/events/")));
@@ -182,7 +182,7 @@ try {
   await memory.click();
   await undo.click();
   await page.getByText("已撤销这次更新。").waitFor();
-  assert.equal(store.candidates(origin.workspaceId).length, 0);
+  assert.equal(store.memory.candidates(origin.workspaceId).length, 0);
   assert(!runtime.memoryProfiles.read("preference", undefined).markdown.includes(correction));
   const references = page.locator(".mh-inspector-sources");
   await references.getByRole("button", { name: "查看原话 分页排序要求" }).click();
@@ -190,7 +190,7 @@ try {
   await page.locator(".mh-memory-workspace").waitFor();
   assert.equal(await memory.getAttribute("aria-selected"), "true");
   const fact = "项目对照时先固定同一批订单。";
-  store.proposeMemory("batch", fact, "核对项目约束", local, "facts");
+  store.memory.proposeMemory("batch", fact, "核对项目约束", local, "facts");
   await page.locator(".mh-pending-memory").filter({hasText:fact}).getByText("确认记住").click();
   await page.getByText("已确认并更新项目事实。").waitFor();
   await page.locator(".mh-pending-memory").waitFor({state:"detached"});

@@ -1,0 +1,223 @@
+import type {
+  RoomConversation, RoomConversationRouting, RoomDisplayState, RoomStateChanged, WsEnvelope, WorkspaceProject,
+} from "@myharness/shared";
+import type { AttachmentStore } from "../storage/attachments.js";
+import { attachmentIdPattern } from "../storage/attachments.js";
+import type { RoomEvent, RoomRecord, Store, WorkspaceRecord } from "../storage/store.js";
+import { HttpError } from "../errors.js";
+import type { DeliveryService } from "./delivery-service.js";
+import type { Handoffs } from "./handoff.js";
+import type { Organization, VerificationHistory } from "./organization.js";
+import { hasUnfinishedTask, messageContextChanged } from "./room-context.js";
+import type { Job } from "./turn-types.js";
+import type { WorkProposals } from "./work-proposals.js";
+
+export interface ProjectionSource {
+  readonly store: Store;
+  readonly dataDir: string;
+  readonly delivery: DeliveryService;
+  readonly proposals: WorkProposals;
+  readonly organization: Organization;
+  readonly handoffs: Handoffs;
+  readonly attachments: AttachmentStore;
+  readonly sequences: Map<string, number>;
+  getRoom(id: string): RoomRecord;
+  workspace(id: string): WorkspaceRecord;
+  project(room: RoomRecord): WorkspaceProject;
+  roomJobs(roomId: string): Job[];
+  active(job: Job, epoch?: number): boolean;
+  emit(roomId: string, type: WsEnvelope["type"], payload: unknown): void;
+}
+
+export class RoomProjection {
+  constructor(private readonly source: ProjectionSource) {}
+
+  roomSummary<T extends RoomRecord>(room: T, projection = this.conversationRouting(room, undefined, false)): T & { displayState?: RoomDisplayState } {
+    if (projection.displayState) return { ...room, displayState: projection.displayState };
+    return room;
+  }
+
+  roomState(room: RoomRecord, jobs = this.source.roomJobs(room.id).filter(job => this.source.active(job, room.taskState.mandateEpoch))): RoomStateChanged {
+    const projection = this.conversationRouting(room, jobs);
+    return {
+      status: room.status, taskState: room.taskState, ...projection,
+      hasActiveJob: jobs.length > 0 || ["discussing", "coding", "auditing", "stopping"].includes(room.status),
+      activeRoleIds: this.activeRoles(room, jobs), activeTurnIds: jobs.flatMap(job => [...job.liveTurns.keys()]),
+    };
+  }
+
+  async readRoom(roomId: string, includeDiff = true) {
+    const room = this.source.getRoom(roomId);
+    const openingDiff = includeDiff ? await this.source.delivery.taskDiff(room) : undefined;
+    const latest = this.source.getRoom(roomId);
+    const currentDiff = !messageContextChanged(room, latest) &&
+      latest.taskState.taskBranch === room.taskState.taskBranch &&
+      latest.taskState.baseCommitSha === room.taskState.baseCommitSha &&
+      latest.taskState.finalCommitSha === room.taskState.finalCommitSha ? openingDiff : undefined;
+    const jobs = this.source.roomJobs(roomId).filter((job) => this.source.active(job, latest.taskState.mandateEpoch));
+    const page = this.source.store.roomEvents.roomEventPage(roomId, undefined, 60);
+    const hasProposal = !!latest.taskState.team && !!this.source.proposals.current(latest);
+    const workspace = this.source.workspace(latest.workspaceId);
+    return {
+      ...latest, projectRoot: this.source.project(latest).repoRoot,
+      projects: workspace.projects?.map(({ settings: _settings, ...project }) => project),
+      ...this.roomState(latest, jobs), ...page, hasProposal, agentParticipants: this.source.store.roomEvents.agentParticipants(roomId),
+      sessions: this.source.store.sessions.listRoomRoleSessions(roomId), diff: currentDiff,
+      queue: this.source.store.queue.queueItems(roomId), pendingMemoryCount: this.source.store.memory.candidateCount(latest.workspaceId),
+      streamSeq: this.source.sequences.get(roomId) ?? 0,
+      liveTurns: jobs.flatMap((job) => [...job.liveTurns.values()]),
+    };
+  }
+
+  roomEvents(roomId: string, cursor?: number, limit = 50, direction: "beforeId" | "aroundId" | "afterId" = "beforeId") {
+    const room = this.source.getRoom(roomId);
+    if (direction === "beforeId") return this.source.store.roomEvents.roomEventPage(roomId, cursor, limit);
+    const page = this.source.store.roomEvents.roomEventWindow(roomId, cursor!, limit, direction === "aroundId");
+    if (!page) throw new HttpError(404, "Event not found in this room");
+    return direction === "aroundId" ? { ...page, room } : page;
+  }
+
+  agentHistory(roomId: string, roleId: string, scope: "room" | "task", nodeId?: string, beforeId?: number, limit?: number) {
+    const room = this.source.getRoom(roomId);
+    const { taskState } = room;
+    if (scope === "room") return this.source.store.roomEvents.agentHistory(roomId, roleId, {}, beforeId, limit);
+    const nodes = taskState.organization?.nodes ?? [];
+    const node = nodeId ? nodes.find((entry) => entry.id === nodeId && entry.roleId === roleId) : undefined;
+    if (nodeId && !node) throw new HttpError(404, "Current execution node not found");
+    const taskId = taskState.taskSourceEventId;
+    if (!node && taskId === undefined) return { entries: [] };
+    const legacyAncestor = taskId !== undefined && node?.tier !== "subagent" &&
+      nodes.filter((entry) => entry.roleId === roleId && entry.tier !== "subagent").length === 1;
+    return this.source.store.roomEvents.agentHistory(roomId, roleId, { nodeId, taskId, legacyAncestor }, beforeId, limit);
+  }
+
+  agentHistoryDetail(roomId: string, eventId: number) {
+    this.source.getRoom(roomId);
+    const result = this.source.store.roomEvents.agentHistoryDetail(roomId, eventId);
+    if (!result) throw new HttpError(404, "Agent history event not found");
+    return result;
+  }
+
+  agentHistoryDiff(roomId: string, eventId: number) {
+    const room = this.source.getRoom(roomId);
+    const event = this.source.store.roomEvents.getEvent(room.workspaceId, eventId);
+    if (event?.roomId === roomId) {
+      if (event.kind === "test_result") {
+        const ref = (event.payload as { history?: VerificationHistory } | undefined)?.history?.refId;
+        if (ref) return this.source.organization.verificationDiff(roomId, ref);
+      }
+      if (event.kind === "agent_artifact") {
+        const nodeId = (event.payload as { nodeId: string }).nodeId;
+        return this.childDiff(roomId, nodeId);
+      }
+    }
+    throw new HttpError(404, "Agent history diff not found");
+  }
+
+  roomMilestones(roomId: string, afterId: number, taskId?: number) {
+    this.source.getRoom(roomId);
+    const milestones = taskId === undefined ? this.source.store.roomEvents.roomMilestones(roomId, afterId)
+      : this.source.store.roomEvents.workMilestones(roomId, taskId, afterId);
+    return { milestones, throughId: this.source.store.roomEvents.roomEventCursor(roomId) };
+  }
+
+  diffReviewNotes(roomId: string) {
+    this.source.getRoom(roomId);
+    return this.source.store.diffReviews.listDiffReviewNotes(roomId);
+  }
+
+  getMemorySource(workspaceId: string, eventId: number): RoomEvent {
+    this.source.workspace(workspaceId);
+    const event = this.source.store.roomEvents.getEvent(workspaceId, eventId);
+    if (!event) throw new HttpError(404, "Source event not found");
+    return event;
+  }
+
+  childDiff(roomId: string, nodeId: string) {
+    return this.source.organization.childDiff(roomId, nodeId, this.source.dataDir);
+  }
+
+  async handoffPreview(roomId: string, preparedId: number) {
+    const room = this.source.getRoom(roomId);
+    for (const job of this.source.roomJobs(roomId)) {
+      if (!this.source.active(job) || !job.handoff) continue;
+      for (const turn of job.liveTurns.values()) {
+        if (turn.roleId !== room.taskState.team?.astraRoleId || turn.handoff?.preparedEventId !== preparedId) continue;
+        const view = await this.source.handoffs.view(room, preparedId, turn.handoff);
+        if (this.source.active(job) && job.liveTurns.has(turn.turnId)) return view;
+      }
+    }
+    return { kind: "stale", cases: [] };
+  }
+
+  async readAttachment(roomId: string, id: string) {
+    this.source.getRoom(roomId);
+    const image = attachmentIdPattern.test(id) && this.source.store.roomEvents.getMessageImage(roomId, id);
+    if (!image) throw new HttpError(404, "Image attachment not found");
+    return { mimeType: image.mimeType, bytes: await this.source.attachments.read(roomId, image) };
+  }
+
+  publishCandidateCount(roomId: string) {
+    const room = this.source.store.rooms.getRoom(roomId);
+    if (room) this.source.emit(roomId, "memory.candidates", { count: this.source.store.memory.candidateCount(room.workspaceId) });
+  }
+
+  publishState(room: RoomRecord, archivedAt?: number | null): void {
+    this.source.emit(room.id, "room.state_changed", { ...this.roomState(room), ...(archivedAt !== undefined && { archivedAt }) });
+  }
+
+  publishQueue(roomId: string) {
+    const queue = this.source.store.queue.queueItems(roomId);
+    this.source.emit(roomId, "room.queue_changed", { queue });
+    return queue;
+  }
+
+  conversation(room: RoomRecord): RoomConversation | undefined {
+    const stored = room.taskState.conversation;
+    const focus = stored === undefined ? this.source.store.roomEvents.legacyConversation(room) : stored;
+    return focus && this.source.store.roles.getRole(focus.roleId) ? focus : undefined;
+  }
+
+  organizationRole(room: RoomRecord) {
+    const { organization: org, team } = room.taskState;
+    if (!org || !team || org.phase === "done" || org.phase === "decision") return;
+    if (org.phase === "review" && org.engineering?.stage === "audit") return org.engineering.reviewerRoleId;
+    if (org.workerBatch) return;
+    return team.astraRoleId;
+  }
+
+  conversationRouting(room: RoomRecord, jobs = this.source.roomJobs(room.id).filter(job => this.source.active(job, room.taskState.mandateEpoch)), includeResume = true):
+    RoomConversationRouting & { displayState?: RoomDisplayState } {
+    const focus = this.conversation(room);
+    const routing: RoomConversationRouting & { displayState?: RoomDisplayState } = { conversationRoleId: focus?.roleId };
+    if (room.archivedAt != null || room.taskState.processCheck || room.status === "needs_check" || room.status === "stopping") return routing;
+
+    const suspended = hasUnfinishedTask(room.taskState) && !room.taskState.organization?.decision &&
+      ["paused", "interrupted_on_restart", "awaiting_approval"].includes(room.status);
+    const orgRole = suspended ? this.organizationRole(room) : undefined;
+    if (orgRole) routing.organizationResumeRoleId = orgRole;
+    if (focus) {
+      // The chosen request owns the headline. An unrelated worker or an old suspended job does not.
+      const live = jobs.some(job => job.side && job.sourceEventId === focus.requestEventId && job.roleIds.has(focus.roleId));
+      const status = live ? "discussing" : this.source.store.roomEvents.conversationStopReason(room.id, focus) === "end_turn" ? "idle" : "paused";
+      const needsDecision = !!room.taskState.organization?.decision || room.status === "awaiting_approval";
+      const inboxGroup = needsDecision ? "decision" : live ? "running" : status === "paused" ? "decision" :
+        jobs.length ? "running" : room.taskState.inboxGroup === "merge" ? "merge" : "idle";
+      routing.displayState = { status, inboxGroup, conversationRoleId: focus.roleId };
+      if (includeResume && !jobs.length && status === "paused") {
+        routing.resumeTarget = { kind: "conversation", roleId: focus.roleId, requestEventId: focus.requestEventId,
+          ...(this.source.store.roomEvents.directResumeAccess(room, focus) === "reconcile" && { reconcile: true }) };
+        return routing;
+      }
+    }
+    if (includeResume && !jobs.length && suspended && room.taskState.team) {
+      routing.resumeTarget = { kind: "organization", roleId: orgRole ?? room.taskState.team.astraRoleId };
+    }
+    return routing;
+  }
+
+  activeRoles(room: RoomRecord, jobs = this.source.roomJobs(room.id).filter((job) => this.source.active(job, room.taskState.mandateEpoch))): string[] {
+    const nodes = jobs.some((job) => !job.side) ? room.taskState.organization?.nodes.filter((node) => node.status === "running") ?? [] : [];
+    return [...new Set([...nodes.map((node) => node.roleId), ...jobs.flatMap((job) => job.side || !nodes.length ? [...job.roleIds] : [])])];
+  }
+}

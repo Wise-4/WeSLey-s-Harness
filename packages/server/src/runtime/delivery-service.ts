@@ -1,19 +1,25 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, realpath } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
-import { branchNameIssue, type OrganizationState, type DiffReviewVersion, type DiffSourceKind, type DiffSourceResult, type GitSnapshot,
+import { lstat, realpath } from "node:fs/promises";
+import { join } from "node:path";
+import { type OrganizationState, type DiffReviewVersion, type DiffSourceKind, type DiffSourceResult, type GitSnapshot,
   type LocalBranches, type ManagedWorktree, type RoomFileSource, type TaskCheckpoint, type TaskState,
   type WorktreePruneResult, type WorktreeSetup } from "@myharness/shared";
-import { addBranchWorktree, git, temporaryDirectory, checkNoGitOperation, checkProtectedCommitRange, copyProtectedWorkspaceFiles, createTaskWorktree, currentHead, diff, equalSnapshot, GitConflictError,
-  inspectRepository, protectWorkspacePaths, registeredWorktrees, removeRoomWorktrees, restore, roomTaskFileRoot, snapshot, updateCheckpointRefs, worktreeHasUnprotectedChanges } from "../git/git-guard.js";
+import { checkNoGitOperation, checkProtectedCommitRange, copyProtectedWorkspaceFiles, createTaskWorktree, currentHead, diff, equalSnapshot, GitConflictError,
+  protectWorkspacePaths, removeRoomWorktrees, restore, roomTaskFileRoot, snapshot, updateCheckpointRefs, worktreeHasUnprotectedChanges } from "../git/git-guard.js";
 import { DiffSourceError, inspectDiffSource, listLocalBranches } from "../git/diff-sources.js";
 import { WorktreeProtectionError } from "../git/worktree-environment.js";
-import { cleanOwnedWorktree, deliveryPreflight, isGitAncestor, mergeDelivery, openWorkspacePath, ownedWorktrees,
-  prepareRoomTaskWorktree, registeredDefaultHead, removeRoomRefs, type DeliveryHeads, type OwnedWorktree } from "../git/delivery.js";
+import { isGitAncestor, mergeDelivery, openWorkspacePath, prepareRoomTaskWorktree, registeredDefaultHead, removeRoomRefs,
+  type DeliveryHeads } from "../git/delivery.js";
 import { processTreeIsAlive, ProcessExitUnconfirmedError } from "../process/process-supervisor.js";
 import type { RoomEvent, RoomRecord, Store, WorkspaceRecord } from "../storage/store.js";
 import { HttpError } from "../errors.js";
 import { conflict, errorMessage, system, type RoomStateOperations } from "./room-state.js";
+import { branchBases as listBranchBases, createTarget as createBranchTarget, deliveryPreflight as buildDeliveryPreflight,
+  deliveryTask, deliveryWorkspace, newTarget as createNewTarget, prepareDeliveryTarget, proposalTargets as selectProposalTargets,
+  validateTaskTarget as verifyTaskTarget, type DeliveryTargetContext } from "./delivery-targets.js";
+import { cleanableWorktree, cleanManagedWorktree, listManagedWorktrees, lookupWorktree, resolveWorkspaceOpenPath,
+  type WorktreeContext } from "./managed-worktrees.js";
+import type { RoomCommandQueue } from "./room-queue.js";
 import type { Job } from "./turn-types.js";
 import type { TurnRunner } from "./turn-runner.js";
 import { runWorkspaceSetup } from "./workspace-setup.js";
@@ -55,16 +61,34 @@ export function taskLocation({ worktreePath, branch, baseCommitSha }: Awaited<Re
 }
 
 interface DeliveryContext extends RoomStateOperations {
+  readonly queue: RoomCommandQueue;
   closing(): boolean;
   resetState(room: RoomRecord, state: TaskState): RoomRecord;
 }
 
 export class DeliveryService {
   private readonly delivering = new Set<string>();
+  private readonly targetContext: DeliveryTargetContext;
+  private readonly worktreeContext: WorktreeContext;
 
   constructor(private readonly store: Store, private readonly dataDir: string,
     private readonly turns: Pick<TurnRunner, "retirePool" | "execute">,
-    private readonly maintenance: Pick<Set<string>, "add" | "has">, private readonly room: DeliveryContext) {}
+    private readonly maintenance: Pick<Set<string>, "add" | "has">, private readonly room: DeliveryContext) {
+    this.targetContext = { store: store.roomEvents, dataDir, room };
+    this.worktreeContext = { store: store.rooms, dataDir, room, maintenance };
+  }
+
+  private admitRoom<T>(roomId: string, admit: (room: RoomRecord) => T, delivering?: (result: T) => string | undefined): Promise<T> {
+    return this.room.queue.run(roomId, () => {
+      const room = this.room.getRoom(roomId);
+      this.room.available(room);
+      const result = admit(room);
+      const deliveringId = delivering?.(result);
+      this.maintenance.add(roomId);
+      if (deliveringId) this.delivering.add(deliveringId);
+      return result;
+    });
+  }
 
   taskWorkspace(room: RoomRecord): WorkspaceRecord {
     const workspace = this.room.projectWorkspace(room);
@@ -73,99 +97,23 @@ export class DeliveryService {
   }
 
   async branchBases(room: RoomRecord) {
-    const output = await git(this.room.project(room).repoRoot,
-      ["for-each-ref", "--format=%(refname:strip=2)%00%(objectname)", "refs/heads"], { isolated: true });
-    return output.split(/\r?\n/u).flatMap(line => {
-      const [branch, head] = line.split("\0");
-      return branch && head && !branch.startsWith("feat/myharness-") ? [{branch,head}] : [];
-    });
+    return listBranchBases(room, this.room);
   }
 
   async newTarget(room: RoomRecord, name: string, from: string, head: string) {
-    const issue = branchNameIssue(name);
-    if (issue) throw new HttpError(400, issue);
-    const root = this.room.project(room).repoRoot;
-    await git(root, ["check-ref-format", "refs/heads/" + name], { isolated: true })
-      .catch(() => { throw new HttpError(400, "无效的新分支名称"); });
-    const bases = await this.branchBases(room);
-    if (bases.find(item => item.branch === from)?.head !== head) conflict("起点已变化，请刷新并核对分支。");
-    if (bases.some(item => item.branch === name || item.branch.startsWith(name + "/") || name.startsWith(item.branch + "/"))) {
-      conflict("新分支与已有分支重名或路径冲突。请选择其他名称。");
-    }
-    return { repoRoot: join(await realpath(this.dataDir), "branches", randomUUID()), defaultBranch:name,
-      head, createdFrom:from, pendingCreation:true };
+    return createNewTarget(room, name, from, head, this.targetContext);
   }
 
-  // 目标在接受请求的事务中先落库，重复请求不会再拉分支。中断后只接管同路径、同引用、同提交的检出。
   async createTarget(job: Job, target: NonNullable<OrganizationState["target"]>) {
-    const room = this.room.current(job);
-    const root = this.room.project(room).repoRoot;
-    const existing = (await registeredWorktrees(root)).find(entry => entry.path === target.repoRoot);
-    if (!existing) {
-      const base = (await this.branchBases(room)).find(b => b.branch === target.createdFrom);
-      if (!base || base.head !== target.head) conflict("创建工作树前基线已改变，未创建分支。");
-      this.room.current(job);
-      await addBranchWorktree(root, target.repoRoot, target.defaultBranch, base.head);
-    }
-    await this.validateTaskTarget(room, target);
+    return createBranchTarget(job, target, this.targetContext);
   }
 
   async proposalTargets(room: RoomRecord, requested: string | undefined, hints: string) {
-    const workspace = this.room.projectWorkspace(room);
-    const entries = await registeredWorktrees(workspace.repoRoot);
-    const targets = entries.flatMap(({ path, head, ref, blocked }) =>
-      head && !blocked && ref?.startsWith("refs/heads/") && !ref.startsWith("refs/heads/feat/myharness-")
-        ? [{ repoRoot: path, defaultBranch: ref.slice("refs/heads/".length), head }] : []);
-    const main = targets.find(entry => entry.repoRoot === workspace.repoRoot);
-    const exact = requested?.replaceAll("\\", "/");
-    const normalized = hints.replaceAll("\\", "/");
-    const clauses = normalized.split(/[\r\n。；;！!？?]/u);
-    const escape = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-    const aliases = ({ repoRoot, defaultBranch }: (typeof targets)[number]) =>
-      [repoRoot.replaceAll("\\", "/"), defaultBranch, basename(repoRoot)];
-    const negation = /(?:不|禁止|避免|排除|别|勿|保留|\b(?:not|avoid|except|exclude|never)\b)/iu;
-    let uncertain = false;
-    const matches = targets.filter(target => {
-      const names = aliases(target);
-      if (exact) return names.includes(exact);
-      if (basename(target.repoRoot) === basename(workspace.repoRoot)) names.pop();
-      // File links may cite evidence in a different checkout. Only whole checkout names identify a target.
-      const pattern = new RegExp("(?<![a-zA-Z0-9_./-])(?:" + names.map(escape).join("|") + ")(?![a-zA-Z0-9_./-])", "u");
-      const mentions = clauses.filter(clause => pattern.test(clause));
-      if (mentions.some(clause => negation.test(clause))) uncertain = true;
-      return mentions.length > 0;
-    });
-    const declared = /(?:目标\s*(?:工作树|分支)|(?:原|对应的)\s*工作树|linked worktree|target branch)\s*(?:[:：为是]\s*)?(?:`([^`]+)`|([^\s，,。；;！!？?、]+))?/giu;
-    for (const [, quoted, plain] of normalized.matchAll(declared)) {
-      const name = quoted ?? plain;
-      if (!name || !matches.some(target => aliases(target).includes(name))) uncertain = true;
-    }
-    const [selected] = matches;
-    const linkedFile = !selected && targets.some(target => target !== main && normalized.includes(target.repoRoot.replaceAll("\\", "/") + "/"));
-    let targetIssue: string | undefined;
-    if (!targets.length) {
-      targetIssue = "当前仓库没有可用的本地分支工作树。";
-    } else if (matches.length > 1) {
-      targetIssue = "这份方案指向多个工作树，请选择目标分支。";
-    } else if (uncertain || linkedFile || exact && !selected) {
-      targetIssue = "无法确认方案指定的工作树，请选择目标分支。";
-    } else if (!selected && main?.defaultBranch !== workspace.defaultBranch) {
-      targetIssue = "工作区分支已变化，请确认执行目标。";
-    }
-    return { targets, selected: targetIssue ? undefined : selected ?? main, targetIssue };
+    return selectProposalTargets(room, requested, hints, this.room);
   }
 
   async validateTaskTarget(room: RoomRecord, target = room.taskState.organization?.target): Promise<void> {
-    if (!target) return;
-    const { repoRoot } = this.room.project(room);
-    const entries = await registeredWorktrees(repoRoot);
-    const entry = entries.find(item => item.path === target.repoRoot);
-    if (!entry || entry.blocked || entry.ref !== "refs/heads/" + target.defaultBranch) {
-      conflict("当前任务的目标工作树已换分支或不可用：" + target.repoRoot);
-    }
-    if (!room.taskState.worktreePath && target.head && entry.head !== target.head) {
-      conflict("目标分支已有新提交，请重新核对方案基线。");
-    }
+    return verifyTaskTarget(room, target, this.room);
   }
 
   async taskDiff(room: RoomRecord) {
@@ -206,95 +154,23 @@ export class DeliveryService {
     await removeRoomRefs(workspace, room.id);
   }
 
-  private deliveryTask(room: RoomRecord) {
-    const { taskBranch, finalCommitSha, lastAuditedTreeSha } = room.taskState;
-    if (!taskBranch || !finalCommitSha || !lastAuditedTreeSha || !taskBranch.startsWith("feat/myharness-" + room.id + "-")) {
-      conflict("Room has no audited task commit to deliver");
-    }
-    return { taskBranch, finalCommitSha, lastAuditedTreeSha };
-  }
-
   async deliveryPreflight(roomId: string) {
-    const room = this.room.getRoom(roomId);
-    try {
-      const workspace = await this.deliveryWorkspace(room);
-      const preview = await deliveryPreflight(workspace, this.deliveryTask(room));
-      const { baseCommitSha: baseHead, deliveryTarget, organization, deliveredTaskSha } = room.taskState;
-      const originalBranch = deliveryTarget?.originalBranch ?? preview.defaultBranch;
-      // 最新一次对话可以与待交付提交无关。仅用原任务的提案和起点解释交付目标。
-      const owner = organization?.engineering?.result?.commit === preview.taskHead ? organization : undefined;
-      const proposalId = deliveryTarget?.proposalEventId ?? owner?.conversationPlanEventId;
-      const plan = proposalId ? this.store.getEvent(room.workspaceId,proposalId)?.payload as
-        {newBranch?:string; worktree?:string} | undefined : undefined;
-      const proposedBranch = plan?.newBranch ?? (plan?.worktree && !branchNameIssue(plan.worktree) ? plan.worktree : undefined);
-      const alternatives: {branch:string;checkedOut:boolean}[] = [];
-      if (baseHead === preview.defaultHead && deliveredTaskSha !== preview.taskHead && preview.mode === "fast_forward") {
-        const [branches, trees] = await Promise.all([this.branchBases(room),registeredWorktrees(workspace.repoRoot)]);
-        const refs = new Map(trees.map(tree=>[tree.ref,tree]));
-        for (const {branch,head} of branches) {
-          const tree=refs.get("refs/heads/"+branch);
-          if (branch !== preview.defaultBranch && !tree?.blocked && head===baseHead && !branchNameIssue(branch))
-            alternatives.push({branch,checkedOut:!!tree});
-        }
-      }
-      const baseBranch = deliveryTarget?.baseBranch ?? owner?.target?.createdFrom ?? originalBranch;
-      return { ...preview, baseHead, baseBranch, originalBranch, proposedBranch, alternatives, targetVersion:deliveryTarget?.version };
-    } catch (error) {
-      if (error instanceof GitConflictError) conflict(error.message);
-      throw error;
-    }
-  }
-
-  private async deliveryWorkspace(room: RoomRecord) {
-    const workspace = this.room.projectWorkspace(room);
-    const target = room.taskState.deliveryTarget ?? room.taskState.organization?.target;
-    if (!target) return workspace;
-    const { repoRoot, defaultBranch } = target;
-    await this.validateTaskTarget(room, { repoRoot, defaultBranch });
-    return { ...workspace, repoRoot, defaultBranch };
+    return buildDeliveryPreflight(roomId, this.targetContext);
   }
 
   async changeDeliveryTarget(roomId: string, input: DeliveryHeads & {branch:string;expectedBranch:string}) {
-    const room = this.room.getRoom(roomId);
-    this.room.available(room);
-    if (room.archivedAt != null || this.room.job(roomId) || room.status !== "idle" ||
-        this.delivering.has(room.workspaceId)) conflict("请等待当前操作结束后再调整交付目标。");
-    this.maintenance.add(roomId);
-    this.delivering.add(room.workspaceId);
+    const room = await this.admitRoom(roomId, room => {
+      if (room.archivedAt != null || this.room.job(roomId) || room.status !== "idle" ||
+          this.delivering.has(room.workspaceId)) conflict("请等待当前操作结束后再调整交付目标。");
+      return room;
+    }, room => room.workspaceId);
     try {
-      const preview = await this.deliveryPreflight(roomId);
-      const {branch} = input;
-      const choice = preview.alternatives.find(item=>item.branch===branch);
-      if (!choice || preview.defaultBranch!==input.expectedBranch || preview.targetVersion!==input.expectedTargetVersion ||
-          preview.defaultHead!==input.expectedDefaultHead || preview.taskHead!==input.expectedTaskHead)
-        conflict("交付目标或起点已变化，请重新预检。");
-      const root = this.room.project(room).repoRoot;
-      const ref = "refs/heads/" + branch;
-      let entry = (await registeredWorktrees(root)).find(tree=>tree.ref===ref);
-      if (!entry && !choice.checkedOut) {
-        const path = join(await realpath(this.dataDir),"branches",randomUUID());
-        await mkdir(dirname(path),{recursive:true});
-        // Git 仅检出已选本地分支。禁止隐式创建、跟踪远程分支或覆盖其他工作树。
-        await temporaryDirectory(hooksPath => git(root,["worktree","add","--no-guess-remote","--",path,branch],
-          {hooksPath,isolated:true})).catch(()=>conflict("工作树创建失败，请核对同名分支或并发检出。"));
-        entry = (await registeredWorktrees(root)).find(tree=>tree.path===path && tree.ref===ref);
-      }
-      if (!entry || entry.blocked || entry.head!==preview.baseHead) conflict("所选分支已偏离任务基线。");
-      await checkNoGitOperation(entry.path);
-      if (await worktreeHasUnprotectedChanges(entry.path,{includeIgnored:false,isolated:true}))
-        conflict("所选工作树有未提交改动，请先保留现场。");
-      const target = { ...room.taskState.deliveryTarget, repoRoot:entry.path,defaultBranch:branch,
-        version:randomUUID(),originalBranch:preview.originalBranch,baseBranch:preview.baseBranch };
-      const task = this.deliveryTask(room);
-      const next = await deliveryPreflight({...this.room.projectWorkspace(room),...target},task);
-      if (next.mode!=="fast_forward" || next.defaultHead!==preview.baseHead || next.taskHead!==preview.taskHead)
-        conflict("新目标需要重新验证，未改变原交付目标。");
-      await this.validateTaskTarget(room, target);
-      this.room.change(this.room.getRoom(roomId), "idle", { deliveryTarget: target },
+      const { target, preview, next, branch } = await prepareDeliveryTarget(room, input, this.targetContext);
+      await this.room.queue.run(roomId, () => this.room.change(this.room.getRoom(roomId), "idle", { deliveryTarget: target },
         system("work_progress","交付目标已调整为 "+branch+"，尚未合入。",{
           stage:"retargeted",taskSourceEventId:target.sourceEventId,previousBranch:input.expectedBranch,
           branch,head:preview.baseHead,commit:next.taskHead,
-        }));
+        })));
       return await this.deliveryPreflight(roomId);
     } catch(error) {
       if (error instanceof GitConflictError) conflict(error.message);
@@ -306,22 +182,21 @@ export class DeliveryService {
   }
 
   async deliver(roomId: string, heads: DeliveryHeads) {
-    const room = this.room.getRoom(roomId);
-    const workspace = this.taskWorkspace(room);
-    this.room.available(room);
-    if (this.room.job(roomId) || room.status !== "idle" || this.delivering.has(workspace.id)) conflict("Room or workspace is busy");
-    this.maintenance.add(roomId);
-    this.delivering.add(workspace.id);
+    const { room, workspace } = await this.admitRoom(roomId, room => {
+      const workspace = this.taskWorkspace(room);
+      if (this.room.job(roomId) || room.status !== "idle" || this.delivering.has(workspace.id)) conflict("Room or workspace is busy");
+      return { room, workspace };
+    }, ({ workspace }) => workspace.id);
     try {
-      const task = this.deliveryTask(room);
+      const task = deliveryTask(room);
       if (room.taskState.deliveryTarget?.version !== heads.expectedTargetVersion)
         conflict("交付目标已更改，旧确认已失效，请重新预检。");
       if (heads.expectedTargetVersion && heads.expectedDefaultHead !== room.taskState.baseCommitSha)
         conflict("校正后的目标已偏离验收起点，请重新验证。");
       await this.turns.retirePool((key) => key.roomId === roomId);
       if (this.room.getRoom(roomId).taskState.ownedProcessIds?.some(processTreeIsAlive)) conflict("Room processes still need verification");
-      const result = await mergeDelivery(await this.deliveryWorkspace(room), task, heads);
-      this.room.change(this.room.getRoom(roomId), "idle", { deliveredTaskSha: task.finalCommitSha });
+      const result = await mergeDelivery(await deliveryWorkspace(room, this.targetContext), task, heads);
+      await this.room.queue.run(roomId, () => this.room.change(this.room.getRoom(roomId), "idle", { deliveredTaskSha: task.finalCommitSha }));
       return result;
     } catch (error) {
       if (error instanceof GitConflictError || error instanceof ProcessExitUnconfirmedError) conflict(error.message);
@@ -332,63 +207,8 @@ export class DeliveryService {
     }
   }
 
-  private cleanableWorktree(target: OwnedWorktree, room: RoomRecord | undefined): boolean {
-    if (this.room.closing() || this.room.job(target.roomId) || this.maintenance.has(target.roomId)) return false;
-    if (room?.status === "paused") {
-      const { worktreePath, organization } = room.taskState;
-      return worktreePath !== target.path && (!worktreePath && basename(target.path) === room.id ||
-        organization?.nodes.some(node => node.tier === "subagent" && node.worktree === target.path) === true);
-    }
-    return !room || room.status === "idle" &&
-      (room.taskState.worktreePath !== target.path || !!room.taskState.finalCommitSha);
-  }
-
-  private projectWorkspace(workspace: WorkspaceRecord, projectRoot: string): WorkspaceRecord {
-    const project = workspace.projects?.find(({ repoRoot }) => repoRoot === projectRoot);
-    return project ? { ...workspace, name: project.name, repoRoot: project.repoRoot, defaultBranch: project.defaultBranch,
-      settings: project.settings } : workspace;
-  }
-
-  private async lookupWorktree(workspaceId: string, id: string): Promise<OwnedWorktree> {
-    const workspace = this.room.workspace(workspaceId);
-    if (!/^[a-z0-9_-]+-\d+$/iu.test(id)) throw new HttpError(400, "Invalid managed worktree ID");
-    const primary = workspace.projects?.[0]?.repoRoot ?? workspace.repoRoot;
-    for (const project of workspace.projects ?? [{ repoRoot: workspace.repoRoot }]) {
-      const [target] = await ownedWorktrees(project.repoRoot, this.dataDir, id).catch(() => []);
-      if (!target) continue;
-      const room = this.store.getRoom(target.roomId);
-      if (room && (room.workspaceId !== workspaceId || (room.projectRoot ?? primary) !== project.repoRoot)) {
-        throw new HttpError(404, "Managed worktree not found");
-      }
-      return target;
-    }
-    throw new HttpError(404, "Managed worktree not found");
-  }
-
   async managedWorktrees(workspaceId: string): Promise<ManagedWorktree[]> {
-    const workspace = this.room.workspace(workspaceId);
-    const primary = workspace.projects?.[0]?.repoRoot ?? workspace.repoRoot;
-    const projects = workspace.projects ?? [{ repoRoot: workspace.repoRoot, defaultBranch: workspace.defaultBranch }];
-    try {
-      const groups = await Promise.allSettled(projects.map(async (project) => {
-        const projectWorkspace = this.projectWorkspace(workspace, project.repoRoot);
-        const [targets, defaultHead] = await Promise.all([ownedWorktrees(project.repoRoot, this.dataDir), registeredDefaultHead(projectWorkspace)]);
-        return Promise.all(targets.map(async (target): Promise<ManagedWorktree | undefined> => {
-          const room = this.store.getRoom(target.roomId);
-          if (room && (room.workspaceId !== workspaceId || (room.projectRoot ?? primary) !== project.repoRoot)) return;
-          const canClean = this.cleanableWorktree(target, room);
-          const category = !canClean ? "active" : target.dirty ? "dirty" :
-            !defaultHead || !await isGitAncestor(project.repoRoot, target.head, defaultHead) ? "unmerged" :
-            room?.taskState.finalCommitSha === target.head ? "merged" : "idle";
-          return { ...target, roomTitle: room?.title, roomStatus: room?.status, canClean, category,
-            canPrune: room?.status !== "paused" && (category === "merged" || category === "idle") };
-        }));
-      }));
-      return groups.flatMap((group) => group.status === "fulfilled" ? group.value.filter((target) => target !== undefined) : []);
-    } catch (error) {
-      if (error instanceof GitConflictError) conflict(error.message);
-      throw error;
-    }
+    return listManagedWorktrees(workspaceId, this.worktreeContext);
   }
 
   async pruneWorktrees(workspaceId: string): Promise<WorktreePruneResult> {
@@ -411,45 +231,42 @@ export class DeliveryService {
 
   async removeManagedWorktree(workspaceId: string, id: string, expectedHead: string, confirmDirty: boolean, requireMerged = false) {
     const workspace = this.room.workspace(workspaceId);
-    let target: OwnedWorktree | undefined;
-    let maintaining = false;
+    let maintainingRoomId: string | undefined;
     try {
-      target = await this.lookupWorktree(workspaceId, id);
+      const target = await lookupWorktree(workspaceId, id, this.worktreeContext);
       if (target.head !== expectedHead) conflict("Task worktree HEAD changed");
-      const room = this.store.getRoom(target.roomId);
-      if (!this.cleanableWorktree(target, room) || this.delivering.has(workspaceId)) conflict("Worktree is active or can still be resumed");
-      this.maintenance.add(target.roomId);
-      maintaining = true;
-      await this.turns.retirePool((key) => key.roomId === target!.roomId);
-      const current = this.store.getRoom(target.roomId);
+      const roomId = target.roomId;
+      const path = target.path;
+      await this.room.queue.run(roomId, () => {
+        const room = this.store.rooms.getRoom(roomId);
+        if (!cleanableWorktree(target, room, this.worktreeContext) || this.delivering.has(workspaceId))
+          conflict("Worktree is active or can still be resumed");
+        this.maintenance.add(roomId);
+      });
+      maintainingRoomId = roomId;
+      await this.turns.retirePool((key) => key.roomId === roomId);
+      const current = this.store.rooms.getRoom(roomId);
       if (current?.taskState.ownedProcessIds?.some(processTreeIsAlive)) {
         conflict("Room processes still need verification");
       }
-      const project = this.projectWorkspace(workspace, target.repoRoot);
-      if (requireMerged) {
-        const defaultHead = await registeredDefaultHead(project);
-        if (!defaultHead || !await isGitAncestor(target.repoRoot, target.head, defaultHead)) {
-          conflict("The task tip is not reachable from the default branch");
-        }
-      }
-      const result = await cleanOwnedWorktree(target.repoRoot, this.dataDir, target, expectedHead, confirmDirty);
-      if (current && current.taskState.worktreePath === target.path) this.room.change(current, current.status, { worktreePath: undefined });
+      const result = await cleanManagedWorktree(workspace, target, expectedHead, confirmDirty, requireMerged, this.worktreeContext);
+      await this.room.queue.run(roomId, () => {
+        const latest = this.store.rooms.getRoom(roomId);
+        if (latest?.taskState.worktreePath === path) this.room.change(latest, latest.status, { worktreePath: undefined });
+      });
       return result;
     } catch (error) {
       if (error instanceof GitConflictError || error instanceof ProcessExitUnconfirmedError) conflict(error.message);
       throw error;
     } finally {
-      if (maintaining) this.room.releaseMaintenance(target!.roomId);
+      if (maintainingRoomId) this.room.releaseMaintenance(maintainingRoomId);
     }
   }
 
   async openWorkspace(workspaceId: string, worktreeId?: string) {
     const workspace = this.room.workspace(workspaceId);
     try {
-      const target = worktreeId ? await this.lookupWorktree(workspaceId, worktreeId) : undefined;
-      if (target && this.maintenance.has(target.roomId)) conflict("Worktree is waiting for Git maintenance");
-      const path = target?.path ?? (await inspectRepository(workspace.repoRoot)).repoRoot;
-      if (!worktreeId && path !== workspace.repoRoot) conflict("Registered repository root changed");
+      const path = await resolveWorkspaceOpenPath(workspace, worktreeId, this.worktreeContext);
       await openWorkspacePath(path, workspace.settings?.opener);
       return { opened: true, path };
     } catch (error) {
@@ -523,14 +340,14 @@ export class DeliveryService {
   }
 
   async resetTask(roomId: string): Promise<RoomRecord> {
-    const room = this.room.getRoom(roomId);
-    this.room.available(room);
-    if (this.room.job(roomId)) conflict("Stop active room turns before resetting the task");
-    this.maintenance.add(roomId);
+    await this.admitRoom(roomId, room => {
+      if (this.room.job(roomId)) conflict("Stop active room turns before resetting the task");
+      return room;
+    });
     try {
       await this.turns.retirePool((key) => key.roomId === roomId);
       const current = this.room.getRoom(roomId);
-      const { worktreePath, baseCommitSha, finalCommitSha, team } = current.taskState;
+      const { worktreePath, baseCommitSha, finalCommitSha } = current.taskState;
       if (current.taskState.ownedProcessIds?.some(processTreeIsAlive)) conflict("Room processes still need verification");
       if (worktreePath && await worktreeExists(worktreePath)) {
         try {
@@ -551,9 +368,12 @@ export class DeliveryService {
           if (await worktreeExists(worktreePath)) throw error;
         }
       }
-      const reset = this.room.resetState(current, {
-        proposalsClearedThrough: this.store.roomEventCursor(current.id), separateTaskPath: current.taskState.separateTaskPath,
-        roomId, mandateEpoch: current.taskState.mandateEpoch + 1, team, inboxGroup: "idle",
+      const reset = await this.room.queue.run(roomId, () => {
+        const latest = this.room.getRoom(roomId);
+        return this.room.resetState(latest, {
+          proposalsClearedThrough: this.store.roomEvents.roomEventCursor(latest.id), separateTaskPath: latest.taskState.separateTaskPath,
+          roomId, mandateEpoch: latest.taskState.mandateEpoch + 1, team: latest.taskState.team, inboxGroup: "idle",
+        });
       });
       this.room.emit(roomId, "diff.updated", { files: [], stat: "", patch: "" });
       return reset;
@@ -568,7 +388,7 @@ export class DeliveryService {
   checkpoints(roomId: string): TaskCheckpoint[] {
     const room = this.room.getRoom(roomId);
     if (!room.taskState.worktreePath || !room.taskState.taskBranch) return [];
-    return this.store.listRoomEventsByKind(roomId, "checkpoint.created").flatMap((event) => {
+    return this.store.roomEvents.listRoomEventsByKind(roomId, "checkpoint.created").flatMap((event) => {
       const checkpoint = this.boundCheckpoint(room, event);
       return checkpoint ? [{
         id: event.id, eventId: event.id, roleId: event.actorId, createdAt: event.createdAt,
@@ -584,12 +404,13 @@ export class DeliveryService {
   }
 
   async restoreCheckpoint(roomId: string, id: number): Promise<RoomRecord> {
-    const room = this.room.getRoom(roomId);
-    this.room.available(room);
-    if (this.room.job(roomId)) conflict("Stop active room turns before restoring a checkpoint");
-    const checkpoint = this.boundCheckpoint(room, this.store.getEvent(room.workspaceId, id));
-    if (!checkpoint || !room.taskState.baseCommitSha) throw new HttpError(404, "Checkpoint is not bound to the current task worktree");
-    this.maintenance.add(roomId);
+    const { checkpoint, baseCommitSha } = await this.admitRoom(roomId, room => {
+      if (this.room.job(roomId)) conflict("Stop active room turns before restoring a checkpoint");
+      const checkpoint = this.boundCheckpoint(room, this.store.roomEvents.getEvent(room.workspaceId, id));
+      const { baseCommitSha } = room.taskState;
+      if (!checkpoint || !baseCommitSha) throw new HttpError(404, "Checkpoint is not bound to the current task worktree");
+      return { checkpoint, baseCommitSha };
+    });
     try {
       await this.turns.retirePool((key) => key.roomId === roomId);
       const current = this.room.getRoom(roomId);
@@ -598,12 +419,15 @@ export class DeliveryService {
       const expected = await snapshot(cwd);
       if (!await isGitAncestor(cwd, checkpoint.snapshot.head, expected.head)) conflict("The task branch no longer descends from the checkpoint");
       const target = { ...checkpoint.snapshot, head: expected.head };
-      const currentDiff = await diff(cwd, room.taskState.baseCommitSha, target);
+      const currentDiff = await diff(cwd, baseCommitSha, target);
       await restore(cwd, target, expected, checkpoint.taskBranch);
-      const updated = equalSnapshot(expected, target) ? current : this.room.change(current, "paused", {
-        finalCommitSha: undefined, lastAuditedTreeSha: undefined, lastTestCommand: undefined, lastTestExitCode: undefined,
-        turnSnapshot: undefined, stoppedSnapshot: undefined, lastShadowTreeSha: undefined, pauseReason: "Checkpoint restored",
-      }, { kind: "code_snapshot", actorType: "human", actorId: "operator", contentText: "Checkpoint restored", payload: { checkpointId: id } });
+      const updated = equalSnapshot(expected, target) ? current : await this.room.queue.run(roomId, () => {
+        const latest = this.room.getRoom(roomId);
+        return this.room.change(latest, "paused", {
+          finalCommitSha: undefined, lastAuditedTreeSha: undefined, lastTestCommand: undefined, lastTestExitCode: undefined,
+          turnSnapshot: undefined, stoppedSnapshot: undefined, lastShadowTreeSha: undefined, pauseReason: "Checkpoint restored",
+        }, { kind: "code_snapshot", actorType: "human", actorId: "operator", contentText: "Checkpoint restored", payload: { checkpointId: id } });
+      });
       this.room.emit(roomId, "diff.updated", currentDiff);
       return updated;
     } catch (error) {
@@ -637,7 +461,7 @@ export class DeliveryService {
   async captureStoppedCheckpoint(room: RoomRecord, roleId: string, after: GitSnapshot, epoch: number): Promise<void> {
     const before = room.taskState.turnSnapshot;
     if (!before || !room.taskState.worktreePath || !room.taskState.taskBranch || before.head !== after.head || equalSnapshot(before, after)) return;
-    const newest = this.store.listRoomEventsByKind(room.id, "checkpoint.created")[0];
+    const newest = this.store.roomEvents.listRoomEventsByKind(room.id, "checkpoint.created")[0];
     const prior = newest?.mandateEpoch === epoch && this.boundCheckpoint(room, newest);
     if (prior && equalSnapshot(prior.before, before) && equalSnapshot(prior.snapshot, after)) return;
     await this.persistCheckpoint(room, roleId, "Stopped writer checkpoint", before, after, epoch, () => this.room.getRoom(room.id));
@@ -658,22 +482,25 @@ export class DeliveryService {
   }
 
   async revertTurn(roomId: string, expected: GitSnapshot): Promise<RoomRecord> {
-    const room = this.room.getRoom(roomId);
-    this.room.available(room);
-    if (this.room.job(roomId)) conflict("Stop the current turn before reverting");
-    const { worktreePath, taskBranch, turnSnapshot, stoppedSnapshot } = room.taskState;
-    if (room.status !== "paused" || !worktreePath || !turnSnapshot || !stoppedSnapshot || !equalSnapshot(stoppedSnapshot, expected)) {
-      conflict("The selected stopped snapshot is no longer current");
-    }
-    this.maintenance.add(roomId);
+    const { worktreePath, taskBranch, turnSnapshot } = await this.admitRoom(roomId, room => {
+      if (this.room.job(roomId)) conflict("Stop the current turn before reverting");
+      const { worktreePath, taskBranch, turnSnapshot, stoppedSnapshot } = room.taskState;
+      if (room.status !== "paused" || !worktreePath || !turnSnapshot || !stoppedSnapshot || !equalSnapshot(stoppedSnapshot, expected)) {
+        conflict("The selected stopped snapshot is no longer current");
+      }
+      return { worktreePath, taskBranch, turnSnapshot };
+    });
     try {
       await restore(worktreePath, turnSnapshot, expected, taskBranch);
       const state = this.room.getRoom(roomId);
       this.room.emit(roomId, "diff.updated", await diff(worktreePath, state.taskState.baseCommitSha!));
-      return this.room.change(state, "paused", {
-        stoppedSnapshot: turnSnapshot, pauseReason: "Turn restored", lastAuditedTreeSha: undefined,
-        lastTestCommand: undefined, lastTestExitCode: undefined,
-      }, system("code_snapshot", "Worktree and index restored", turnSnapshot));
+      return await this.room.queue.run(roomId, () => {
+        const latest = this.room.getRoom(roomId);
+        return this.room.change(latest, "paused", {
+          stoppedSnapshot: turnSnapshot, pauseReason: "Turn restored", lastAuditedTreeSha: undefined,
+          lastTestCommand: undefined, lastTestExitCode: undefined,
+        }, system("code_snapshot", "Worktree and index restored", turnSnapshot));
+      });
     } catch (error) {
       if (error instanceof GitConflictError) return conflict(error.message);
       throw error;
@@ -682,10 +509,14 @@ export class DeliveryService {
     }
   }
 
+  private changeCodingTask(job: Job, patch: Partial<TaskState>): Promise<RoomRecord> {
+    return this.room.queue.run(job.roomId, () => this.room.change(this.room.current(job), "coding", patch));
+  }
+
   private async initializeTaskWorktree(job: Job, workspace: WorkspaceRecord,
     created: Awaited<ReturnType<typeof prepareRoomTaskWorktree>>): Promise<RoomRecord> {
     const location = taskLocation(created);
-    if (!job.setupRequested) return this.room.change(this.room.current(job), "coding", location);
+    if (!job.setupRequested) return this.changeCodingTask(job, location);
 
     const paths = workspace.settings?.symlinkFiles ?? [];
     const setupCommand = workspace.settings?.setupCommand;
@@ -698,7 +529,7 @@ export class DeliveryService {
         throw new WorkspaceProvisioningError();
       }
     }
-    this.room.change(this.room.current(job), "coding", { ...location, setup: { status: "running" } });
+    await this.changeCodingTask(job, { ...location, setup: { status: "running" } });
     try {
       const room = this.room.current(job);
       const source = room.taskState.organization?.target?.createdFrom ? this.room.project(room).repoRoot : workspace.repoRoot;
@@ -714,11 +545,11 @@ export class DeliveryService {
       setup = await runWorkspaceSetup(this.turns, job, created.worktreePath, setupCommand);
     } catch (error) {
       if (!signal.aborted && error instanceof ProcessExitUnconfirmedError) {
-        this.room.change(this.room.current(job), "coding", { setup: { status: "failed", detail: "Workspace initialization process did not exit" } });
+        await this.changeCodingTask(job, { setup: { status: "failed", detail: "Workspace initialization process did not exit" } });
       }
       throw error;
     }
-    const room = this.room.change(this.room.current(job), "coding", { setup });
+    const room = await this.changeCodingTask(job, { setup });
     if (setup.status === "failed") throw new Error(setup.detail);
     return room;
   }
@@ -742,7 +573,7 @@ export class DeliveryService {
   }
 
   private reportMissingWorktree(room: RoomRecord, worktreePath: string) {
-    if (!this.store.listRoomEventsByKind(room.id, "worktree_missing").some(({ payload }) =>
+    if (!this.store.roomEvents.listRoomEventsByKind(room.id, "worktree_missing").some(({ payload }) =>
       (payload as { worktreePath?: string } | undefined)?.worktreePath === worktreePath)) {
       this.room.append(room, system("worktree_missing", "任务工作树已不存在。可解绑工作树并开始新任务。", { worktreePath }));
     }

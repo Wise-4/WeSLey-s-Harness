@@ -102,8 +102,8 @@ async function fixture(handle: string, root: string) {
         if (mode === "live") {
           const store = new Store(join(root, "state", "data.sqlite"));
           try {
-            const current = store.getRoom(roomId)!;
-            evidence = store.appendEvent(current, { kind: "test_result", actorType: "system", actorId: "daemon",
+            const current = store.rooms.getRoom(roomId)!;
+            evidence = store.roomEvents.appendEvent(current, { kind: "test_result", actorType: "system", actorId: "daemon",
               contentText: "ROW 和 TTP 本轮支持证据", payload: { code: 0, requestEventId } }).id;
           } finally { store.close(); }
         }
@@ -260,7 +260,7 @@ async function verifyBackend() {
     const appendEvidence = async (roomId: string, proposalEventId: number) => {
       const db = new Store(join(data, "data.sqlite"));
       try {
-        const event = db.appendEvent(db.getRoom(roomId)!, { kind: "test_result", actorType: "system", actorId: "daemon",
+        const event = db.roomEvents.appendEvent(db.rooms.getRoom(roomId)!, { kind: "test_result", actorType: "system", actorId: "daemon",
           contentText: "ROW 和 TTP 支持证据", payload: { code: 0, taskSourceEventId: proposalEventId } });
         await writeFile(join(root, `evidence-id-${roomId}`), String(event.id));
         return event.id;

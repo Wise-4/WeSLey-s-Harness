@@ -60,7 +60,7 @@ async function committedTask(root: string, workspace: WorkspaceRecord, title: st
   const lastAuditedTreeSha = await git(task.worktreePath, "rev-parse", "HEAD^{tree}");
   const saved: RoomRecord = { ...room, taskState: { ...room.taskState, taskBranch: task.branch, worktreePath: task.worktreePath,
     baseCommitSha: task.baseCommitSha, finalCommitSha, lastAuditedTreeSha } };
-  store!.updateRoom(saved);
+  store!.rooms.updateRoom(saved);
   return { ...task, room: saved, name, finalCommitSha };
 }
 
@@ -207,11 +207,11 @@ try {
   assert.equal((await preflight(task.room)).mode, "already_merged");
 
   await request(cleanPath, 409, "DELETE", { expectedHead: preview.defaultHead });
-  store.updateRoom({ ...task.room, status: "paused" });
+  store.rooms.updateRoom({ ...task.room, status: "paused" });
   const paused = (await request<ManagedWorktree[]>(listingPath, 200))[0];
   assert.equal(paused?.canClean, false);
   await request(cleanPath, 409, "DELETE", { expectedHead: task.finalCommitSha });
-  store.updateRoom(task.room);
+  store.rooms.updateRoom(task.room);
   const directory = task.worktreePath;
   await writeFile(join(directory, "new.txt"), "staged bytes\n");
   await git(directory, "add", "--", "new.txt");

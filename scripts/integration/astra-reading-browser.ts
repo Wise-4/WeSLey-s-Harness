@@ -35,32 +35,32 @@ try {
     taskState: { roomId: "reports", mandateEpoch: 1, inboxGroup: "idle", team: { astraRoleId: "astra", maxConcurrency: 2, subagentRoleIds: [] } }
   };
   try {
-    store.putWorkspace({ id: "sample", name: "数据工作区", defaultBranch: "main", repoRoot: root, createdAt: now });
-    store.putRole({
+    store.workspaces.putWorkspace({ id: "sample", name: "数据工作区", defaultBranch: "main", repoRoot: root, createdAt: now });
+    store.roles.putRole({
 id: "astra", handle: "astra", displayName: "Astra", rolePrompt: "", profileVersion: 1, defaultAccess: "discuss",
       acpCommand: process.execPath, acpArgs: []
 });
     for (const [id, title] of [["trend", "每周趋势核对"], ["history", "复核查询性能"], ["revision", "整理版本计划"]]) {
       const item = { ...room, id: id!, title: title!, taskState: { ...room.taskState, roomId: id! } };
-      store.createRoom(item);
+      store.rooms.createRoom(item);
       if (id === "history") for (let n = 0; n < 26; n++) {
-        store.appendEvent(item, { kind: "human_message", actorId: "operator", actorType: "human", contentText: "第 " + n + " 轮复核" });
-        store.appendEvent(item, {
+        store.roomEvents.appendEvent(item, { kind: "human_message", actorId: "operator", actorType: "human", contentText: "第 " + n + " 轮复核" });
+        store.roomEvents.appendEvent(item, {
 kind: "agent_message", actorId: "astra", actorType: "agent",
           contentText: "第 " + n + " 轮检查记录。" + ("读取原文，保留阅读位置。".repeat(11)), payload: { sideDiscussion: true, stopReason: "end_turn" }
 });
       }
     }
-    store.createRoom(room);
-    const input = store.appendEvent(room, {
+    store.rooms.createRoom(room);
+    const input = store.roomEvents.appendEvent(room, {
 kind: "human_message", actorId: "operator", actorType: "human", contentText: goal,
       payload: { recipientRoleId: "astra", directAccess: "edit" }
 });
-    store.appendEvent(room, {
+    store.roomEvents.appendEvent(room, {
 kind: "test_result", actorType: "system", actorId: "daemon", contentText: "仅在工作面板出现的验证记录",
       payload: { code: 0, command: { command: "node", args: ["--test"] }, output: "固定样本校验通过。" }
 });
-    store.appendEvent(room, {
+    store.roomEvents.appendEvent(room, {
 kind: "agent_message", actorId: "astra", actorType: "agent", contentText: body, payload: {
         requestEventId: input.id, sideDiscussion: true, stopReason: "end_turn", durationMs: 1100, leadReply: true,
         activity: { thought: "仅在工作面板出现的处理说明", tool: [], toolCount: 1, toolActivity: [] },

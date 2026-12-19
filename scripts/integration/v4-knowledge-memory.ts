@@ -129,9 +129,9 @@ function legacyDatabase(dbPath: string, repoRoot: string) {
     taskState: { roomId, mandateEpoch: 0, inboxGroup: "idle" } };
   let eventId: number;
   try {
-    seed.putWorkspace({ id: workspaceId, name: "旧工作区", repoRoot, defaultBranch: "main", createdAt: now });
-    seed.createRoom(room);
-    eventId = seed.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: oldText }).id;
+    seed.workspaces.putWorkspace({ id: workspaceId, name: "旧工作区", repoRoot, defaultBranch: "main", createdAt: now });
+    seed.rooms.createRoom(room);
+    eventId = seed.roomEvents.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: oldText }).id;
   } finally { seed.close(); }
   // Freeze the P2 memory schema with a real external-content FTS index and a live source FK.
   const db = new DatabaseSync(dbPath);

@@ -20,23 +20,23 @@ async function verifyWorkerHistory(page: Page, roomId: string, roleId: string) {
   const store = new Store(join(root, "v9", "data.sqlite"));
   const model = "observed-" + "v".repeat(54);
   try {
-    const room = store.getRoom(roomId)!;
+    const room = store.rooms.getRoom(roomId)!;
     const execution: WorkerExecutionSnapshot = { host: "codex", executable: "node", adapter: "@agentclientprotocol/codex-acp",
       adapterVersion: "2.13.0", model, effort: "high", speed: false, profileVersion: 2, taskKind: "implementation", sessionMode: "new" };
-    store.startWorkerAttempt(room, roleId, { nodeId: "legacy", turnId: "legacy", startedAt: 1 });
-    store.finishWorkerAttempt("legacy", "completed", 10);
-    store.startWorkerAttempt(room, roleId, { nodeId: "fix", turnId: "first", startedAt: 2 });
-    store.recordWorkerExecution("first", execution);
-    store.finishWorkerAttempt("first", "timeout", 20);
-    store.startWorkerAttempt(room, roleId, { nodeId: "fix", turnId: "retry", startedAt: 3, reworkOf: "legacy" });
-    store.recordWorkerExecution("retry", execution);
-    store.finishWorkerAttempt("retry", "completed", 30);
-    store.recordWorkerConflict(roomId, "fix");
-    store.recordWorkerTest("retry", { tree: "verified", command: { command: "test", args: [] }, exitCode: 0, timedOut: false });
-    store.startWorkerAttempt(room, roleId, { nodeId: "review", turnId: "review", startedAt: 4 });
-    store.recordWorkerExecution("review", { ...execution, model: "review-model", profileVersion: 3, taskKind: "review", speed: null });
-    store.finishWorkerAttempt("review", "completed", 40);
-    store.recordWorkerTest("review", { tree: "unverified", command: { command: "test", args: [] }, exitCode: 1, timedOut: true });
+    store.workers.startWorkerAttempt(room, roleId, { nodeId: "legacy", turnId: "legacy", startedAt: 1 });
+    store.workers.finishWorkerAttempt("legacy", "completed", 10);
+    store.workers.startWorkerAttempt(room, roleId, { nodeId: "fix", turnId: "first", startedAt: 2 });
+    store.workers.recordWorkerExecution("first", execution);
+    store.workers.finishWorkerAttempt("first", "timeout", 20);
+    store.workers.startWorkerAttempt(room, roleId, { nodeId: "fix", turnId: "retry", startedAt: 3, reworkOf: "legacy" });
+    store.workers.recordWorkerExecution("retry", execution);
+    store.workers.finishWorkerAttempt("retry", "completed", 30);
+    store.workers.recordWorkerConflict(roomId, "fix");
+    store.workers.recordWorkerTest("retry", { tree: "verified", command: { command: "test", args: [] }, exitCode: 0, timedOut: false });
+    store.workers.startWorkerAttempt(room, roleId, { nodeId: "review", turnId: "review", startedAt: 4 });
+    store.workers.recordWorkerExecution("review", { ...execution, model: "review-model", profileVersion: 3, taskKind: "review", speed: null });
+    store.workers.finishWorkerAttempt("review", "completed", 40);
+    store.workers.recordWorkerTest("review", { tree: "unverified", command: { command: "test", args: [] }, exitCode: 1, timedOut: true });
   } finally { store.close(); }
 
   await page.getByRole("button", { name: "角色管理", exact: true }).click();

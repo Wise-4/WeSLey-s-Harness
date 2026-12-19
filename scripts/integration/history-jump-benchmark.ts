@@ -43,20 +43,20 @@ function engineeringReply(i: number) {
 }
 
 function populate(store: Store, repo: string) {
-  store.putWorkspace({ id: workspaceId, name: "跨房定位", repoRoot: repo, defaultBranch: "main", createdAt: 1 });
+  store.workspaces.putWorkspace({ id: workspaceId, name: "跨房定位", repoRoot: repo, defaultBranch: "main", createdAt: 1 });
   for (const id of ["neon", "astra"]) {
-    store.putRole({ id, handle: id, displayName: id, rolePrompt: "", acpCommand: process.execPath,
+    store.roles.putRole({ id, handle: id, displayName: id, rolePrompt: "", acpCommand: process.execPath,
       acpArgs: [], profileVersion: 1, defaultAccess: "discuss" });
   }
   function create(id: string, title: string) {
     const room: RoomRecord = { id, title, workspaceId, status: "idle", createdAt: 1, updatedAt: 1,
       taskState: { roomId: id, mandateEpoch: 1, inboxGroup: "idle",
         team: { neonRoleId: "neon", astraRoleId: "astra", subagentRoleIds: [], maxConcurrency: 10 } } };
-    store.createRoom(room);
+    store.rooms.createRoom(room);
     return room;
   }
   const front = create("front", "当前房间");
-  store.appendEvent(front, { kind: "human_message", actorType: "human", actorId: "operator", contentText: "从此处搜索历史" });
+  store.roomEvents.appendEvent(front, { kind: "human_message", actorType: "human", actorId: "operator", contentText: "从此处搜索历史" });
   return sizes.map(size => {
     const room = create("history-" + size, "复盘记录 " + size);
     const query = "jumpcase" + size;
@@ -74,7 +74,7 @@ function populate(store: Store, repo: string) {
     store.transaction(() => {
       for (let i = 1; i <= size; i++) {
         const rich = values.engineering && i > 10;
-        const event = store.appendEvent(room, i % 4 === 1
+        const event = store.roomEvents.appendEvent(room, i % 4 === 1
           ? { kind: "human_message", actorType: "human", actorId: "operator",
             contentText: i === 9 ? message : "请复核第 " + i + " 组查询的排序、返回条数和下一页游标。" }
           : i % 4 === 3

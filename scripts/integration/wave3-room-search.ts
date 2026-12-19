@@ -164,10 +164,10 @@ async function verify() {
     assert.deepEqual((await search("RenamedCatalog")).hits.map(({ roomId }) => roomId), [fresh.id]);
     const store = new Store(dbPath);
     try {
-      const message = store.appendEvent(fresh, { kind: "human_message", actorType: "human", actorId: "operator", contentText: "增量消息 IncrementalMessage" });
+      const message = store.roomEvents.appendEvent(fresh, { kind: "human_message", actorType: "human", actorId: "operator", contentText: "增量消息 IncrementalMessage" });
       assert.deepEqual((await search("增量消息 incrementalmessage")).hits.map(({ eventId }) => eventId), [message.id]);
       assert.throws(() => store.transaction(() => {
-        store.appendEvent(fresh, { kind: "human_message", actorType: "human", actorId: "operator", contentText: "RolledBackMessage" });
+        store.roomEvents.appendEvent(fresh, { kind: "human_message", actorType: "human", actorId: "operator", contentText: "RolledBackMessage" });
         throw new Error("fixture rollback");
       }), /fixture rollback/);
     } finally {
@@ -230,15 +230,15 @@ async function verify() {
     const offlineStore = new Store(dbPath);
     const runtime = new RoomRuntime(offlineStore, root, new McpBridge());
     try {
-      const cursor = offlineStore.roomEventCursor(front);
+      const cursor = offlineStore.roomEvents.roomEventCursor(front);
       const sending = runtime.sendMessage(front, { text: "@archivefixture 检查附件", attachments: [
         { name: "fixture.png", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jrs0AAAAASUVORK5CYII=" },
       ] });
-      runtime.setRoomArchived(front, true);
+      await runtime.setRoomArchived(front, true);
       await assert.rejects(sending, { status: 409, message: /恢复房间/u });
       assert.deepEqual(await readdir(join(root, "attachments", front)), []);
-      assert.equal(offlineStore.roomEventCursor(front), cursor);
-      runtime.setRoomArchived(front, false);
+      assert.equal(offlineStore.roomEvents.roomEventCursor(front), cursor);
+      await runtime.setRoomArchived(front, false);
     } finally {
       await runtime.close();
       offlineStore.close();

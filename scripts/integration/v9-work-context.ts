@@ -107,7 +107,7 @@ function bindRoom(store: Store, room: RoomRecord, requestEventId: number, source
   const updated: RoomRecord = { ...room, taskState: { ...room.taskState, taskSourceEventId: requestEventId,
     organization: { flowVersion: 9, request: "go", phase: "done", nodes: [], revisionCount: 0, sourceEventIds,
       assignment: { goal: "稳定目录主会话续接、双工作树隔离和恢复验证", background: "修复超时并维护原有历史", constraints: [], preferences: "" } } } };
-  store.updateRoom(updated);
+  store.rooms.updateRoom(updated);
   return updated;
 }
 
@@ -118,14 +118,14 @@ function verifyMainline(store: Store, room: RoomRecord, roleId: string) {
   assert.equal(multiline[0]?.detail, "补打点\n- 从 feat/uv 新建分支 feat/fix\n- 覆盖六项");
   assert.equal(resolveProposalOption([{id:"B",label:"A: 前端"}, ...options.slice(0, 1)], "A").option?.id, "A");
   const payload = { options: options.map(o => ({ ...o, detail: "x".repeat(16000) })), selectedOptionId: "B" };
-  const propose = () => store.appendEvent(room, { kind: "work_proposed", actorType: "agent", actorId: roleId,
+  const propose = () => store.roomEvents.appendEvent(room, { kind: "work_proposed", actorType: "agent", actorId: roleId,
     contentText: "长".repeat(1000), payload });
   const first = propose();
   const initial = recordMainlineProposal(undefined, first, payload).mainline;
   assert.equal(initial.proposal?.selectedOptionId, undefined);
   assert(!JSON.stringify(initial).includes("xxxx"));
   const review = { stage: "proposal_review", proposalEventId: first.id, roleId, verdict: "disagree" as const, differences: ["只验证了旧版"] };
-  const event = store.appendEvent(room, { kind: "work_audit", actorType: "system", actorId: "daemon", contentText: "复核", payload: review });
+  const event = store.roomEvents.appendEvent(room, { kind: "work_audit", actorType: "system", actorId: "daemon", contentText: "复核", payload: review });
   const reviewed = recordMainlineReview(initial, event, review, roleId).mainline;
   assert.equal(reviewed.reviews.length, 1);
   const next = propose();
@@ -184,14 +184,14 @@ async function verify() {
     const path = `/rooms/${roomCreated.id}`;
     await api(path, 200, "PATCH", { team: { neonRoleId: neon.id, astraRoleId: astra.id, subagentRoleIds: [worker.id], maxConcurrency: 2 } });
     store = new Store(join(data, "data.sqlite"));
-    let room = store.getRoom(roomCreated.id)!;
-    const human = (text: string, payload?: unknown) => store!.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: text, payload });
-    const message = (text: string, payload: unknown, roleId = astra.id) => store!.appendEvent(room, { kind: "agent_message", actorType: "agent", actorId: roleId, contentText: text, payload });
+    let room = store.rooms.getRoom(roomCreated.id)!;
+    const human = (text: string, payload?: unknown) => store!.roomEvents.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: text, payload });
+    const message = (text: string, payload: unknown, roleId = astra.id) => store!.roomEvents.appendEvent(room, { kind: "agent_message", actorType: "agent", actorId: roleId, contentText: text, payload });
     const system = (kind: "test_result" | "decision_requested" | "agent_artifact" | "briefing", text: string, payload: unknown) =>
-      store!.appendEvent(room, { kind, actorType: "system", actorId: "daemon", contentText: text, payload });
+      store!.roomEvents.appendEvent(room, { kind, actorType: "system", actorId: "daemon", contentText: text, payload });
     verifyMainline(store, foreign, neon.id);
-    const independent = store.appendEvent(store.getRoom(foreign.id)!, { kind: "human_message", actorType: "human", actorId: "operator", contentText: "foreignSourceMarker 双工作树" });
-    store.indexMemory({ workspaceId: room.workspaceId, roomId: foreign.id, sourceEventId: independent.id,
+    const independent = store.roomEvents.appendEvent(store.rooms.getRoom(foreign.id)!, { kind: "human_message", actorType: "human", actorId: "operator", contentText: "foreignSourceMarker 双工作树" });
+    store.memory.indexMemory({ workspaceId: room.workspaceId, roomId: foreign.id, sourceEventId: independent.id,
       sourceKind: "conclusion", title: "Known foreign source", rawText: independent.contentText! });
     await writeFile(join(root, "foreign-source"), String(independent.id));
     const old = human("必须采用双工作树，stable 的使用不能被开发干扰");
@@ -199,20 +199,20 @@ async function verify() {
     for (let i = 0; i < 43; i++) human("Unrelated filler " + i);
     const proposal = message("第三波增加稳定目录和可续接会话，修复仍在产出时的超时", { turnId: "proposal" });
     const go = human("go");
-    room = bindRoom(store, store.getRoom(room.id)!, go.id, [proposal.id]);
+    room = bindRoom(store, store.rooms.getRoom(room.id)!, go.id, [proposal.id]);
     const initial = prepareWorkContext(store, room, { throughEventId: go.id, requestEventId: go.id });
     const initialPacket = promptPacket(initial.prompt);
     assert(eventIds(initialPacket).includes(old.id), "FTS must recover the older double-worktree constraint");
     assert(eventIds(initialPacket).includes(go.id));
     assert(!initial.prompt.includes("foreignSourceMarker"));
     assert(initial.delivery.inputBytes <= 25 * 1024);
-    assert(store.recallContext(room.id, go.id, "双工作树").some(event => event.id === old.id));
-    assert(!store.contextHistory(room.id, go.id, [independent.id]).some(event => event.id === independent.id));
+    assert(store.roomEvents.recallContext(room.id, go.id, "双工作树").some(event => event.id === old.id));
+    assert(!store.roomEvents.contextHistory(room.id, go.id, [independent.id]).some(event => event.id === independent.id));
 
     const nodeId = randomUUID();
     function reply(turnId: string, stopReason: "timeout" | "end_turn") {
-      store!.startWorkerAttempt(room, worker.id, { nodeId, turnId, startedAt: Date.now() });
-      store!.finishWorkerAttempt(turnId, stopReason === "timeout" ? "timeout" : "completed", 30);
+      store!.workers.startWorkerAttempt(room, worker.id, { nodeId, turnId, startedAt: Date.now() });
+      store!.workers.finishWorkerAttempt(turnId, stopReason === "timeout" ? "timeout" : "completed", 30);
       return message("Worker public conclusion", { turnId, nodeId, requestEventId: go.id, stopReason,
         activity: { thought: "private thought", tool: ["private command"] } }, worker.id);
     }
@@ -221,7 +221,7 @@ async function verify() {
     const test: CommandSpec = { command: process.execPath, args: ["--version"] };
     const beforeTest = system("test_result", "version one tested", { nodeId, turnId: "second-completed", taskSourceEventId: go.id,
       command: test, code: 0, tree: "before-tree", timedOut: false });
-    store.recordWorkerTest("second-completed", { command: test, tree: "before-tree", exitCode: 0, timedOut: false });
+    store.workers.recordWorkerTest("second-completed", { command: test, tree: "before-tree", exitCode: 0, timedOut: false });
     system("agent_artifact", "produced", { nodeId, turnId: "second-completed", taskSourceEventId: go.id, commit: "before-commit" });
     const card = system("decision_requested", "归档后是只读还是自动恢复？", {
       id: "archive-choice", kind: "functional", question: "归档后是只读还是自动恢复？",
@@ -231,14 +231,14 @@ async function verify() {
     const third = reply("third-completed", "end_turn");
     const afterTest = system("test_result", "version two tested", { nodeId, turnId: "third-completed", taskSourceEventId: go.id,
       command: test, code: 0, tree: "after-tree", timedOut: false });
-    store.recordWorkerTest("third-completed", { command: test, tree: "after-tree", exitCode: 0, timedOut: false });
-    const oldCut = store.taskAttemptReceipts(room.id, go.id, second.id);
+    store.workers.recordWorkerTest("third-completed", { command: test, tree: "after-tree", exitCode: 0, timedOut: false });
+    const oldCut = store.roomEvents.taskAttemptReceipts(room.id, go.id, second.id);
     assert(oldCut.every(receipt => receipt.verification.state === "unknown"), "Mutable worker rows must not reveal future verification");
-    const before = store.taskAttemptReceipts(room.id, go.id, card.id);
+    const before = store.roomEvents.taskAttemptReceipts(room.id, go.id, card.id);
     assert.equal(before.find(receipt => receipt.replyEventId === first.id)!.verification.state, "unknown");
     assert.equal(before.find(receipt => receipt.replyEventId === second.id)!.verification.eventId, beforeTest.id);
     assert(!before.some(receipt => receipt.replyEventId === third.id));
-    const all = store.taskAttemptReceipts(room.id, go.id, afterTest.id);
+    const all = store.roomEvents.taskAttemptReceipts(room.id, go.id, afterTest.id);
     assert.deepEqual(all.filter(receipt => receipt.verification.state === "recorded").map(receipt => receipt.verification.tree), ["before-tree", "after-tree"]);
     const beforeDecision = promptPacket(prepareWorkContext(store, room, { throughEventId: card.id, requestEventId: go.id }).prompt);
     assert(!eventIds(beforeDecision).includes(answer.id));
@@ -248,31 +248,31 @@ async function verify() {
     assert(eventIds(afterDecision).includes(answer.id));
 
     const legacyNode = randomUUID();
-    store.startWorkerAttempt(room, worker.id, { nodeId: legacyNode, turnId: "legacy", startedAt: Date.now() });
-    store.finishWorkerAttempt("legacy", "completed", 3);
+    store.workers.startWorkerAttempt(room, worker.id, { nodeId: legacyNode, turnId: "legacy", startedAt: Date.now() });
+    store.workers.finishWorkerAttempt("legacy", "completed", 3);
     const legacy = message("Legacy reply", { turnId: "legacy", nodeId: legacyNode, requestEventId: go.id, stopReason: "end_turn" }, worker.id);
     const legacyTest = system("test_result", "legacy unique test", { nodeId: legacyNode, taskSourceEventId: go.id, command: test, tree: "legacy-tree", code: 0 });
-    store.recordWorkerTest("legacy", { command: test, tree: "legacy-tree", exitCode: 0, timedOut: false });
-    assert.equal(store.taskAttemptReceipts(room.id, go.id, legacyTest.id).find(item => item.replyEventId === legacy.id)!.verification.eventId, legacyTest.id);
+    store.workers.recordWorkerTest("legacy", { command: test, tree: "legacy-tree", exitCode: 0, timedOut: false });
+    assert.equal(store.roomEvents.taskAttemptReceipts(room.id, go.id, legacyTest.id).find(item => item.replyEventId === legacy.id)!.verification.eventId, legacyTest.id);
     const duplicate = system("test_result", "legacy ambiguous test", { nodeId: legacyNode, taskSourceEventId: go.id, command: test, tree: "legacy-tree", code: 0 });
-    assert.equal(store.taskAttemptReceipts(room.id, go.id, duplicate.id).find(item => item.replyEventId === legacy.id)!.verification.state, "unknown");
-    assert.equal(store.taskAttemptReceipts(foreign.id, go.id, duplicate.id).length, 0);
+    assert.equal(store.roomEvents.taskAttemptReceipts(room.id, go.id, duplicate.id).find(item => item.replyEventId === legacy.id)!.verification.state, "unknown");
+    assert.equal(store.roomEvents.taskAttemptReceipts(foreign.id, go.id, duplicate.id).length, 0);
     const scopedVerification = system("test_result", "Exact accepted contract", { taskSourceEventId: go.id,
       command: test, tree: "contract-tree", acceptanceRevision: 2, code: 0 });
-    assert.equal(store.workVerificationEvent(room.id, go.id, "contract-tree", 2, test)?.id, scopedVerification.id);
-    assert.equal(store.workVerificationEvent(room.id, go.id, "contract-tree", 1, test), undefined);
-    assert.equal(store.workVerificationEvent(room.id, go.id, "contract-tree", 2, test, scopedVerification.id - 1), undefined);
-    assert.equal(store.workVerificationEvent(foreign.id, go.id, "contract-tree", 2, test), undefined);
-    assert.equal(store.workVerificationEvent(room.id, go.id, "contract-tree", 2, { command: test.command, args: ["other"] }), undefined);
+    assert.equal(store.roomEvents.workVerificationEvent(room.id, go.id, "contract-tree", 2, test)?.id, scopedVerification.id);
+    assert.equal(store.roomEvents.workVerificationEvent(room.id, go.id, "contract-tree", 1, test), undefined);
+    assert.equal(store.roomEvents.workVerificationEvent(room.id, go.id, "contract-tree", 2, test, scopedVerification.id - 1), undefined);
+    assert.equal(store.roomEvents.workVerificationEvent(foreign.id, go.id, "contract-tree", 2, test), undefined);
+    assert.equal(store.roomEvents.workVerificationEvent(room.id, go.id, "contract-tree", 2, { command: test.command, args: ["other"] }), undefined);
 
     const malicious = message("Source public answer", { turnId: "source", activity: { thought: "private thought" } });
     await writeFile(join(root, "source.json"), String(malicious.id));
     room = bindRoom(store, room, go.id, [proposal.id, old.id, archive.id]);
     room.taskState.organization!.materialEventIds = [answer.id];
     room.taskState.organization!.engineering = { stage: "communicate", acceptance: ["Match the recorded tree"], acceptanceRevision: 4 };
-    store.updateRoom(room);
+    store.rooms.updateRoom(room);
     const sessionId = "main-session-stays-bound";
-    store.putRoomRoleSession({ roomId: room.id, roleId: astra.id, acpSessionId: sessionId, cwd: repo,
+    store.sessions.putRoomRoleSession({ roomId: room.id, roleId: astra.id, acpSessionId: sessionId, cwd: repo,
       profileVersion: astra.profileVersion, routingContext: "astra-routing-v1", sessionStatus: "idle", updatedAt: Date.now() });
     store.close();
     store = undefined;
@@ -287,9 +287,9 @@ async function verify() {
       event.contentText === "Context receipt verified"));
     assert(during.hasActiveJob, "The held role turn should continue during the side reply");
     store = new Store(join(data, "data.sqlite"));
-    const future = store.appendEvent(store.getRoom(room.id)!, { kind: "human_message", actorType: "human", actorId: "operator",
+    const future = store.roomEvents.appendEvent(store.rooms.getRoom(room.id)!, { kind: "human_message", actorType: "human", actorId: "operator",
       contentText: "futureSourceMarker was written after the held prompt started" });
-    const futureItem = store.indexMemory({ workspaceId: room.workspaceId, roomId: room.id,
+    const futureItem = store.memory.indexMemory({ workspaceId: room.workspaceId, roomId: room.id,
       sourceEventId: future.id, sourceKind: "conclusion", title: "Later memory", rawText: future.contentText! });
     await writeFile(join(root, "future-item"), String(futureItem));
     store.close();
@@ -319,7 +319,7 @@ async function verify() {
     }
     assert.equal(done.taskState.mandateEpoch, beforeRequest.taskState.mandateEpoch);
     store = new Store(join(data, "data.sqlite"));
-    assert.equal(store.getRoomRoleSession(room.id, astra.id)?.acpSessionId, sessionId);
+    assert.equal(store.sessions.getRoomRoleSession(room.id, astra.id)?.acpSessionId, sessionId);
     assert.equal(await readFile(join(repo, "source.txt"), "utf8"), "Original worktree");
     const traces = (await readFile(join(root, "prompts.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line) as Trace);
     assert.equal(new Set(traces.map(trace => trace.sessionId)).size, 2);

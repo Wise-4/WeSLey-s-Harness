@@ -38,8 +38,8 @@ export async function seedHandoffReplay(root: string, role: RoleProfile) {
   const cases: { task: HandoffTaskFixture; roomId: string; sourceRoomId: string; sourceEventId: number }[] = [];
   const store = new Store(join(dataDir, "data.sqlite"));
   try {
-    store.putRole(role);
-    for (const p of projects) store.putWorkspace(p.workspace);
+    store.roles.putRole(role);
+    for (const p of projects) store.workspaces.putWorkspace(p.workspace);
     const create = (name: string, title: string): RoomRecord => {
       const id = randomUUID(), workspaceId = projects.find(p => p.workspace.name === name)!.workspace.id;
       const room: RoomRecord = {
@@ -49,14 +49,14 @@ roomId: id, mandateEpoch: 1, inboxGroup: "idle",
           team: { astraRoleId: role.id, subagentRoleIds: [role.id], maxConcurrency: 2 }
 }
 };
-      store.createRoom(room);
+      store.rooms.createRoom(room);
       return room;
     };
     for (const task of handoffTasks) {
       const room = create(task.workspace, task.title);
       const [goal, progress, change, last] = task.history.map(item => item.text);
       const { base, tree, test } = projects.find(p => p.workspace.name === task.workspace)!;
-      const taskSourceEventId = store.appendEvent(room, {
+      const taskSourceEventId = store.roomEvents.appendEvent(room, {
 kind: "human_message", actorType: "human", actorId: "operator",
         contentText: goal, payload: { mode: "work", recipientRoleId: role.id }
 }).id;
@@ -74,19 +74,19 @@ flowVersion: 9, request: goal!, revisionCount: 0, nodes: [],
           options: [{ id: "yes", label: "采纳方案" }, { id: "no", label: "保留现状" }]
         };
       }
-      store.updateRoom(room);
+      store.rooms.updateRoom(room);
       const record = (kind: RoomEventInput["kind"], contentText: string, payload: Record<string, unknown> = {}) =>
-        store.appendEvent(room, {
+        store.roomEvents.appendEvent(room, {
 kind, actorType: "system", actorId: "daemon", contentText,
           payload: { taskSourceEventId, acceptanceRevision: 2, ...payload }
 }).id;
       // 旧版 search_history 只能搜公开对话。双方都能看到四条 history，系统回执另存，不喂评分标准。
-      const answer = (contentText: string, requestEventId: number) => store.appendEvent(room, {
+      const answer = (contentText: string, requestEventId: number) => store.roomEvents.appendEvent(room, {
         kind: "agent_message", actorType: "agent", actorId: role.id, contentText, payload: { requestEventId, stopReason: "end_turn" },
       }).id;
       const firstReply = answer(progress!, taskSourceEventId);
       const step = record("work_progress", progress!, { summary: progress, stage: "implement" });
-      const correction = store.appendEvent(room, {
+      const correction = store.roomEvents.appendEvent(room, {
 kind: "human_message", actorType: "human", actorId: "operator",
         contentText: change, payload: { mode: "steer", taskSourceEventId }
 }).id;
@@ -114,7 +114,7 @@ kind: "change", summary: last, commit: base, snapshot,
           break;
         }
         case "discussed":
-          sourceEventId = store.appendEvent(room, {
+          sourceEventId = store.roomEvents.appendEvent(room, {
 kind: "agent_message", actorType: "agent", actorId: role.id, contentText: last,
             payload: { requestEventId: taskSourceEventId, sideDiscussion: true, leadReply: true, stopReason: "end_turn" }
 }).id;
@@ -127,7 +127,7 @@ kind: task.status, summary: last, acceptedAt: Date.now(),
       }
       const lastReply = task.status === "discussed" ? sourceEventId : answer(last!, correction);
       const target = create(task.otherWorkspace ? "新项目" : task.workspace, "新对话");
-      assert.deepEqual(store.historyByIds(target.id, [taskSourceEventId, firstReply, correction, lastReply], lastReply)
+      assert.deepEqual(store.memory.historyByIds(target.id, [taskSourceEventId, firstReply, correction, lastReply], lastReply)
         .map(e => e.snippet), task.history.map(h => h.text));
       cases.push({ task, roomId: target.id, sourceRoomId: room.id, sourceEventId });
     }

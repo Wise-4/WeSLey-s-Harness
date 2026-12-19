@@ -133,10 +133,10 @@ export function proposalEligible(store: Store, room: RoomRecord, event: RoomEven
   if (event.id <= (room.taskState.proposalsClearedThrough ?? 0)) return false;
   const payload = event.payload as WorkProposedPayload | undefined;
   if (payload?.externalHistory || payload?.status === "superseded" || payload?.status === "withdrawn") return false;
-  if (store.withdrawnMessage(event)) return false;
+  if (store.memory.withdrawnMessage(event)) return false;
   if (payload?.requestEventId) {
-    const request = store.getEvent(room.workspaceId, payload.requestEventId);
-    if (request && store.withdrawnMessage(request)) return false;
+    const request = store.roomEvents.getEvent(room.workspaceId, payload.requestEventId);
+    if (request && store.memory.withdrawnMessage(request)) return false;
   }
   return true;
 }

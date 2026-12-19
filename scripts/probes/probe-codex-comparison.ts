@@ -138,10 +138,10 @@ async function throughHarness(root: string, cwd: string, config: string, role: R
     rolePrompt: "", profileVersion: 1, defaultAccess: "discuss",
   };
   try {
-    store.putWorkspace({ id: workspaceId, name: "Comparison", repoRoot: cwd,
+    store.workspaces.putWorkspace({ id: workspaceId, name: "Comparison", repoRoot: cwd,
       defaultBranch: (await run("git", ["branch", "--show-current"], { cwd })).stdout.trim(), createdAt: Date.now() });
-    store.putRole(profile); store.putRole({ ...profile, id: neonId, handle: "neon", displayName: "Neon" });
-    store.createRoom(room);
+    store.roles.putRole(profile); store.roles.putRole({ ...profile, id: neonId, handle: "neon", displayName: "Neon" });
+    store.rooms.createRoom(room);
   } finally { store.close(); }
   const daemon = await startDaemon(data, 0);
   const start = performance.now();

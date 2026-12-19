@@ -27,10 +27,10 @@ export class WorkProposals {
     if (selected && selected.status !== "open") return;
     let event: RoomEvent | undefined;
     if (selected) {
-      event = this.store.getEvent(room.workspaceId, selected.eventId);
+      event = this.store.roomEvents.getEvent(room.workspaceId, selected.eventId);
     } else {
-      const dialogue = this.store.dialogueProposal(room, team.astraRoleId);
-      const formal = this.store.workProposal(room);
+      const dialogue = this.store.roomEvents.dialogueProposal(room, team.astraRoleId);
+      const formal = this.store.roomEvents.workProposal(room);
       event = dialogue && (!formal || dialogue.id > formal.id) ? dialogue : formal;
     }
     if (!proposalEligible(this.store, room, event, !selected || !!selected.options?.length)) return;
@@ -52,7 +52,7 @@ export class WorkProposals {
     const requested = explicit ?? plan.worktree;
     let hints = scope;
     if (!requested && !multi && !option) {
-      hints = this.store.contextHistory(room.id, event.id, refs)
+      hints = this.store.roomEvents.contextHistory(room.id, event.id, refs)
         .filter(e => (event.kind !== "work_proposed" || refs.includes(e.id)) && !(e.payload as { externalHistory?: boolean })?.externalHistory)
         .map(e => e.contentText).join("\n");
     }

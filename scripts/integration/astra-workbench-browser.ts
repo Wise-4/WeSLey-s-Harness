@@ -30,13 +30,13 @@ function roomRecord(id: string, title: string): RoomRecord {
   const room: RoomRecord = { id, workspaceId, title, status: "idle", createdAt: now, updatedAt: now,
     taskState: { roomId: id, mandateEpoch: 1, inboxGroup: "idle",
       team: { astraRoleId: "astra", subagentRoleIds: [], maxConcurrency: 5 } } };
-  store.createRoom(room);
+  store.rooms.createRoom(room);
   return room;
 }
 
 function record(room: RoomRecord, kind: RoomEventInput["kind"], contentText: string, payload?: unknown) {
   const actorType = kind === "human_message" ? "human" : kind === "agent_message" ? "agent" : "system";
-  return store.appendEvent(room, { kind, actorType, actorId: actorType === "agent" ? "astra" : actorType, contentText, payload });
+  return store.roomEvents.appendEvent(room, { kind, actorType, actorId: actorType === "agent" ? "astra" : actorType, contentText, payload });
 }
 
 try {
@@ -44,9 +44,9 @@ try {
   await promisify(execFile)("git", ["-c", "user.name=Local", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false",
     "commit", "--allow-empty", "-m", "browser fixture"], { cwd: root });
   await writeFile(join(root, "step"), JSON.stringify({ name: "引用已送达", outcome: "ok" }));
-  store.putWorkspace({ id: workspaceId, name: "报表工作区", repoRoot: root, defaultBranch: "main", createdAt: now });
+  store.workspaces.putWorkspace({ id: workspaceId, name: "报表工作区", repoRoot: root, defaultBranch: "main", createdAt: now });
   for (const [id, displayName] of [["astra", "Astra"], ["neon", "Neon"], ["ferry", "Ferry"]] as const) {
-    store.putRole({ id, handle: id, displayName, rolePrompt: "", acpCommand: process.execPath,
+    store.roles.putRole({ id, handle: id, displayName, rolePrompt: "", acpCommand: process.execPath,
       acpArgs: ["--import", import.meta.resolve("tsx"), fileURLToPath(new URL("./v9-addressed-resume.ts", import.meta.url)),
         "--peer", id, root], profileVersion: 1, defaultAccess: "discuss" });
   }
@@ -98,7 +98,7 @@ try {
       engineering: { stage: "communicate", acceptance: ["导出不得遗漏。"], acceptanceRevision: 2, audit, result },
       evidence: { head: snapshot.head, tree, indexTree: tree, files, stat: "", exitCode: 0, verification, test: { command: "node", args: ["--test"] } },
     } };
-  store.updateRoom(room);
+  store.rooms.updateRoom(room);
   const late = roomRecord("late-briefing", "说明晚于验收");
   const lateTask = record(late, "human_message", "解释刚才的结论。");
   const lateResult = record(late, "technical_result", "原技术结论只覆盖固定数据。", {
@@ -264,16 +264,16 @@ try {
   await panel.getByText("当前对话", { exact: true }).waitFor();
   await capture("workbench-daily");
   // 发送两条相同角色的临时状态，验证单停的出站请求精确绑定回合。
-  const action = runtime["append"](active, { kind: "human_message", actorId: "operator", actorType: "human", contentText: "按这个方案执行，接口保持不变。" });
+  const action = runtime["core"].append(active, { kind: "human_message", actorId: "operator", actorType: "human", contentText: "按这个方案执行，接口保持不变。" });
   const running = { ...active.taskState, taskSourceEventId: action.id, inboxGroup: "running" as const, organization: {
     request: action.contentText!, revisionCount: 0, phase: "astra" as const, target: room.taskState.organization!.target,
     nodes: nodes.map(node => ({ ...node, status: "running" as const, workerStage: "running" as const })),
     engineering: { stage: "implement" as const, acceptance: ["保持接口不变，逐页核对导出结果。"], acceptanceRevision: 3 },
   } };
-  runtime["emit"](active.id, "room.state_changed", { status: "coding", taskState: running, hasActiveJob: true,
+  runtime["core"].emit(active.id, "room.state_changed", { status: "coding", taskState: running, hasActiveJob: true,
     activeRoleIds: ["ferry"], activeTurnIds: ["one", "two"] });
   for (const [i, turnId] of ["one", "two"].entries()) {
-    runtime["emit"](active.id, "agent.chunk", { turnId, nodeId: nodes[i]!.id, roleId: "ferry",
+    runtime["core"].emit(active.id, "agent.chunk", { turnId, nodeId: nodes[i]!.id, roleId: "ferry",
       channel: "text", delta: "后台内容", startedAt: now });
   }
   const parallel = page.getByRole("region", { name: "后台执行" });

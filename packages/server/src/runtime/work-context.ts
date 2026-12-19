@@ -113,7 +113,7 @@ export function prepareWorkContext(store: Store, room: RoomRecord, selection: Co
   const mainline = room.taskState.mainline;
   const taskSourceEventId = room.taskState.taskSourceEventId;
   // 本轮明确引用的原话优先于增量游标。引用只交付正文，不恢复旧动作或旧附件。
-  const request = requestEventId && requestEventId <= throughEventId ? store.getEvent(room.workspaceId, requestEventId) : undefined;
+  const request = requestEventId && requestEventId <= throughEventId ? store.roomEvents.getEvent(room.workspaceId, requestEventId) : undefined;
   const quoted = new Set(request?.roomId === room.id && request.kind === "human_message"
     ? (request.payload as { sourceEventIds?: number[] } | undefined)?.sourceEventIds : undefined);
   const mainlineIds = new Set([
@@ -130,29 +130,29 @@ export function prepareWorkContext(store: Store, room: RoomRecord, selection: Co
     ...mainlineIds,
   ].filter((id): id is number => id !== undefined && (id > afterEventId || id === requestEventId || quoted.has(id) || mainlineIds.has(id))))];
   const historyIds = new Set<number>();
-  const history = store.contextHistory(room.id, throughEventId, sourceEventIds, afterEventId).filter(event => {
+  const history = store.roomEvents.contextHistory(room.id, throughEventId, sourceEventIds, afterEventId).filter(event => {
     const reply = event.payload as { sideDiscussion?: boolean; requestEventId?: number; externalHistory?: boolean; historyIds?: number[] } | undefined;
     if (!quoted.has(event.id) && afterEventId && event.kind === "agent_message" && event.actorId === dialogueRoleId &&
         reply?.sideDiscussion && reply.requestEventId !== undefined && reply.requestEventId <= afterEventId) return false;
-    if (event.id !== requestEventId && store.withdrawnMessage(event)) return false;
+    if (event.id !== requestEventId && store.memory.withdrawnMessage(event)) return false;
     if (!reply?.externalHistory) return true;
-    if (!selection.externalReader || !reply.historyIds || !store.visibleHistory(room.id,reply.historyIds,throughEventId)) return false;
+    if (!selection.externalReader || !reply.historyIds || !store.memory.visibleHistory(room.id,reply.historyIds,throughEventId)) return false;
     for (const id of reply.historyIds) historyIds.add(id);
     return true;
   });
   const byId = new Map(history.map(event => [event.id, event]));
   const pinned = sourceEventIds.flatMap(id => byId.has(id) ? [byId.get(id)!] : []);
-  const recalled = afterEventId ? [] : store.recallContext(room.id, throughEventId, [
+  const recalled = afterEventId ? [] : store.roomEvents.recallContext(room.id, throughEventId, [
     ...pinned.slice(0, 4).map(publicText),
     organization?.request, organization?.assignment?.goal,
     organization?.assignment?.background, organization?.assignment?.constraints.join(" "),
     ...history.filter(event => event.kind === "agent_message" || event.kind === "briefing" || event.kind === "work_proposed").slice(-2).map(publicText),
   ].filter(Boolean).join(" "));
-  const assignments = afterEventId ? [] : store.workAssignments(room.id, throughEventId, sourceEventIds);
+  const assignments = afterEventId ? [] : store.roomEvents.workAssignments(room.id, throughEventId, sourceEventIds);
   const candidates = [...pinned, ...recalled, ...assignments, ...history.reverse()];
-  const stoppedRequests = store.stoppedDialogueRequests(room.id, quoted.size ? Math.min(afterEventId, ...quoted) : afterEventId, throughEventId);
+  const stoppedRequests = store.roomEvents.stoppedDialogueRequests(room.id, quoted.size ? Math.min(afterEventId, ...quoted) : afterEventId, throughEventId);
   const receipts = taskSourceEventId === undefined ? []
-    : store.taskAttemptReceipts(room.id, taskSourceEventId, throughEventId);
+    : store.roomEvents.taskAttemptReceipts(room.id, taskSourceEventId, throughEventId);
   const includedReceipts: WorkAttemptReceipt[] = [];
   const context = {
     version: 1, roomId: room.id, taskSourceEventId, requestEventId, throughEventId,

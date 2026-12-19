@@ -96,9 +96,9 @@ async function fixture(handle: string, root: string) {
       }
       if (first && scene.scenario === "acceptance") {
         const store = new Store(join(root, "state", "data.sqlite"));
-        const room = store.getRoom(scene.roomId)!;
+        const room = store.rooms.getRoom(scene.roomId)!;
         const org = room.taskState.organization!;
-        store.updateRoom({ ...room, taskState: { ...room.taskState, organization: { ...org, engineering: {
+        store.rooms.updateRoom({ ...room, taskState: { ...room.taskState, organization: { ...org, engineering: {
           ...org.engineering!, acceptance: [...org.engineering!.acceptance, "Recheck the same tree against the latest operator acceptance"],
           acceptanceRevision: org.engineering!.acceptanceRevision + 1,
         } } } });
@@ -233,7 +233,7 @@ async function verify() {
     let foreign: number;
     {
       const store = new Store(join(data, "data.sqlite"));
-      foreign = store.appendEvent(foreignRoom, { kind: "human_message", actorType: "human", actorId: "operator", contentText: "Foreign record" }).id;
+      foreign = store.roomEvents.appendEvent(foreignRoom, { kind: "human_message", actorType: "human", actorId: "operator", contentText: "Foreign record" }).id;
       store.close();
     }
     for (const scenario of ["diagnosis", "poc", "proposal", "foreign", "rework", "stale", "acceptance", "fuse", "change"] as const) {
@@ -241,8 +241,8 @@ async function verify() {
       let source: number;
       {
         const store = new Store(join(data, "data.sqlite"));
-        source = store.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: "Handle " + scenario }).id;
-        store.updateRoom({ ...room, status: "paused", taskState: {
+        source = store.roomEvents.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: "Handle " + scenario }).id;
+        store.rooms.updateRoom({ ...room, status: "paused", taskState: {
           ...room.taskState, team: { ...room.taskState.team!, neonRoleId: roles.neon! }, taskSourceEventId: source,
           organization: { flowVersion: 9, phase: "astra", request: "Handle " + scenario, revisionCount: 0, nodes: [], sourceEventIds: [source] },
         } });
@@ -363,7 +363,7 @@ async function verify() {
     assert.equal(await readFile(join(repo, "output.txt"), "utf8").catch(() => undefined), undefined);
     const comparison = new Store(join(data,"data.sqlite"));
     try {
-      const groups = comparison.workerFeedback(workspace.id,roles.reviewer!).combinations ?? [];
+      const groups = comparison.workers.workerFeedback(workspace.id,roles.reviewer!).combinations ?? [];
       assert(groups.some(group => group.execution?.taskKind === "investigation" && group.nodes === 2));
       assert(groups.some(group => group.execution?.taskKind === "review" && group.nodes > 0));
       assert(!groups.some(group => group.execution?.taskKind === "implementation"));

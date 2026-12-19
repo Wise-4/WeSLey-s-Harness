@@ -70,8 +70,8 @@ function project(store: Store, room: RoomRecord, goal: RoomEvent, source: RoomEv
   const { id: roomId, workspaceId } = room;
   const input = meta(goal), result = meta(source), direct = source.kind === "agent_message";
   if (goal.kind !== "human_message" || goal.roomId !== roomId || !goal.contentText || input.externalHistory ||
-    input.directAccess === "readonly" || omit(goal.contentText) || omit(room.title) || store.memorySourceUsed(goal.id) ||
-    store.withdrawnMessage(goal) || store.withdrawnMessage(source)) return;
+    input.directAccess === "readonly" || omit(goal.contentText) || omit(room.title) || store.memory.memorySourceUsed(goal.id) ||
+    store.memory.withdrawnMessage(goal) || store.memory.withdrawnMessage(source)) return;
   const prior = store.tasks.byTask(goal.id);
   // 结果已落库后，简报中断或重启不能推翻同一委托的验收回执。
   if (source.kind !== "technical_result" && prior && ["verified", "diagnosis", "poc"].includes(prior.status)) return;
@@ -80,7 +80,7 @@ function project(store: Store, room: RoomRecord, goal: RoomEvent, source: RoomEv
     preferenceStatements(goal.contentText).length || repeatedPreference(goal.contentText) ||
     prior?.status === "proposal")) return;
   const get = (id: number) => {
-    const e = store.getEvent(workspaceId, id);
+    const e = store.roomEvents.getEvent(workspaceId, id);
     return e && e.roomId === roomId && e.id < source.id ? e : undefined;
   };
   const plan = input.proposalEventId && get(input.proposalEventId);
@@ -89,15 +89,15 @@ function project(store: Store, room: RoomRecord, goal: RoomEvent, source: RoomEv
   const origin = planData?.requestEventId ?? planData?.taskSourceEventId;
   const origins = new Set([...(input.sourceEventIds ?? []), ...(planData?.sourceEventIds ?? []), ...origin ? [origin] : []]);
   const inputs = [...origins].map(get).filter((e): e is RoomEvent => !!e && e.kind === "human_message");
-  if (inputs.some(e => omit(e.contentText ?? "") || meta(e).directAccess === "readonly" || store.withdrawnMessage(e))) return;
+  if (inputs.some(e => omit(e.contentText ?? "") || meta(e).directAccess === "readonly" || store.memory.withdrawnMessage(e))) return;
   const ids = result.evidenceEventIds ?? result.sourceEventIds ?? [];
   const referenced = ids.map(get).filter((e): e is RoomEvent => !!e);
   const technical = source.kind === "technical_result";
-  const milestones = direct ? [] : store.workMilestones(roomId, goal.id, 0).filter(m => m.id <= source.id && m.id !== goal.id);
+  const milestones = direct ? [] : store.roomEvents.workMilestones(roomId, goal.id, 0).filter(m => m.id <= source.id && m.id !== goal.id);
   const progress = milestones.filter(m => m.kind === "work_progress" && m.summary);
   // 进展栏只存短预览。先检查完整的纠偏和补充原话，再截取可复用片段。
   const corrections = milestones.filter(m => m.kind === "human_message").map(m => m.id === source.id ? source : get(m.id)!);
-  if (corrections.some(c => omit(c.contentText ?? "") || store.withdrawnMessage(c))) {
+  if (corrections.some(c => omit(c.contentText ?? "") || store.memory.withdrawnMessage(c))) {
     store.tasks.remove(goal.id);
     return;
   }
@@ -120,7 +120,7 @@ function project(store: Store, room: RoomRecord, goal: RoomEvent, source: RoomEv
     summary = progress.at(-1)?.summary || raw || "执行中断，尚无完成回执";
   }
   if (!summary || omit(summary) || omit(proposal?.contentText ?? "") ||
-    referenced.some(e => meta(e).externalHistory || meta(e).instanceId || store.withdrawnMessage(e))) return;
+    referenced.some(e => meta(e).externalHistory || meta(e).instanceId || store.memory.withdrawnMessage(e))) return;
   const facts = new Map<number, RoomEvent>();
   for (const e of [proposal, ...inputs, ...referenced, ...corrections.slice(-3), ...progress.slice(-2).map(m => get(m.id))]) {
     if (e && e.id !== goal.id && e.id !== source.id) facts.set(e.id, e);
@@ -167,7 +167,7 @@ function project(store: Store, room: RoomRecord, goal: RoomEvent, source: RoomEv
     if (request) dependencies.add(request);
   }
   const all = [...dependencies];
-  if (!omit(JSON.stringify(entry)) && !all.some(id => store.withdrawnSource(id, true))) {
+  if (!omit(JSON.stringify(entry)) && !all.some(id => store.memory.withdrawnSource(id, true))) {
     store.tasks.save(entry, room.title, all, proposal?.id);
     if (status === "ended") store.tasks.setExcluded(roomId, source.id, true);
   }
@@ -195,8 +195,8 @@ export class TaskMemoryService {
     if (!pending.length) return false;
     this.store.transaction(() => {
       for (const { id, taskId, workspaceId } of pending) {
-        const source = this.store.getEvent(workspaceId, id), goal = this.store.getEvent(workspaceId, taskId);
-        const room = source && this.store.getRoom(source.roomId);
+        const source = this.store.roomEvents.getEvent(workspaceId, id), goal = this.store.roomEvents.getEvent(workspaceId, taskId);
+        const room = source && this.store.rooms.getRoom(source.roomId);
         if (room && goal) project(this.store, room, goal, source);
         this.store.tasks.finish(id);
       }

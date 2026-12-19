@@ -32,24 +32,24 @@ export class Retention {
   onReply(room: RoomRecord, event: RoomEvent) {
     const reply = event.payload as { requestEventId?: number; toolRecovery?: unknown; stopReason?: string; instanceId?: string; audience?: string };
     if (!reply.requestEventId || reply.toolRecovery || reply.instanceId || reply.audience === "progress" || reply.stopReason !== "end_turn") return;
-    const source = this.store.getEvent(room.workspaceId, reply.requestEventId);
+    const source = this.store.roomEvents.getEvent(room.workspaceId, reply.requestEventId);
     if (source?.roomId !== room.id || source.kind !== "human_message" ||
       (source.payload as {directAccess?: string})?.directAccess !== "edit") return;
-    const text = dialogueText(source.contentText!, this.store.getRole(event.actorId)!.handle);
+    const text = dialogueText(source.contentText!, this.store.roles.getRole(event.actorId)!.handle);
     const statements = preferenceStatements(text);
     const repeated = !statements.length && repeatedPreference(text);
     if (!statements.length && !repeated) return;
     this.enqueue(source.id, () => {
-      const current = this.store.getRoom(room.id);
-      if (!current || current.archivedAt != null || this.store.memorySourceUsed(source.id) ||
+      const current = this.store.rooms.getRoom(room.id);
+      if (!current || current.archivedAt != null || this.store.memory.memorySourceUsed(source.id) ||
           ![current.taskState.team?.astraRoleId, current.taskState.team?.neonRoleId].includes(event.actorId)) return;
       if (repeated) {
-        if (this.store.previousPreference(source, repeated)) this.profiles.suggestPreference(source, repeated);
+        if (this.store.memory.previousPreference(source, repeated)) this.profiles.suggestPreference(source, repeated);
         return;
       }
       for (const content of statements) {
         const { key } = preferenceKind(content);
-        if (this.store.preferenceRevision(key) > source.id) continue;
+        if (this.store.memory.preferenceRevision(key) > source.id) continue;
         const { event: saved } = this.profiles.upsert(current, event.actorId, {
           key, action: "upsert", target: "preference", section: "偏好", content,
           reason: "用户明确表达的长期偏好", provenance: { kind:"explicit", sourceEventId:source.id, quote:content },
@@ -69,9 +69,9 @@ export class Retention {
     const command = [evidence.test.command, ...evidence.test.args].join(" ");
     if (sensitive(command) || command.length > 256 || /[\r\n]/u.test(command)) return;
     this.enqueue(event.id, () => {
-      const current = this.store.getRoom(room.id);
+      const current = this.store.rooms.getRoom(room.id);
       if (!current || current.archivedAt != null || current.taskState.finalCommitSha !== commit ||
-          this.store.memorySourceUsed(event.id)) return;
+          this.store.memory.memorySourceUsed(event.id)) return;
       this.save(current, room.taskState.team!.astraRoleId, {
         key: "last-verified", target: "facts", section: "Pinned", action: "upsert",
         reason: "验收与本地提交均已完成", provenance: { kind: "observed", sourceEventId: event.id },
@@ -92,14 +92,14 @@ export class Retention {
     if (room.archivedAt != null) throw new HttpError(409, "请先恢复房间");
     const events: RoomEvent[] = [];
     const update = this.store.transaction(() => {
-      const suggestion = this.store.decideCandidate(id, room.workspaceId, action === "accept" ? "accepted" : "dismissed");
+      const suggestion = this.store.memory.decideCandidate(id, room.workspaceId, action === "accept" ? "accepted" : "dismissed");
       if (!suggestion) throw new HttpError(409, "候选已处理或不属于当前项目");
       if (action === "dismiss") return;
       const content = (edit ?? suggestion.content).trim();
       if (!content || sensitive(content) || /[\r\n]/u.test(content)) throw new HttpError(400, "请核实内容，不能包含凭据或多行文本");
       const { target, key, sourceEventId } = suggestion;
-      if (sourceEventId && this.store.withdrawnSource(sourceEventId)) throw new HttpError(409, "来源已撤销，请忽略此项");
-      const source = this.store.appendEvent(room, { kind: "memory.confirmed", actorType: "human", actorId: "operator",
+      if (sourceEventId && this.store.memory.withdrawnSource(sourceEventId)) throw new HttpError(409, "来源已撤销，请忽略此项");
+      const source = this.store.roomEvents.appendEvent(room, { kind: "memory.confirmed", actorType: "human", actorId: "operator",
         contentText: content, payload: { candidateId: id, target, roomId: suggestion.roomId, sourceEventId } });
       const {event} = this.profiles.upsert(room, "operator", { target, key,
         section: suggestion.previous?.section ?? (target === "preference" ? "偏好" : "Pinned"), action: "upsert", content,

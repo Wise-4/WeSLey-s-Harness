@@ -178,8 +178,8 @@ async function verify() {
     const legacy=(model:string,effort:string)=>{
       const db=new Store(join(root,"data","data.sqlite"));
       try {
-        const checkpoint=db.getDialogueSession(room.id,role.id)!;
-        db.putDialogueSession({...checkpoint,routingContext:JSON.stringify([model,effort,null])});
+        const checkpoint=db.sessions.getDialogueSession(room.id,role.id)!;
+        db.sessions.putDialogueSession({...checkpoint,routingContext:JSON.stringify([model,effort,null])});
       } finally { db.close(); }
     };
     legacy("two","high");

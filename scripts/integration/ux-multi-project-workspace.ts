@@ -122,7 +122,7 @@ async function main(): Promise<void> {
     const runtimeStore = new Store(join(runtimeRoot, "data.sqlite"));
     const runtime = new RoomRuntime(runtimeStore, runtimeRoot, new McpBridge());
     try {
-      runtimeStore.putWorkspace({ id: "settings", name: "settings", repoRoot: edgeA, defaultBranch: "main", createdAt: 1,
+      runtimeStore.workspaces.putWorkspace({ id: "settings", name: "settings", repoRoot: edgeA, defaultBranch: "main", createdAt: 1,
         projects: [
           { repoRoot: edgeA, name: "a", defaultBranch: "main", createdAt: 1, position: 0, settings: { symlinkFiles: [".env"] } },
           { repoRoot: edgeB, name: "b", defaultBranch: "main", createdAt: 1, position: 1 },
@@ -130,7 +130,7 @@ async function main(): Promise<void> {
       const settingsRoom: RoomRecord = { id: "settings-room", workspaceId: "settings", projectRoot: edgeB, title: "B 房间",
         status: "idle", createdAt: 1, updatedAt: 1, archivedAt: null,
         taskState: { roomId: "settings-room", mandateEpoch: 0, inboxGroup: "idle" } };
-      runtimeStore.createRoom(settingsRoom);
+      runtimeStore.rooms.createRoom(settingsRoom);
       assert.equal(runtime.projectWorkspace(settingsRoom).settings, undefined, "runtime never borrows another project's setup");
     } finally {
       await runtime.close();
@@ -168,15 +168,15 @@ async function main(): Promise<void> {
     const store = new Store(join(data, "data.sqlite"));
     try {
       const legacy: WorkspaceRecord = { id: randomUUID(), name: "Legacy", repoRoot: first, defaultBranch: "main", createdAt: Date.now() };
-      store.putWorkspace(legacy);
-      const hydrated = store.getWorkspace(legacy.id)!;
+      store.workspaces.putWorkspace(legacy);
+      const hydrated = store.workspaces.getWorkspace(legacy.id)!;
       assert.equal(hydrated.projects?.length, 1, "legacy single-root putWorkspace input still works");
       const old = Date.now() - 120 * 24 * 60 * 60_000;
       const oldRoom: RoomRecord = { id: randomUUID(), workspaceId: legacy.id, title: "旧会话", status: "idle", createdAt: old, updatedAt: old, archivedAt: null,
         taskState: { roomId: "", mandateEpoch: 0, inboxGroup: "idle" } };
       oldRoom.taskState.roomId = oldRoom.id;
-      store.createRoom(oldRoom);
-      assert.equal(store.getRoom(oldRoom.id)?.projectRoot, first);
+      store.rooms.createRoom(oldRoom);
+      assert.equal(store.rooms.getRoom(oldRoom.id)?.projectRoot, first);
     } finally { store.close(); }
 
     const oldUnfinished = randomUUID();
@@ -184,11 +184,11 @@ async function main(): Promise<void> {
       organization: { phase: "astra" as const, request: "暂停待决定", nodes: [], revisionCount: 0, sourceEventIds: [] } };
     const seed = new Store(join(data, "data.sqlite"));
     try {
-      seed.createRoom({ id: oldUnfinished, workspaceId: created.id, projectRoot: first, title: "暂停待决定",
+      seed.rooms.createRoom({ id: oldUnfinished, workspaceId: created.id, projectRoot: first, title: "暂停待决定",
         status: "paused", createdAt: Date.now() - 130 * 24 * 60 * 60_000, updatedAt: Date.now() - 130 * 24 * 60 * 60_000,
         archivedAt: null, taskState: oldUnfinishedState });
-      const seededRoom = seed.getRoom(oldUnfinished)!;
-      const taskEvent = seed.appendEvent(seededRoom, { kind: "human_message", actorType: "human", actorId: "operator",
+      const seededRoom = seed.rooms.getRoom(oldUnfinished)!;
+      const taskEvent = seed.roomEvents.appendEvent(seededRoom, { kind: "human_message", actorType: "human", actorId: "operator",
         contentText: "旧任务委托" });
       seed.tasks.save({ workspaceId: created.id, roomId: oldUnfinished, taskEventId: taskEvent.id, sourceEventId: taskEvent.id,
         updatedAt: taskEvent.createdAt, status: "verified", goal: "旧任务", summary: "旧摘要", attempts: [], limitations: [],

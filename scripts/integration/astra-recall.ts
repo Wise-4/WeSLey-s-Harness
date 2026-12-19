@@ -134,22 +134,22 @@ async function verify() {
       const repoRoot=join(root,r.id);
       await mkdir(repoRoot);
       await promisify(execFile)("git",["init","--initial-branch=main","--template="],{cwd:repoRoot});
-      seed.putWorkspace({id:r.workspaceId,repoRoot,name:r.id,createdAt:1,defaultBranch:"main"});
-      seed.createRoom(r);
+      seed.workspaces.putWorkspace({id:r.workspaceId,repoRoot,name:r.id,createdAt:1,defaultBranch:"main"});
+      seed.rooms.createRoom(r);
     }
-    const foreign=seed.appendEvent(other,{kind:"human_message",actorType:"human",actorId:"operator",
+    const foreign=seed.roomEvents.appendEvent(other,{kind:"human_message",actorType:"human",actorId:"operator",
       contentText:rawForeign,payload:{debug:"private"}});
     const transient={...room("transient"),workspaceId:"other"};
-    seed.createRoom(transient);
+    seed.rooms.createRoom(transient);
     for (const contentText of ["短原文","go","propose_work"]) {
-      seed.appendEvent(transient,{kind:"human_message",actorType:"human",actorId:"operator",contentText});
+      seed.roomEvents.appendEvent(transient,{kind:"human_message",actorType:"human",actorId:"operator",contentText});
     }
     for (const body of ["订单窗口 password=never-return-this","订单窗口 token: should-not-be-indexed"]) {
-      seed.appendEvent(other,{kind:"human_message",actorType:"human",actorId:"operator",contentText:body});
+      seed.roomEvents.appendEvent(other,{kind:"human_message",actorType:"human",actorId:"operator",contentText:body});
     }
-    seed.appendEvent(other,{kind:"agent_message",actorType:"agent",actorId:"worker",contentText:"订单窗口的私有过程",payload:{instanceId:"instance"}});
-    assert.deepEqual(seed.historyMatches("local","订单窗口",foreign.id-1,8),[]);
-    for(const id of ["astra","other-owner"]) seed.putRole({id,handle:id,displayName:id,profileVersion:1,defaultAccess:"discuss",
+    seed.roomEvents.appendEvent(other,{kind:"agent_message",actorType:"agent",actorId:"worker",contentText:"订单窗口的私有过程",payload:{instanceId:"instance"}});
+    assert.deepEqual(seed.memory.historyMatches("local","订单窗口",foreign.id-1,8),[]);
+    for(const id of ["astra","other-owner"]) seed.roles.putRole({id,handle:id,displayName:id,profileVersion:1,defaultAccess:"discuss",
       rolePrompt:"",acpCommand:process.execPath, acpArgs:["--import",import.meta.resolve("tsx"),fileURLToPath(import.meta.url),"--peer",String(foreign.id)]});
     seed.close();seed=undefined;
     daemon=await startDaemon(data,0);
@@ -234,13 +234,13 @@ async function verify() {
       const candidates=await recall.search({workspaceId:local.id},"ExternalOriginal", "all",10);
       assert(!JSON.stringify(candidates).includes(privateMarker));
       assert(!JSON.stringify(await readFile(join(data,"memory","preference.md"),"utf8").catch(()=>"")).includes(privateMarker));
-      const original = seed.appendEvent(other,{kind:"human_message",actorType:"human",actorId:"operator",contentText:quote});
+      const original = seed.roomEvents.appendEvent(other,{kind:"human_message",actorType:"human",actorId:"operator",contentText:quote});
       profiles.upsert(other,"astra",{target:"preference",key:"removed",action:"upsert",section:"偏好",content:quote,
         reason:"Operator statement",provenance:{kind:"explicit",quote,sourceEventId:original.id}});
       profiles.upsert(other,"astra",{target:"preference",key:"replaced",action:"upsert",section:"偏好",content:quote,
         reason:"Operator statement",provenance:{kind:"explicit",quote,sourceEventId:original.id}});
       const second="以后所有项目用中文回答。";
-      const replacement=seed.appendEvent(local,{kind:"human_message",actorType:"human",actorId:"operator",contentText:second});
+      const replacement=seed.roomEvents.appendEvent(local,{kind:"human_message",actorType:"human",actorId:"operator",contentText:second});
       const edit=profiles.upsert(local,"astra",{target:"preference",key:"replaced",action:"upsert",section:"偏好",content:second,
         reason:"New operator statement",provenance:{kind:"explicit",quote:second,sourceEventId:replacement.id}});
       assert(profiles.read("preference").markdown.includes(quote));

@@ -152,35 +152,35 @@ async function main() {
     };
     room.taskState.roomId = room.id;
     try {
-      store.putWorkspace({ id: room.workspaceId, name: "Live ACP isolated", repoRoot: repository, defaultBranch: await git(repository, "branch", "--show-current"), createdAt: Date.now() });
-      store.putRole(modelRole(astra, astraId, "astra", codexLaunch,
+      store.workspaces.putWorkspace({ id: room.workspaceId, name: "Live ACP isolated", repoRoot: repository, defaultBranch: await git(repository, "branch", "--show-current"), createdAt: Date.now() });
+      store.roles.putRole(modelRole(astra, astraId, "astra", codexLaunch,
         "You are Astra. This probe requests a read-only diagnosis. Read public work_context and original sources as needed. " +
         "Complete a substantive diagnosis using report(kind=diagnosis, summary, evidenceEventIds, limitations). " +
         "Include the applicable verification tree's first 12 hex digits, the original constraint marker, and the exact limitation marker in your public result. " +
         "Preserve the difference between an old pass and a new pass. This is a small diagnosis that you can complete directly. " +
         "For a direct consult, answer in public text without dispatching work."));
-      store.putRole(modelRole(neon, neonId, "neon", geminiLaunch,
+      store.roles.putRole(modelRole(neon, neonId, "neon", geminiLaunch,
         "You are Neon. Communicate the accepted technical result concisely in Chinese. Preserve its cited source IDs, " +
         "the applicable tree's first 12 hex digits, the operator's original constraint marker and every stated limitation marker. " +
         "Use the supplied result without executing or changing files."));
-      store.createRoom(room);
-      sourceId = store.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator",
+      store.rooms.createRoom(room);
+      sourceId = store.roomEvents.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator",
         contentText: caseId + " 的委托只做诊断。固定约束 " + constraint +
           " 表示必须使用独立工作目录；最终判断保留这个标记。两次通过记录的树不同，原文决定和各次验证必须对应。实际速度改善尚未测量，保留限制 " + scopeLimit + "。" }).id;
-      beforeId = store.appendEvent(room, { kind: "test_result", actorType: "system", actorId: "daemon",
+      beforeId = store.roomEvents.appendEvent(room, { kind: "test_result", actorType: "system", actorId: "daemon",
         contentText: caseId + " 初始 fixture 验证：" + beforeRun.stdout,
         payload: { code: 0, timedOut: false, command: { command: process.execPath, args: ["verify.mjs"] }, tree: beforeTree } }).id;
-      choiceId = store.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator",
+      choiceId = store.roomEvents.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator",
         contentText: caseId + " 已决定归档只读（readonly）。判断结果必须引用整改后的验证，避免用初始 auto 版本的通过记录证明只读。" }).id;
-      afterId = store.appendEvent(room, { kind: "test_result", actorType: "system", actorId: "daemon",
+      afterId = store.roomEvents.appendEvent(room, { kind: "test_result", actorType: "system", actorId: "daemon",
         contentText: caseId + " 整改 fixture 验证：" + afterRun.stdout,
         payload: { code: 0, timedOut: false, command: { command: process.execPath, args: ["verify.mjs"] }, tree: finalTree } }).id;
-      for (let i = 0; i < 24; i++) store.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: "其他会话材料 " + i + "，与本次版本和约束无关。" });
-      proposalId = store.appendEvent(room, { kind: "work_proposed", actorType: "agent", actorId: astraId,
+      for (let i = 0; i < 24; i++) store.roomEvents.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: "其他会话材料 " + i + "，与本次版本和约束无关。" });
+      proposalId = store.roomEvents.appendEvent(room, { kind: "work_proposed", actorType: "agent", actorId: astraId,
         contentText: caseId + " 计划：读取先前操作者的原始约束、归档行为决定和两次真实 fixture 验证，给出有来源的版本判断并注明仍未知的效果。等待 go。",
         payload: { taskSourceEventId: sourceId, sourceEventIds: [sourceId, beforeId, choiceId, afterId] } }).id;
       room.taskState.taskSourceEventId = sourceId;
-      store.updateRoom(room);
+      store.rooms.updateRoom(room);
     } finally { store.close(); }
 
     daemon = await startDaemon(state, 0);

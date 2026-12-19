@@ -44,14 +44,14 @@ function verifyStorage(root: string): void {
 
   const migrated = new Store(dbPath);
   try {
-    const [previous] = migrated.listRoles();
+    const [previous] = migrated.roles.listRoles();
     assert(previous);
     assert.deepEqual(previous, {
       id: "prior-role", handle: "previous", displayName: "Previous role", acpCommand: "node", acpArgs: ["acp.js"], model: "model",
       rolePrompt: "review", profileVersion: 2, defaultAccess: "audit",
     });
-    migrated.putRole({ ...previous, avatar: "🧪" });
-    migrated.putRole({ ...previous, id: "other-role", handle: "other", avatar: "robot" });
+    migrated.roles.putRole({ ...previous, avatar: "🧪" });
+    migrated.roles.putRole({ ...previous, id: "other-role", handle: "other", avatar: "robot" });
   } finally {
     migrated.close();
   }
@@ -59,69 +59,69 @@ function verifyStorage(root: string): void {
   const store = new Store(dbPath);
   const database = new DatabaseSync(dbPath);
   try {
-    const previous = store.getRole("prior-role");
+    const previous = store.roles.getRole("prior-role");
     assert.equal(previous?.avatar, "🧪");
-    const other = store.getRole("other-role");
+    const other = store.roles.getRole("other-role");
     assert(other);
-    store.putRole({ ...other, avatar: undefined });
-    assert.equal(store.getRole(other.id)?.avatar, undefined);
+    store.roles.putRole({ ...other, avatar: undefined });
+    assert.equal(store.roles.getRole(other.id)?.avatar, undefined);
     for (const id of ["alpha", "beta"]) {
-      store.putWorkspace({ id, name: id, repoRoot: join(root, id), defaultBranch: "main", createdAt: 1 });
+      store.workspaces.putWorkspace({ id, name: id, repoRoot: join(root, id), defaultBranch: "main", createdAt: 1 });
     }
     function create(id: string, workspaceId: string): RoomRecord {
       const room = {
         id, workspaceId, title: id, status: "idle" as const, createdAt: 1, updatedAt: 1,
         taskState: { roomId: id, mandateEpoch: 1, inboxGroup: "idle" as const },
       };
-      store.createRoom(room);
+      store.rooms.createRoom(room);
       return room;
     }
     const removed = create("remove-room", "alpha");
     const retained = create("retain-room", "alpha");
     const foreign = create("other-workspace", "beta");
     const events = [removed, retained, foreign].map((room) => {
-      const event = store.appendEvent(room, { actorType: "agent", actorId: "prior-role", kind: "agent_message", contentText: "空表结论" });
+      const event = store.roomEvents.appendEvent(room, { actorType: "agent", actorId: "prior-role", kind: "agent_message", contentText: "空表结论" });
       for (const roleId of ["prior-role", "other-role"]) {
-        store.putRoomRoleSession({ roomId: room.id, roleId, profileVersion: 1, lastSeenEventId: event.id, sessionStatus: "idle", updatedAt: 1 });
+        store.sessions.putRoomRoleSession({ roomId: room.id, roleId, profileVersion: 1, lastSeenEventId: event.id, sessionStatus: "idle", updatedAt: 1 });
       }
-      store.indexMemory({ workspaceId: room.workspaceId, sourceEventId: event.id, title: "空表", rawText: "空表结论", sourceKind: "plan" });
+      store.memory.indexMemory({ workspaceId: room.workspaceId, sourceEventId: event.id, title: "空表", rawText: "空表结论", sourceKind: "plan" });
       return event;
     });
-    const erased = store.indexMemory({ workspaceId: removed.workspaceId, roomId: removed.id, title: "待抹除", rawText: "待抹除", sourceKind: "imported" });
-    const workspaceOnly = store.indexMemory({ workspaceId: removed.workspaceId, title: "空表资料", rawText: "共享记录", sourceKind: "imported" });
+    const erased = store.memory.indexMemory({ workspaceId: removed.workspaceId, roomId: removed.id, title: "待抹除", rawText: "待抹除", sourceKind: "imported" });
+    const workspaceOnly = store.memory.indexMemory({ workspaceId: removed.workspaceId, title: "空表资料", rawText: "共享记录", sourceKind: "imported" });
     const ftsRows = () => database.prepare("SELECT rowid FROM memory_fts WHERE memory_fts MATCH ?").all('"抹除"').map(({ rowid }) => rowid);
     assert.deepEqual(ftsRows(), [erased]);
 
-    const decision = store.appendEvent(removed, { kind: "decision_requested", actorType: "system", actorId: "daemon",
+    const decision = store.roomEvents.appendEvent(removed, { kind: "decision_requested", actorType: "system", actorId: "daemon",
       contentText: "请选择兼容范围" });
 
-    store.deleteRole("prior-role");
-    store.deleteRole("prior-role");
-    assert.equal(store.getRole("prior-role"), undefined);
+    store.roles.deleteRole("prior-role");
+    store.roles.deleteRole("prior-role");
+    assert.equal(store.roles.getRole("prior-role"), undefined);
     for (const room of [removed, retained, foreign]) {
-      assert.deepEqual(store.listRoomRoleSessions(room.id).map(({ roleId }) => roleId), ["other-role"]);
+      assert.deepEqual(store.sessions.listRoomRoleSessions(room.id).map(({ roleId }) => roleId), ["other-role"]);
       assert.equal(allRoomEvents(store, room.id)[0]?.actorId, "prior-role");
     }
 
     database.exec(`CREATE TRIGGER reject_room_delete BEFORE DELETE ON rooms
       WHEN old.id = 'remove-room' BEGIN SELECT RAISE(ABORT, 'test rollback'); END;`);
-    assert.throws(() => store.deleteRoom(removed.id), /test rollback/u);
-    assert.deepEqual(store.getRoom(removed.id), { ...removed, archivedAt: null, projectRoot: join(root, "alpha") });
+    assert.throws(() => store.rooms.deleteRoom(removed.id), /test rollback/u);
+    assert.deepEqual(store.rooms.getRoom(removed.id), { ...removed, archivedAt: null, projectRoot: join(root, "alpha") });
     assert.deepEqual(ftsRows(), [erased]);
     assert.deepEqual(allRoomEvents(store, removed.id).at(-1), decision);
     database.exec("DROP TRIGGER reject_room_delete");
 
-    store.deleteRoom(removed.id);
-    store.deleteRoom(removed.id);
-    assert.equal(store.getRoom(removed.id), undefined);
-    assert.deepEqual(store.listRoomRoleSessions(removed.id), []);
+    store.rooms.deleteRoom(removed.id);
+    store.rooms.deleteRoom(removed.id);
+    assert.equal(store.rooms.getRoom(removed.id), undefined);
+    assert.deepEqual(store.sessions.listRoomRoleSessions(removed.id), []);
     assert.deepEqual(allRoomEvents(store, removed.id), []);
     assert.deepEqual(ftsRows(), []);
-    assert.deepEqual(store.listWorkspaces().map(({ id }) => id), ["alpha", "beta"]);
-    assert.equal(store.getEvent("alpha", events[1]!.id)?.actorId, "prior-role");
-    const alphaMemory = store.searchScopedMemory({ workspaceId: "alpha" }, "空表", "workspace");
+    assert.deepEqual(store.workspaces.listWorkspaces().map(({ id }) => id), ["alpha", "beta"]);
+    assert.equal(store.roomEvents.getEvent("alpha", events[1]!.id)?.actorId, "prior-role");
+    const alphaMemory = store.memory.searchScopedMemory({ workspaceId: "alpha" }, "空表", "workspace");
     assert.deepEqual(alphaMemory.map(({ sourceEventId }) => sourceEventId).sort(), [events[1]!.id, undefined]);
-    assert.deepEqual(store.searchScopedMemory({ workspaceId: "beta" }, "空表", "workspace").map(({ sourceEventId }) => sourceEventId), [events[2]!.id]);
+    assert.deepEqual(store.memory.searchScopedMemory({ workspaceId: "beta" }, "空表", "workspace").map(({ sourceEventId }) => sourceEventId), [events[2]!.id]);
     assert.equal(alphaMemory.find(({ roomId }) => roomId === undefined)?.id, workspaceOnly);
     assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
   } finally {
@@ -137,14 +137,14 @@ async function verifyArchiveIsolation(root: string) {
     const seed = new Store(path);
     let sourceId: number;
     try {
-      seed.putWorkspace({ id: "ws", name: "Workspace", repoRoot: root, defaultBranch: "main", createdAt: 1 });
+      seed.workspaces.putWorkspace({ id: "ws", name: "Workspace", repoRoot: root, defaultBranch: "main", createdAt: 1 });
       const room: RoomRecord = { id: "old", workspaceId: "ws", title: "旧任务", status: "idle", createdAt: 1, updatedAt: 2,
         taskState: { roomId: "old", mandateEpoch: 12, inboxGroup: "idle" } };
-      seed.createRoom(room);
-      sourceId = seed.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: "空表兼容" }).id;
-      seed.indexMemory({ workspaceId: "ws", roomId: "old", sourceEventId: sourceId, sourceKind: "conclusion", title: "旧结论", rawText: "空表兼容" });
+      seed.rooms.createRoom(room);
+      sourceId = seed.roomEvents.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: "空表兼容" }).id;
+      seed.memory.indexMemory({ workspaceId: "ws", roomId: "old", sourceEventId: sourceId, sourceKind: "conclusion", title: "旧结论", rawText: "空表兼容" });
       const queuedRoute = fixture === "unrouted-queue" ? undefined : { kind: "direct", roleId: "astra" };
-      seed.enqueueMessage(room.id, { id: "queued", text: "旧指令", roleIds: [], createdAt: 2 }, JSON.stringify({ text: "旧指令", queuedRoute }), 0);
+      seed.queue.enqueueMessage(room.id, { id: "queued", text: "旧指令", roleIds: [], createdAt: 2 }, JSON.stringify({ text: "旧指令", queuedRoute }), 0);
     } finally { seed.close(); }
 
     const old = new DatabaseSync(path);

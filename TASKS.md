@@ -13,7 +13,7 @@
 - [x] **P1-1 · 分支收口与基线存档**：已将工作区 96 个路径（展开未跟踪目录）存入 `feat/phase1-foundation`，通过基线专项 → [查看详情](docs/plans/phase-1-foundation.md#p1-1-branch-baseline)
 - [x] **P1-2 · 大减法（删旧逻辑与死代码）**：移除 V8 归档全链路、Neon 前台接单/转交态（保留 Neon 独立解说与复检角色）及确认无用的死代码 → [查看详情](docs/plans/phase-1-foundation.md#p1-2-pruning)
 - [x] **P1-3 · 破除循环依赖与越界导入**：清零 `shared / server / web` 共 21 处循环依赖和 3 处跨包相对导入，立住单向分层 → [查看详情](docs/plans/phase-1-foundation.md#p1-3-break-cycles)
-- [ ] **P1-4 · 服务端大文件按域拆分 + 每房间串行队列**：拆解 `room-runtime` / `store` / `organization` / `turn-runner` / `http-server`，用串行命令队列消灭并发竞态 → [查看详情](docs/plans/phase-1-foundation.md#p1-4-server-split)
+- [x] **P1-4 · 服务端大文件按域拆分 + 每房间串行队列**：拆解 `room-runtime` / `store` / `organization` / `turn-runner` / `http-server`，用串行命令队列消灭并发竞态 → [查看详情](docs/plans/phase-1-foundation.md#p1-4-server-split)
 - [ ] **P1-5 · 手机同步地基约束与记忆单真相准备**：已读游标/默认团队迁入 SQLite、拔除前端定时轮询、隔离传输层鉴权薄层、抽出通知分级出口、移除向量子进程直写 DB → [查看详情](docs/plans/phase-1-foundation.md#p1-5-mobile-ready-and-memory-groundwork)
 - [ ] **P1-6 · 前端 67 文件分目录与样式收口**：`packages/web/src/` 按功能分目录，拆解 `App.tsx`，清理冗余 Web Worker 与旧 CSS 前缀 → [查看详情](docs/plans/phase-1-foundation.md#p1-6-web-structure)
 

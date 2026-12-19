@@ -208,7 +208,7 @@ try {
     const second = rooms[1]!;
     const task = await createTaskWorktree(repo, join(data, "worktrees", first.id + "-1"), "feat/myharness-" + first.id + "-1");
     const store = new Store(join(data, "data.sqlite"));
-    store.updateRoom({ ...first, taskState: { ...first.taskState, worktreePath: task.worktreePath, taskBranch: task.branch } });
+    store.rooms.updateRoom({ ...first, taskState: { ...first.taskState, worktreePath: task.worktreePath, taskBranch: task.branch } });
     store.close();
     await writeFile(join(task.worktreePath, "same.txt"), "uncommitted task\n");
     await writeFile(join(task.worktreePath, "only-task.md"), "# Task only\n");

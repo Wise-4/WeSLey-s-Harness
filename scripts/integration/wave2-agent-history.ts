@@ -172,12 +172,12 @@ console.log("fixture verification output");\n`);
     assert.equal((await detail(old.id)).text, "archivist public reply");
     const store = new Store(join(data, "data.sqlite"));
     try {
-      const current = store.getRoom(room.id)!;
+      const current = store.rooms.getRoom(room.id)!;
       store.transaction(() => {
-        for (let i = 0; i < 65; i++) store.appendEvent(current, {
+        for (let i = 0; i < 65; i++) store.roomEvents.appendEvent(current, {
           kind: "human_message", actorType: "human", actorId: "operator", contentText: `Prior message ${i}`,
         });
-        store.appendEvent(current, { kind: "agent_message", actorType: "agent", actorId: workerId, contentText: "Legacy worker without a node" });
+        store.roomEvents.appendEvent(current, { kind: "agent_message", actorType: "agent", actorId: workerId, contentText: "Legacy worker without a node" });
       });
     } finally { store.close(); }
     const before = await room.snapshot();
@@ -248,9 +248,9 @@ console.log("fixture verification output");\n`);
 
     const later = new Store(join(data, "data.sqlite"));
     try {
-      const current = later.getRoom(room.id)!;
+      const current = later.rooms.getRoom(room.id)!;
       later.transaction(() => {
-        for (let i = 0; i < 14; i++) later.appendEvent(current, {
+        for (let i = 0; i < 14; i++) later.roomEvents.appendEvent(current, {
           kind: "agent_message", actorType: "agent", actorId: workerId, contentText: `Later direct reply ${i}`,
         });
       });

@@ -39,14 +39,14 @@ function createRoom(id: string, title: string) {
     taskState: { roomId: id, mandateEpoch: rounds, inboxGroup: "idle",
       team: { neonRoleId: "neon", astraRoleId: "astra", subagentRoleIds: ["worker"], maxConcurrency: 10 },
       organization: { nodes, request: "导航验收", revisionCount: 0, phase: "done" } } };
-  store.createRoom(room);
+  store.rooms.createRoom(room);
   return room;
 }
 
 function record(room: RoomRecord, kind: RoomEventInput["kind"], contentText: string, mandateEpoch: number,
   payload?: unknown, actorId = "system") {
   const actorType = actorId === "system" ? "system" : actorId === "operator" ? "human" : "agent";
-  return store.appendEvent(room, { kind, actorType, actorId, contentText, mandateEpoch, payload });
+  return store.roomEvents.appendEvent(room, { kind, actorType, actorId, contentText, mandateEpoch, payload });
 }
 
 async function api<T>(url: string, expected = 200): Promise<T> {
@@ -58,9 +58,9 @@ async function api<T>(url: string, expected = 200): Promise<T> {
 
 try {
   await git("git", ["init", "--initial-branch=main", "--template="], { cwd: root });
-  store.putWorkspace({ id: workspaceId, name: "导航工作区", repoRoot: root, defaultBranch: "main", createdAt: 1 });
+  store.workspaces.putWorkspace({ id: workspaceId, name: "导航工作区", repoRoot: root, defaultBranch: "main", createdAt: 1 });
   for (const role of ["neon", "astra", "worker"]) {
-    store.putRole({ id: role, handle: role, displayName: role, rolePrompt: "", acpCommand: process.execPath,
+    store.roles.putRole({ id: role, handle: role, displayName: role, rolePrompt: "", acpCommand: process.execPath,
       acpArgs: [], profileVersion: 1, defaultAccess: "discuss" });
   }
   const room = createRoom("navigation", "长对话");
@@ -99,7 +99,7 @@ try {
   });
   const latest = requests.at(-1)!;
   room.taskState.taskSourceEventId = latest.id;
-  store.updateRoom(room);
+  store.rooms.updateRoom(room);
   for (const node of nodes) {
     record(room, "agent_message", `内部过程 ${node.id}`, rounds,
       { instanceId: node.id, requestEventId: latest.id, stopReason: "end_turn" }, "worker");
@@ -287,7 +287,7 @@ try {
   assert(await scrollSteps >= 3, "Navigation should glide to the mounted row");
   const stableTarget = await offset(brief.id);
   for (let step = 1; step <= 8; step++) {
-    runtime["emit"](room.id, "agent.chunk", { turnId: "navigator-stream", roleId: "neon",
+    runtime["core"].emit(room.id, "agent.chunk", { turnId: "navigator-stream", roleId: "neon",
       channel: "text", delta: `实时输出 ${step}\n\n`, startedAt: Date.now() });
   }
   await page.waitForFunction(() => document.querySelector('[data-turn-id="navigator-stream"]')?.textContent?.includes("实时输出 8"));
@@ -301,7 +301,7 @@ try {
   await list.press("Enter");
   const latestBrief = index.milestones.at(-1)!;
   await focused(latestBrief.id);
-  const added = runtime["append"](room, { kind: "human_message", actorId: "operator", actorType: "human", contentText: "实时新增定位点" });
+  const added = runtime["core"].append(room, { kind: "human_message", actorId: "operator", actorType: "human", contentText: "实时新增定位点" });
   await list.getByRole("option").filter({ hasText: "实时新增定位点" }).waitFor();
   assert.deepEqual((await api<Index>(path(room) + `/milestones?afterId=${index.throughId}`)).milestones.map(({ id }) => id), [added.id]);
   await list.press("Home");

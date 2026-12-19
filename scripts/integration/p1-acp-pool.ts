@@ -518,19 +518,19 @@ async function verifyRecovery(root: string) {
     let legacyHistoryId = 0;
     try {
       const seed = (id: string, status: RoomRecord["status"], state: Partial<RoomRecord["taskState"]>) => {
-        const current = store.getRoom(id)!;
-        store.updateRoom({ ...current, status, taskState: { ...current.taskState, ...state } });
+        const current = store.rooms.getRoom(id)!;
+        store.rooms.updateRoom({ ...current, status, taskState: { ...current.taskState, ...state } });
       };
       seed(sessionRoom, "idle", { taskBranch: branch, worktreePath: location.worktreePath, baseCommitSha: location.baseCommitSha,
         ownedProcessIds: [previousPid] });
       seed(deadRoom, "needs_check", { pauseReason: "Could not verify ACP process tree exited", ownedProcessIds: [deadPid] });
       const team = { neonRoleId: roleId, astraRoleId: otherRoleId, subagentRoleIds: [], maxConcurrency: 2 };
-      const taskRequest = store.appendEvent(store.getRoom(taskRoom)!, {
+      const taskRequest = store.roomEvents.appendEvent(store.rooms.getRoom(taskRoom)!, {
         kind: "human_message", actorType: "human", actorId: "operator", contentText: "resume fixture",
       });
       seed(taskRoom, "coding", { team, ownedProcessIds: [previousPid], taskSourceEventId: taskRequest.id,
         organization: { flowVersion: 9, request: "resume fixture", phase: "astra", revisionCount: 0, nodes: [], sourceEventIds: [taskRequest.id] } });
-      const decisionRequest = store.appendEvent(store.getRoom(decisionRoom)!, {
+      const decisionRequest = store.roomEvents.appendEvent(store.rooms.getRoom(decisionRoom)!, {
         kind: "human_message", actorType: "human", actorId: "operator", contentText: "decide fixture",
       });
       seed(decisionRoom, "awaiting_approval", { team, ownedProcessIds: [previousPid, foreignPid], taskSourceEventId: decisionRequest.id,
@@ -538,7 +538,7 @@ async function verifyRecovery(root: string) {
       seed(legacyRoom, "idle", { team, organization: {
         flowVersion: 9, request: "legacy neon phase", phase: "astra", resumePhase: "astra", revisionCount: 0, nodes: [],
       } });
-      legacyHistoryId = store.appendEvent(store.getRoom(legacyRoom)!, {
+      legacyHistoryId = store.roomEvents.appendEvent(store.rooms.getRoom(legacyRoom)!, {
         kind: "human_message", actorType: "human", actorId: "operator", contentText: "legacy history preserved",
       }).id;
     } finally {

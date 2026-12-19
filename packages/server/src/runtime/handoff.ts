@@ -104,15 +104,15 @@ export class Handoffs {
   }
 
   private usable(item: TaskMemory) {
-    return !sensitive(item.roomTitle) && !sensitive(item.workspaceName) && !this.store.memorySourceUsed(item.taskEventId) &&
-      !this.store.tasks.dependencies(item.taskEventId).some(id => this.store.withdrawnSource(id, true));
+    return !sensitive(item.roomTitle) && !sensitive(item.workspaceName) && !this.store.memory.memorySourceUsed(item.taskEventId) &&
+      !this.store.tasks.dependencies(item.taskEventId).some(id => this.store.memory.withdrawnSource(id, true));
   }
 
   workspaceOnly(room: RoomRecord, text: string, focus?: RoomConversation | null) {
     if (historyScope(text) === "workspace") return true;
     if (!focus || focus.roleId !== room.taskState.team?.astraRoleId ||
       /(?:允许|可以|这次|请|扩大到)(?:查找?|搜索|检索|看看?)?(?:跨|其他|其它|全部|所有)(?:工作区|项目|仓库)/u.test(text)) return false;
-    const request = this.store.getEvent(room.workspaceId, focus.requestEventId);
+    const request = this.store.roomEvents.getEvent(room.workspaceId, focus.requestEventId);
     return !!(request?.payload as { handoffWorkspaceOnly?: boolean })?.handoffWorkspaceOnly;
   }
 
@@ -121,7 +121,7 @@ export class Handoffs {
     const org = room.taskState.organization;
     const ids = new Set([sourceId, ...org?.sourceEventIds ?? [], ...org?.materialEventIds ?? [], ...org?.steeringEventIds ?? []]);
     for (const id of ids) {
-      const event = id && this.store.getEvent(room.workspaceId, id);
+      const event = id && this.store.roomEvents.getEvent(room.workspaceId, id);
       if (event && event.roomId === room.id && event.kind === "human_message" && historyScope(event.contentText ?? "") !== "all") return false;
     }
     return true;
@@ -145,7 +145,7 @@ export class Handoffs {
   }
 
   private receipt(room: RoomRecord, replyId: number) {
-    const reply = this.store.getEvent(room.workspaceId, replyId);
+    const reply = this.store.roomEvents.getEvent(room.workspaceId, replyId);
     const info = reply?.payload as { handoff?: HandoffReceipt; stopReason?: string; emptyFailure?: unknown } | undefined;
     if (reply?.roomId !== room.id || reply.kind !== "agent_message" || reply.actorId !== room.taskState.team?.astraRoleId ||
       info?.stopReason !== "end_turn" || info.emptyFailure) return;
@@ -157,9 +157,9 @@ export class Handoffs {
     if (asksForHandoff(text, !room.taskState.taskSourceEventId && !focus)) return true;
     if (!focus || focus.roleId !== room.taskState.team?.astraRoleId || text.length > 320 ||
       startsNewWork.test(text) && !conversationApproval(text) || historyScope(text) === "room" || sensitive(text)) return;
-    const request = this.store.getEvent(room.workspaceId, focus.requestEventId);
+    const request = this.store.roomEvents.getEvent(room.workspaceId, focus.requestEventId);
     if (!(request?.payload as { handoff?: unknown })?.handoff) return;
-    const reply = this.store.conversationReplies(room.id, focus).find(r => r.requestEventId === focus.requestEventId);
+    const reply = this.store.roomEvents.conversationReplies(room.id, focus).find(r => r.requestEventId === focus.requestEventId);
     const receipt = reply && this.receipt(room, reply.id);
     if (!reply || !receipt) return;
     if (receipt.kind === "missing") return true;
@@ -189,7 +189,7 @@ export class Handoffs {
   }
 
   private async resolve(room: RoomRecord, rows: TaskMemory[]) {
-    const workspace = this.store.getWorkspace(room.workspaceId)!;
+    const workspace = this.store.workspaces.getWorkspace(room.workspaceId)!;
     const cwd = workspace.projects?.find(project => project.repoRoot === (room.projectRoot ?? workspace.projects?.[0]?.repoRoot))?.repoRoot ??
       workspace.repoRoot;
     const checked = await Promise.all(rows.map(t => versionOf(t, room, cwd)));
@@ -210,7 +210,7 @@ export class Handoffs {
     const tokens = topics(query);
     const match = tokens.map(t => '"' + t + '"').join(" OR ");
     // Handoff is an explicit request for earlier work, so archived tasks remain eligible and are labelled as archived.
-    const workspace = this.store.getWorkspace(room.workspaceId);
+    const workspace = this.store.workspaces.getWorkspace(room.workspaceId);
     const multiProject = (workspace?.projects?.length ?? 0) > 1;
     const explicitCrossProject = /跨(?:项目|工作区|仓库)|其他(?:项目|工作区|仓库)|其它(?:项目|工作区|仓库)|\ball projects\b/iu.test(query);
     const projectOnly = multiProject && !explicitCrossProject ? room.projectRoot : undefined;

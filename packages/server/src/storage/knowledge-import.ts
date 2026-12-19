@@ -218,7 +218,7 @@ function draft(target: ImportTarget, text: string, title?: string, sourcePath?: 
 
 export function saveKnowledgeNote(store: Store, target: ImportTarget, title: string, text: string): KnowledgeDoc {
   if (!text.trim()) throw new HttpError(400, "Knowledge text is required");
-  return store.putKnowledgeDoc(draft(target, checkedText(text), title)).doc;
+  return store.memory.putKnowledgeDoc(draft(target, checkedText(text), title)).doc;
 }
 
 export async function importKnowledgePath(store: Store, target: ImportTarget & { scope: "workspace" | "global" }, path: string,
@@ -228,15 +228,15 @@ export async function importKnowledgePath(store: Store, target: ImportTarget & {
   const documents = files.map(({ text, sourcePath }) => draft(target, text, undefined, sourcePath, root));
   signal.throwIfAborted();
   return store.transaction(() => {
-    for (const document of documents) counts[store.putKnowledgeDoc(document).status]++;
-    if (root) counts.deleted = store.deleteMissingKnowledge(target, target.scope, root, files.map(({ sourcePath }) => sourcePath));
+    for (const document of documents) counts[store.memory.putKnowledgeDoc(document).status]++;
+    if (root) counts.deleted = store.memory.deleteMissingKnowledge(target, target.scope, root, files.map(({ sourcePath }) => sourcePath));
     return counts;
   });
 }
 
 export async function resyncKnowledgeDoc(store: Store, context: MemoryContext, docId: string, signal: AbortSignal,
   excludePath?: (path: string) => boolean): Promise<KnowledgeImportResult> {
-  const source = store.getKnowledgeDocSource(context, docId);
+  const source = store.memory.getKnowledgeDocSource(context, docId);
   if (!source) throw new HttpError(404, "Memory document not found");
   if (source.scope === "room" || !source.sourcePath) throw new HttpError(409, "This document has no file source");
   const result = await scanImport(source.sourcePath, signal, true, excludePath);
@@ -246,14 +246,14 @@ export async function resyncKnowledgeDoc(store: Store, context: MemoryContext, d
     file.text, undefined, source.sourcePath, source.importRoot) : undefined;
   signal.throwIfAborted();
   return store.transaction(() => {
-    const current = store.getKnowledgeDocSource(context, docId);
+    const current = store.memory.getKnowledgeDocSource(context, docId);
     if (!current) throw new HttpError(404, "Memory document not found");
     if (current.sourcePath !== source.sourcePath || current.contentHash !== source.contentHash ||
         current.importRoot !== source.importRoot || JSON.stringify(current.tags) !== JSON.stringify(source.tags)) {
       throw new HttpError(409, "Memory document changed during resync");
     }
-    if (document) counts[store.putKnowledgeDoc(document).status]++;
-    else if (store.deleteKnowledgeDoc(context, docId)) counts.deleted = 1;
+    if (document) counts[store.memory.putKnowledgeDoc(document).status]++;
+    else if (store.memory.deleteKnowledgeDoc(context, docId)) counts.deleted = 1;
     return counts;
   });
 }

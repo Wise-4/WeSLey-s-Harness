@@ -102,10 +102,10 @@ async function verify() {
     assert.deepEqual(during.taskState.organization?.materialEventIds,[note.id]);
     const store=new Store(join(data,"data.sqlite"));
     try {
-      assert.equal(store.getDialogueSession(r.id,roles.astra!)?.acpSessionId,side);
-      assert.equal(store.getRoomRoleSession(r.id,roles.astra!)?.acpSessionId,undefined,
+      assert.equal(store.sessions.getDialogueSession(r.id,roles.astra!)?.acpSessionId,side);
+      assert.equal(store.sessions.getRoomRoleSession(r.id,roles.astra!)?.acpSessionId,undefined,
         "An isolated plan inspection cannot become the persistent task writer");
-      const inspection = store.listRoomEventsByKind(r.id,"context_prepared").find(event =>
+      const inspection = store.roomEvents.listRoomEventsByKind(r.id,"context_prepared").find(event =>
         (event.payload as {requestEventId:number}).requestEventId === a.id);
       assert.equal((inspection?.payload as {checkout:string}).checkout,"private");
     } finally {store.close();}

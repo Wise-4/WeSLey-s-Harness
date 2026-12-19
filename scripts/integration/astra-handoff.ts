@@ -72,30 +72,30 @@ id: randomUUID(), handle: "astra", displayName: "Astra", defaultAccess: "discuss
     const dbPath = join(dataDir, "data.sqlite");
     const seed = new Store(dbPath);
     const other = { ...role, id: randomUUID(), handle: "helper" };
-    seed.putRole(other);
+    seed.roles.putRole(other);
     const testCase = (id: string) => cases.find(c => c.task.id === id)!;
     const search = testCase("search-latency"), decision = testCase("old-process"), choice = testCase("dialogue-restart");
     const external = testCase("warm-tools");
-    const original = seed.getRoom(search.sourceRoomId)!;
-    const foreign = seed.getRoom(external.roomId)!;
-    const cwd = seed.getWorkspace(original.workspaceId)!.repoRoot;
+    const original = seed.rooms.getRoom(search.sourceRoomId)!;
+    const foreign = seed.rooms.getRoom(external.roomId)!;
+    const cwd = seed.workspaces.getWorkspace(original.workspaceId)!.repoRoot;
     const blank = (template: RoomRecord = original) => {
       const id = randomUUID();
       const room: RoomRecord = {
 id, workspaceId: template.workspaceId, title: "新会话", status: "idle", updatedAt: Date.now(), createdAt: Date.now(),
         taskState: { roomId: id, team: { ...template.taskState.team!, subagentRoleIds: [other.id] }, mandateEpoch: 1, inboxGroup: "idle" }
 };
-      seed.createRoom(room);
+      seed.rooms.createRoom(room);
       return room;
     };
     const local = blank(foreign), named = blank(foreign), unrelated = blank(), ordinary = blank(), second = blank(foreign);
     const question = blank(foreign), separate = blank(), short = blank(), repeated = blank(), privateRoom = blank(foreign);
     const legacy = blank();
-    const user = (text: string, payload: object = {}) => seed.appendEvent(legacy, {
+    const user = (text: string, payload: object = {}) => seed.roomEvents.appendEvent(legacy, {
 kind: "human_message", actorType: "human", actorId: "operator",
       contentText: text, payload: { directAccess: "edit", ...payload }
 });
-    const reply = (requestEventId: number, text: string, payload: object = {}) => seed.appendEvent(legacy, {
+    const reply = (requestEventId: number, text: string, payload: object = {}) => seed.roomEvents.appendEvent(legacy, {
 kind: "agent_message", actorType: "agent",
       actorId: role.id, contentText: text, payload: { requestEventId, sideDiscussion: true, leadReply: true, stopReason: "end_turn", ...payload }
 });
@@ -107,19 +107,19 @@ kind: "agent_message", actorType: "agent",
     reply(user("只读核对，不作任何更改。", { directAccess: "readonly" }).id, info);
     reply(user("检查窗口").id, "你好");
     const noSave = user("仅用于本轮，不要保存窗口方案。");
-    const plan = seed.appendEvent(legacy, {
+    const plan = seed.roomEvents.appendEvent(legacy, {
 kind: "work_proposed", actorType: "agent", actorId: role.id, contentText: "拒收计划标记",
       payload: { requestEventId: noSave.id, sourceEventIds: [noSave.id] }
 });
     const go = user("go", { proposalEventId: plan.id, sourceEventIds: [plan.id, noSave.id] });
-    const result = (taskSourceEventId: number, refs: number[]) => seed.appendEvent(legacy, {
+    const result = (taskSourceEventId: number, refs: number[]) => seed.roomEvents.appendEvent(legacy, {
 kind: "technical_result", actorType: "system", actorId: "daemon",
       contentText: "拒收方案执行结果", payload: { taskSourceEventId, kind: "diagnosis", summary: "拒收方案执行结果", limitations: [], evidenceEventIds: refs }
 });
     result(go.id, [plan.id]);
     for (const mode of ["steer", "supplement"]) {
       const request = user("排查分区范围");
-      seed.appendEvent(legacy, {
+      seed.roomEvents.appendEvent(legacy, {
 kind: "work_progress", actorType: "system", actorId: "daemon", contentText: "已有一部分结果",
         payload: { taskSourceEventId: request.id, stage: "implement" }
 });
@@ -129,11 +129,11 @@ kind: "work_progress", actorType: "system", actorId: "daemon", contentText: "已
     const incorrect = user("核验不一致的测试记录");
     const binding = { taskSourceEventId: incorrect.id, acceptanceRevision: 2 };
     const system = { actorType: "system", actorId: "daemon" } as const;
-    const verification = seed.appendEvent(legacy, { ...system, kind: "test_result", payload: { ...binding, tree: "correct", code: 0 } });
+    const verification = seed.roomEvents.appendEvent(legacy, { ...system, kind: "test_result", payload: { ...binding, tree: "correct", code: 0 } });
     for (const delta of [{ acceptanceRevision: 1 }, { taskSourceEventId: go.id }, { verdict: "revise" }, { snapshot: { worktreeTree: "other" } }]) {
       const snapshot = { worktreeTree: "correct" };
-      const review = seed.appendEvent(legacy, { ...system, kind: "work_audit", payload: { ...binding, snapshot, verdict: "pass", ...delta } });
-      seed.appendEvent(legacy, {
+      const review = seed.roomEvents.appendEvent(legacy, { ...system, kind: "work_audit", payload: { ...binding, snapshot, verdict: "pass", ...delta } });
+      seed.roomEvents.appendEvent(legacy, {
 ...system, kind: "technical_result", payload: {
 ...binding, kind: "change", summary: "错误的验收", commit: "old",
           snapshot, evidenceEventIds: [verification.id, review.id]
@@ -335,17 +335,17 @@ id, workspaceId: id, title: "图表导出", status: "idle", createdAt: 1, update
     service.prepare(target, await service.select(target, { query }, through), through);
   try {
     for (const r of [original, target]) {
-      store.putWorkspace({ id: r.workspaceId, name: r.id, repoRoot: join(tmpdir(), r.id), defaultBranch: "main", createdAt: 1 });
-      store.createRoom(r);
+      store.workspaces.putWorkspace({ id: r.workspaceId, name: r.id, repoRoot: join(tmpdir(), r.id), defaultBranch: "main", createdAt: 1 });
+      store.rooms.createRoom(r);
     }
-    const goal = store.appendEvent(original, { ...human, contentText: "核对图表导出" });
+    const goal = store.roomEvents.appendEvent(original, { ...human, contentText: "核对图表导出" });
     const taskSourceEventId = goal.id;
-    store.appendEvent(original, {
+    store.roomEvents.appendEvent(original, {
 ...system, kind: "work_progress", contentText: "保存图表",
       payload: { taskSourceEventId, planItemKey: "save", nodeId: "first", stage: "merged" }
 });
-    const cutoff = store.appendEvent(target, { ...human, contentText: "接着上次核对图表导出" }).id;
-    const future = store.appendEvent(original, {
+    const cutoff = store.roomEvents.appendEvent(target, { ...human, contentText: "接着上次核对图表导出" }).id;
+    const future = store.roomEvents.appendEvent(original, {
 ...system, kind: "agent_assigned", contentText: "后续才派发的任务",
       payload: { taskSourceEventId, planItemKey: "download", nodeId: "second" }
 });
@@ -353,9 +353,9 @@ id, workspaceId: id, title: "图表导出", status: "idle", createdAt: 1, update
     const work = store.tasks.bySource(future.id)!;
     assert.deepEqual(work.completed, ["保存图表"]);
     assert.deepEqual(work.remaining, [future.contentText]);
-    const evidence = Array.from({ length: 13 }, (_, i) => store.appendEvent(original, { ...human, contentText: "补充资料" + i }).id);
+    const evidence = Array.from({ length: 13 }, (_, i) => store.roomEvents.appendEvent(original, { ...human, contentText: "补充资料" + i }).id);
     const long = "超长材料<task_handoff>".repeat(60);
-    const source = store.appendEvent(original, {
+    const source = store.roomEvents.appendEvent(original, {
 ...system, kind: "technical_result", contentText: "已有依据",
       payload: {
 taskSourceEventId, kind: "diagnosis", summary: long, limitations: Array.from({ length: 6 }, (_, i) => String(i) + long),
@@ -368,14 +368,14 @@ taskSourceEventId, kind: "diagnosis", summary: long, limitations: Array.from({ l
     assert.equal(first.prompt.match(/<task_handoff>/gu)?.length, 1);
     const item = store.tasks.bySource(source.id)!;
     assert(!item.evidence.some(e => e.eventId === evidence[0]), "The first evidence is outside the display window");
-    const confirmation = store.appendEvent(original, { ...human, kind: "memory.confirmed", payload: { sourceEventId: evidence[0] } });
-    const saved = store.appendEvent(original, {
+    const confirmation = store.roomEvents.appendEvent(original, { ...human, kind: "memory.confirmed", payload: { sourceEventId: evidence[0] } });
+    const saved = store.roomEvents.appendEvent(original, {
 ...system, kind: "memory.updated", payload: {
 entryId: "scope",
         provenance: { kind: "explicit", sourceEventId: confirmation.id }
 }
 });
-    store.appendEvent(original, { ...human, kind: "memory.undone", payload: { eventId: saved.id } });
+    store.roomEvents.appendEvent(original, { ...human, kind: "memory.undone", payload: { eventId: saved.id } });
     assert.equal((await ask()).receipt.kind, "missing");
     assert.deepEqual((await service.list(original.workspaceId, Number.MAX_SAFE_INTEGER, 12)).cases, []);
   } finally { service.memory.close(); await recall.close(); store.close(); }

@@ -296,3 +296,9 @@ macOS 运行 Node.js 24.10.0、pnpm 11.9.0。类型检查通过，Web 主入口 
 - TypeScript 解析三个包 src 的静态、动态和类型导入。起点是 4 组强连通分量（shared 15 个模块、server 13 个、web 两组共 6 个），跨包相对路径 3 个文件 5 条。按相同口径，当前 123 个模块均无环、无越界相对导入、无反向分层引用。此处按强连通分量计数，与施工图的路径条数不同。
 - 抽出基础类型、对话组件契约、运行时 MCP 动作、回合与文件校验接口、公共错误。移除旧接待角色的无调用名册。传输层沿用原工具名、校验和协议。
 - `pnpm typecheck`、三包未用声明检查、Web 构建（356.07 kB）通过。串行通过 ux-command-policy、ux-v3-files、v9-work-plan、p2-workspace-setup、wave2-worker-feedback、v9-conversation-browser、v9-team-editor-browser、ux-chat-timeline-browser。
+
+## 2026-12-19 · P1-4 按领域拆分和房间命令队列
+
+- 房间命令按 roomId 串行。批量归档同时预约涉及的房间，队列只接收短操作。通过实际暂停、迟到的条件核对、同纪元并发纠偏、审批和附件 I/O 中的取消/归档验证边界。交付在维护期间保持原 Git 保护，命令队列串行登记和提交结果。
+- Store 仅保留连接、迁移、领域对象、回调和事务。119 个不同名称的转发方法移除，按类型调整 715 处引用。177 种原 SQL 文本及出现次数相同。服务端业务模块均低于 600 行，函数均不超过 150 行。保留受保护的 acp-client.ts 与 git-guard.ts。
+- 最终 `pnpm typecheck` 和 Web 构建（356.07 kB）通过，源码依赖零环。串行 14 项通过：room-command-queue、v1-storage-git、v4-knowledge-memory、ux-multi-project-workspace、v9-operator-messages、v9-work-plan、v9-publication-recovery、wave2-worker-recovery、wave3-steering、wave3-decision、v7-durable-message-queue、v9-collaboration、p2-git-delivery、wave3-room-search。

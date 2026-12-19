@@ -201,12 +201,12 @@ async function verify() {
     await api(path, 200, "PATCH", { team: { neonRoleId: neon.id, astraRoleId: astra.id, subagentRoleIds: [], maxConcurrency: 6 } });
     const sessions = (roleId: string) => {
       const db = new Store(join(data, "data.sqlite"));
-      try { return db.getRoomRoleSession(room.id, roleId); }
+      try { return db.sessions.getRoomRoleSession(room.id, roleId); }
       finally { db.close(); }
     };
     const dialogueSessions = (roleId: string) => {
       const db = new Store(join(data, "data.sqlite"));
-      try { return db.getDialogueSession(room.id, roleId); }
+      try { return db.sessions.getDialogueSession(room.id, roleId); }
       finally { db.close(); }
     };
     const send = (text: string, extra: object = {}) => api<RoomEvent>(path + "/messages", 202, "POST",
@@ -421,7 +421,7 @@ async function verify() {
     await git(repo, "worktree", "add", "-b", legacyBranch, "--", legacyCwd, legacyBase);
     const oldStore = new Store(join(data, "data.sqlite"));
     try {
-      oldStore.updateRoom({ ...legacyRoom, taskState: { ...legacyRoom.taskState, mandateEpoch: 1, taskBranch: legacyBranch,
+      oldStore.rooms.updateRoom({ ...legacyRoom, taskState: { ...legacyRoom.taskState, mandateEpoch: 1, taskBranch: legacyBranch,
         baseCommitSha: legacyBase, worktreePath: legacyCwd } });
     } finally {
       oldStore.close();

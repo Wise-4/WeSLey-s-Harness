@@ -256,7 +256,7 @@ async function verify() {
     try {
       historyStore.transaction(() => {
         for (const contentText of expectedHistory) {
-          historyStore.appendEvent(inactiveRoom, { kind: "human_message", actorType: "human", actorId: "operator", contentText });
+          historyStore.roomEvents.appendEvent(inactiveRoom, { kind: "human_message", actorType: "human", actorId: "operator", contentText });
         }
       });
     } finally { historyStore.close(); }

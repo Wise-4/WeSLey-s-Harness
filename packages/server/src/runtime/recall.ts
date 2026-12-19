@@ -120,7 +120,7 @@ export class Recall {
 
   async search(context: MemoryContext, text: string, scope: MemoryScopeFilter, limit: number, offset = 0,
     through = Number.MAX_SAFE_INTEGER, expand = false, archive: "active" | "archived" | "all" = "all"): Promise<ScopedMemoryHit[]> {
-    const exact = this.store.searchScopedMemory(context, text, scope, limit, offset, through, archive);
+    const exact = this.store.memory.searchScopedMemory(context, text, scope, limit, offset, through, archive);
     if ((this.state !== "ready" && this.state !== "standby") || offset ||
         !expand && (exact.length === limit || !needsMeaning(text, exact)) || sensitive(text)) return exact;
     const visible = visibleMemory(context, scope, "item");
@@ -129,13 +129,13 @@ export class Recall {
       : " AND EXISTS (SELECT 1 FROM knowledge_docs AS doc WHERE doc.id = item.doc_id AND doc.archived_at IS NOT NULL)";
     const ids = await this.nearest({ history:false, text, where: visible.sql + archived,
       values: [...visible.values as (string | null)[], through] });
-    return mergeCurrent(exact,ids,limit, requested => this.store.memoryByIds(context,scope,requested,through,archive));
+    return mergeCurrent(exact,ids,limit, requested => this.store.memory.memoryByIds(context,scope,requested,through,archive));
   }
 
   async history(roomId: string, text: string, limit: number, through: number) {
-    const exact = this.store.historyMatches(roomId, text, through, limit);
+    const exact = this.store.memory.historyMatches(roomId, text, through, limit);
     if ((this.state !== "ready" && this.state !== "standby") || !needsMeaning(text, exact) || sensitive(text)) return exact;
     const ids = await this.nearest({ history:true, text, where:"", values:[roomId, through] });
-    return mergeCurrent(exact,ids,limit, requested => this.store.historyByIds(roomId,requested,through));
+    return mergeCurrent(exact,ids,limit, requested => this.store.memory.historyByIds(roomId,requested,through));
   }
 }

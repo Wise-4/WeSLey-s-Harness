@@ -22,7 +22,7 @@ async function verify() {
   try {
     const workspaceId = randomUUID();
     await mkdir(join(root, "repo"));
-    store.putWorkspace({ id: workspaceId, name: "Replay", repoRoot: join(root, "repo"), defaultBranch: "main", createdAt: Date.now() });
+    store.workspaces.putWorkspace({ id: workspaceId, name: "Replay", repoRoot: join(root, "repo"), defaultBranch: "main", createdAt: Date.now() });
     const role = (handle: string): RoleProfile => ({
       id: randomUUID(), handle, displayName: handle, acpCommand: process.execPath, acpArgs: [],
       profileVersion: 1, defaultAccess: "code", rolePrompt: "",
@@ -30,22 +30,22 @@ async function verify() {
     const neon = role("neon");
     const astra = role("astra");
     const worker = role("worker");
-    for (const selected of [neon, astra, worker]) store.putRole(selected);
+    for (const selected of [neon, astra, worker]) store.roles.putRole(selected);
     const room: RoomRecord = {
       id: randomUUID(), workspaceId, title: "Synthetic three-wave discussion", status: "idle", createdAt: 0, updatedAt: 0,
       taskState: { roomId: "", mandateEpoch: 1, inboxGroup: "idle",
         team: { neonRoleId: neon.id, astraRoleId: astra.id, subagentRoleIds: [worker.id], maxConcurrency: 4 } },
     };
     room.taskState.roomId = room.id;
-    store.createRoom(room);
-    const human = (text: string, payload?: unknown) => store.appendEvent(room, {
+    store.rooms.createRoom(room);
+    const human = (text: string, payload?: unknown) => store.roomEvents.appendEvent(room, {
       kind: "human_message", actorType: "human", actorId: "operator", contentText: text, payload,
     });
-    const publicReply = (text: string, payload: unknown, actorId = astra.id) => store.appendEvent(room, {
+    const publicReply = (text: string, payload: unknown, actorId = astra.id) => store.roomEvents.appendEvent(room, {
       kind: "agent_message", actorType: "agent", actorId, contentText: text, payload,
     });
     const system = (kind: "test_result" | "decision_requested" | "agent_artifact" | "commit_created" | "work_audit" | "technical_result" | "work_proposed", text: string, payload: unknown) =>
-      store.appendEvent(room, { kind, contentText: text, payload, actorType: "system", actorId: "daemon" });
+      store.roomEvents.appendEvent(room, { kind, contentText: text, payload, actorType: "system", actorId: "daemon" });
     const stable = human("双工作树开发；稳定版本应继续可用。");
     const history = human("每位代理的历史必须可查，原文应能精确定位。");
     for (let i = 0; i < 45; i++) human("无关讨论 filler item " + i);
@@ -56,12 +56,12 @@ async function verify() {
     room.taskState.organization = {
       flowVersion: 9, nodes: [], sourceEventIds: [source.id, continuity.id], phase: "astra", request: "go", revisionCount: 0,
     };
-    store.updateRoom(room);
+    store.rooms.updateRoom(room);
     const nodeId = randomUUID();
     const command: CommandSpec = { command: process.execPath, args: ["--version"] };
     const attempt = (turnId: string, outcome: "timeout" | "completed") => {
-      store.startWorkerAttempt(room, worker.id, { nodeId, turnId, startedAt: Date.now() });
-      store.finishWorkerAttempt(turnId, outcome, 10);
+      store.workers.startWorkerAttempt(room, worker.id, { nodeId, turnId, startedAt: Date.now() });
+      store.workers.finishWorkerAttempt(turnId, outcome, 10);
       return publicReply("Public worker response", {
         requestEventId: go.id, nodeId, turnId, stopReason: outcome === "completed" ? "end_turn" : "timeout",
         activity: { thought: "private-analysis-marker" },
@@ -72,7 +72,7 @@ async function verify() {
     const independent = system("test_result", "子任务验证通过", {
       taskSourceEventId: go.id, turnId: "second", nodeId, command, code: 0, tree: "child-tree", timedOut: false,
     });
-    store.recordWorkerTest("second", { command, tree: "child-tree", exitCode: 0, timedOut: false });
+    store.workers.recordWorkerTest("second", { command, tree: "child-tree", exitCode: 0, timedOut: false });
     const firstRegression = system("test_result", "38/38 passed", {
       taskSourceEventId: go.id, command, code: 0, tree: "pre-decision-tree", acceptanceRevision: 1,
     });
@@ -131,8 +131,8 @@ async function verify() {
     assert(atDelivery.ids.has(commit.id));
     assert(atDelivery.prompt.includes("pre-decision-tree"));
     assert(atDelivery.prompt.includes("post-decision-tree"));
-    assert.equal(store.workVerificationEvent(room.id, go.id, "post-decision-tree", 1, command), undefined);
-    assert.equal(store.workVerificationEvent(room.id, go.id, "post-decision-tree", 2, command)?.id, secondRegression.id);
+    assert.equal(store.roomEvents.workVerificationEvent(room.id, go.id, "post-decision-tree", 1, command), undefined);
+    assert.equal(store.roomEvents.workVerificationEvent(room.id, go.id, "post-decision-tree", 2, command)?.id, secondRegression.id);
     const coverage = {
       functional: { status: "passed", detail: "Verified against the supplied task" },
       quality: { status: "passed", detail: "Scoped change" },

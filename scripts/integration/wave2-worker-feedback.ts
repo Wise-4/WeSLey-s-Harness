@@ -324,14 +324,14 @@ async function verify() {
     daemon = undefined;
     const store = new Store(join(data, "data.sqlite"));
     try {
-      store.putRoomRoleSession({ roomId: batch.id, roleId: roles.astra!, profileVersion: 1, sessionStatus: "idle",
+      store.sessions.putRoomRoleSession({ roomId: batch.id, roleId: roles.astra!, profileVersion: 1, sessionStatus: "idle",
         cwd: batch.taskState.worktreePath, acpSessionId: "legacy-astra-session", updatedAt: Date.now() });
       for (const attempt of sampled.attempts) {
-        store.startWorkerAttempt(store.getRoom(attempt.roomId)!, roles.worker!, attempt);
-        store.finishWorkerAttempt(attempt.turnId, "failed", 999);
-        if (attempt.test) store.recordWorkerTest(attempt.turnId, { ...attempt.test, exitCode: 99 });
+        store.workers.startWorkerAttempt(store.rooms.getRoom(attempt.roomId)!, roles.worker!, attempt);
+        store.workers.finishWorkerAttempt(attempt.turnId, "failed", 999);
+        if (attempt.test) store.workers.recordWorkerTest(attempt.turnId, { ...attempt.test, exitCode: 99 });
       }
-      assert.deepEqual(store.workerFeedback(primary, roles.worker!), sampled);
+      assert.deepEqual(store.workers.workerFeedback(primary, roles.worker!), sampled);
     } finally { store.close(); }
     daemon = await startDaemon(data, 0);
     assert.notEqual(daemon.url, oldUrl);

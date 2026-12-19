@@ -15,20 +15,20 @@ let store = new Store(path);
 let profiles = new MemoryProfiles(store, root);
 let retention = new Retention(store, profiles, () => {});
 const active = () => profiles.read("preference");
-const pending = () => store.candidates("primary");
+const pending = () => store.memory.candidates("primary");
 const conflict = { status: 409 };
 
 function room(id: string, workspaceId = "primary") {
   const item: RoomRecord = { id, workspaceId, title: id, status: "idle", createdAt: 1, updatedAt: 1,
     taskState: { roomId: id, mandateEpoch: 1, inboxGroup: "idle", team: { astraRoleId: "astra", subagentRoleIds: [], maxConcurrency: 1 } } };
-  store.createRoom(item);
+  store.rooms.createRoom(item);
   return item;
 }
 
 function reply(room: RoomRecord, contentText: string, payload: object = {}, access = "edit") {
-  const source = store.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator",
+  const source = store.roomEvents.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator",
     contentText, payload: { directAccess: access } });
-  const answer = store.appendEvent(room, { kind: "agent_message", actorType: "agent", actorId: "astra", contentText: "收到 " + contentText,
+  const answer = store.roomEvents.appendEvent(room, { kind: "agent_message", actorType: "agent", actorId: "astra", contentText: "收到 " + contentText,
     payload: { requestEventId: source.id, sideDiscussion: true, stopReason: "end_turn", ...payload } });
   retention.onReply(room, answer);
   retention.flush();
@@ -48,10 +48,10 @@ function legacyTable(db: DatabaseSync) {
 }
 
 try {
-  store.putRole({ id: "astra", handle: "astra", displayName: "Astra", acpCommand: process.execPath,
+  store.roles.putRole({ id: "astra", handle: "astra", displayName: "Astra", acpCommand: process.execPath,
     acpArgs: [], defaultAccess: "discuss", profileVersion: 1, rolePrompt: "" });
   for (const id of ["primary", "other"]) {
-    store.putWorkspace({ id, name: id, repoRoot: join(root, id), createdAt: 1, defaultBranch: "main" });
+    store.workspaces.putWorkspace({ id, name: id, repoRoot: join(root, id), createdAt: 1, defaultBranch: "main" });
   }
   const main = room("main"), sibling = room("sibling"), foreign = room("foreign", "other");
   for (const text of [
@@ -79,13 +79,13 @@ try {
   reply(main, "先给结论，再看一份资料");
   assert.equal(pending().length, 1, "Equivalent suggestions share one pending choice");
   reply(foreign, "先给结论，其他项目再次提出");
-  assert.equal(store.candidateCount("other"), 1);
+  assert.equal(store.memory.candidateCount("other"), 1);
   assert.throws(() => retention.resolve(foreign, duplicate.id, "accept"), conflict);
   const explicit = reply(main, "@astra 查一下 `output.txt` 状态如何？\n" + statement + "再看看能否复现。");
   const saved = active().evidence![0]!;
   assert.equal(saved.content, statement);
   assert.equal(saved.provenance.sourceEventId, explicit.source.id);
-  assert.equal(pending().length + store.candidateCount("other"), 0, "Active global preference supersedes pending duplicates in all projects");
+  assert.equal(pending().length + store.memory.candidateCount("other"), 0, "Active global preference supersedes pending duplicates in all projects");
   assert.throws(() => retention.resolve(main, duplicate.id, "accept"), conflict);
   reply(sibling, "以后回答时先说结论，再列证据。");
   reply(main, "以后回答时先给结论，再列风险。");
@@ -107,12 +107,12 @@ try {
   assert.equal(pick.sourceEventId, basis.source.id);
   const accepted = retention.resolve(sibling, pick.id, "accept", "先列风险，再给依据。");
   assert.equal(active().evidence![0]!.updateEventId, accepted.updateEventId);
-  const confirmation = store.getEvent(sibling.workspaceId, active().evidence![0]!.provenance.sourceEventId)!;
+  const confirmation = store.roomEvents.getEvent(sibling.workspaceId, active().evidence![0]!.provenance.sourceEventId)!;
   assert.equal(confirmation.kind, "memory.confirmed");
   assert.equal(confirmation.roomId, sibling.id);
   assert.deepEqual(confirmation.payload, { candidateId: pick.id, target: "preference", roomId: main.id, sourceEventId: basis.source.id });
-  assert.equal(store.memorySourceUsed(basis.source.id), true);
-  assert.deepEqual(store.historyByIds(foreign.id, [basis.source.id, basis.answer.id], Number.MAX_SAFE_INTEGER), []);
+  assert.equal(store.memory.memorySourceUsed(basis.source.id), true);
+  assert.deepEqual(store.memory.historyByIds(foreign.id, [basis.source.id, basis.answer.id], Number.MAX_SAFE_INTEGER), []);
   const differing = reply(main, "以后回答时先给结论。");
   const choice = pending()[0]!;
   assert.equal(choice.previous!.content, "先列风险，再给依据。");
@@ -123,12 +123,12 @@ try {
   const changed = retention.resolve(main, choice.id, "accept");
   assert.equal(active().evidence![0]!.content, differing.source.contentText);
   assert.throws(() => retention.resolve(main, choice.id, "accept"), conflict);
-  assert(store.withdrawnMessage(basis.source) && store.withdrawnMessage(basis.answer));
+  assert(store.memory.withdrawnMessage(basis.source) && store.memory.withdrawnMessage(basis.answer));
   profiles.undo(main, changed.updateEventId!);
   assert.equal(active().evidence![0]!.updateEventId, accepted.updateEventId);
   profiles.undo(sibling, accepted.updateEventId!);
   for (const turn of [basis, differing]) {
-    assert(store.withdrawnMessage(turn.source) && store.withdrawnMessage(turn.answer));
+    assert(store.memory.withdrawnMessage(turn.source) && store.memory.withdrawnMessage(turn.answer));
     retention.onReply(main, turn.answer);
     retention.flush();
   }
@@ -185,19 +185,19 @@ try {
   retention.onReply(main, crossRoom.answer);
   retention.flush();
   assert(!active().markdown.includes("详细回答"), "Deleted confirmation must not be re-applied");
-  assert(store.withdrawnMessage(crossRoom.source) && store.withdrawnMessage(crossRoom.answer));
-  assert.deepEqual(store.historyByIds(foreign.id, [crossRoom.source.id, crossRoom.answer.id], Number.MAX_SAFE_INTEGER), []);
+  assert(store.memory.withdrawnMessage(crossRoom.source) && store.memory.withdrawnMessage(crossRoom.answer));
+  assert.deepEqual(store.memory.historyByIds(foreign.id, [crossRoom.source.id, crossRoom.answer.id], Number.MAX_SAFE_INTEGER), []);
 
   // 项目候选同键只影响来源工作区，个人偏好的写入也不应移除项目事实。
-  store.proposeMemory("reply-order", "本项目要求先查对照表", "项目建议", explicit.source, "facts");
+  store.memory.proposeMemory("reply-order", "本项目要求先查对照表", "项目建议", explicit.source, "facts");
   const here = reply(main, "本项目的另一条建议");
   const there = reply(foreign, "其他项目的另一条建议");
-  store.proposeMemory("shared", "主项目事实", "项目建议", here.source, "facts");
-  store.proposeMemory("shared", "其他项目事实", "项目建议", there.source, "facts");
+  store.memory.proposeMemory("shared", "主项目事实", "项目建议", here.source, "facts");
+  store.memory.proposeMemory("shared", "其他项目事实", "项目建议", there.source, "facts");
   const project = pending().find(item => item.key === "shared")!;
   assert.throws(() => retention.resolve(foreign, project.id, "accept"), conflict);
   retention.resolve(sibling, project.id, "accept");
-  assert.equal(store.candidateCount("other"), 1);
+  assert.equal(store.memory.candidateCount("other"), 1);
   assert.equal(pending().length, 1);
   assert.equal(pending()[0]!.target, "facts");
   const advice = reply(main, "项目事实的新证据");
@@ -209,7 +209,7 @@ try {
   const rewritten = profiles.save("facts", main.workspaceId, facts.markdown.replace("主项目事实", "用户改过的项目事实"), facts.revision);
   profiles.save("facts", main.workspaceId, facts.markdown, rewritten.revision);
   assert.throws(() => retention.resolve(main, staleFact.id, "accept"), conflict, "Reverting a manual edit must not reactivate an old confirmation");
-  assert.equal(store.candidateCount("other"), 1);
+  assert.equal(store.memory.candidateCount("other"), 1);
   assert.equal(pending().length, 1);
 
   // 复原旧库候选表，同时保留用户已处理的行。升级后旧 ID 不会落到新建议上。
@@ -229,7 +229,7 @@ try {
   retention = new Retention(store, profiles, () => {});
   assert.deepEqual(pending().map(item => item.id), [93]);
   profiles.deleteRoom(legacyRoom);
-  store.proposeMemory("new", "全新候选", "核对迁移", here.source);
+  store.memory.proposeMemory("new", "全新候选", "核对迁移", here.source);
   assert(pending()[0]!.id > 93);
   assert.throws(() => retention.resolve(main, 93, "accept"), conflict);
   const checked = new DatabaseSync(path, { readOnly: true });
@@ -247,8 +247,8 @@ try {
   } finally { legacy.close(); }
   const upgraded = new Store(bare);
   try {
-    assert.deepEqual(upgraded.candidates("primary").map(item => item.id), [7]);
-    assert.equal(upgraded.candidateCount("other"), 1);
+    assert.deepEqual(upgraded.memory.candidates("primary").map(item => item.id), [7]);
+    assert.equal(upgraded.memory.candidateCount("other"), 1);
   } finally { upgraded.close(); }
   console.log("PASS preference intent, deduplication, scoped candidates, confirmation provenance, rollback, concurrent edits and migration");
 } finally {

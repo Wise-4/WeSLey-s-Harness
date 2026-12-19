@@ -27,9 +27,9 @@ const root = await realpath(await mkdtemp(join(tmpdir(), "myharness-v9-memory-")
 const dbPath = join(root, "data.sqlite");
 let store = new Store(dbPath);
 try {
-  store.putRole(role);
+  store.roles.putRole(role);
   for (const workspaceId of ["primary", "other"]) {
-    store.putWorkspace({ id: workspaceId, name: workspaceId, repoRoot: join(root, workspaceId), defaultBranch: "main", createdAt: 1 });
+    store.workspaces.putWorkspace({ id: workspaceId, name: workspaceId, repoRoot: join(root, workspaceId), defaultBranch: "main", createdAt: 1 });
   }
   function create(roomId: string, workspaceId = "primary"): RoomRecord {
     const room: RoomRecord = {
@@ -37,23 +37,23 @@ try {
       taskState: { roomId, mandateEpoch: 1, inboxGroup: "idle",
         organization: { phase: "astra", nodes: [], request: "Memory fixture", revisionCount: 0, flowVersion: 9 } },
     };
-    store.createRoom(room);
+    store.rooms.createRoom(room);
     return room;
   }
   const room = create("room");
   const sibling = create("sibling");
   const foreign = create("foreign", "other");
   const statement = "请记住，Ferry 由公司免费提供。记住，慢任务可以排队，先保证验证。";
-  const human = store.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: statement });
+  const human = store.roomEvents.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: statement });
   const source = human.id;
   room.taskState.taskSourceEventId = source;
-  store.updateRoom(room);
-  const otherSource = store.appendEvent(foreign, { kind: "human_message", actorType: "human", actorId: "operator", contentText: "其他工程私有约束" });
-  const siblingSource = store.appendEvent(sibling, { kind: "human_message", actorType: "human", actorId: "operator", contentText: statement });
-  const selfReport = store.appendEvent(room, { kind: "agent_message", actorType: "agent", actorId: role.id, contentText: "I think all checks pass." });
-  const passed = store.appendEvent(room, { kind: "test_result", actorType: "system", actorId: "daemon",
+  store.rooms.updateRoom(room);
+  const otherSource = store.roomEvents.appendEvent(foreign, { kind: "human_message", actorType: "human", actorId: "operator", contentText: "其他工程私有约束" });
+  const siblingSource = store.roomEvents.appendEvent(sibling, { kind: "human_message", actorType: "human", actorId: "operator", contentText: statement });
+  const selfReport = store.roomEvents.appendEvent(room, { kind: "agent_message", actorType: "agent", actorId: role.id, contentText: "I think all checks pass." });
+  const passed = store.roomEvents.appendEvent(room, { kind: "test_result", actorType: "system", actorId: "daemon",
     contentText: "The fixture confirms the build command.", payload: { code: 0, command, timedOut: false } });
-  const failed = store.appendEvent(room, { kind: "test_result", actorType: "system", actorId: "daemon",
+  const failed = store.roomEvents.appendEvent(room, { kind: "test_result", actorType: "system", actorId: "daemon",
     contentText: "The fixture failed.", payload: { code: 1, command, timedOut: false } });
   const profiles = new MemoryProfiles(store, root);
   const write = (target: "preference" | "facts", key: string, content: string, extra: Partial<MemoryEntryInput> = {}): MemoryEntryInput => ({
@@ -94,7 +94,7 @@ try {
     ["不要删除费用偏好","删除费用偏好","remove"],
     ["不要删除费用偏好","不要删除费用偏好","remove"],
   ] as const) {
-    const statement = store.appendEvent(room,{kind:"human_message",actorType:"human",actorId:"operator",contentText:text});
+    const statement = store.roomEvents.appendEvent(room,{kind:"human_message",actorType:"human",actorId:"operator",contentText:text});
     assert.throws(()=>profiles.upsert(room,role.id,write("preference","cost",excerpt,{action,
       provenance:{kind:"explicit",sourceEventId:statement.id,quote:excerpt}})),/complete operator statement/u);
   }
@@ -108,7 +108,7 @@ try {
     ["preference", "cost", "删除偏好：reply-language"],
     ["facts", "stale", "删除项目事实 other"],
   ] as const) {
-    const request = store.appendEvent(room, {kind:"human_message",actorType:"human",actorId:"operator",contentText:text});
+    const request = store.roomEvents.appendEvent(room, {kind:"human_message",actorType:"human",actorId:"operator",contentText:text});
     assert.throws(()=>profiles.upsert(room,role.id,write(target,key,"",{action:"remove",
       provenance:{kind:"explicit",quote:text,sourceEventId:request.id}})),/complete operator statement/u);
   }
@@ -119,13 +119,13 @@ try {
   const one=sharedSource("cost-2","Ferry 由公司免费提供。");
   const two=sharedSource("queue-2","慢任务可以排队，先保证验证。");
   profiles.undo(sibling,two.id);
-  assert(store.withdrawnMessage(siblingSource),"A complete message contains the revoked sentence");
+  assert(store.memory.withdrawnMessage(siblingSource),"A complete message contains the revoked sentence");
   assert(profiles.read("preference").evidence?.some(e=>e.updateEventId===one.id),"Keep the valid preference from that same message");
   profiles.undo(sibling,one.id);
   const remove = write("preference", "cost", "", { action: "remove" });
   assert.throws(() => profiles.upsert(room, role.id, remove), /source event/);
   const quote = "删除刚才记录的费用偏好";
-  const removal = store.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: quote });
+  const removal = store.roomEvents.appendEvent(room, { kind: "human_message", actorType: "human", actorId: "operator", contentText: quote });
   const deletion = profiles.upsert(room, role.id, { ...remove, provenance: { kind: "explicit", sourceEventId: removal.id, quote } }).event!;
   assert(!profiles.read("preference").markdown.includes("Ferry"));
   assert.equal(profiles.upsert(room, role.id, { ...remove, provenance: { kind: "explicit", sourceEventId: removal.id, quote } }).changed, false);
@@ -147,14 +147,14 @@ try {
   assert(factProfile.markdown.includes("verify.mjs") && !factProfile.markdown.includes("Entire product verified"));
   assert.deepEqual(inference,{ changed: false, pending: true });
   assert(!memoryProfileContext(profiles,"primary",false).includes("Ferry"));
-  const hits = store.searchScopedMemory({ workspaceId: "primary", roomId: room.id }, "Ferry", "workspace");
+  const hits = store.memory.searchScopedMemory({ workspaceId: "primary", roomId: room.id }, "Ferry", "workspace");
   assert.equal(hits.length,0);
-  const [candidate] = store.candidates(room.workspaceId);
+  const [candidate] = store.memory.candidates(room.workspaceId);
   assert.equal(candidate!.target,"facts");
-  assert.deepEqual(store.candidates(foreign.workspaceId),[]);
+  assert.deepEqual(store.memory.candidates(foreign.workspaceId),[]);
   const approval = new Retention(store,profiles,()=>{}).resolve(room,candidate!.id,"accept","Use Ferry for this project");
   assert(memoryProfileContext(profiles,"primary",false).includes("Use Ferry for this project"));
-  assert.equal(store.searchScopedMemory({ workspaceId: "other", roomId: foreign.id }, "Ferry", "workspace").length, 0);
+  assert.equal(store.memory.searchScopedMemory({ workspaceId: "other", roomId: foreign.id }, "Ferry", "workspace").length, 0);
   profiles.undo(room,approval.updateEventId!);
   assert(!memoryProfileContext(profiles,"primary",false).includes("Ferry"));
   assert.deepEqual(profiles.read("facts", "primary").evidence?.map(e => e.updateEventId), [observed.id]);
@@ -164,22 +164,22 @@ try {
   assert.throws(() => profiles.upsert(room, role.id, write("facts", "unverified", "Unsourced fact")), /source event/);
 
   const attempt = (nodeId: string, turnId: string, startedAt: number, snapshot?: WorkerExecutionSnapshot) => {
-    store.startWorkerAttempt(room, role.id, { nodeId, turnId, startedAt });
-    if (snapshot) store.recordWorkerExecution(turnId, snapshot);
+    store.workers.startWorkerAttempt(room, role.id, { nodeId, turnId, startedAt });
+    if (snapshot) store.workers.recordWorkerExecution(turnId, snapshot);
   };
   attempt("same-node", "timed-1", 10, execution);
-  store.finishWorkerAttempt("timed-1", "timeout", 20);
-  store.recordWorkerTest("timed-1", { command, tree: "never-verified", exitCode: 0, timedOut: false });
+  store.workers.finishWorkerAttempt("timed-1", "timeout", 20);
+  store.workers.recordWorkerTest("timed-1", { command, tree: "never-verified", exitCode: 0, timedOut: false });
   attempt("same-node", "done-2", 40, { ...execution, sessionMode: "load" });
-  store.recordWorkerExecution("done-2", { ...execution, model: "must-not-overwrite" });
-  store.finishWorkerAttempt("done-2", "completed", 12);
-  store.recordWorkerTest("done-2", { command, tree: "tree-v2", exitCode: 0, timedOut: false });
-  store.recordWorkerConflict(room.id, "same-node");
+  store.workers.recordWorkerExecution("done-2", { ...execution, model: "must-not-overwrite" });
+  store.workers.finishWorkerAttempt("done-2", "completed", 12);
+  store.workers.recordWorkerTest("done-2", { command, tree: "tree-v2", exitCode: 0, timedOut: false });
+  store.workers.recordWorkerConflict(room.id, "same-node");
   attempt("model-changed", "changed-3", 60, { ...execution, model: "replacement" });
-  store.finishWorkerAttempt("changed-3", "completed", 5);
+  store.workers.finishWorkerAttempt("changed-3", "completed", 5);
   attempt("legacy-node", "unknown-4", 80);
-  store.finishWorkerAttempt("unknown-4", "completed", 5);
-  const feedback = store.workerFeedback("primary", role.id);
+  store.workers.finishWorkerAttempt("unknown-4", "completed", 5);
+  const feedback = store.workers.workerFeedback("primary", role.id);
   const timed = feedback.attempts.find(a => a.turnId === "timed-1")!;
   const done = feedback.attempts.find(a => a.turnId === "done-2")!;
   assert.equal(timed.test, undefined);
@@ -201,7 +201,7 @@ try {
   assert.deepEqual(firstGroup.sessions, { new: 1, load: 1, unknown: 0 });
   assert.equal(feedback.combinations!.find(c => c.execution === null)?.tests.unknown, 1);
   assert.deepEqual(summarizeWorkerCombinations([...feedback.attempts].reverse()), feedback.combinations!.slice().reverse());
-  assert.deepEqual(store.workerFeedback("other", role.id), { experience: { note: "", revision: 0 }, attempts: [] });
+  assert.deepEqual(store.workers.workerFeedback("other", role.id), { experience: { note: "", revision: 0 }, attempts: [] });
 
   const packageRoot = join(root, "adapter");
   const entry = join(packageRoot, "dist", "index.js");
@@ -256,29 +256,29 @@ try {
     ["review", { taskKind: "review" }], ["investigation", { taskKind: "investigation" }],
   ] as const) {
     attempt(id, id, 100, { ...execution, ...changes });
-    store.finishWorkerAttempt(id, "completed", 5);
+    store.workers.finishWorkerAttempt(id, "completed", 5);
   }
   // The same node ID in another room is a separate result. A retry in this room is one result and two costs.
-  store.startWorkerAttempt(sibling, role.id, { nodeId: "same-node", turnId: "sibling-turn", startedAt: 110, reworkOf: "prior" });
-  store.recordWorkerExecution("sibling-turn", execution);
-  store.finishWorkerAttempt("sibling-turn", "completed", 3);
-  store.recordWorkerTest("sibling-turn", { command, tree: "failed", exitCode: 1, timedOut: false });
+  store.workers.startWorkerAttempt(sibling, role.id, { nodeId: "same-node", turnId: "sibling-turn", startedAt: 110, reworkOf: "prior" });
+  store.workers.recordWorkerExecution("sibling-turn", execution);
+  store.workers.finishWorkerAttempt("sibling-turn", "completed", 3);
+  store.workers.recordWorkerTest("sibling-turn", { command, tree: "failed", exitCode: 1, timedOut: false });
   for (const [id, started, durationMs, timedOut] of [["timeout-test", 120, 8, true], ["passed-retry", 130, 4, false]] as const) {
     attempt("retry", id, started, execution);
-    store.finishWorkerAttempt(id, "completed", durationMs);
-    store.recordWorkerTest(id, { command, tree: id, exitCode: timedOut ? -1 : 0, timedOut });
+    store.workers.finishWorkerAttempt(id, "completed", durationMs);
+    store.workers.recordWorkerTest(id, { command, tree: id, exitCode: timedOut ? -1 : 0, timedOut });
   }
   for (const [outcome, duration] of [["empty_reply", 6], ["failed", 7], ["cancelled", 3]] as const) {
     attempt(outcome, outcome, 140, execution);
-    store.finishWorkerAttempt(outcome, outcome, duration, outcome === "failed" ? "provider_error" : outcome === "empty_reply" ? "tool_denied" : undefined);
+    store.workers.finishWorkerAttempt(outcome, outcome, duration, outcome === "failed" ? "provider_error" : outcome === "empty_reply" ? "tool_denied" : undefined);
   }
   attempt("pending", "pending", 150, execution);
-  const mixed = await workerSelectionEvidence(worker, settings, store.workerFeedback("primary", role.id));
+  const mixed = await workerSelectionEvidence(worker, settings, store.workers.workerFeedback("primary", role.id));
   assert.equal(mixed.excludedTurns, 5);
   assert.match(mixed.implementationAdvice!, /通过 2\/3.*冲突 1.*分步验证/u);
   attempt("offline", "setup-failed", 170);
-  store.finishWorkerAttempt("setup-failed", "failed", 2400, "provider_error");
-  const afterFailure = await workerSelectionEvidence(worker, settings, store.workerFeedback("primary", role.id));
+  store.workers.finishWorkerAttempt("setup-failed", "failed", 2400, "provider_error");
+  const afterFailure = await workerSelectionEvidence(worker, settings, store.workers.workerFeedback("primary", role.id));
   assert.equal(afterFailure.unconfiguredFailures, 1);
   assert.equal(afterFailure.implementationAdvice, mixed.implementationAdvice);
   assert.deepEqual(mixed.combinations.map(group => group.kind).sort(), ["implementation", "investigation", "review"]);
@@ -289,7 +289,7 @@ try {
     tests: { passed: 2, failed: 1, unknown: 4 }, testedNodes: 3, failedTestTurns: 2, testTimeouts: 1, reworks: 1, conflicts: 1,
   });
   assert.deepEqual(mixed.combinations.find(group => group.kind === "review")!.tests, { passed: 0, failed: 0, unknown: 1 });
-  const fresh = await workerSelectionEvidence(role, settings, store.workerFeedback("other", role.id));
+  const fresh = await workerSelectionEvidence(role, settings, store.workers.workerFeedback("other", role.id));
   assert.equal(fresh.cost, null);
   assert.deepEqual(fresh.combinations, []);
 
@@ -298,9 +298,9 @@ try {
   legacyDb.exec("ALTER TABLE worker_attempts DROP COLUMN execution_json; ALTER TABLE worker_attempts DROP COLUMN task_source_event_id; ALTER TABLE worker_attempts DROP COLUMN failure_kind;");
   legacyDb.close();
   store = new Store(dbPath);
-  assert(store.workerFeedback("primary", role.id).attempts.every(a => a.execution === undefined && a.taskSourceEventId === undefined && a.failure === undefined));
-  assert.equal(store.workerFeedback("primary", role.id).combinations?.length, 1);
-  assert.deepEqual((await workerSelectionEvidence(worker, settings, store.workerFeedback("primary", role.id))).combinations, []);
+  assert(store.workers.workerFeedback("primary", role.id).attempts.every(a => a.execution === undefined && a.taskSourceEventId === undefined && a.failure === undefined));
+  assert.equal(store.workers.workerFeedback("primary", role.id).combinations?.length, 1);
+  assert.deepEqual((await workerSelectionEvidence(worker, settings, store.workers.workerFeedback("primary", role.id))).combinations, []);
   const reopenedProfiles = new MemoryProfiles(store, root);
   assert.equal(reopenedProfiles.read("preference").evidence?.[0]?.provenance.sourceEventId, source);
   assert.equal((await readFile(join(root, "memory", "preference.md"), "utf8")), initial.markdown);
