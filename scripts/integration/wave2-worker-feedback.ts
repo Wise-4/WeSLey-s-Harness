@@ -83,14 +83,7 @@ async function fixture(handle: string, root: string) {
     const { result } = await response.json() as { result: { tools: { name: string }[] } };
     const names = result.tools.map(({ name }) => name);
     let message = `Completed ${handle}`;
-    if (names.includes("assign_astra")) {
-      assert(!names.includes(saveNoteTool));
-      assert(prompt.includes(JSON.stringify(workerPrompt)));
-      await call(saveNoteTool, { nodeId: randomUUID(), note: "unauthorized", expectedRevision: 0 }, false);
-      await call("assign_astra", { background: `Assignment echo ${workerPrompt}`, goal: scenario + " database",
-        constraints: [JSON.stringify(workerPrompt)], preferences: operatorPreference });
-      message = `History echo ${workerPrompt}`;
-    } else if (names.includes("begin_engineering")) {
+    if (names.includes("begin_engineering")) {
       assert(!prompt.includes("WORKER_PRIVATE") && !prompt.includes(neonPrompt));
       await call("begin_engineering", { acceptance: [scenario], reviewerRoleId: roles.neon });
     } else if (names.includes("assign_workers")) {
@@ -170,7 +163,7 @@ async function fixture(handle: string, root: string) {
       await call("submit_audit", auditResult(prompt, "Verified fixture delivery"));
     } else if (names.includes("accept_result")) {
       await call("accept_result", { summary: "Verified fixture delivery" });
-    } else if (handle !== "neon") {
+    } else {
       assert.equal(handle, "worker");
       assert(prompt.includes(workerPrompt));
       assert(!names.includes(saveNoteTool));
@@ -279,7 +272,7 @@ async function verify() {
       const path = "/rooms/" + id;
       if (!existing) await api(path, 200, "PATCH", { team: { neonRoleId: roles.neon, astraRoleId: roles.astra,
         subagentRoleIds: [roles.worker, roles.neon], maxConcurrency: 3 } });
-      await api(path + "/messages", 202, "POST", { text: "Run fixture " + scenario });
+      await api(path + "/messages", 202, "POST", { text: `Run fixture ${scenario} database. ${operatorPreference}`, mode: "work" });
       return waitFor(scenario, async () => {
         const room = await api<Snapshot>(path, 200);
         return room.hasActiveJob ? undefined : room;

@@ -35,7 +35,9 @@ const text = formatDiffReview([
 assert.match(text, /变更前第 10 行\n~~~text\n文件 "src\/old\.ts"\n代码\n  const value/);
 assert.match(text, /变更后第 12 行\n~~~~~text\n文件 "src\/new\.ts"/);
 assert.deepEqual(findRoleMentions(text), []);
-assert.deepEqual(resolveMessageRoutePreview({ text }, [], { taskState: {
-  team: { neonRoleId: "lead", astraRoleId: "engineer", subagentRoleIds: ["coder"], maxConcurrency: 10 },
-} }), { kind: "neon", roleId: "lead" });
-console.log("P2 Diff review: rename paths, both numeric hunk sides, snippet fidelity, quote-safe draft and routing to neon passed.");
+const team = { neonRoleId: "lead", astraRoleId: "engineer", subagentRoleIds: ["coder"], maxConcurrency: 10 };
+assert.deepEqual(resolveMessageRoutePreview({ text }, [], { taskState: { team } }),
+  { kind: "team", roleId: "engineer" });
+assert.deepEqual(resolveMessageRoutePreview({ text: "@lead 复核方案" }, [{ id: "lead", handle: "lead" }], { taskState: { team } }),
+  { kind: "direct", roleId: "lead" });
+console.log("P2 Diff review: rename paths, both numeric hunk sides, snippet fidelity, quote-safe draft, default Astra team and explicit Neon routing passed.");

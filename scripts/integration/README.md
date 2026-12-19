@@ -13,7 +13,7 @@ pnpm p2:accept
 | 入口 | 验证内容 |
 | --- | --- |
 | `node --import tsx scripts/integration/ux-command-policy.ts` | 明确指令与否定/条件句、推送和发布授权作用域、Git 元数据与只读门禁。测试仅请求权限 |
-| `node --import tsx scripts/integration/ux-multi-project-workspace.ts` | 多项目工作区原子保存、规范根去重、同名跨目录文件身份、房间主项目绑定、软删除/恢复、归档白名单与 V8 独立索引 |
+| `node --import tsx scripts/integration/ux-multi-project-workspace.ts` | 多项目工作区原子保存、规范根去重、同名跨目录文件身份、房间主项目绑定、软删除/恢复、归档白名单 |
 | `node --import tsx scripts/integration/ux-multi-project-browser.ts` | 同名工作区菜单显示不同规范路径、会话项目来源、删除确认、主项目选择，以及 320/390px 无横向溢出 |
 | `node --import tsx scripts/integration/ux-multi-project-acp.ts` | 确定性 ACP 在授权直聊中修改成员项目、只读回合拒绝写入，成员改动不进入主项目提交状态，Diff 按项目隔离 |
 | `pnpm exec tsx scripts/integration/ux-v4-prism.ts` | 主题迁移、状态收件箱、空执行池可保存、简报与历史拍板、执行树与历史/直聊参与角色、Markdown 折叠、文件页的 SSR，以及角色创建、重启恢复与忽略提示的 HTTP 回归 |
@@ -30,10 +30,10 @@ pnpm p2:accept
 | `wave2-navigator.ts` | 170 轮真实房间，交错事件 ID、双向翻页、二次深跳、窗口外的拍板和撤销、回到最新、过期请求取消、焦点与窄屏目录 |
 | `wave2-worker-recovery.ts` | 独立 daemon 在派单、子提交、父树应用窗口异常退出，换端口对账，核验调用次数、人工暂存和冲突工作树 |
 | `wave2-worker-feedback.ts` | 真实 ACP 名册、按节点归因的测试、经验版本冲突、跨工作区隔离和浏览器编辑清空 |
-| `wave2-composer-browser.ts` | Chromium 真实键盘、剪贴板和中文合成，验证列表、文件角色补全、附件、切房和 Diff 草稿。默认使用构建产物，追加 `--dev` 用独立缓存验证 Vite 冷启动、CodeMirror 预构建和刷新 |
+| `wave2-composer-browser.ts` | Chromium 真实键盘、剪贴板和中文合成，验证列表、文件角色补全、附件、切房、聊天草稿与持久化 Diff 批注隔离。默认使用构建产物，追加 `--dev` 用独立缓存验证 Vite 冷启动、CodeMirror 预构建和刷新 |
 | `wave3-steering.ts` | Chromium 两种发送方式、纠偏正文与附件的实际 ACP prompt、已完成节点保留、验证与独立审查中断、FIFO、并发纪元门禁及重启 |
 | `wave3-decision.ts` | HTTP / SQLite 单次消费、预设附补充与自定义答复，返工上限只读复审中纠偏和更新验证命令，Chromium 提交与刷新回显 |
-| `wave3-diff-review.ts` | Git 文件头显示与隐藏、单双栏切换、行锚点和版本核验、生产包交办、归档访问和恢复、整改中纠偏与中间提交归因、人工核销、旧草稿、验收树无变化或改写提交历史的拒绝路径、受保护路径历史核验、换端口重启 |
+| `wave3-diff-review.ts` | Git 文件头显示与隐藏、单双栏切换、行锚点和版本核验、生产包交办、归档访问和恢复、整改中纠偏与中间提交归因、人工核销、批注持久化、验收树无变化或改写提交历史的拒绝路径、受保护路径历史核验、换端口重启 |
 | `wave3-worker-setup.ts` | 两个并行 worker 的真实 pnpm 离线安装和局部测试、主仓配置在派单期间变化时的副本一致性、失败重试、Stop 恢复与人工暂存保护 |
 | `wave3-room-search.ts` | SQLite 旧库回填和增量索引、跨工作区隔离、归档写入 409、恢复输入、直达归档原文与相邻消息、二次跳转、Worker 按需启停、取消旧请求和失败后显式重试 |
 | `wave3-primary-sessions.ts` | 换端口跨波次的 ACP 会话 ID、只读终审隔离、稳定工作树切换、跨波次配置更新与旧目录保护、Chromium 手动重置 |
@@ -107,9 +107,9 @@ node --import tsx scripts/integration/history-jump-benchmark.ts --primary --size
 | v9-tool-continuation | 真实 ACP 失败/拒绝后的有限补答、部分输出、Stop、鉴权、断连、已派工或写入不重放。 |
 | v9-operator-messages | 普通消息→提案→go，重复提交、并发点名追问、补材和重启后的请求回执。 |
 | v9-work-context / v9-cutoff-replay | 有界召回、长选项、复核角色和版本、限制替换、过期和未来证据、旧尝试未知、冷启动与 Mine 截止点对照。 |
-| v9-engineering-ownership | 三类结案、独立审查、审查恢复状态、修订撤销、相同树复验、Neon 冷恢复只补简报。 |
+| v9-engineering-ownership | 三类结案、独立审查、审查恢复状态、修订撤销、相同树复验、Astra 直接结案。 |
 | v9-publication-recovery | Git 引用已发布、SQLite 事务未完成时只补结算；未确认写入先核对；晚到补材刷新审查与接受。 |
-| v9-work-plan | 旧接待转单主脑、保护未出场的审查者、调查消息不重复通知、鉴权错误归因。挂起的旧接待 → Astra 直聊调查和提案 → 普通消息批准 → 同仓 linked worktree 派工。验证冷启动续接、Neon 并行问进度、目标基线、重复批准、失败后对话恢复、A/B/C 的执行次数和输入提交。实测旧方案与移动基线拒绝、脏树拦截、还原后实际合入目标工作树。 |
+| v9-work-plan | 验证同键派工幂等、保护未出场的审查者、调查消息不重复通知、鉴权错误归因。Astra 直聊调查和提案 → 普通消息批准 → 同仓 linked worktree 派工。验证冷启动续接、Neon 并行问进度、目标基线、重复批准、失败后对话恢复、A/B/C 的执行次数和输入提交。实测旧方案与移动基线拒绝、脏树拦截、还原后实际合入目标工作树。 |
 | v9-conflict-recovery | 四个真实 Git 文本冲突由 Astra 修复；依赖只能消费验证后的父树提交，核对工作区通知数量。 |
 | v9-memory-feedback | 偏好来源、删除与撤销、旧库迁移、跨房同名节点、配置归因、独立测试、选人建议门槛和重试成本。 |
 | v9-single-lead | 单主脑普通首句、个人偏好、授权、同角色独立派工与审计、主脑读取外部原件后由同一角色执行和独立审查、验收后简报事务中断、目标变化时补回结论。 |

@@ -7,6 +7,7 @@ import type { RoleProfile, CommandSpec } from "../../packages/shared/src/index.j
 import type { WorkAttemptReceipt, WorkContextSource } from "../../packages/shared/src/work-context.js";
 import { Store, type RoomRecord } from "../../packages/server/src/storage/store.js";
 import { prepareWorkContext } from "../../packages/server/src/runtime/work-context.js";
+import { allRoomEvents } from "./fixtures/room-events.js";
 
 interface Packet { throughEventId: number; sources: WorkContextSource[]; attempts: WorkAttemptReceipt[] }
 const readPacket = (prompt: string): Packet => JSON.parse(/<work_context>\n[^\n]+\n([^\n]+)\n<\/work_context>/u.exec(prompt)![1]!);
@@ -85,7 +86,7 @@ async function verify() {
       taskSourceEventId: go.id, command, code: 0, tree: "post-decision-tree", acceptanceRevision: 2,
     });
     const commit = system("commit_created", "delivered-commit", { summary: "归档只读已验收", tree: "post-decision-tree", testExitCode: 0 });
-    const allEvents = store.listEvents(room.id);
+    const allEvents = allRoomEvents(store, room.id);
     function fixedWindowAt(cutoff: number): string {
       return allEvents.filter(event => event.id <= cutoff &&
         event.kind !== "agent_assigned" && event.kind !== "agent_artifact" && event.contentText)

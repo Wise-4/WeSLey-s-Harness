@@ -12,6 +12,7 @@ import { agent, methods, ndJsonStream } from "@agentclientprotocol/sdk/unstable"
 import type { RoleProfile } from "../../packages/shared/src/index.js";
 import { startDaemon } from "../../packages/server/src/index.js";
 import { Store, type RoomEvent, type RoomRecord } from "../../packages/server/src/storage/store.js";
+import { allRoomEvents } from "./fixtures/room-events.js";
 
 type Scenario = "diagnosis" | "poc" | "proposal" | "change" | "foreign" | "rework" | "fuse" | "stale" | "acceptance" | "diff-reception";
 interface Scene {
@@ -20,7 +21,6 @@ interface Scene {
   foreign: number;
   reviewer: string;
   root: string;
-  narrationFails: boolean;
   roomId: string;
 }
 type Room = RoomRecord & { hasActiveJob: boolean; events: RoomEvent[] };
@@ -177,14 +177,7 @@ async function fixture(handle: string, root: string) {
       await call("report", { kind: "change", summary: "Implementation is ready for independent verification",
         test: { command: process.execPath, args: ["verify.mjs", join(root, scene.scenario + "-verification-count")] } });
       await send("Implementation finished");
-    } else {
-      assert.equal(handle, "neon");
-      assert.equal(mode, "readonly");
-      assert(text.includes("accepted result") && !tools.includes("review"));
-      if (scene.narrationFails) return { stopReason: "end_turn" };
-      if (scene.scenario === "change") assert(text.includes("No comparable performance baseline"));
-      await send("Delivered with its evidence and remaining limitations");
-    }
+    } else assert.fail("Unexpected fixture turn after direct Astra acceptance: " + handle);
     return { stopReason: "end_turn" };
   }).connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>)).closed;
 }
@@ -255,8 +248,7 @@ async function verify() {
         } });
         store.close();
       }
-      const scene: Scene = { scenario, source, foreign, reviewer: roles.reviewer!, root,
-        narrationFails: scenario === "change", roomId: room.id };
+      const scene: Scene = { scenario, source, foreign, reviewer: roles.reviewer!, root, roomId: room.id };
       await writeFile(join(root, "scene.json"), JSON.stringify(scene));
       await api("/rooms/" + room.id + "/resume", 202, "POST", {});
       let done = await settled(room.id);
@@ -298,12 +290,14 @@ async function verify() {
         assert.match(done.taskState.pauseReason!, /review checkout differs/);
         assert.equal(done.taskState.organization?.engineering?.result,undefined);
         assert.equal(done.taskState.finalCommitSha,undefined);
+        assert(!done.events.some(e => e.kind === "technical_result"));
+        await daemon.close();
+        daemon = await startDaemon(data, 0);
         const resumed = await api<RoomRecord>("/rooms/" + room.id + "/resume",202,"POST",{});
         assert.equal(resumed.status, "auditing", "Restoring an independent review must not report a new discussion");
         done = await settled(room.id);
-        assert.equal(done.status,"paused",JSON.stringify(done.taskState));
+        assert.equal(done.status,"idle",JSON.stringify(done.taskState));
         const engine = done.taskState.organization!.engineering!;
-        assert.equal(engine.stage, "communicate");
         assert.equal(engine.result?.kind, "change");
         assert(engine.result?.commit);
         assert(engine.result!.limitations.some(text => text.includes("No comparable")));
@@ -312,17 +306,18 @@ async function verify() {
         const sha = done.taskState.finalCommitSha;
         await daemon.close();
         daemon = await startDaemon(data, 0);
-        await writeFile(join(root, "scene.json"), JSON.stringify({ ...scene, narrationFails: false }));
-        await api("/rooms/" + room.id + "/resume", 202, "POST", {});
         done = await settled(room.id);
         assert.equal(done.status, "idle", JSON.stringify(done.taskState));
         assert.equal(done.taskState.finalCommitSha, sha);
         const records = new Store(join(data, "data.sqlite"));
-        const events = records.listEvents(room.id);
+        const events = allRoomEvents(records, room.id);
         records.close();
         assert.equal(events.filter(e => e.kind === "technical_result").length, 1);
         assert.equal(events.filter(e => e.kind === "commit_created").length, 1);
         assert.equal(events.filter(e => e.kind === "test_result").length, 1);
+        const briefing = events.find(e => e.kind === "briefing");
+        assert(briefing, "Astra acceptance must retain the briefing");
+        assert.equal((briefing.payload as { authorRoleId?: string }).authorRoleId, roles.astra);
         assert.equal((await readFile(join(root, scenario + "-verification-count"), "utf8")).trim(), "verified");
 
         const path = "/rooms/" + room.id;
@@ -336,7 +331,7 @@ async function verify() {
         assert.equal(checked.status,"idle",checked.taskState.pauseReason);
         assert(checked.events.some(e => e.kind === "work_proposed" && e.contentText === "Rechecked the exact selected diff"));
         // A subsequent ordinary wave still sees the unmerged result, even without a new Diff dispatch.
-        await api(path + "/messages",202,"POST",{text:"go"});
+        await api(path + "/messages",202,"POST",{text:"go",mode:"work"});
         const follow = await settled(room.id);
         assert.equal(follow.status,"paused",follow.taskState.pauseReason);
         assert.match(follow.taskState.pauseReason!, /重复提议已授权/);
@@ -357,6 +352,9 @@ async function verify() {
         }
       }
       assert.equal(done.taskState.organization?.phase, "done");
+      const briefing = done.events.find(e => e.kind === "briefing");
+      assert(briefing, "Astra acceptance must retain the briefing");
+      assert.equal((briefing.payload as { authorRoleId?: string }).authorRoleId, roles.astra);
     }
     const turns = (await readFile(join(root, "turns.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
     const reviewer = turns.find(({ tools }) => tools.includes("submit_audit"));
@@ -372,6 +370,7 @@ async function verify() {
     } finally { comparison.close(); }
     await assert.rejects(readFile(join(repo,"probe-marker")), {code:"ENOENT"});
     const change = turns.filter(t => t.scenario === "change");
+    assert(!turns.some(t => t.handle === "neon"), "Astra closes directly without a Neon narration turn");
     const auditTurn = change.find(t => t.tools.includes("submit_audit"));
     const acceptanceTurn = change.find(t => t.tools.includes("accept_result"));
     assert(auditTurn && acceptanceTurn && auditTurn.cwd !== acceptanceTurn.cwd);
@@ -379,7 +378,7 @@ async function verify() {
       assert.equal(t.mode,"edit");
       await assert.rejects(readFile(join(t.cwd,"output.txt")), {code:"ENOENT"});
     }));
-    console.log("PASS V9 diagnosis/POC/proposal, source ownership, independent review, same-tree acceptance changes, concurrent edits, revision fuse, and result recovery after Neon failure and daemon restart");
+    console.log("PASS V9 diagnosis/POC/proposal, source ownership, independent review, same-tree acceptance changes, concurrent edits, revision fuse, Astra direct closure with briefing, and result recovery after daemon restart");
   } finally {
     await daemon?.close();
     await rm(root, { recursive: true, force: true });

@@ -4,7 +4,7 @@ export interface DraftImage { id: string; name: string; mimeType: ImageMimeType;
 export interface DraftQuote { id: number; label: string }
 
 interface DraftState {
-  content: { text: string; reviewTaskHead?: string; recipient?: "team"; recipientRoleId?: string; quote?: DraftQuote };
+  content: { text: string; recipient?: "team"; recipientRoleId?: string; quote?: DraftQuote };
   images: DraftImage[];
   references: RoomFileReference[];
   phase?: "encoding" | "sending";
@@ -41,7 +41,7 @@ function readContent(id: string): DraftState["content"] {
   try {
     const saved = JSON.parse(localStorage.getItem(draftKey(id)) ?? "null");
     if (typeof saved?.text === "string") {
-      return { text: saved.text, reviewTaskHead: typeof saved.reviewTaskHead === "string" ? saved.reviewTaskHead : undefined,
+      return { text: saved.text,
         ...(Number.isSafeInteger(saved.quote?.id) && saved.quote.id > 0 && typeof saved.quote.label === "string" && { quote: saved.quote }),
         ...(saved.recipient === "team" ? { recipient: "team" } :
           typeof saved.recipientRoleId === "string" && { recipientRoleId: saved.recipientRoleId }) };

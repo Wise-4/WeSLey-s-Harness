@@ -83,7 +83,8 @@ async function fixture(root: string, role: string, reviewerRoleId: string) {
     })
     .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
       const prompt = params.prompt.map((block) => block.type === "text" ? block.text : "").join("");
-      const key = role === "astra" || role === "neon" ? taskRequest(prompt) : prompt.trimEnd().split(/\s/u).at(-1)!;
+      const rawKey = role === "astra" || role === "neon" ? taskRequest(prompt) : prompt.trimEnd().split(/\s/u).at(-1)!;
+      const key = rawKey === "STOP_FIXTURE" ? "STOP" : rawKey;
       const emit = (text: string, thought = false, id: string = sessionId) => client.notify(methods.client.session.update, { sessionId: id, update: {
         sessionUpdate: thought ? "agent_thought_chunk" : "agent_message_chunk", content: { type: "text", text },
       } });
@@ -99,11 +100,10 @@ async function fixture(root: string, role: string, reviewerRoleId: string) {
       });
       if (role === "neon" || role === "astra") {
         const { tools, call } = await turnTools(endpoint);
-        if (tools.includes("assign_astra")) {
-          await call("assign_astra", { background: "Deadline fixture", goal: key, constraints: [], preferences: "" });
-          if (key === "ABORT_ACTION") return { stopReason: "cancelled" };
-        } else if (tools.includes("begin_engineering")) {
+        if (tools.includes("begin_engineering")) {
+          assert.equal(role, "astra");
           await call("begin_engineering", { acceptance: [key], reviewerRoleId });
+          if (key === "ABORT_ACTION") return { stopReason: "cancelled" };
         } else if (tools.includes("assign_workers")) {
           const sample = join(cwd, "sample.txt");
           if (key === "TIMEOUT_WORKER") {
@@ -129,10 +129,7 @@ async function fixture(root: string, role: string, reviewerRoleId: string) {
           await call("submit_audit", auditResult(prompt, "Reviewed with no text chunk"));
         } else if (tools.includes("accept_result")) {
           await call("accept_result", { summary: "Approved with no text chunk" });
-        } else {
-          assert(prompt.includes("accepted result"));
-          await emit("Verified task completed");
-        }
+        } else assert.fail("Unexpected fixture stage for " + role);
       } else if (key === "SILENCE" || key === "STOP") {
         const cancelled = new Promise<void>((resolve) => {
           onCancel = async () => {
@@ -263,7 +260,7 @@ async function verify() {
       await configureTestRoom(daemon!.url, id, { neonRoleId, astraRoleId, subagentRoleIds: [], maxConcurrency: 10 });
       return "/rooms/" + id;
     };
-    const send = (path: string, text: string) => api(path + "/messages", { text });
+    const send = (path: string, text: string) => api(path + "/messages", { text, ...(!text.startsWith("@") && { mode: "work" }) });
     const snapshot = (path: string) => api<View>(path + "?diff=0");
     async function wait(path: string, ready: (view: View) => boolean = (view) => !view.hasActiveJob) {
       const end = Date.now() + deadlineMs + 10_000;
@@ -292,7 +289,7 @@ async function verify() {
     ]) await Promise.all(group.map(async (key) => {
       const path = await create(key);
       const setup = key === "INITIALIZE" || key === "ATTACH" || key === "CONFIGURE";
-      await send(path, `@${setup ? key.toLowerCase() : "worker"} ${key}`);
+      await send(path, `@${setup ? key.toLowerCase() : "worker"} ${key === "STOP" ? "STOP_FIXTURE" : key}`);
       const active = await wait(path, (view) => !!view.taskState.ownedProcessIds?.length &&
         (key !== "STOP" || view.liveTurns.some((turn) => turn.text === "STOP_READY")));
       const pids = active.taskState.ownedProcessIds!;
@@ -391,7 +388,7 @@ async function verify() {
     await send(actionAbort, "ABORT_ACTION");
     const aborted = await wait(actionAbort);
     expectPaused(aborted, /without an operator Stop/u);
-    assert.equal(aborted.taskState.organization?.phase, "neon");
+    assert.equal(aborted.taskState.organization?.phase, "astra");
     assert.equal(aborted.taskState.organization?.nodes.length, 1);
 
     const actionOnly = await create("Action only");
@@ -399,9 +396,9 @@ async function verify() {
     const completed = await wait(actionOnly);
     assert.equal(completed.taskState.organization?.phase, "done", completed.taskState.pauseReason);
     assert(completed.taskState.finalCommitSha);
-    assert.equal(completed.events.filter(({ kind, contentText }) => kind === "agent_message" && !contentText?.trim()).length, 5);
+    assert.equal(completed.events.filter(({ kind, contentText }) => kind === "agent_message" && !contentText?.trim()).length, 4);
     assert.equal(completed.taskState.organization?.engineering?.result?.summary, "Approved with no text chunk");
-    assert.equal(completed.taskState.organization?.briefing?.summary, "Verified task completed");
+    assert.equal(completed.taskState.organization?.briefing?.summary, "Approved with no text chunk");
 
     const blankWorker = await create("Blank worker");
     await send(blankWorker, "BLANK_WORKER");

@@ -164,24 +164,6 @@
 
 .mh-turn-duration { color: var(--faint); font: var(--fs-meta)/1.4 var(--mono); white-space: nowrap; }
 
-.mh-review-base {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin: 4px 8px;
-  padding: 2px 7px;
-  border-radius: var(--radius-xs);
-  color: var(--muted);
-  background: var(--accent-soft);
-  font-size: var(--fs-meta);
-}
-.mh-review-base-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
-.mh-review-base-actions .button { min-height: 22px; padding: 2px 7px; font-size: var(--fs-meta); }
-.mh-review-base .icon-button { width: 22px; height: 22px; }
-.mh-review-base[data-stale] { color: var(--danger); background: var(--danger-soft); }
-
 .mh-handle {
   max-width: 100%;
   overflow: hidden;

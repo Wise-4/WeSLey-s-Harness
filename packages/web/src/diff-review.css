@@ -64,6 +64,4 @@
 .mh-diff-review-note details { min-width: 0; color: var(--muted); font-size: var(--fs-meta); }
 .mh-diff-review-note summary { cursor: pointer; }
 .mh-diff-review-note .mh-diff-review-controls { flex-wrap: wrap; color: var(--muted); font-size: var(--fs-meta); }
-.mh-diff-review-heading small, .mh-diff-moved { color: var(--faint); font-size: var(--fs-meta); }
-.mh-diff-clear { margin-left: auto; min-height: 23px; padding: 2px 8px; font-size: var(--fs-meta); }
-.mh-diff-moved > summary { cursor: pointer; }
+.mh-diff-review-heading small { color: var(--faint); font-size: var(--fs-meta); }

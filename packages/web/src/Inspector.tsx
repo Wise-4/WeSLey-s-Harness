@@ -3,7 +3,7 @@ import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, use
   type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
 import { parsePatch, type PatchFile, type DiffSourceKind, type DiffSourceResult, type ExecutionNode, type GitSnapshot, type LocalBranches, type RoleProfile, type TaskCheckpoint } from "@myharness/shared";
 import { api, errorText, roomPath, workspacePath } from "./api.js";
-import { DiffReviewActions, PatchView, PersistentDiffReview, useDiffComments, usePersistentDiffReview, type DiffView } from "./DiffReview.js";
+import { PatchView, PersistentDiffReview, usePersistentDiffReview, type DiffView } from "./DiffReview.js";
 import { AgentHistory, ExecutionTree, NodeDetails, ParticipantDetails, roomParticipants, Verification } from "./LiveStage.js";
 import { MemorySourceBadges, memorySources } from "./MemorySourceBadges.js";
 import { readPreference, savePreference } from "./preferences.js";
@@ -375,7 +375,6 @@ interface StageProps {
   onModel(roleId: string): void;
   onClose(): void;
   roles: RoleProfile[];
-  onComposeReview(text: string): void;
   stageRequest?: StageRequest;
   busy: boolean;
   onRestored?(): void;
@@ -383,7 +382,7 @@ interface StageProps {
 
 const noNodes: ExecutionNode[] = [];
 
-function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, onLocateEvent, onOpenSource, onOpenMemory, onModel, onClose, roles, onComposeReview,
+function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, onLocateEvent, onOpenSource, onOpenMemory, onModel, onClose, roles,
   deliveryActions, stageRequest, busy, onRestored, onSend, onResume, onEndTask, onDiffVisible, onDelivery, plan, notices, onTop, onRecords }: StageProps) {
   const id = useId();
   const scroller = useRef<HTMLDivElement>(null);
@@ -439,7 +438,6 @@ function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, o
     setRemote(undefined);
     setRemoteError("");
   }
-  const legacyReview = useDiffComments(room.id);
   const taskDiff = room.diff && "patch" in room.diff ? room.diff : undefined;
   const taskError = room.diff && "error" in room.diff ? room.diff.error : undefined;
   const taskVersionId = taskDiff?.review?.id;
@@ -585,14 +583,10 @@ function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, o
         {tab === "diff" && value === "diff" && <DiffPanel key={(source === "branch" ? "branch:" + (branch ?? "") : source) + ":" + (source === "task" ? "task" : projectRoot ?? "")}
           files={files} error={activeError} loading={remoteLoading && !activeDiff}
           empty={empty} meta={sourceMeta} scroller={scroller}
-          actions={<>
-            <PersistentDiffReview archived={archived} review={persistentReview} version={version} files={files} taskBranch={task.taskBranch}
-              busy={busy || room.status !== "idle" || task.finalCommitSha !== version?.head ||
-                !!room.hasActiveJob || !!room.queue?.length || remoteLoading} onLocateEvent={onLocateEvent} />
-            {source === "task" && !archived && <DiffReviewActions files={files} review={legacyReview} onCompose={onComposeReview}
-              showAll={!!persistentReview.draft} stale={!!version && (!version.dispatchable || version.head !== task.finalCommitSha)} />}
-          </>}
-          review={source === "task" && !archived ? persistentReview.draft ?? legacyReview : undefined} sourcePicker={<DiffSourcePicker source={source} onSourceChange={setSource} hasTask={hasTask}
+          actions={<PersistentDiffReview archived={archived} review={persistentReview} version={version} files={files} taskBranch={task.taskBranch}
+            busy={busy || room.status !== "idle" || task.finalCommitSha !== version?.head ||
+              !!room.hasActiveJob || !!room.queue?.length || remoteLoading} onLocateEvent={onLocateEvent} />}
+          review={source === "task" && !archived ? persistentReview.draft : undefined} sourcePicker={<DiffSourcePicker source={source} onSourceChange={setSource} hasTask={hasTask}
             projects={projects} projectRoot={projectRoot} onProjectChange={changeProject}
             branches={branches} branch={branch} onBranchChange={setBranch} branchesError={branchesError}
             loading={remoteLoading} onRefresh={() => {

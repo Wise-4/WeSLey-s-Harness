@@ -112,7 +112,7 @@ function RoomTimeline({ room, roles, onCancelQueued, toolbar, appearance, workTo
   const { organization, team, mandateEpoch, taskSourceEventId, finalCommitSha, taskBranch } = room.taskState;
   const activeCard = organization?.decision;
   const astraRole = team && roleById.get(team.astraRoleId);
-  const partnerId = room.conversationRoleId ?? team?.neonRoleId ?? team?.astraRoleId;
+  const partnerId = room.conversationRoleId ?? team?.astraRoleId;
   const partner = partnerId && roleById.get(partnerId);
   const [accepted, setAccepted] = useState<DecisionInput>();
   const [submitting, setSubmitting] = useState(false);
@@ -200,11 +200,10 @@ function RoomTimeline({ room, roles, onCancelQueued, toolbar, appearance, workTo
       if (target && event.kind === "briefing" && linked.get(event.id)?.id === target.id) continue;
       const isAgent = event.kind === "agent_message";
       const role = roleById.get(event.actorId);
-      const neon = event.actorId === team?.neonRoleId || role?.handle === "neon";
       const astra = event.actorId === team?.astraRoleId || role?.handle === "astra";
       const direct = payload?.sideDiscussion || payload?.handoff || !payload?.instanceId && payload?.requestEventId !== undefined && directRequests.has(payload.requestEventId);
       const agentError = payload?.emptyFailure || payload?.stopReason && payload.stopReason !== "end_turn";
-      const brief = isAgent && neon && !direct && !agentError ? briefs.get(event.mandateEpoch) : undefined;
+      const brief = isAgent && !direct && !agentError ? briefs.get(event.mandateEpoch) : undefined;
       if (!focused && (event.kind === "human_message" && payload?.cardId ||
         brief?.has((event.contentText ?? "").trim()))) continue;
       const verification = event.kind === "commit_created" ||
@@ -424,8 +423,7 @@ function RoomTimeline({ room, roles, onCancelQueued, toolbar, appearance, workTo
   const background: LiveTurn[] = [];
   const foreground: LiveTurn[] = [];
   for (const turn of room.liveTurns) {
-    const inBackground = turn.nodeId &&
-      !organization?.nodes.some(node => node.id === turn.nodeId && node.tier === "neon");
+    const inBackground = !!turn.nodeId;
     (inBackground ? background : foreground).push(turn);
   }
   const controls = useMemo<AnswerControls>(() => ({

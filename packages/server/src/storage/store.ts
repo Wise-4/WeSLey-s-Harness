@@ -120,6 +120,11 @@ type RoleRow = Omit<RoleProfile, "avatar" | "isolateHostPlugins" | "acpArgs" | "
 };
 type RoomRow = Omit<RoomRecord, "taskState"> & { taskStateJson: string };
 type EventRow = Omit<RoomEvent, "contentText" | "payload"> & { contentText: string | null; payloadJson: string | null };
+type StoredOrganization = Omit<NonNullable<TaskState["organization"]>, "phase" | "resumePhase"> & {
+  phase?: string;
+  resumePhase?: string;
+};
+type StoredTaskState = Omit<TaskState, "organization"> & { organization?: StoredOrganization };
 type SessionRow = Omit<RoomRoleSessionRecord, "acpSessionId" | "cwd" | "override" | "lastSeenEventId" | "routingContext"> & {
   acpSessionId: string | null;
   cwd: string | null;
@@ -238,6 +243,7 @@ export class Store {
         if (needsRoomSearchBackfill) this.db.exec(backfillRoomSearch);
         this.db.prepare(`INSERT INTO workspaces (id, name, repo_root, default_branch, created_at)
           VALUES (?, ?, ?, '', 0) ON CONFLICT (id) DO NOTHING`).run(globalMemoryWorkspace, globalMemoryWorkspace, globalMemoryWorkspace);
+        this.normalizeLegacyNeonState();
       });
     } catch (error) {
       this.db.close();
@@ -601,6 +607,89 @@ export class Store {
         taskState.worktreePath ?? null, taskState.baseCommitSha ?? null, JSON.stringify(taskState), updatedAt, id);
   }
 
+  private normalizeLegacyNeonState(): void {
+    const rooms = this.all<{ id: string; status: RoomRecord["status"]; taskStateJson: string; mandateEpoch: number }>(
+      `SELECT id, status, task_state_json AS taskStateJson, mandate_epoch AS mandateEpoch FROM rooms
+       WHERE json_extract(task_state_json, '$.organization.phase') = 'neon'
+          OR json_extract(task_state_json, '$.organization.resumePhase') = 'neon'`);
+    for (const row of rooms) {
+      const state = JSON.parse(row.taskStateJson) as StoredTaskState;
+      const org = state.organization;
+      if (!org) continue;
+      let retired = false;
+      if (org.phase === "neon") {
+        org.phase = "done";
+        delete org.resumePhase;
+        delete org.decision;
+        retired = true;
+      } else if (org.resumePhase === "neon") {
+        if (org.phase === "decision" && state.mainline?.authorization?.status === "active" && !org.engineering?.result) {
+          org.resumePhase = "astra";
+        } else {
+          if (org.phase === "decision") {
+            org.phase = "done";
+            delete org.decision;
+            retired = true;
+          }
+          delete org.resumePhase;
+        }
+      }
+      if (!retired) {
+        this.statement("UPDATE rooms SET task_state_json = ? WHERE id = ?").run(JSON.stringify(state), row.id);
+        continue;
+      }
+      state.mandateEpoch = (state.mandateEpoch ?? row.mandateEpoch) + 1;
+      if (state.mainline?.authorization?.status === "active") {
+        state.mainline = { ...state.mainline, authorization: { ...state.mainline.authorization,
+          status: org.engineering?.result ? "completed" : "withdrawn" } };
+      }
+      const protectedProcess = !!state.processCheck || !!state.ownedProcessIds?.length;
+      if (protectedProcess) state.inboxGroup = "decision";
+      else {
+        state.inboxGroup = state.finalCommitSha && state.finalCommitSha !== state.deliveredTaskSha ? "merge" : "idle";
+        delete state.pauseReason;
+      }
+      this.statement("UPDATE rooms SET status = ?, mandate_epoch = ?, task_state_json = ? WHERE id = ?")
+        .run(protectedProcess ? row.status : "idle", state.mandateEpoch, JSON.stringify(state), row.id);
+    }
+    const queued = this.all<{ id: string; inputJson: string; neonRoleId: string | null }>(
+      `SELECT q.id, q.input_json AS inputJson, json_extract(r.task_state_json, '$.team.neonRoleId') AS neonRoleId
+       FROM room_message_queue q JOIN rooms r ON r.id = q.room_id
+       WHERE json_extract(q.input_json, '$.queuedRoute.kind') = 'neon'
+          OR json_type(q.input_json, '$.queuedTarget.plan') IS NOT NULL
+          OR json_type(q.input_json, '$.queuedTarget.revision') IS NOT NULL
+          OR (json_extract(q.input_json, '$.queuedRoute.kind') = 'direct'
+              AND json_extract(q.input_json, '$.mode') = 'work'
+              AND json_extract(q.input_json, '$.queuedRoute.roleId') = json_extract(r.task_state_json, '$.team.neonRoleId'))`);
+    for (const row of queued) {
+      const input = JSON.parse(row.inputJson) as Record<string, unknown>;
+      const queuedRoute = input.queuedRoute;
+      if (!queuedRoute || typeof queuedRoute !== "object" || Array.isArray(queuedRoute)) continue;
+      const route = queuedRoute as Record<string, unknown>;
+      const queuedTarget = input.queuedTarget && typeof input.queuedTarget === "object" && !Array.isArray(input.queuedTarget)
+        ? input.queuedTarget as Record<string, unknown> : undefined;
+      const legacyRoute = route.kind === "neon";
+      const legacyWork = route.kind === "direct" &&
+        (queuedTarget?.plan === true || (input.mode === "work" && route.roleId === row.neonRoleId));
+      if (legacyRoute) input.queuedRoute = { kind: "direct", roleId: route.roleId };
+      if (legacyRoute || legacyWork) {
+        input.mode = "consult";
+        delete input.proposal;
+        delete input.proposalRef;
+        delete input.handoff;
+        delete input.reviewTaskHead;
+        const existing = input.queuedConversation && typeof input.queuedConversation === "object"
+          ? input.queuedConversation as Record<string, unknown> : undefined;
+        input.queuedConversation = { selected: existing?.selected ?? null, access: "readonly" };
+      }
+      if (queuedTarget) {
+        if (typeof queuedTarget.taskSourceEventId === "number") input.queuedTarget = { taskSourceEventId: queuedTarget.taskSourceEventId };
+        else delete input.queuedTarget;
+      }
+      this.statement("UPDATE room_message_queue SET input_json = ? WHERE id = ?").run(JSON.stringify(input), row.id);
+    }
+  }
+
   setRoomArchived(id: string, archivedAt: number | null, updatedAt: number): void {
     this.statement("UPDATE rooms SET archived_at = ?, updated_at = ? WHERE id = ?").run(archivedAt, updatedAt, id);
   }
@@ -667,11 +756,6 @@ export class Store {
     if (event.kind === "human_message" || event.kind === "agent_message") this.onKnowledgeChange?.();
     if (event.kind!=="context_prepared" && event.kind!=="agent_silent") this.tasks.onPending?.();
     return decodeEvent(row);
-  }
-
-  listEvents(roomId: string, afterId = 0): RoomEvent[] {
-    return this.all<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND id > ? ORDER BY id`, roomId, afterId)
-      .map(decodeEvent);
   }
 
   listRoomEventsByKind(roomId: string, kind: RoomEventKind): RoomEvent[] {
@@ -920,16 +1004,6 @@ export class Store {
         SELECT 1 FROM events AS reply WHERE reply.room_id=p.room_id AND reply.id>p.id AND reply.kind='agent_message'
         AND json_extract(reply.payload_json,'$.turnId')=json_extract(p.payload_json,'$.turnId')
         AND json_extract(reply.payload_json,'$.stopReason') <> 'provider_error') ORDER BY p.id`,roomId,afterId,source);
-  }
-
-  intakeMayHaveWritten(roomId: string, taskSourceEventId: number): boolean {
-    return !!this.get(`SELECT 1 FROM events p WHERE p.room_id=? AND p.kind='context_prepared'
-      AND json_extract(p.payload_json,'$.taskSourceEventId')=? AND json_extract(p.payload_json,'$.tier')='neon'
-      AND json_extract(p.payload_json,'$.access')='edit' AND NOT EXISTS (
-        SELECT 1 FROM events r WHERE r.room_id=p.room_id AND r.id>p.id AND r.kind='agent_message'
-          AND json_extract(r.payload_json,'$.turnId')=json_extract(p.payload_json,'$.turnId')
-          AND json_extract(r.payload_json,'$.mayHaveWritten')=0
-      ) LIMIT 1`, roomId, taskSourceEventId);
   }
 
   workProposal(room: RoomRecord): RoomEvent | undefined {
@@ -1225,11 +1299,6 @@ export class Store {
     return row.id;
   }
 
-  searchMemory(workspaceId: string, query: string, limit = 10): MemoryHit[] {
-    return this.searchScopedMemory({ workspaceId }, query, "workspace", limit)
-      .map(({ scope, docId, sectionId, sectionPath, ...hit }) => hit);
-  }
-
   private knowledgeRows(context: MemoryContext, scope: MemoryScopeFilter, limit: number, offset: number,
     archive: "active" | "archived" | "all" = "active"): KnowledgeDocRow[] {
     const visible = visibleMemory(context, scope, "doc");
@@ -1245,12 +1314,6 @@ export class Store {
 
   listKnowledgeIndex(context: MemoryContext, scope: MemoryScopeFilter, limit = 20, offset = 0): KnowledgeDocIndex[] {
     return this.knowledgeRows(context, scope, limit, offset).map(decodeKnowledgeIndex);
-  }
-
-  knowledgeArchiveCandidates(before: number, workspaceId?: string) {
-    return this.all<{ docId: string; title: string; workspaceId: string }>(`SELECT doc.id AS docId, doc.title, doc.workspace_id AS workspaceId
-      FROM knowledge_docs AS doc WHERE doc.archived_at IS NULL AND doc.updated_at < ? AND doc.id NOT LIKE '${memoryProfileDocPrefix}%'
-      ${workspaceId ? "AND doc.workspace_id = ?" : ""} ORDER BY doc.updated_at, doc.id`, before, ...(workspaceId ? [workspaceId] : []));
   }
 
   knowledgeArchivePool(workspaceId?: string) {

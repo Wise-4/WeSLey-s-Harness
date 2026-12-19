@@ -90,7 +90,7 @@ async function verify(root: string) {
     };
     const enteredWriter = (event: View["events"][number]) =>
       event.kind === "context_prepared" && (event.payload as { checkout: string }).checkout === "task";
-    const start = (path: string) => request(path + "/messages", { text: "Fixture change" }, 202);
+    const start = (path: string) => request(path + "/messages", { text: "Fixture change", mode: "work" }, 202);
     const wait = async (path: string, ready: (state: View) => boolean): Promise<View> => {
       const until = Date.now() + 45_000;
       for (;;) {

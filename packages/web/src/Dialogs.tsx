@@ -21,7 +21,7 @@ export type DialogRequest =
   | { kind: "endTask"; room: RoomSummary; input: import("@myharness/shared").EndTaskInput }
   | { kind: "roles"; roleId?: string }
   | { kind: "renameRoom" | "deleteRoom"; room: RoomSummary }
-  | { kind: "team"; room?: RoomSummary; takeoverProposalId?: number }
+  | { kind: "team"; room?: RoomSummary }
   | { kind: "override" | "deleteRole"; roleId: string };
 
 export interface DialogsProps {
@@ -37,7 +37,7 @@ export interface DialogsProps {
   onRenameRoom(roomId: string, title: string): Promise<void>;
   onDeleteRoom(roomId: string): Promise<void>;
   onDetachProcesses(roomId: string, acknowledgement: PreviousProcessAcknowledgement): Promise<void>;
-  onSaveTeam(roomId: string, team: TeamConfig, takeoverProposalId?: number): Promise<void>;
+  onSaveTeam(roomId: string, team: TeamConfig): Promise<void>;
   onSaveWorkspace(workspaceId: string, input: WorkspaceUpdateInput): Promise<void>;
   onHistoryArchived(): void;
   onDeleteWorkspace(workspace: Workspace): Promise<void>;
@@ -247,8 +247,7 @@ function DialogView({ dialog, roles, presets, workspaces, workspace, room, onClo
   }
 
   if (dialog.kind === "team") return <Modal title="团队配置" context={dialog.room?.title} actions={actions}>
-    <TeamSettings room={room?.id === dialog.room?.id ? room : dialog.room} roles={roles} actions={actions} onSave={onSaveTeam}
-      takeoverProposalId={dialog.takeoverProposalId} />
+    <TeamSettings room={room?.id === dialog.room?.id ? room : dialog.room} roles={roles} actions={actions} onSave={onSaveTeam} />
   </Modal>;
 
   if (dialog.kind === "roles") {

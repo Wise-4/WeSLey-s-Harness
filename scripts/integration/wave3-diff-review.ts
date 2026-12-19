@@ -53,12 +53,15 @@ async function peer(role: string) {
     const prompt = params.prompt.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
     const request = taskRequest(prompt);
     const baseline = request.includes(secondTask) ? fixed : original;
-    if (tools.includes("assign_astra")) {
-      assert.equal(role, "neon");
-      assert.equal(content, baseline);
-      assert(!request.includes(fixNote));
-      await call("assign_astra", { background: "Prepare the review fixture", goal: "Write first revision", constraints: [], preferences: "" });
-    } else if (tools.includes("begin_engineering")) {
+    if (tools.includes("begin_engineering")) {
+      assert.equal(role, "astra");
+      const remediation = request.includes(fixNote) || request.includes(rewrittenNote) || request.includes(noChangeNote);
+      if (remediation) {
+        assert.equal(content, request.includes(noChangeNote) ? fixed : first);
+      } else {
+        assert.equal(content, baseline);
+        assert(!request.includes(fixNote));
+      }
       const { neonRoleId } = roster(prompt);
       await call("begin_engineering", { acceptance: [request], reviewerRoleId: neonRoleId });
     } else if (tools.includes("assign_workers")) {
@@ -90,9 +93,7 @@ async function peer(role: string) {
     } else if (tools.includes("accept_result")) {
       assert.equal(role, "astra");
       await call("accept_result", { summary: "Verified the fixture" });
-    } else {
-      assert(prompt.includes("communicating an accepted result"));
-    }
+    } else assert.fail("Unexpected fixture stage");
     await client.notify(methods.client.session.update, { sessionId,
       update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Finished fixture stage" } } });
     return { stopReason: "end_turn" };
@@ -171,7 +172,7 @@ async function verify() {
     const other = `/rooms/${otherId}`;
     const endpoint = path + "/diff-review";
     const dispatch = endpoint + "/dispatch";
-    await api(path + "/messages", 202, "POST", { text: "Prepare first revision" });
+    await api(path + "/messages", 202, "POST", { text: "Prepare first revision", mode: "work" });
     const opening = (await complete(path)).taskState;
     const { finalCommitSha: firstHead, taskBranch, worktreePath: cwd } = opening;
     assert(firstHead && taskBranch && cwd);
@@ -244,9 +245,10 @@ async function verify() {
       try {
         const page = await browser.newPage({ viewport: { width: 1380, height: 850 } });
         page.setDefaultTimeout(10_000);
+        const legacyDraftKey = `myharness.diff-comments.${roomId}`;
         await page.addInitScript(({ key, comment }) => {
           if (!sessionStorage.getItem(key)) sessionStorage.setItem(key, JSON.stringify([comment]));
-        }, { key: `myharness.diff-comments.${roomId}`, comment: {
+        }, { key: legacyDraftKey, comment: {
           anchor: { path: filename, side: "after", line: 1, code: "export const answer = 2;" }, body: legacyNote,
         } });
         const errors: Error[] = [];
@@ -267,19 +269,17 @@ async function verify() {
         await openRoom(roomId);
         const stage = page.getByRole("region", { name: "Diff 审查", exact: true });
         await stage.getByText(limitNote + "。", { exact: true }).waitFor();
-        const drafts = page.getByRole("region", { name: "Diff 批注草稿" });
-        const compose = drafts.getByRole("button", { name: "填入消息" });
-        await drafts.getByText(legacyNote, { exact: true }).waitFor();
-        assert(await compose.isEnabled());
+        const legacyDrafts = page.getByRole("region", { name: "Diff 批注草稿" });
+        assert.equal(await legacyDrafts.count(), 0, "Legacy sessionStorage drafts must not render");
+        assert.equal(await page.getByText(legacyNote, { exact: true }).count(), 0);
+        await page.evaluate((key) => sessionStorage.removeItem(key), legacyDraftKey);
         const refresh = page.getByRole("button", { name: "刷新 Diff" });
         await writeFile(join(cwd, filename), first + "// edited outside the browser\n");
         await refresh.click();
         await stage.getByText("旧版未交办", { exact: true }).waitFor();
-        assert(await compose.isDisabled());
         await writeFile(join(cwd, filename), first);
         await refresh.click();
         await stage.getByRole("button", { name: "交办整改（1）" }).waitFor();
-        assert(await compose.isEnabled());
         const gitHeaders = page.getByRole("button", { name: "Git 文件头" });
         const rawPath = page.locator(".mh-inspector-patch").getByText(/^diff --git /u);
         await gitHeaders.waitFor();
@@ -296,6 +296,9 @@ async function verify() {
         const saved = page.waitForResponse((response) => response.url().endsWith(endpoint) && response.request().method() === "POST");
         await page.getByRole("button", { name: "保存批注" }).click();
         assert.equal((await saved).status(), 201);
+        await stage.getByText(fixNote, { exact: true }).waitFor();
+        assert.equal(await page.evaluate((key) => sessionStorage.getItem(key), legacyDraftKey), null,
+          "Diff notes must persist only in SQLite");
         const delegate = page.getByRole("button", { name: "交办整改（2）" });
         await delegate.waitFor();
         const before = await notes(path);
@@ -367,8 +370,8 @@ async function verify() {
         await row.locator("summary").click();
         await row.getByText("export const answer = 2;", { exact: true }).waitFor();
         await row.getByText("export const answer = 3;", { exact: true }).waitFor();
-        assert(await compose.isDisabled());
-        await drafts.getByText(legacyNote, { exact: true }).waitFor();
+        assert.equal(await legacyDrafts.count(), 0);
+        assert.equal(await page.getByText(legacyNote, { exact: true }).count(), 0);
         const resolved = page.waitForResponse((response) => response.url().endsWith(resolve));
         await row.getByRole("button", { name: "核销批注" }).click();
         assert.equal((await resolved).status(), 200);
@@ -379,9 +382,11 @@ async function verify() {
         await page.getByRole("tab", { name: "变更" }).click();
         await stage.getByText("1 条已核销", { exact: true }).waitFor();
         await stage.getByText("1 条未处理", { exact: true }).waitFor();
+        assert.equal(await legacyDrafts.count(), 0);
+        assert.equal(await page.getByText(legacyNote, { exact: true }).count(), 0);
         await openRoom(otherId);
         assert.equal(await stage.count(), 0);
-        assert.equal(await drafts.count(), 0);
+        assert.equal(await legacyDrafts.count(), 0);
         assert.deepEqual(errors, []);
       } finally { await browser.close(); }
     } finally { await server.close(); }
@@ -415,7 +420,7 @@ async function verify() {
     await api(path + "/task/reset", 200, "POST", {});
     assert.equal((await notes(path)).length, 3);
     await api(dispatch, 409, "POST", selection);
-    await api(other + "/messages", 202, "POST", { text: secondTask });
+    await api(other + "/messages", 202, "POST", { text: secondTask, mode: "work" });
     await complete(other);
     const secondVersion = await taskDiff(other);
     const rewritten = await api<DiffReviewNote>(other + "/diff-review", 201, "POST", {

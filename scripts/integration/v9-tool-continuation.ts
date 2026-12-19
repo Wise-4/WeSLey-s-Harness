@@ -29,7 +29,9 @@ async function peer(root: string, handle: string) {
     const r = await fetch(url, {method:"POST",headers:{"content-type":"application/json",accept:"application/json, text/event-stream"},
       body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name,arguments:input}})});
     assert.equal(r.status, 200);
-    return (await r.json() as {result:{isError?:boolean;content:unknown[]}}).result;
+    const reply = await r.json() as {result?:{isError?:boolean;content:unknown[]};error?:unknown};
+    assert(reply.result, JSON.stringify(reply.error));
+    return reply.result;
   }
   await agent().onRequest(methods.agent.initialize, ({params}) => ({protocolVersion:params.protocolVersion,agentCapabilities:{mcpCapabilities:{http:true}}}))
     .onRequest(methods.agent.session.new, ({params}) => {
@@ -62,7 +64,8 @@ async function peer(root: string, handle: string) {
         await deny(true); // A continuation cannot approve even a normally permitted external command.
         assert((await call("upsert_memory_entry",{target:"facts",key:"test",section:"Pinned",action:"upsert",content:"not evidence",reason:"fixture"})).isError);
         if(scenario==="deny") {
-          assert((await call("assign_astra",{background:"x",goal:"y",constraints:[],preferences:""})).isError);
+          const reviewerRoleId = await readFile(join(root,"reviewer"),"utf8");
+          assert((await call("explore",{tasks:[{roleId:reviewerRoleId,task:"Retry denied recovery"}]})).isError);
         }
         await emit(answer);return {stopReason:"end_turn"};
       }
@@ -105,7 +108,8 @@ async function peer(root: string, handle: string) {
           provenance:{kind:"explicit",sourceEventId:source,quote:"Verify evidence A."},reason:"Fixture operator preference"})).isError);
       }
       if (scenario==="dispatch") {
-        assert(!(await call("assign_astra",{background:"checked",goal:"diagnose",constraints:[],preferences:""})).isError);
+        const reviewerRoleId = await readFile(join(root,"reviewer"),"utf8");
+        assert(!(await call("begin_engineering",{acceptance:["Verify evidence A."],reviewerRoleId})).isError);
       }
       if (scenario==="unrelated") {await emit("already started");return {stopReason:"cancelled"};}
       if (scenario==="emptyNoTools") return {stopReason:"end_turn"};
@@ -170,8 +174,8 @@ async function verify() {
       const warmup=scenario==="cancel" ? await api<{id:number}>(path+"/messages",{text:"@astra REFERENCE_FROM_ORIGINAL CASE:anchor",mode:"consult",
         fileReferences:[{source:"repo",path:"proof.txt"}]}) : undefined;
       if (warmup) await until(async()=>!(await api<View>(path)).hasActiveJob?true:undefined,"Original consultation did not finish");
-      await api(path+"/messages",{text:(consult||scenario==="write"?"@astra ":"")+request(scenario),
-        mode:scenario==="write"?"work":consult?"consult":undefined});
+      await api(path+"/messages",{text:(consult||scenario==="write"?"@astra ":scenario==="neonWrite"?"@neon ":"")+request(scenario),
+        mode:scenario==="write"||scenario==="dispatch"?"work":consult?"consult":undefined});
       if(scenario.startsWith("stop")){
         await until(async()=>(await trail(scenario)).some(e=>e.step===(scenario==="stop"?"waiting":"continue"))?true:undefined,"Fixture never reached Stop");
         await api(path+"/stop",{});
@@ -200,15 +204,28 @@ async function verify() {
         assert.equal(recovered.length,1,scenario);
         assert.equal(new Set(prompts.map(e=>e.sessionId)).size,1,scenario);
         assert.equal(new Set(prompts.map(e=>e.handle)).size,1,scenario);
-        assert.equal(response.actorId,consult?ids.astra:ids.neon);
+        assert.equal(response.actorId,ids.astra);
         assert.equal(p.toolRecovery?.reason,scenario==="readFailed"?"tools_failed":"tool_denied");
         assert.equal(p.toolRecovery?.firstStopReason,scenario==="cancel"?"cancelled":"end_turn");
       }else {assert.equal(recovered.length,0,scenario);assert.equal(p.toolRecovery,undefined,scenario);}
       if(["deny","cancel","normal","readFailed"].includes(scenario)) {assert.equal(response.contentText,scenario==="cancel"?"已核对本地材料。\n\n"+answer:answer);assert.equal(p.stopReason,"end_turn");}
       else if (scenario === "neonWrite") assert.equal(p.stopReason,"end_turn");
       else assert.notEqual(p.stopReason,"end_turn",scenario);
-      if(scenario==="double") assert.match(settled.taskState.pauseReason!,/仍未取得完整答复/);
-      if(scenario==="dispatch") assert.equal(settled.taskState.organization?.phase,"neon");
+      if(scenario==="double") {
+        const paused = settled.events.findLast(e => e.kind === "paused" && typeof e.contentText === "string" &&
+          (e.payload as {sideDiscussion?:boolean} | undefined)?.sideDiscussion === true && /仍未取得完整答复/.test(e.contentText));
+        assert(paused, "double must report the incomplete reply in a side-discussion paused event");
+        assert.equal(settled.taskState.organization, undefined);
+      }
+      if(scenario==="dispatch") {
+        assert.equal(settled.status,"paused");
+        assert.equal(settled.taskState.organization?.phase,"astra");
+        assert.equal(settled.taskState.organization?.engineering?.stage,"understand");
+        assert.equal(settled.taskState.worktreePath,undefined);
+        assert.equal(prompts.length,1,"dispatch must not replay the original prompt");
+        assert.equal(prompts[0]!.step,"original");
+        assert.equal(recovered.length,0,"dispatch must not enter tool recovery");
+      }
       if(scenario==="memory") assert.equal(settled.events.filter(e=>e.kind==="memory.updated").length,1);
       if(scenario==="write"){
         assert.equal(prompts.filter(e=>e.step==="original").length,2); // Authorized begin, then exactly one implementation write
@@ -217,7 +234,7 @@ async function verify() {
       if(scenario.startsWith("stop")) assert.equal(p.stopReason,"cancelled");
       assert(!settled.events.some(e=>e.kind==="technical_result"),scenario);
     }
-    console.log("PASS writable user conversations, persisted direct writes, bounded text-only recovery, Stop, and no replay after dispatch, memory or host-side writes");
+    console.log("PASS writable user and explicit Neon conversations, persisted direct writes, bounded text-only recovery, Stop, and no replay after dispatch, memory or host-side writes");
   } finally {
     try {await daemon?.close();} finally {
       await rm(root,{recursive:true,force:true});

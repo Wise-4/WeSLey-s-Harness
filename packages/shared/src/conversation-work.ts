@@ -103,8 +103,3 @@ export function parseWorkIntent(raw: string, context: WorkIntentContext = {}): W
 export function conversationApproval(text: string): boolean {
   return parseWorkIntent(text).kind === "authorize";
 }
-
-export function explicitWorktree(text: string): string | undefined {
-  const intent = parseWorkIntent(text.trim().replace(address, ""));
-  return intent.kind === "authorize" ? intent.worktree : undefined;
-}

@@ -460,49 +460,6 @@ function formatImport(result: KnowledgeImportResult): string {
   return `新增 ${result.imported} · 更新 ${result.updated} · 未变 ${result.unchanged} · 清理 ${result.deleted}`;
 }
 
-function ArchiveIndexSearch() {
-  const [path, setPath] = useState(() => localStorage.getItem("myharness.v8.archive") ?? "");
-  const [query, setQuery] = useState("");
-  const [hits, setHits] = useState<Array<{ roomId: string; title: string; actorType: string; createdAt: number; content: string }>>();
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-  async function search(event: FormEvent) {
-    event.preventDefault();
-    if (!query.trim()) return;
-    setBusy(true); setError(""); setHits(undefined);
-    try {
-      if (path.trim()) localStorage.setItem("myharness.v8.archive", path.trim());
-      const result = await api<{ hits: typeof hits }>("/maintenance/archive-query", {
-        body: { ...(path.trim() && { path: path.trim() }), query: query.trim() },
-      });
-      setHits(result.hits ?? []);
-    } catch (cause) { setError(errorText(cause)); }
-    finally { setBusy(false); }
-  }
-  return <details className="mh-memory-archive-index">
-    <summary>独立归档索引</summary>
-    <p className="harness-dialog-hint">只读查询 V8 离线索引。留空使用受控数据目录的 <code>archives/v8.sqlite</code>。原件不进入当前工作区记忆，也不会出现在默认目录。</p>
-    <form className="mh-memory-form" onSubmit={(event) => void search(event)}>
-      <input className="field harness-mono" aria-label="归档索引路径" placeholder="默认 archives/v8.sqlite" value={path}
-        onChange={(event) => setPath(event.currentTarget.value)} disabled={busy} />
-      <input className="field" aria-label="归档检索词" placeholder="按需检索旧会话" value={query}
-        onChange={(event) => setQuery(event.currentTarget.value)} disabled={busy} />
-      <button type="submit" className="button secondary" disabled={busy || !query.trim()}>
-        <Search size={15} aria-hidden="true" /> 查询
-      </button>
-    </form>
-    {error && <p className="harness-dialog-error" role="alert">{error}</p>}
-    {hits && <ul className="mh-memory-results" aria-label="独立归档结果">
-      {hits.map((hit, index) => <li key={hit.roomId + ":" + hit.createdAt + ":" + index}>
-        <div className="mh-memory-result-heading"><strong>{hit.title}</strong><time dateTime={new Date(hit.createdAt).toISOString()}>{dateFormat.format(hit.createdAt)}</time></div>
-        <p>{hit.content}</p>
-        <div className="mh-memory-result-footer"><span>{hit.actorType === "human" ? "操作者" : "Agent"} · 只读归档</span></div>
-      </li>)}
-      {!hits.length && <li className="mh-memory-status">没有匹配的归档记录。</li>}
-    </ul>}
-  </details>;
-}
-
 export function MemorySearch({ workspace, rooms, roomId, onClose, onOpen }: {
   workspace: Workspace;
   rooms: RoomSummary[];
@@ -706,7 +663,6 @@ export function MemorySearch({ workspace, rooms, roomId, onClose, onOpen }: {
     </header>
     <div className="mh-memory-body">
       <MemoryProfiles workspaceId={workspace.id} onSaved={refreshList} />
-      <ArchiveIndexSearch />
       <div className="mh-memory-tabs" role="tablist" aria-label="记忆范围">
         {scopes.map((item, index) => <button key={item} type="button" role="tab" id={`${viewId}-${item}`}
           aria-selected={scope === item} aria-controls={viewId} tabIndex={scope === item ? 0 : -1}

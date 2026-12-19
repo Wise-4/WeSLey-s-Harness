@@ -89,9 +89,7 @@ async function peer(root: string) {
       const { tools, call } = await turnTools(endpoint);
       const prompt = params.prompt.flatMap(part => part.type === "text" ? [part.text] : []).join("");
       const test = (arg: string) => ({ command: process.execPath, args: ["check.cjs", arg] });
-      if (tools.includes("assign_astra")) {
-        await call("assign_astra", { background: "Workspace setup", goal: scene, constraints: [], preferences: "" });
-      } else if (tools.includes("begin_engineering")) {
+      if (tools.includes("begin_engineering")) {
         await call("begin_engineering", { acceptance: [scene], reviewerRoleId: worker });
       } else if (tools.includes("submit_audit")) {
         for (const path of envFiles) await assert.rejects(read(join(cwd, path)), { code: "ENOENT" });
@@ -108,7 +106,7 @@ async function peer(root: string) {
         } else {
           await call("report", { summary: "All workers ready", test: test(scene === "parallel" ? "pair" : "single") });
         }
-      } else if (!prompt.includes("communicating an accepted result")) {
+      } else {
         const file = /Write ((?:one|two)\.txt)\n\n\{"planItemKey":/u.exec(prompt)?.[1];
         assert(file);
         const config = await controlAt(root);
@@ -196,7 +194,7 @@ async function verify(root: string) {
       const room = (await api<{ id: string }>(ws + "/rooms", 201, "POST", { title: input.scene })).id;
       const path = "/rooms/" + room;
       await api(path, 200, "PATCH", { team: { neonRoleId, astraRoleId, subagentRoleIds: [worker], maxConcurrency: 2 } });
-      await api(path + "/messages", 202, "POST", { text: input.scene });
+      await api(path + "/messages", 202, "POST", { text: input.scene, mode: "work" });
       return path;
     };
     async function wait(path: string, label: string, ready: (view: View) => boolean) {

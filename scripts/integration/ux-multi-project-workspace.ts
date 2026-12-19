@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { DatabaseSync } from "node:sqlite";
 import { startDaemon } from "../../packages/server/src/index.js";
 import { RoomRuntime } from "../../packages/server/src/runtime/room-runtime.js";
 import { Store, type RoomRecord, type WorkspaceRecord } from "../../packages/server/src/storage/store.js";
@@ -14,7 +13,6 @@ import { McpBridge } from "../../packages/server/src/transport/mcp-bridge.js";
 
 const run = promisify(execFile);
 const git = async (cwd: string, ...args: string[]) => (await run("git", args, { cwd, windowsHide: true })).stdout.trimEnd();
-const hashFile = async (path: string) => createHash("sha256").update(await readFile(path)).digest("hex");
 
 async function repository(root: string, name: string, content: string): Promise<string> {
   const path = join(root, name);
@@ -183,7 +181,7 @@ async function main(): Promise<void> {
 
     const oldUnfinished = randomUUID();
     const oldUnfinishedState = { roomId: oldUnfinished, mandateEpoch: 0, inboxGroup: "decision" as const,
-      organization: { phase: "neon" as const, request: "暂停待决定", nodes: [], revisionCount: 0, sourceEventIds: [] } };
+      organization: { phase: "astra" as const, request: "暂停待决定", nodes: [], revisionCount: 0, sourceEventIds: [] } };
     const seed = new Store(join(data, "data.sqlite"));
     try {
       seed.createRoom({ id: oldUnfinished, workspaceId: created.id, projectRoot: first, title: "暂停待决定",
@@ -205,7 +203,7 @@ async function main(): Promise<void> {
     });
     const paused = await request<RoomRecord>(`/rooms/${oldUnfinished}?diff=0`);
     assert.equal(paused.archivedAt != null, true);
-    assert.equal(paused.taskState.organization?.phase, "neon", "explicit paused archive preserves task state");
+    assert.equal(paused.taskState.organization?.phase, "astra", "explicit paused archive preserves task state");
     const activeExperience = await request<{ cases: Array<{ roomId: string }> }>("/memory/cases?workspaceId=" + created.id);
     assert.equal(activeExperience.cases.some(({ roomId }) => roomId === oldUnfinished), false, "archived work experience is hidden by default");
     const archivedExperience = await request<{ cases: Array<{ roomId: string; archived: boolean }> }>(
@@ -237,44 +235,9 @@ async function main(): Promise<void> {
     assert.equal((await searchFor("archived")).hits.length >= 1, true, "archived search finds archived notes");
     assert.equal((await searchFor("all")).hits.length >= 1, true, "all search includes archived notes on demand");
     await request(`/memory/docs/${note.docId}/restore?workspaceId=${created.id}`, "POST", 200);
+    await request("/maintenance/archive-query", "POST", 404, { query: "公开简报" });
 
-    // V8 offline index: synthetic read-only source, public dialogue only.
-    const v8Path = join(root, "v8.sqlite");
-    const v8 = new DatabaseSync(v8Path);
-    v8.exec(`CREATE TABLE rooms (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at INTEGER NOT NULL);
-      CREATE TABLE events (id INTEGER PRIMARY KEY, room_id TEXT NOT NULL, kind TEXT NOT NULL, actor_type TEXT NOT NULL,
-        actor_id TEXT NOT NULL, content_text TEXT, created_at INTEGER NOT NULL, payload_json TEXT);`);
-    v8.prepare("INSERT INTO rooms VALUES (?,?,?)").run("room-1", "旧会话", 1);
-    const insert = v8.prepare("INSERT INTO events (id,room_id,kind,actor_type,actor_id,content_text,created_at,payload_json) VALUES (?,?,?,?,?,?,?,?)");
-    insert.run(1, "room-1", "human_message", "human", "operator", "公开问题", 1, null);
-    insert.run(2, "room-1", "agent_message", "agent", "astra", "公开回复", 2, JSON.stringify({ audience: "public" }));
-    insert.run(3, "room-1", "agent_message", "agent", "astra", "内部进度", 3, JSON.stringify({ audience: "progress" }));
-    insert.run(4, "room-1", "agent_message", "agent", "astra", "旁聊内容", 4, JSON.stringify({ sideDiscussion: 1 }));
-    insert.run(5, "room-1", "briefing", "agent", "astra", "公开简报", 5, JSON.stringify({ audience: "public" }));
-    insert.run(6, "room-1", "agent_message", "agent", "astra", "token=abcdef1234567890", 6, JSON.stringify({ audience: "public" }));
-    insert.run(7, "room-1", "human_message", "human", "operator", "旧审批", 7, JSON.stringify({ approval: true }));
-    insert.run(8, "room-1", "agent_message", "agent", "astra", "节点内部", 8, JSON.stringify({ audience: "public", nodeId: "n1" }));
-    insert.run(9, "room-1", "agent_message", "agent", "astra", "实例内部", 9, JSON.stringify({ audience: "public", instanceId: "i1" }));
-    insert.run(10, "room-1", "answer", "agent", "astra", "公开答复", 10, null);
-    insert.run(11, "room-1", "agent_message", "agent", "astra", "已撤销来源", 11, JSON.stringify({ audience: "public", withdrawn: true }));
-    v8.close();
-    const sourceHash = await hashFile(v8Path);
-    const archivePath = join(root, "v8-archive.sqlite");
-    const script = join(process.cwd(), "scripts/ops/import-v8-archive.ts");
-    await run(process.execPath, ["--import", "tsx", script, "--source", v8Path, "--output", archivePath], { cwd: process.cwd(), windowsHide: true });
-    await run(process.execPath, ["--import", "tsx", script, "--source", v8Path, "--output", archivePath], { cwd: process.cwd(), windowsHide: true });
-    assert.equal(await hashFile(v8Path), sourceHash, "source database is never modified");
-    const archive = new DatabaseSync(archivePath, { readOnly: true });
-    try {
-      const contents = archive.prepare("SELECT content FROM archive_messages ORDER BY event_id").all().map((row) => String((row as { content: unknown }).content));
-      assert.deepEqual(contents, ["公开问题", "公开回复", "公开简报", "公开答复"], "only public dialogue is indexed and reruns dedupe");
-    } finally { archive.close(); }
-    await mkdir(join(data, "archives"), { recursive: true });
-    await copyFile(archivePath, join(data, "archives", "v8.sqlite"));
-    const defaultQuery = await request<{ hits: Array<{ content: string }> }>("/maintenance/archive-query", "POST", 200, { query: "公开简报" });
-    assert.equal(defaultQuery.hits.some(({ content }) => content === "公开简报"), true, "workbench uses the controlled default archive path");
-
-    console.log("Multi-project workspace: atomic membership, room binding, file identity, deletion lifecycle, archive whitelist and V8 index passed.");
+    console.log("Multi-project workspace: atomic membership, room binding, file identity, deletion lifecycle and archive whitelist passed.");
   } finally {
     if (daemon) await daemon.close().catch(() => undefined);
     await rm(root, { recursive: true, force: true });

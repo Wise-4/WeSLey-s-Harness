@@ -381,16 +381,15 @@ async function verify() {
     await editor.fill("恢复后可继续输入");
     assert(await editor.isEditable());
     assert.equal((await search("OldLookup")).hits[0]?.archivedAt, null);
-    // 搜索面板启动空线程。取消旧定位、重试失败的新定位都不能多取一次原文。
+    // 搜索面板直接按需读取原文；取消旧定位、重试失败的新定位都不能多取一次原文。
     await page.goto(initialUrl.href);
     await heading("当前工作房间 FrontDesk").waitFor();
-    const readers = () => page.workers().filter(worker => worker.url().includes("history-worker"));
-    assert.equal(readers().length, 0);
+    assert.equal(page.workers().length, 0);
     const priorCalls = historyCalls.length;
     await searchToggle.click();
     await searchBox.fill("OldLookup");
     await hits.first().waitFor();
-    assert.equal(readers().length, 1);
+    assert.equal(page.workers().length, 0, "Search must not start a worker");
     assert.equal(historyCalls.length, priorCalls, "Opening search fetched an event body");
     const events = `**${eventsPath}?*`;
     let releaseWindow!: () => void;
@@ -413,15 +412,14 @@ async function verify() {
     const failure = page.getByRole("alert").filter({ hasText: "窗口暂不可用" });
     await failure.waitFor();
     assert.equal(historyCalls.length, priorCalls + 2);
-    const stopped = readers()[0]!.waitForEvent("close");
+    assert.equal(page.workers().length, 0);
     await failure.getByRole("button", { name: "重试" }).click();
     await middleTarget.waitFor();
-    await stopped;
-    assert.equal(readers().length, 0);
+    assert.equal(page.workers().length, 0);
     assert.equal(await anchor.count(), 0);
     assert.deepEqual(historyCalls.slice(priorCalls).map(url => new URL(url).searchParams.get("aroundId")),
       [oldEventId, middle, middle].map(String));
-    console.log("Chromium: worker cancellation, explicit retry, close, archive visibility, restore, pagination, stale request, title search, single-window jumps to archived full text, adjacent records and latest passed.");
+    console.log("Chromium: direct cancellation, explicit retry, no Worker, archive visibility, restore, pagination, stale request, title search, single-window jumps to archived full text, adjacent records and latest passed.");
   } finally {
     try { await browser?.close(); }
     finally {

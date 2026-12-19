@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { Retention } from "../../packages/server/src/runtime/retention.js";
 import { MemoryProfiles } from "../../packages/server/src/storage/memory-profiles.js";
 import { Store, type RoomRecord } from "../../packages/server/src/storage/store.js";
+import { allRoomEvents } from "./fixtures/room-events.js";
 
 const statement = "我希望你以后回答时先给结论，再展开依据。";
 const root = mkdtempSync(join(tmpdir(), "astra-preferences-"));
@@ -156,9 +157,9 @@ try {
   const diskConflict = pending()[0]!;
   const disk = active();
   writeFileSync(join(root, "memory", "preference.md"), disk.markdown.replace("以后改成先给结论。", "人工指定顺序。"));
-  const before = store.listEvents(main.id).length;
+  const before = allRoomEvents(store, main.id).length;
   assert.throws(() => retention.resolve(main, diskConflict.id, "accept"), conflict);
-  assert.equal(store.listEvents(main.id).length, before, "Rejected confirmation must roll back the event");
+  assert.equal(allRoomEvents(store, main.id).length, before, "Rejected confirmation must roll back the event");
   assert(active().markdown.includes("人工指定顺序。"));
   retention.resolve(main, diskConflict.id, "dismiss");
   writeFileSync(join(root, "memory", "preference.md"), disk.markdown);

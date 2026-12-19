@@ -45,7 +45,7 @@ export interface RoomRenameInput {
 }
 
 export interface TeamConfig {
-  /** V9 allows Astra to handle reception and final communication on its own. */
+  /** Optional Neon role for direct explanation and independent review. */
   neonRoleId?: string;
   astraRoleId: string;
   /** An empty list allows assignments to any registered role. */
@@ -61,7 +61,7 @@ export function suggestedTeam(roles: readonly Pick<RoleProfile, "id" | "handle">
 export interface ExecutionNode {
   id: string;
   parentId?: string;
-  tier: "neon" | "astra" | "subagent";
+  tier: "astra" | "subagent";
   roleId: string;
   status: "running" | "completed" | "failed" | "stopped" | "waiting";
   /** Immutable assignment, present on newly dispatched nodes. */
@@ -128,8 +128,8 @@ export interface OrganizationState {
   steeringEventIds?: number[];
   request: string;
   revisionCount: number;
-  phase: "neon" | "astra" | "review" | "decision" | "done";
-  resumePhase?: "neon" | "astra" | "review";
+  phase: "astra" | "review" | "decision" | "done";
+  resumePhase?: "astra" | "review";
   revisionLimitReview?: boolean;
   briefing?: { summary: string; files: string[]; verification: string };
   decision?: DecisionCard;
@@ -147,7 +147,6 @@ export type InboxGroup = "decision" | "running" | "merge" | "idle";
 export interface RoomUpdateInput {
   title?: string;
   team?: TeamConfig;
-  takeoverProposalId?: number;
 }
 
 export interface DeleteResult {

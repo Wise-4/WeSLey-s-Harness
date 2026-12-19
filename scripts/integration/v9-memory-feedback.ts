@@ -35,7 +35,7 @@ try {
     const room: RoomRecord = {
       id: roomId, workspaceId, title: roomId, status: "idle", createdAt: 1, updatedAt: 1,
       taskState: { roomId, mandateEpoch: 1, inboxGroup: "idle",
-        organization: { phase: "neon", nodes: [], request: "Memory fixture", revisionCount: 0, flowVersion: 9 } },
+        organization: { phase: "astra", nodes: [], request: "Memory fixture", revisionCount: 0, flowVersion: 9 } },
     };
     store.createRoom(room);
     return room;

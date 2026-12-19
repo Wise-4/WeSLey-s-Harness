@@ -9,10 +9,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { agent, methods, ndJsonStream } from "@agentclientprotocol/sdk/unstable";
-import type { LiveTurn, RoleProfile } from "../../packages/shared/src/index.js";
+import type { LiveTurn, RoleProfile, ScopedMemoryHit } from "../../packages/shared/src/index.js";
 import { createTaskWorktree } from "../../packages/server/src/git/git-guard.js";
 import { startDaemon } from "../../packages/server/src/index.js";
-import { Store, type MemoryHit, type RoomEvent, type RoomRecord, type RoomRoleSessionRecord, type WorkspaceRecord } from "../../packages/server/src/storage/store.js";
+import { Store, type RoomEvent, type RoomRecord, type RoomRoleSessionRecord, type WorkspaceRecord } from "../../packages/server/src/storage/store.js";
 
 const fixtureFlag = "--room-management-acp";
 
@@ -115,9 +115,9 @@ async function verify(): Promise<void> {
     } finally {
       store.close();
     }
-    const memoryPath = workspacePath + "/memory?" + new URLSearchParams({ query: "空表" });
+    const memoryPath = "/memory?" + new URLSearchParams({ scope: "workspace", workspaceId: workspace.id, query: "空表" });
     const sourcePath = workspacePath + "/events/" + source.id;
-    assert.equal((await request<MemoryHit[]>(memoryPath))[0]?.sourceEventId, source.id);
+    assert.equal((await request<{ hits: ScopedMemoryHit[] }>(memoryPath)).hits[0]?.sourceEventId, source.id);
     assert.deepEqual(await request(rolePath, "DELETE"), { id: role.id, deleted: true });
     assert(!(await request<RoleProfile[]>("/roles")).some(({ id }) => id === role.id));
     assert.equal((await request<RoomEvent>(sourcePath)).actorId, role.id);
@@ -129,7 +129,7 @@ async function verify(): Promise<void> {
     assert.deepEqual(await request(roomPath(clean.id), "DELETE"), { id: clean.id, deleted: true });
     await request(roomPath(clean.id), "GET", 404);
     await request(sourcePath, "GET", 404);
-    assert.deepEqual(await request<MemoryHit[]>(memoryPath), []);
+    assert.deepEqual((await request<{ hits: ScopedMemoryHit[] }>(memoryPath)).hits, []);
     await assert.rejects(readFile(join(cleanTask.worktreePath, "source.txt")), { code: "ENOENT" });
     assert.equal(await git(repo, "rev-parse", `refs/heads/${cleanTask.branch}`), delivered);
     assert.equal(await git(repo, "branch", "--list", mergedBranch), "");

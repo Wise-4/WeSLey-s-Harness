@@ -14,7 +14,7 @@ import { promisify } from "node:util";
 import { agent, methods, ndJsonStream } from "@agentclientprotocol/sdk/unstable";
 import { startDaemon } from "../../packages/server/src/index.js";
 import { Store, type RoomEvent, type RoomRecord, type RoomRoleSessionRecord } from "../../packages/server/src/storage/store.js";
-import { conversationApproval, dialogueText, explicitWorktree, requestsReadOnly, type RoomConversationRouting, type RoomDisplayState } from "../../packages/shared/src/index.js";
+import { conversationApproval, dialogueText, parseWorkIntent, requestsReadOnly, type RoomConversationRouting, type RoomDisplayState } from "../../packages/shared/src/index.js";
 
 type Step = { name: string; outcome: "ok" | "cancel" | "hold" };
 type Attempt = Step & { handle: string; mode: string; prompt: string; cwd: string; sessionId: string };
@@ -53,9 +53,12 @@ async function peer(handle: string, control: string) {
       if (step.name === "prime-main" && handle === "astra") {
         const source = Number(/"requestEventId":(\d+)/u.exec(prompt)?.[1]);
         assert(source); await call("report", {kind:"diagnosis",summary:"Registered workspace is ready.",evidenceEventIds:[source],limitations:[]});
-      } else if (step.name === "functional-decision" && handle === "neon") {
+      } else if (step.name === "functional-decision" && handle === "astra") {
         await call("escalate_functional",{question:"Which source should drive this report?",
           options:[{id:"first",label:"First sample"},{id:"second",label:"Second sample"}]});
+      } else if (step.name === "resume-team" && handle === "astra") {
+        const source = Number(/"requestEventId":(\d+)/u.exec(prompt)?.[1]);
+        assert(source); await call("report", {kind:"diagnosis",summary:"Resumed organization is complete.",evidenceEventIds:[source],limitations:[]});
       } else if (["write-held", "lost-write", "reconcile-write", "read-only"].includes(step.name)) {
         const path = join(cwd, markerFile);
         const approved = await client.request(methods.client.session.requestPermission,{sessionId:params.sessionId,
@@ -123,7 +126,7 @@ async function verify() {
     ["@astra\n好，直接按上轮方案推进吧；在工作树 `D:\\Demo Repo`", "astra", "D:\\Demo Repo"],
   ] as const) {
     assert(conversationApproval(dialogueText(text, handle)), text);
-    assert.equal(explicitWorktree(text), target);
+    assert.equal(parseWorkIntent(dialogueText(text, handle)).worktree, target);
   }
   for (const text of ["按照路线持续推进吧", "按计划继续推进", "按方案执行", "按上轮方案开始实施", "按照这个思路选择合适的subagent去完成推进"]) {
     assert(conversationApproval(text), text);
@@ -131,7 +134,7 @@ async function verify() {
   for (const text of ["按计划继续讨论", "要不要按照路线持续推进？", "先不要按方案执行", "按方案执行，先别改代码", "按路线推进\n只读",
     "go，目标工作树：feat/foo\n先等我确认", "go，目标分支：", "执行，目标分支：main？", "go，目标分支 main，别改代码"]) {
     assert.equal(conversationApproval(text), false, text);
-    assert.equal(explicitWorktree(text), undefined, text);
+    assert.equal(parseWorkIntent(text).worktree, undefined, text);
   }
   const root = await realpath(await mkdtemp(join(tmpdir(), "mh-v9-addressed-resume-")));
   const repo = join(root, "repo"), data = join(root, "data");
@@ -181,7 +184,7 @@ async function verify() {
     await step("team-read-only", "ok");
     await send(investigation.id, "请只读调查这轮验收");
     const consulted = await settle(investigation.id);
-    assert.equal((await roleAttempt("team-read-only", "neon")).mode, "readonly");
+    assert.equal((await roleAttempt("team-read-only", "astra")).mode, "readonly");
     assert.equal(consulted.taskState.organization, undefined);
     const inspect = new DatabaseSync(join(data, "data.sqlite"), { readOnly: true });
     try {
@@ -252,12 +255,12 @@ async function verify() {
     await writeFile(join(root, "release-prime-main"), "continue");
     const diagnosed = await settle(personal.id);
     assert.equal(diagnosed.taskState.organization?.engineering?.result?.kind,"diagnosis");
-    const primary = diagnosed.sessions.find(s => s.roleId === ids.astra)?.acpSessionId; assert(primary);
-    await step("background-neon","cancel");
-    const background = await send(personal.id,"由团队处理这项报表需求");
+    await step("background-astra","cancel");
+    const background = await send(personal.id,"@astra 由团队处理这项报表需求",{mode:"work"});
     const prior = await settle(personal.id);
-    assert.equal((await roleAttempt("background-neon","neon")).mode,"edit");
-    assert.equal(prior.status,"paused"); assert.equal(prior.taskState.organization?.phase,"neon");
+    assert.equal((await roleAttempt("background-astra","astra")).mode,"edit");
+    assert.equal(prior.status,"paused"); assert.equal(prior.taskState.organization?.phase,"astra");
+    const primary = prior.sessions.find(s => s.roleId === ids.astra)?.acpSessionId; assert(primary);
     const rawTask = [prior.taskState.mandateEpoch,background.id,prior.taskState.worktreePath];
     const sub = async (query: Record<string,string>) => {const value = await subscribe(daemon!.url,query); opened.push(value.socket); return value;};
     const roomFeed = await sub({roomId:personal.id}), workspaceFeed = await sub({workspaceId:ws.id});
@@ -293,18 +296,18 @@ async function verify() {
 
     const room = await createRoom("Paused organization and interrupted consultation");
     await step("main", "cancel");
-    const task = await send(room.id, "原主任务由团队接收：请确认报表的范围");
+    const task = await send(room.id, "@astra 原主任务由团队接收：请确认报表的范围", { mode: "work" });
     const paused = await settle(room.id);
     assert.equal(paused.status, "paused");
-    assert.equal(paused.taskState.organization?.phase, "neon");
-    assert.deepEqual(paused.resumeTarget, { kind:"organization", roleId:ids.neon });
-    await roleAttempt("main", "neon");
+    assert.equal(paused.taskState.organization?.phase, "astra");
+    assert.deepEqual(paused.resumeTarget, { kind:"organization", roleId:ids.astra });
+    const organizationAttempt = await roleAttempt("main", "astra");
     const epoch = paused.taskState.mandateEpoch;
     await step("anchor", "cancel");
     const original = await send(room.id, "@astra\n" + anchor);
     const stopped = await settle(room.id);
     assert.deepEqual(stopped.resumeTarget, { kind:"conversation", roleId:ids.astra, requestEventId:original.id });
-    assert.equal(stopped.organizationResumeRoleId, ids.neon);
+    assert.equal(stopped.organizationResumeRoleId, ids.astra);
     await step("short", "cancel");
     const short = await send(room.id, "@astra 继续");
     const before = await settle(room.id);
@@ -358,7 +361,7 @@ async function verify() {
     const expected = { kind:"conversation", roleId:ids.astra, requestEventId:short.id };
     assert.deepEqual(oldRoom.resumeTarget, expected);
     assert.equal(oldRoom.conversationRoleId, ids.astra);
-    assert.equal(oldRoom.organizationResumeRoleId, ids.neon);
+    assert.equal(oldRoom.organizationResumeRoleId, ids.astra);
     assert.equal(oldRoom.hasActiveJob, false);
     const count = (await attempts()).length;
     await resume(room.id, { target:"conversation", requestEventId:original.id }, 409);
@@ -379,20 +382,22 @@ async function verify() {
       assert.equal(resumed.taskState.mandateEpoch, epoch);
       assert.equal(resumed.taskState.taskSourceEventId, task.id);
       assert.equal(resumed.taskState.worktreePath, paused.taskState.worktreePath);
-      assert.equal(resumed.taskState.organization?.phase, "neon");
+      assert.equal(resumed.taskState.organization?.phase, "astra");
     }
+    const defaultAttempt = await roleAttempt("default","astra");
+    assert.notEqual(defaultAttempt.sessionId, organizationAttempt.sessionId, "Foreground consultation must not reuse the organization session");
     await step("plain", "cancel");
     const plain = await send(room.id, "只读：还有哪条证据没有核实？");
     const interruptedAgain = await settle(room.id);
     assert.deepEqual(interruptedAgain.resumeTarget, {kind:"conversation", roleId:ids.astra, requestEventId:plain.id});
     const plainAttempt = await roleAttempt("plain","astra");
-    assert.equal(plainAttempt.sessionId, (await roleAttempt("default","astra")).sessionId);
+    assert.equal(plainAttempt.sessionId, defaultAttempt.sessionId);
     assert(!plainAttempt.prompt.includes(anchor));
     assert(plainAttempt.prompt.includes("还有哪条证据没有核实？"));
     await step("resume-team", "ok");
     await resume(room.id, {target:"organization"});
     const finish = await settle(room.id);
-    await roleAttempt("resume-team","neon");
+    await roleAttempt("resume-team","astra");
     assert.equal(finish.taskState.organization?.phase, "done");
     assert.equal(finish.conversationRoleId, undefined);
 
@@ -433,7 +438,7 @@ async function verify() {
     assert(delivered.includes("排队时收件人是 Astra") && delivered.includes("checks.md"));
     assert.equal((await read(busy.id)).conversationRoleId, ids.neon);
     const choice = await createRoom("Real product decision remains reachable");
-    await step("functional-decision","ok"); await send(choice.id,"请我决定报告数据源");
+    await step("functional-decision","ok"); await send(choice.id,"@astra 请我决定报告数据源",{mode:"work"});
     const decision = (await settle(choice.id)).taskState.organization?.decision; assert(decision);
     await step("decision-side","ok"); await send(choice.id,"@astra 继续讨论背景");
     const pending = await settle(choice.id);

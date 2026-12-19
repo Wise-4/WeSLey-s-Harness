@@ -58,9 +58,9 @@ try {
     assert.deepEqual(await personal({ toolCallId: name, name }), { decision: "allow" });
   }
   assert.deepEqual(await personal({ toolCallId: "stale", name: "mcp__myharness-mcp-stale__list_knowledge_index" }), { decision: "deny" });
-  const dispatch = { toolCallId: "action", name: "mcp__myharness-mcp__assign_astra" };
+  const dispatch = { toolCallId: "action", name: "mcp__myharness-mcp__propose_work" };
   assert.deepEqual(await personal(dispatch), { decision: "deny" });
-  assert.deepEqual(await inspectToolPermission(dispatch, cwd, "readonly", mcpServer, ["assign_astra"]), { decision: "allow" });
+  assert.deepEqual(await inspectToolPermission(dispatch, cwd, "readonly", mcpServer, ["propose_work"]), { decision: "allow" });
   // Reproduce the adapter's absolute Git spelling against a local bare origin, with no external network.
   const repo = join(await realpath(root), "remote ref fixture");
   const origin = join(await realpath(root), "bare origin");

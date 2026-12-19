@@ -1,11 +1,10 @@
 import type { RoleProfile, TaskState } from "./index.js";
 import { findRoleMentions } from "./mentions.js";
-import { requestsReadOnly } from "./conversation-work.js";
 
 export interface MessageRouteInput { text: string; recipient?: "team"; recipientRoleId?: string }
 
 export type MessageRoutePreview =
-  | { kind: "neon" | "direct"; roleId: string }
+  | { kind: "team" | "direct"; roleId: string }
   | { kind: "invalid"; status: 400 | 409; message: string };
 
 export type RoomResumeInput = { target: "conversation"; requestEventId: number } | { target: "organization"; expectedEpoch?: number };
@@ -81,8 +80,6 @@ export function resolveMessageRoutePreview(
   if (recipient !== "team" && options?.conversationRoleId && roles.some(r => r.id === options.conversationRoleId)) {
     return { kind: "direct", roleId: options.conversationRoleId };
   }
-  const roleId = taskState.team?.neonRoleId;
-  if (!roleId && taskState.team) return { kind: "direct", roleId: taskState.team.astraRoleId };
-  if (roleId && requestsReadOnly(text)) return { kind: "direct", roleId };
-  return roleId ? { kind: "neon", roleId } : { kind: "invalid", status: 409, message: "请先配置房间团队，或用 @角色 直聊" };
+  if (taskState.team) return { kind: "team", roleId: taskState.team.astraRoleId };
+  return { kind: "invalid", status: 409, message: "请先配置房间团队，或用 @角色 直聊" };
 }

@@ -6,7 +6,7 @@ export * from "./room.js";
 export * from "./events.js";
 export * from "./turns.js";
 export { delegationIntent, branchNameIssue, type Delegation } from "./delegation.js";
-export { conversationApproval, dialogueText, explicitWorktree, parseWorkIntent, requestsReadOnly } from "./conversation-work.js";
+export { conversationApproval, dialogueText, parseWorkIntent, requestsReadOnly } from "./conversation-work.js";
 export * from "./mainline.js";
 export type { EngineeringAudit, EngineeringCoverage, EngineeringCoverageItem, EngineeringResult, EngineeringState } from "./engineering.js";
 export { findRoleMentions, maskRoleMentionCode, isRoleHandle, normalizeRoleHandle, roleHandlePattern, type RoleMention } from "./mentions.js";

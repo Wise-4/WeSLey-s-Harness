@@ -153,7 +153,7 @@ async function verify() {
     const team = await installShortTaskTeam(daemon.url, roles.find(role => role.handle === "writer")!.id);
     await configureTestRoom(daemon.url, room.id, team);
     const opening = await api<RoomView>(roomPath);
-    await api(roomPath + "/messages", { text: "修改 answer.ts" }, 202);
+    await api(roomPath + "/messages", { text: "修改 answer.ts", mode: "work" }, 202);
     const first = await complete(roomPath);
     assert(first.events.length > opening.events.length);
     const firstBranch = first.taskState.taskBranch;
@@ -190,7 +190,7 @@ async function verify() {
     assert.deepEqual(afterReset.events.map(({ id }) => id), beforeReset.events.map(({ id }) => id));
     assert.equal(await status(roomPath + "/task/reset", "POST"), 200);
 
-    await api(roomPath + "/messages", { text: "修改 answer.ts 第二轮" }, 202);
+    await api(roomPath + "/messages", { text: "修改 answer.ts 第二轮", mode: "work" }, 202);
     const second = await complete(roomPath, firstCommit);
     const secondBranch = second.taskState.taskBranch;
     const secondCommit = second.taskState.finalCommitSha;

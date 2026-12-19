@@ -34,7 +34,6 @@ function mentionAt(text: string, caret: number): Mention | undefined {
 
 export interface ComposerHandle {
   quoteReply(quote: DraftQuote, explainWith?: string): void;
-  insertReviewDraft(text: string, taskHead?: string): void;
   focus(): void;
 }
 
@@ -57,7 +56,7 @@ export function Composer(props: ComposerProps) {
 function RoomComposer({ room, roles, sending, onSend, ref, plan, showPlanLink, onShowPlan, onModel }: ComposerProps) {
   const [draftStore] = useState(() => roomDraft(room.id));
   const retry = useRef<{ signature: string; draft: MessageDraft } | undefined>(undefined);
-  const { content: { text, reviewTaskHead, recipient: draftRecipient, recipientRoleId, quote }, images, references, phase, error } =
+  const { content: { text, recipient: draftRecipient, recipientRoleId, quote }, images, references, phase, error } =
     useSyncExternalStore(draftStore.subscribe, draftStore.read, draftStore.read);
   const [caret, setCaret] = useState<number | undefined>(0);
   const [index, setIndex] = useState(0);
@@ -83,40 +82,37 @@ function RoomComposer({ room, roles, sending, onSend, ref, plan, showPlanLink, o
   const activeOptionId = expanded && optionCount ? `${listId}-${highlight}` : undefined;
   const hasContent = !!text.trim() || images.length > 0;
   const { team, organization: org } = room.taskState;
-  const address = reviewTaskHead || draftRecipient === "team" ? { recipient: "team" as const } : { recipientRoleId };
+  const address = draftRecipient === "team" ? { recipient: "team" as const } : { recipientRoleId };
   const route = resolveMessageRoutePreview({ text: composing ? "" : text, ...address }, roles, room,
     { conversationRoleId: room.conversationRoleId });
   const explicitRecipient = !composing && hasExplicitRecipient(text);
   const leads = useMemo(() => [team?.astraRoleId, team?.neonRoleId]
     .map(id => roles.find(role => role.id === id)).filter(role => role !== undefined), [roles, team]);
   const others = useMemo(() => roles.filter(role => !leads.includes(role)), [roles, leads]);
-  const staleReview = !!reviewTaskHead && reviewTaskHead !== room.taskState.finalCommitSha;
-  const soloReview = !!reviewTaskHead && !!team && !team.neonRoleId && !explicitRecipient;
-  const directReview = !!reviewTaskHead && route.kind === "direct" && !soloReview;
-  const invalidRoute = staleReview || directReview || route.kind === "invalid";
+  const invalidRoute = route.kind === "invalid";
   const astraRole = leads.find(({ id }) => id === team?.astraRoleId);
-  const workTarget = astraRole && !reviewTaskHead && route.kind !== "invalid" &&
+  const workTarget = astraRole && route.kind !== "invalid" &&
     (!(explicitRecipient || recipientRoleId) || route.roleId === astraRole.id);
   const canStartWork = !!workTarget && (!org || org.phase === "done") &&
     !room.taskState.processCheck && !room.hasActiveJob && room.status === "idle";
   const activeWork = org && room.hasActiveJob && org.phase !== "done" && !org.decision &&
-    !org.engineering?.publishing && !org.engineering?.result && !reviewTaskHead &&
+    !org.engineering?.publishing && !org.engineering?.result &&
     ["discussing", "coding", "auditing"].includes(room.status);
-  const canSupplement = activeWork && hasContent && (route.kind === "neon" || route.kind === "direct" &&
-    [team?.neonRoleId, team?.astraRoleId].includes(route.roleId));
-  const canSteer = activeWork && (route.kind === "neon" || !explicitRecipient && !recipientRoleId || hasContent && route.kind === "direct" && route.roleId === astraRole?.id) &&
+  const canSupplement = activeWork && hasContent && route.kind !== "invalid" && route.roleId === team?.astraRoleId;
+  const canSteer = activeWork && route.kind !== "invalid" && route.roleId === astraRole?.id &&
     !org.nodes.some(node => node.workerSetup?.status === "running") && room.taskState.setup?.status !== "running";
   const sendDisabled = sending || !!phase || composing || !hasContent || invalidRoute || room.status === "stopping";
   const recipient = route.kind !== "invalid" ? roles.find(({ id }) => id === route.roleId) : undefined;
   const model = recipient && (room.sessions.find(item => item.roleId === recipient.id)?.override?.model ?? recipient.model);
-  const intent = recipient && team && !reviewTaskHead && !composing && !room.hasActiveJob && delegationIntent(text,roles,recipient);
+  const intent = recipient && team && !composing && !room.hasActiveJob && delegationIntent(text,roles,recipient);
   const mention = (id: string) => "@" + roles.find(role => role.id === id)?.handle;
   const assignment = intent && intent.delegation;
   const candidate = plan?.preview ?? plan?.proposal;
   const lead = recipient && (recipient.id === astraRole?.id || recipient.id === team?.neonRoleId);
-  const work = !composing && !reviewTaskHead && recipient ? parseWorkIntent(text, {
+  const work = !composing && recipient ? parseWorkIntent(text, {
     roleHandle: recipient.handle, proposal: candidate, hasActiveWork: !!activeWork,
-    newerConversation: !!candidate && Math.max(room.taskState.conversation?.requestEventId ?? 0, room.taskState.taskSourceEventId ?? 0) > candidate.eventId &&
+    // 显式复核不能被提前降级为咨询，否则授权短句不会触发警示；后续仍由 reviewOriginal/approval/binding 拦截提案与自动执行。
+    newerConversation: !plan?.proposal?.requireExplicitReview && !!candidate && Math.max(room.taskState.conversation?.requestEventId ?? 0, room.taskState.taskSourceEventId ?? 0) > candidate.eventId &&
       !(recipient.id === team?.astraRoleId && explicitRecipient),
   }) : undefined;
   const approving = work?.kind === "authorize" && (lead || recipient?.id === plan?.proposal?.roleId);
@@ -125,7 +121,7 @@ function RoomComposer({ room, roles, sending, onSend, ref, plan, showPlanLink, o
   const binding = approval ?? (work?.kind === "conditional" && lead && !plan?.proposal?.requireExplicitReview ? candidate : undefined);
   const destination = binding && !work?.worktree && plan?.manual ? plan.selected : undefined;
   const update = work?.kind === "revise" && canSteer ? "steer" : work?.kind === "supplement" && canSupplement ? "supplement" : undefined;
-  const queueSend = room.hasActiveJob && route.kind === "neon" && !org?.decision &&
+  const queueSend = room.hasActiveJob && route.kind === "team" && !org?.decision &&
     !approval && !update && work?.kind !== "stop" && work?.kind !== "conditional" && !work?.readOnly;
   const routeLabel = approval ? (work?.optionUnresolved ? "需要指明方案" : "执行方案 · @" + astraRole?.handle)
     : work?.readOnly ? "只读 · @" + recipient?.handle
@@ -135,12 +131,9 @@ function RoomComposer({ room, roles, sending, onSend, ref, plan, showPlanLink, o
     : assignment ? "派给 " + assignment.workerRoleIds.map(mention).join("、") +
       (assignment.reviewerRoleId ? " · " + mention(assignment.reviewerRoleId) + " 审查" : "") +
       (intent.newBranch !== undefined ? " · 新建分支" : "")
-    : soloReview && recipient ? `修订任务 · @${recipient.handle}`
     : route.kind === "direct" && recipient ? `直聊 @${recipient.handle}`
     : recipient ? `团队 · @${recipient.handle}` : "未选择接收方";
-  const hint = staleReview ? "批注所基于的提交已变更，请核对后重新选择。"
-    : directReview ? "任务批注由团队接收。请移除收件人点名，或取消沿用原提交。"
-    : route.kind === "invalid" ? route.message
+  const hint = route.kind === "invalid" ? route.message
     : reviewOriginal ? "本房间的原方案需在「进展」中核对后手动执行。" : "";
   const lastHumanText = useMemo(() =>
     room.events.findLast((event) => event.kind === "human_message" && !(event.payload as DecisionInput | undefined)?.cardId && !!event.contentText?.trim())?.contentText ?? "", [room.events]);
@@ -162,11 +155,10 @@ function RoomComposer({ room, roles, sending, onSend, ref, plan, showPlanLink, o
     if (activeOptionId) document.getElementById(activeOptionId)?.scrollIntoView({ block: "nearest" });
   }, [activeOptionId]);
 
-  function updateText(value: string, taskHead = draftStore.read().content.reviewTaskHead) {
+  function updateText(value: string) {
     const { content } = draftStore.read();
-    if (!value.trim()) taskHead = undefined;
-    if (value !== content.text || taskHead !== content.reviewTaskHead) {
-      draftStore.update({ content: { ...content, text: value, reviewTaskHead: taskHead }, error: undefined });
+    if (value !== content.text) {
+      draftStore.update({ content: { ...content, text: value }, error: undefined });
     }
   }
 
@@ -205,24 +197,10 @@ function RoomComposer({ room, roles, sending, onSend, ref, plan, showPlanLink, o
     edit(view, start, end, "");
   }
 
-  function insertReviewDraft(value: string, taskHead?: string) {
-    const { content } = draftStore.read();
-    const next = content.text.startsWith(value) ? content.text : content.text.trim() ? `${value}\n\n---\n\n${content.text}` : value;
-    if (next !== content.text || taskHead !== content.reviewTaskHead) {
-      draftStore.update({ content: { ...content, text: next, reviewTaskHead: taskHead }, error: undefined });
-    }
-    requestAnimationFrame(() => {
-      const view = editor.current;
-      if (!view || !view.state.doc.eq(view.state.toText(next))) return;
-      view.focus();
-      view.dispatch({ selection: { anchor: view.state.toText(value).length }, scrollIntoView: true });
-    });
-  }
-
   function quoteReply(next: DraftQuote, explainWith?: string) {
     const { content } = draftStore.read();
-    if (explainWith && (content.reviewTaskHead || hasExplicitRecipient(content.text))) {
-      draftStore.update({ error: "草稿已指定收件人或任务批注。请先处理草稿，再请 Neon 解释。" });
+    if (explainWith && hasExplicitRecipient(content.text)) {
+      draftStore.update({ error: "草稿已指定收件人。请先处理草稿，再请 Neon 解释。" });
       return;
     }
     draftStore.update({ content: { ...content, quote: next, ...(explainWith && {
@@ -232,11 +210,7 @@ function RoomComposer({ room, roles, sending, onSend, ref, plan, showPlanLink, o
     editor.current?.focus();
   }
 
-  useImperativeHandle(ref, () => ({ insertReviewDraft, quoteReply, focus: () => editor.current?.focus() }));
-
-  function cancelReviewBase() {
-    draftStore.update({ content: { text, recipient: draftRecipient, recipientRoleId, quote } });
-  }
+  useImperativeHandle(ref, () => ({ quoteReply, focus: () => editor.current?.focus() }));
 
   function selectRecipient(roleId?: string) {
     draftStore.update({ content: { ...draftStore.read().content, recipient: roleId ? undefined : "team", recipientRoleId: roleId }, error: undefined });
@@ -258,12 +232,12 @@ function RoomComposer({ room, roles, sending, onSend, ref, plan, showPlanLink, o
     const reference = binding && !mode ? { eventId: binding.eventId, version: binding.version,
       ...(work?.optionId && { selectedOptionId: work.optionId }) } : undefined;
     const draft: MessageDraft = replay ? { ...replay } : {
-      text: submitted.content.text, reviewTaskHead, ...address,
+      text: submitted.content.text, ...address,
       ...(quote && { sourceEventIds: [quote.id] }),
       ...(reference && destination && !work?.optionUnresolved ? { mode: "work" as const, proposal: { ...reference, ...destination } }
         : reference ? { proposalRef: reference }
         : mode === "steer" || mode === "supplement" ? { mode, expectedEpoch: room.taskState.mandateEpoch }
-        : mode === "work" || soloReview ? { mode: "work" as const }
+        : mode === "work" ? { mode: "work" as const }
         : queueSend ? { mode: "queue" } : {}),
       ...(submitted.references.length > 0 && { fileReferences: submitted.references }),
     };
@@ -358,13 +332,6 @@ function RoomComposer({ room, roles, sending, onSend, ref, plan, showPlanLink, o
         <button type="button" className="icon-button" aria-label="移除引用" onClick={() =>
           draftStore.update({ content: { ...draftStore.read().content, quote: undefined } })}><X size={14} /></button>
       </div>}
-      {reviewTaskHead && <div className="mh-review-base" data-stale={staleReview || undefined}>
-        <span>{staleReview ? "原批注提交 " : "基于本任务提交 "}<code title={reviewTaskHead}>{reviewTaskHead.slice(0, 12)}</code>{staleReview ? " 已失效" : " 修订"}</span>
-        <div className="mh-review-base-actions">
-          <button type="button" className="icon-button" aria-label="取消沿用当前任务提交" title="取消沿用当前任务提交"
-            onClick={cancelReviewBase}><X size={13} aria-hidden="true" /></button>
-        </div>
-      </div>}
       {hint && <p className="mh-composer-error" role="status">{hint}</p>}
       <div className="mh-composer-field" data-composing={composing || undefined} onScrollCapture={positionMentions}>
         <Suspense fallback={<div className="mh-composer-input" aria-busy="true" />}>
@@ -409,8 +376,8 @@ function RoomComposer({ room, roles, sending, onSend, ref, plan, showPlanLink, o
           {assignment ? <small>由 Astra 调度</small> : approval ? <small>{destination ? `${destination.newBranch ? destination.branch + " → " + destination.newBranch : destination.branch} · ${destination.head.slice(0, 8)}`
               : work?.optionId ? "方案 " + work.optionId : work?.worktree ?? "沿用当前方案"}</small>
             : explicitRecipient ? <small>正文点名优先</small>
-            : !reviewTaskHead && <div className="mh-composer-recipients" role="group" aria-label="选择下一条消息的接收方">
-              {team && route.kind !== "neon" && (team.neonRoleId || recipient?.id !== team.astraRoleId) &&
+            : <div className="mh-composer-recipients" role="group" aria-label="选择下一条消息的接收方">
+              {team && route.kind !== "team" &&
                 <button type="button" disabled={sending || !!phase || composing} onClick={() => selectRecipient()}>切回团队</button>}
               {leads.map(role => route.kind === "direct" && role.id === route.roleId ? null :
                 <button type="button" key={role.id} disabled={sending || !!phase || composing}
@@ -422,7 +389,7 @@ function RoomComposer({ room, roles, sending, onSend, ref, plan, showPlanLink, o
                 {others.map(role => <option key={role.id} value={role.id}>@{role.handle}</option>)}
               </select>}
             </div>}
-          {model && recipient && !assignment && !approval && !reviewTaskHead && onModel && <button type="button" className="mh-recipient-model"
+          {model && recipient && !assignment && !approval && onModel && <button type="button" className="mh-recipient-model"
             aria-label={`设置 @${recipient.handle} 的房间模型`} title={`房间配置 · ${model}`} onClick={() => onModel(recipient.id)}>
             <span>{model}</span><ChevronDown size={13} />
           </button>}

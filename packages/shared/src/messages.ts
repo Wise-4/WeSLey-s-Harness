@@ -81,7 +81,6 @@ export interface RoomProposal extends ProposalReference {
   unresolved?: string[];
   constraints?: string[];
   status?: import("./mainline.js").MainlineProposal["status"];
-  canSwitchToAstra?: true;
   requireExplicitReview?: boolean;
   branches: Array<{ branch: string; head: string }>;
   bases?: Array<{ branch: string; head: string }>;

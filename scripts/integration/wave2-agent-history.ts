@@ -1,4 +1,5 @@
-import { auditResult, roster, taskRequest, turnTools } from "./fixtures/engineering.js";
+import { taskRequest } from "./fixtures/engineering.js";
+import { auditResult, roster, turnTools } from "./fixtures/engineering.js";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
@@ -54,24 +55,34 @@ async function fixture(handle: string, root: string) {
     const workerId = await readFile(join(root, "worker-id"), "utf8");
     const test = { command: process.execPath, args: ["check.mjs"] };
     let reply = `${handle} public reply`;
-    if (tools.includes("assign_astra")) {
-      if (prompt.endsWith("Start large history task")) {
+    if (tools.includes("begin_engineering")) {
+      const currentRequest = taskRequest(prompt);
+      assert(currentRequest, "Fixture prompt must contain the current task request");
+      const large = currentRequest === "Start large history task";
+      if (large) {
         const marker = join(root, "before-stop");
         if (!await access(marker).then(() => true, () => false)) {
           await notifyText("Public reply before operator stop");
           await writeFile(marker, "");
           await delay(60_000);
         }
-        await call("assign_astra", { background: "History fixture", goal: "Build both files", constraints: [], preferences: "" });
-        reply = "Neon resumed the same task";
-      } else if (prompt.endsWith("Start small history task")) {
-        await call("assign_astra", { background: "History fixture", goal: "Build small file", constraints: [], preferences: "" });
+        reply = "Astra resumed the same task";
       }
-    } else if (tools.includes("begin_engineering")) {
-      await call("begin_engineering", { acceptance: [taskRequest(prompt)], reviewerRoleId: roster(prompt).neonRoleId });
+      if (currentRequest === "Open a different task") {
+        const contextLine = prompt.split("\n").find(line => line.startsWith('{"version":1,"roomId":'));
+        assert(contextLine, "Fixture work context header is missing");
+        const context = JSON.parse(contextLine) as { requestEventId?: unknown };
+        const requestEventId = context.requestEventId;
+        if (typeof requestEventId !== "number" || !Number.isSafeInteger(requestEventId) || requestEventId <= 0) {
+          throw new Error("Fixture work context is missing requestEventId");
+        }
+        await call("report", { kind: "diagnosis", summary: "Opened a different task", evidenceEventIds: [requestEventId], limitations: [] });
+      } else {
+        await call("begin_engineering", { acceptance: [currentRequest], reviewerRoleId: roster(prompt).neonRoleId });
+      }
     } else if (tools.includes("assign_workers")) {
-      const single = taskRequest(prompt) === "Start small history task";
-      if (!prompt.includes('"stage":"merged"')) {
+      const single = prompt.includes("Start small history task");
+      if (!prompt.includes('"stage":"merged"') && !prompt.includes('"workerStage":"merged"')) {
         const files = single ? ["small.txt"] : ["left.txt", "right.txt"];
         await call("assign_workers", { tasks: files.map(file => ({
           roleId: workerId, task: `Write ${file}`, planItemKey: file, writeScope: [file],
@@ -147,7 +158,7 @@ console.log("fixture verification output");\n`);
     }
     const room = await createRoom("Agent history");
     const small = await createRoom("Small history");
-    const send = (path: string, text: string) => api<RoomEvent>(path + "/messages", 202, "POST", { text, ...(!text.startsWith("@") && { recipient: "team" }) });
+    const send = (path: string, text: string) => api<RoomEvent>(path + "/messages", 202, "POST", { text, ...(!text.startsWith("@") && { mode: "work" }) });
     const history = (path: string, roleId: string, scope: "room" | "task", extra?: Record<string, string>) =>
       api<AgentHistoryPage>(path + "/agent-history?" + new URLSearchParams({ roleId, scope, ...extra }));
     const detail = (id: number) => api<AgentHistoryDetail>(room.path + `/agent-history/${id}`);
@@ -175,9 +186,12 @@ console.log("fixture verification output");\n`);
 
     const source = await send(room.path, "Start large history task");
     const live = await until(room.snapshot, ({ liveTurns }) => liveTurns.some(({ text }) => text.includes("before operator stop")));
-    const initialNeon = live.taskState.organization!.nodes[0]!;
-    assert.equal(live.liveTurns[0]!.nodeId, initialNeon.id);
-    assert.equal(live.liveTurns[0]!.requestEventId, source.id);
+    const liveTurn = live.liveTurns.find(({ text }) => text.includes("before operator stop"))!;
+    assert(liveTurn);
+    assert.equal(liveTurn.roleId, astraId);
+    assert.equal(liveTurn.requestEventId, source.id);
+    const liveNode = live.taskState.organization?.nodes.find(({ id }) => id === liveTurn.nodeId);
+    if (liveNode) assert.equal(liveNode.roleId, astraId);
     await api(room.path + "/stop", 200, "POST", {});
     const oldPort = daemon.url;
     await daemon.close();
@@ -192,7 +206,8 @@ console.log("fixture verification output");\n`);
     const select = (goal: string): ExecutionNode => nodes.find((node) => node.goal === goal)!;
     const left = select("Write left.txt");
     const right = select("Write right.txt");
-    const astra = select("Build both files");
+    const astra = nodes.find(({ roleId }) => roleId === astraId)!;
+    assert(astra);
     assert.equal(left.roleId, right.roleId);
     const leftHistory = await history(room.path, workerId, "task", { nodeId: left.id });
     assert.deepEqual(leftHistory.entries.map(({ kind }) => kind), ["agent_artifact", "agent_message", "agent_assigned"]);
@@ -207,12 +222,14 @@ console.log("fixture verification output");\n`);
     assert.deepEqual(leftPatch.files, ["left.txt"]);
     const rightHistory = await history(room.path, workerId, "task", { nodeId: right.id });
     assert.equal((await detail(rightHistory.entries.find(({ kind }) => kind === "agent_message")!.id)).text, "right worker response");
-    const neonHistory = await history(room.path, neonId, "task", { nodeId: initialNeon.id });
-    assert(neonHistory.entries.some(({ stopReason, preview }) => stopReason === "cancelled" && preview?.includes("before operator stop")));
-    assert(neonHistory.entries.some(({ preview }) => preview === "Neon resumed the same task"));
-    const verification = (await history(room.path, astraId, "task", { nodeId: astra.id })).entries.find(({ kind }) => kind === "test_result")!;
+    const astraRoomHistory = await history(room.path, astraId, "room");
+    const astraTaskHistory = await history(room.path, astraId, "task", { nodeId: astra.id });
+    const astraHistory = [...astraRoomHistory.entries, ...astraTaskHistory.entries];
+    assert(astraHistory.some(({ stopReason, preview }) => stopReason === "cancelled" && preview?.includes("before operator stop")));
+    assert(astraHistory.some(({ preview }) => preview === "Astra resumed the same task"));
+    const verification = astraTaskHistory.entries.find(({ kind }) => kind === "test_result")!;
     assert.equal(verification.exitCode, 0);
-    assert(neonHistory.entries.some(({ id }) => id === verification.id));
+    assert(astraTaskHistory.entries.some(({ id }) => id === verification.id));
     assert((await detail(verification.id)).text?.includes("fixture verification output"));
     assert.deepEqual((await patch(room.path, verification.id)).files, ["left.txt", "right.txt"]);
     await api(small.path + `/agent-history/${leftReply.id}`, 404);
@@ -223,7 +240,7 @@ console.log("fixture verification output");\n`);
     await send(small.path, "Start small history task");
     const smallDone = await settled(small);
     assert.equal(smallDone.taskState.organization?.phase, "done", JSON.stringify(smallDone.taskState));
-    const smallWorker = smallDone.taskState.organization!.nodes.find(({ tier }) => tier === "subagent")!;
+    const smallWorker = smallDone.taskState.organization!.nodes.find(({ roleId }) => roleId === workerId)!;
     const smallHistory = await history(small.path, workerId, "task", { nodeId: smallWorker.id });
     assert.equal(smallHistory.entries.find(({ kind }) => kind === "test_result")?.exitCode, 0);
     const smallVerification = (await history(small.path, astraId, "task")).entries.find(({ kind }) => kind === "test_result")!;
@@ -258,7 +275,10 @@ console.log("fixture verification output");\n`);
     });
     await api(room.path + "/task/reset", 200, "POST");
     await send(room.path, "Open a different task");
-    assert.equal((await settled(room)).taskState.organization?.nodes.length, 1);
+    const differentTask = await settled(room);
+    assert.equal(differentTask.taskState.organization?.phase, "done");
+    assert.equal(differentTask.taskState.organization?.engineering?.result?.kind, "diagnosis");
+    assert.equal(differentTask.taskState.organization?.nodes.length, 1);
     assert.deepEqual((await patch(room.path, leftHistory.entries[0]!.id)).files, ["left.txt"]);
     assert.deepEqual((await patch(room.path, verification.id)).files, ["left.txt", "right.txt"]);
     assert.equal((await history(room.path, astraId, "room")).entries.some(({ id }) => id === verification.id), true);

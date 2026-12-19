@@ -463,8 +463,7 @@ export function RoleManager({ roles, presets, roleId, workspace, room, actions, 
   );
 }
 
-export function TeamSettings({ room, roles, actions, onSave, takeoverProposalId }: {
-  takeoverProposalId?: number;
+export function TeamSettings({ room, roles, actions, onSave }: {
   room?: RoomSummary & Pick<RoomDetail, "hasActiveJob" | "queue">;
   roles: RoleProfile[]; actions: FormActions; onSave: DialogsProps["onSaveTeam"];
 }) {
@@ -480,20 +479,11 @@ export function TeamSettings({ room, roles, actions, onSave, takeoverProposalId 
       <button type="button" aria-pressed={scope === "default"} disabled={actions.pending}
         onClick={() => { setScope("default"); actions.clearError(); }}>新房间默认</button>
     </div>}
-    {target && takeoverProposalId && org?.phase === "neon" && !target.hasActiveJob && !target.queue?.length
-      ? <form className="harness-dialog-body" onSubmit={actions.submit(() =>
-        onSave(target.id, { ...saved, neonRoleId: undefined }, takeoverProposalId))}>
-        <Section title="上次接待已中断">
-          <p>将结束上次接待，让 Astra 直接接收问题、负责工程和汇总结论。仍可点名其他角色。</p>
-          <p className="harness-dialog-hint">保留本房间的对话、草稿、待执行方案和执行池。切换后需要你另行授权才会开工。</p>
-        </Section>
-        <Footer actions={actions} label="保留方案，改由 Astra 负责" />
-      </form>
-      : <TeamForm key={scope} saved={saved} roles={roles} actions={actions} locked={!!locked} isDefault={!target}
+    <TeamForm key={scope} saved={saved} roles={roles} actions={actions} locked={!!locked} isDefault={!target}
       onSave={async (team) => {
         if (target) await onSave(target.id, team);
         else saveDefaultTeam(team);
-      }} />}
+      }} />
   </>;
 }
 
@@ -507,7 +497,7 @@ function TeamForm({ saved, roles, actions, isDefault, locked, onSave }: {
   const [pool, setPool] = useState(saved.subagentRoleIds);
   const subagentRoleIds = roles.filter(({ id }) => pool.includes(id)).map(({ id }) => id);
   const owner = { label: "负责人 Astra", value: astra, set: setAstra, other: neon, required: true };
-  const reception = { label: "接待与说明 Neon（可选）", value: neon, set: setNeon, other: astra, required: false };
+  const reception = { label: "解说与复检 Neon（可选）", value: neon, set: setNeon, other: astra, required: false };
   return <form className="harness-dialog-body" onSubmit={actions.submit((data) => onSave({
     ...(neon && { neonRoleId: neon }), astraRoleId: astra, subagentRoleIds, maxConcurrency: Number(field(data, "maxConcurrency")),
   }))}>

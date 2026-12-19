@@ -14,9 +14,9 @@ import { agent, methods, ndJsonStream, type NewSessionRequest } from "@agentclie
 import type { DeliveryPreview, DiffSourceResult, ManagedWorktree, RoleProfile } from "../../packages/shared/src/index.js";
 import type { RoomEvent, RoomRecord } from "../../packages/server/src/storage/store.js";
 
-type Scope = "neon" | "begin" | "astra" | "review" | "accept" | "explain" | "direct" | "subagent";
+type Scope = "neon" | "begin" | "astra" | "review" | "accept" | "direct" | "subagent";
 type View = RoomRecord & { hasActiveJob: boolean; events: RoomEvent[] };
-interface Scene { wave: number; astraId: string; hold?: boolean; task?: boolean }
+interface Scene { wave: number; astraId: string; hold?: boolean }
 interface Trace { wave: number; role: string; scope: Scope; method: "new" | "load"; id: string; cwd: string; token: string; pid: number }
 
 const execute = promisify(execFile);
@@ -73,16 +73,14 @@ async function fixture(root: string, role: string) {
     const { tier } = JSON.parse(/<pinned_task_state>\n(.+)\n/u.exec(prompt)![1]!) as { tier: Scope };
     const { tools, call } = await turnTools(url);
     const scope: Scope = tools.includes("begin_engineering") ? "begin" : tools.includes("submit_audit") ? "review"
-      : tools.includes("accept_result") ? "accept" : tier === "neon" && mode === "readonly" ? "explain" : tier;
-    const { wave, astraId, hold, task } = JSON.parse(await readFile(join(root, "scene.json"), "utf8")) as Scene;
+      : tools.includes("accept_result") ? "accept" : role === "neon" && tier === "direct" ? "neon" : tier;
+    const { wave, astraId, hold } = JSON.parse(await readFile(join(root, "scene.json"), "utf8")) as Scene;
     const trace: Trace = { wave, role, scope, method, id: sessionId, cwd, token: url, pid: process.pid };
     await appendFile(tracePath(root), JSON.stringify(trace) + "\n");
-    if (hold && (scope === "neon" || scope === "direct" && role === "astra")) {
+    if (hold && (scope === "begin" || scope === "direct" && role === "astra" || scope === "neon")) {
       await until("fixture hold expired", () => readFile(join(root, `release-${scope}`), "utf8").catch(() => undefined));
     }
-    if (scope === "neon" && task) {
-      await call("assign_astra", { background: foreignPrompt, goal: `Deliver wave ${wave}`, constraints: [], preferences: "" });
-    } else if (scope === "begin") {
+    if (scope === "begin") {
       await call("begin_engineering", { acceptance: [`Deliver wave ${wave}`], reviewerRoleId: roster(prompt).neonRoleId });
     } else if (scope === "accept") {
       await call("accept_result", { summary: `Wave ${wave} accepted` });
@@ -106,11 +104,15 @@ async function fixture(root: string, role: string) {
       assert((await readFile(join(cwd, `wave${wave}.txt`), "utf8")).includes(`wave ${wave}`));
       assert(!tools.includes("assign_workers") && !tools.includes("accept_result"));
       await call("submit_audit", auditResult(prompt, `Wave ${wave} verified`));
-    } else if (scope === "explain") {
-      const { outcome } = await client.request(methods.client.session.requestPermission, { sessionId, toolCall: {
-        toolCallId: "explain-write", title: "Edit verified file", kind: "edit", locations: [{ path: join(cwd, `wave${wave}.txt`) }],
-      }, options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] });
-      assert.deepEqual(outcome, { outcome: "selected", optionId: "deny" });
+    } else if (scope === "neon") {
+      if (wave <= 2) assert.equal(mode, "readonly");
+      else assert.equal(mode, "edit");
+      if (prompt.includes("Parallel explanation")) {
+        const { outcome } = await client.request(methods.client.session.requestPermission, { sessionId, toolCall: {
+          toolCallId: "neon-write", title: "Edit verified file", kind: "edit", locations: [{ path: join(cwd, `wave${wave}.txt`) }],
+        }, options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] });
+        assert.deepEqual(outcome, { outcome: "selected", optionId: "deny" });
+      }
     }
     await client.notify(methods.client.session.update, { sessionId,
       update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `${role} ${scope} wave ${wave}` } },
@@ -202,7 +204,13 @@ async function verify() {
       try { return db.getRoomRoleSession(room.id, roleId); }
       finally { db.close(); }
     };
-    const send = (text: string) => api<RoomEvent>(path + "/messages", 202, "POST", { text, recipient: "team" });
+    const dialogueSessions = (roleId: string) => {
+      const db = new Store(join(data, "data.sqlite"));
+      try { return db.getDialogueSession(room.id, roleId); }
+      finally { db.close(); }
+    };
+    const send = (text: string, extra: object = {}) => api<RoomEvent>(path + "/messages", 202, "POST",
+      { text, ...(!text.startsWith("@") && { mode: "work" }), ...extra });
     const view = () => api<View>(path + "?diff=0");
     const settle = () => until("room did not settle", async () => {
       const room = await view();
@@ -219,11 +227,15 @@ async function verify() {
       assert.match(room.taskState.pauseReason!, reason);
     }
 
-    await putScene({ wave: 1, astraId: astra.id, hold: true, task: true });
+    await putScene({ wave: 1, astraId: astra.id, hold: true });
     await send("Start wave one");
-    const firstNeon = await observe("neon");
+    const firstBegin = await observe("begin");
     await send("@astra Parallel direct chat");
     const side = await observe("direct");
+    await send("@neon 只读 Parallel explanation", { mode: "consult" });
+    const firstNeon = await observe("neon");
+    await writeFile(join(root, "release-begin"), "");
+    await writeFile(join(root, "release-direct"), "");
     await writeFile(join(root, "release-neon"), "");
     const first = await until("wave one did not finish", async () => {
       const current = await view();
@@ -236,9 +248,11 @@ async function verify() {
     });
     const cwd = first.taskState.worktreePath!;
     assert.equal(cwd, join(data, "worktrees", room.id));
+    assert.equal(firstBegin.role, "astra");
+    assert.equal(firstBegin.method, "new");
     const firstAstra = await observe("astra");
     const firstReview = await observe("review");
-    assert.equal(sessions(neon.id)?.acpSessionId, firstNeon.id);
+    assert.equal(dialogueSessions(neon.id)?.acpSessionId, firstNeon.id);
     assert.equal(sessions(astra.id)?.acpSessionId, firstAstra.id);
     assert.equal(sessions(astra.id)?.routingContext, "astra-routing-v1");
     assert.notEqual(firstReview.id, firstNeon.id);
@@ -249,7 +263,6 @@ async function verify() {
     assert.equal(workers.length, 2);
     assert.equal(new Set([firstAstra, side, ...workers].map(trace => trace.id)).size, 4);
     assert(workers.every(trace => trace.role === "astra" && trace.method === "new" && trace.cwd !== cwd));
-    await writeFile(join(root, "release-direct"), "");
     await settle();
     assert.equal(sessions(astra.id)?.acpSessionId, firstAstra.id, "A finishing side chat must not replace the writer's session");
     const oldCheckpoint = first.events.find(event => event.kind === "checkpoint.created");
@@ -265,6 +278,13 @@ async function verify() {
     await rm(join(cwd, "staged.txt"));
     await writeFile(join(cwd, "build.cache"), "Keep build cache");
     await api(path + "/task/reset", 200, "POST");
+    await send("@neon 只读 审阅上一轮结论");
+    await settle();
+    const refresh = (await traces()).findLast(trace => trace.scope === "neon");
+    assert(refresh);
+    assert.equal(refresh.method, "new");
+    assert.notEqual(refresh.id, firstNeon.id);
+    assert.equal(dialogueSessions(neon.id)?.acpSessionId, refresh.id);
     await writeFile(join(repo, "secret.env"), "LOCAL_TEST_VALUE=2\n");
     await writeFile(join(repo, "baseline.txt"), "Updated base");
     await writeFile(join(repo, "collision.cache"), "Now tracked in the next baseline");
@@ -276,8 +296,10 @@ async function verify() {
     await daemon.close();
     daemon = await startDaemon(data, 0);
 
-    await putScene({ wave: 2, astraId: astra.id, task: true });
+    await putScene({ wave: 2, astraId: astra.id });
     await git(cwd, "switch", "-c", "fixture-unmanaged");
+    await send("@neon 只读 Keep the primary session");
+    await settle();
     await send("Start wave two");
     await expectPaused(/Cannot verify ownership/u);
     assert.equal(await git(cwd, "branch", "--show-current"), "fixture-unmanaged");
@@ -333,15 +355,15 @@ async function verify() {
     assert.equal(currentTree?.id, second.taskState.taskBranch!.slice("feat/myharness-".length));
 
     const secondWave = (await traces()).filter(trace => trace.wave === 2);
-    assert.deepEqual(secondWave.map(trace => trace.scope), ["neon", "begin", "astra", "review", "accept", "explain"]);
+    assert.deepEqual(secondWave.map(trace => trace.scope), ["neon", "begin", "astra", "review", "accept"]);
     const secondTraces = secondWave.filter(({ scope }) => ["neon", "astra", "review"].includes(scope));
     assert.deepEqual(secondTraces.map(({ scope, method, id }) => [scope, method, id]), [
-      ["neon", "load", firstNeon.id], ["astra", "load", firstAstra.id], ["review", "new", secondTraces[2]!.id],
+      ["neon", "load", refresh.id], ["astra", "load", firstAstra.id], ["review", "new", secondTraces[2]!.id],
     ]);
-    assert.notEqual(secondTraces[0]!.pid, firstNeon.pid);
+    assert.notEqual(secondTraces[0]!.pid, refresh.pid);
     assert.notEqual(secondTraces[1]!.pid, firstAstra.pid);
     assert.notEqual(secondTraces[2]!.id, firstReview.id);
-    assert.equal(sessions(neon.id)?.acpSessionId, firstNeon.id);
+    assert.equal(dialogueSessions(neon.id)?.acpSessionId, refresh.id);
     assert.equal(sessions(astra.id)?.acpSessionId, firstAstra.id);
     assert.equal((await rpc(firstAstra.token, "tools/list").catch(() => undefined))?.ok ?? false, false);
     assert.equal((await rpc(secondTraces[1]!.token, "tools/list")).status, 404);
@@ -354,18 +376,28 @@ async function verify() {
     assert.equal(sessions(astra.id)?.routingContext, undefined);
     assert.equal((await view()).taskState.finalCommitSha, second.taskState.finalCommitSha);
     await api(path + `/roles/${neon.id}/reset-session`, 200, "POST");
+    assert.equal(dialogueSessions(neon.id)?.acpSessionId, undefined);
     await delivered();
     await api(path + "/task/reset", 200, "POST");
-    await putScene({ wave: 3, astraId: astra.id, task: true });
+    await putScene({ wave: 3, astraId: astra.id });
+    await send("@neon New direct session");
+    await settle();
     await send("Start wave three");
     const third = await settle();
     assert.equal(third.taskState.organization?.phase, "done", JSON.stringify(third.events.slice(-5)));
     const thirdTraces = (await traces()).filter(trace => trace.wave === 3);
-    assert.deepEqual(thirdTraces.map(trace => [trace.scope, trace.method]), [
-      ["neon", "new"], ["begin", "new"], ["astra", "new"], ["review", "new"], ["accept", "new"], ["explain", "load"],
-    ]);
-    assert.notEqual(sessions(neon.id)?.acpSessionId, firstNeon.id);
+    assert.deepEqual(thirdTraces.map(trace => trace.scope), ["neon", "begin", "astra", "review", "accept"]);
+    const thirdNeon = thirdTraces.find(trace => trace.scope === "neon")!;
+    assert.equal(thirdNeon.method, "new");
+    assert.notEqual(thirdNeon.id, firstNeon.id);
+    assert.notEqual(thirdNeon.id, refresh.id);
+    assert.equal(thirdTraces.find(trace => trace.scope === "begin")!.method, "new");
+    assert.equal(thirdTraces.find(trace => trace.scope === "review")!.method, "new");
+    assert.notEqual(dialogueSessions(neon.id)?.acpSessionId, firstNeon.id);
+    assert.notEqual(dialogueSessions(neon.id)?.acpSessionId, refresh.id);
     assert.notEqual(sessions(astra.id)?.acpSessionId, firstAstra.id);
+    assert.equal(dialogueSessions(neon.id)?.acpSessionId, thirdTraces.find(trace => trace.scope === "neon")!.id);
+    assert.equal(sessions(astra.id)?.acpSessionId, thirdTraces.find(trace => trace.scope === "astra")!.id);
     assert.equal(third.taskState.worktreePath, cwd);
     assert(third.events.some(event => event.kind === "role_session_reset"));
     await delivered();
@@ -396,9 +428,9 @@ async function verify() {
     }
     const list = workspacePath + "/worktrees";
     assert((await api<ManagedWorktree[]>(list)).some(tree => tree.id === legacyId && tree.path === legacyCwd));
-    await putScene({ wave: 4, astraId: astra.id, task: true });
+    await putScene({ wave: 4, astraId: astra.id });
     const runLegacyRoom = async (text: string) => {
-      await api(legacyRoomPath + "/messages", 202, "POST", { text });
+      await api(legacyRoomPath + "/messages", 202, "POST", { text, mode: "work" });
       const view = await until("legacy room did not settle", async () => {
         const view = await api<View>(legacyRoomPath + "?diff=0");
         return view.hasActiveJob ? undefined : view;
@@ -410,7 +442,7 @@ async function verify() {
     assert.equal(legacy.taskState.worktreePath, legacyCwd);
     assert.equal(legacy.taskState.taskBranch, legacyBranch);
     await api(legacyRoomPath + "/task/reset", 200, "POST");
-    await putScene({ wave: 5, astraId: astra.id, task: true });
+    await putScene({ wave: 5, astraId: astra.id });
     const migrated = await runLegacyRoom("Use the stable directory for the next task");
     assert.equal(migrated.taskState.worktreePath, join(data, "worktrees", legacyRoom.id));
     assert.equal(await git(legacyCwd, "rev-parse", "HEAD"), legacy.taskState.finalCommitSha);
@@ -427,8 +459,8 @@ async function verify() {
       { expectedDefaultHead: migratedPreview.defaultHead, expectedTaskHead: migratedPreview.taskHead });
     await api(legacyRoomPath + "/task/reset", 200, "POST");
     await api(workspacePath, 200, "PATCH", { symlinkFiles: [] });
-    await putScene({ wave: 6, astraId: astra.id, task: true });
-    await api(legacyRoomPath + "/messages", 202, "POST", { text: "Change the protected workspace setup" });
+    await putScene({ wave: 6, astraId: astra.id });
+    await api(legacyRoomPath + "/messages", 202, "POST", { text: "Change the protected workspace setup", mode: "work" });
     const paused = await until("room did not pause on new protected settings", async () => {
       const view = await api<View>(legacyRoomPath + "?diff=0");
       return view.hasActiveJob ? undefined : view;

@@ -59,7 +59,7 @@ export interface Job {
 interface TurnResult { text: string; turnId: string; throughEventId?: number }
 
 export interface TurnOptions {
-  tier?: "neon" | "astra" | "subagent" | "direct";
+  tier?: "astra" | "subagent" | "direct";
   nodeId?: string;
   instanceId?: string;
   actions?: OrganizationAction["type"][];
@@ -298,7 +298,7 @@ export class TurnRunner {
       tier === "direct" && !!options.dialogueSession && (!!job.handoff || historyScope(text)==="all"));
     if (job.handoff && (!owner || mode!=="readonly" || tier!=="direct")) throw new Error("Only the current lead can read task history");
     const operator = this.store.operatorInstructions();
-    const lead = tier === "neon" || tier === "astra" || tier === "direct" && (state.team
+    const lead = tier === "astra" || tier === "direct" && (state.team
       ? role.id === state.team.neonRoleId || role.id === state.team.astraRoleId
       : role.handle === "neon" || role.handle === "astra");
     const personal = (operator.scope === "all" || lead) ? operator.text : "";
@@ -448,7 +448,7 @@ export class TurnRunner {
       const configurable = capabilities.closeBeforeLoad && dialogueContext;
       const sessionContext = configurable || routingContext;
       const memoryPreview = memoryProfileContext(this.memoryProfiles, room.workspaceId,
-        tier === "neon" || lead && !!state.team && (tier === "astra" || !!options.dialogueSession));
+        lead && !!state.team && (tier === "astra" || !!options.dialogueSession));
       const memoryDigest = options.dialogueSession ? createHash("sha256").update(memoryPreview).digest("hex") : undefined;
       const inheritedHistory = owner && roleSession?.lastSeenEventId
         ? this.store.historyReadAt(room.id, role.id, roleSession.lastSeenEventId) : [];
@@ -483,8 +483,7 @@ export class TurnRunner {
           const ids = action.type === "report" ? [
             ...action.evidenceEventIds ?? [], ...action.proposalReview?.evidenceEventIds ?? [], ...action.conditionCheck?.evidenceEventIds ?? [],
             ...(action.proposalReview ? [action.proposalReview.proposalEventId] : []),
-          ] : action.type === "propose_work" ? [...action.sourceEventIds ?? [], ...(action.basedOnEventId ? [action.basedOnEventId] : [])]
-            : action.type === "assign_astra" ? action.sourceEventIds : undefined;
+          ] : action.type === "propose_work" ? [...action.sourceEventIds ?? [], ...(action.basedOnEventId ? [action.basedOnEventId] : [])] : undefined;
           if (action.type === "assign_workers" && (current.taskState.organization?.materialEventIds?.at(-1) ?? 0) > memoryTurn.through) {
             throw new Error("派工前收到新的补充材料，请先核对最新要求。");
           }
@@ -843,7 +842,7 @@ export class TurnRunner {
         workerFailure = emptyFailure?.reason;
       }
       let mayHaveWritten: boolean | undefined;
-      if (mode === "edit" && options.personalDialogue && (tier === "direct" || tier === "neon")) {
+      if (mode === "edit" && options.personalDialogue && tier === "direct") {
         if (effectStarted) mayHaveWritten = true;
         else if (!interruptedTurn && !promptFailure && result) {
           const answeredWithoutTools = complete && result.finalText.trim() && toolStatuses.size === 0;

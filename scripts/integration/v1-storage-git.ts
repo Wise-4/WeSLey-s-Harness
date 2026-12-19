@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { createTaskWorktree, GitConflictError, removeRoomWorktrees } from "../../packages/server/src/git/git-guard.js";
 import { startDaemon } from "../../packages/server/src/index.js";
 import { Store, type RoomRecord } from "../../packages/server/src/storage/store.js";
+import { allRoomEvents } from "./fixtures/room-events.js";
 
 const run = promisify(execFile);
 
@@ -99,7 +100,7 @@ function verifyStorage(root: string): void {
     assert.equal(store.getRole("prior-role"), undefined);
     for (const room of [removed, retained, foreign]) {
       assert.deepEqual(store.listRoomRoleSessions(room.id).map(({ roleId }) => roleId), ["other-role"]);
-      assert.equal(store.listEvents(room.id)[0]?.actorId, "prior-role");
+      assert.equal(allRoomEvents(store, room.id)[0]?.actorId, "prior-role");
     }
 
     database.exec(`CREATE TRIGGER reject_room_delete BEFORE DELETE ON rooms
@@ -107,20 +108,21 @@ function verifyStorage(root: string): void {
     assert.throws(() => store.deleteRoom(removed.id), /test rollback/u);
     assert.deepEqual(store.getRoom(removed.id), { ...removed, archivedAt: null, projectRoot: join(root, "alpha") });
     assert.deepEqual(ftsRows(), [erased]);
-    assert.deepEqual(store.listEvents(removed.id).at(-1), decision);
+    assert.deepEqual(allRoomEvents(store, removed.id).at(-1), decision);
     database.exec("DROP TRIGGER reject_room_delete");
 
     store.deleteRoom(removed.id);
     store.deleteRoom(removed.id);
     assert.equal(store.getRoom(removed.id), undefined);
     assert.deepEqual(store.listRoomRoleSessions(removed.id), []);
-    assert.deepEqual(store.listEvents(removed.id), []);
+    assert.deepEqual(allRoomEvents(store, removed.id), []);
     assert.deepEqual(ftsRows(), []);
     assert.deepEqual(store.listWorkspaces().map(({ id }) => id), ["alpha", "beta"]);
     assert.equal(store.getEvent("alpha", events[1]!.id)?.actorId, "prior-role");
-    assert.deepEqual(store.searchMemory("alpha", "空表").map(({ sourceEventId }) => sourceEventId).sort(), [events[1]!.id, undefined]);
-    assert.deepEqual(store.searchMemory("beta", "空表").map(({ sourceEventId }) => sourceEventId), [events[2]!.id]);
-    assert.equal(store.searchMemory("alpha", "空表").find(({ roomId }) => roomId === undefined)?.id, workspaceOnly);
+    const alphaMemory = store.searchScopedMemory({ workspaceId: "alpha" }, "空表", "workspace");
+    assert.deepEqual(alphaMemory.map(({ sourceEventId }) => sourceEventId).sort(), [events[1]!.id, undefined]);
+    assert.deepEqual(store.searchScopedMemory({ workspaceId: "beta" }, "空表", "workspace").map(({ sourceEventId }) => sourceEventId), [events[2]!.id]);
+    assert.equal(alphaMemory.find(({ roomId }) => roomId === undefined)?.id, workspaceOnly);
     assert.deepEqual(database.prepare("PRAGMA foreign_key_check").all(), []);
   } finally {
     database.close();

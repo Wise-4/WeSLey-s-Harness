@@ -129,7 +129,7 @@ export async function inspectToolPermission(
 
   const raw = record(call.rawInput);
   const args = record(raw.arguments);
-  const flat = /^mcp__(.+?)__(.+)$/u.exec(name) ?? /^mcp_(myharness-mcp(?:-[a-z0-9-]+)?|agy-fast_fast)_(.+)$/u.exec(name);
+  const flat = /^mcp__(.+?)__(.+)$/u.exec(name) ?? /^mcp_(myharness-mcp(?:-[a-z0-9-]+)?)_(.+)$/u.exec(name);
   const server = call.mcp?.server ?? flat?.[1];
   const tool = call.mcp?.tool ?? flat?.[2] ?? name;
   if (server === mcpServer || server === "myharness-mcp" || server?.startsWith("myharness-mcp-")) {
@@ -168,7 +168,7 @@ export async function inspectToolPermission(
     for (const command of commands) {
       if (!readCommand(commandText(command)) && !await remoteRefRead(command, cwd, raw, args)) return deny;
     }
-    if (!commands.length && category !== "read" && !(server === "agy-fast_fast" && ["batch_search", "quick_outline", "read_slices"].includes(tool))) return deny;
+    if (!commands.length && category !== "read") return deny;
   }
   return allow;
 }

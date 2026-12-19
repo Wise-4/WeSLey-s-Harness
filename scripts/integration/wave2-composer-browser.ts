@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { Route } from "playwright";
+import type { DiffReviewNote, DiffReviewVersion } from "../../packages/shared/src/index.js";
 import type { MessageDraft, RoomDetail } from "../../packages/web/src/types.js";
 
 const webRequire = createRequire(new URL("../../packages/web/package.json", import.meta.url));
@@ -28,7 +30,8 @@ function room(id: string, title: string): RoomDetail {
 const alpha = room("alpha", "Alpha");
 const beta = room("beta", "Beta");
 alpha.taskState = { ...alpha.taskState, worktreePath: join(webRoot, "fixture", "alpha"), baseCommitSha: "a".repeat(40), finalCommitSha: taskHead };
-alpha.diff = { files: ["README.md"], stat: "1 file changed", patch: [
+const reviewVersion: DiffReviewVersion = { id: "fixture-review", head: taskHead, tree: "b".repeat(40), dispatchable: true };
+alpha.diff = { files: ["README.md"], stat: "1 file changed", review: reviewVersion, patch: [
   "diff --git a/README.md b/README.md", "--- a/README.md", "+++ b/README.md", "@@ -1 +1 @@", "-Before", "+After", "",
 ].join("\n") };
 
@@ -55,10 +58,11 @@ try {
     const page = await context.newPage();
     page.setDefaultTimeout(5000);
     const posts: MessageDraft[] = [];
+    const reviewNotes: DiffReviewNote[] = [];
     const errors: Error[] = [];
     page.on("pageerror", (error: Error) => errors.push(error));
     await page.routeWebSocket("**/ws?*", () => {});
-    await page.route("**/api/**", async (route: any) => {
+    await page.route("**/api/**", async (route: Route) => {
       const request = route.request();
       const { pathname, searchParams } = new URL(request.url());
       let json: unknown = [];
@@ -73,8 +77,15 @@ try {
         json = pathname.endsWith("/alpha") ? alpha : beta;
       } else if (pathname.endsWith("/diffs")) {
         json = pathname.includes("/alpha/") ? alpha.diff : { files: [], stat: "", patch: "" };
-      } else if (pathname.endsWith("/diff-review")) {
-        json = { notes: [] };
+      } else if (pathname.endsWith("/diff-review") && request.method() === "GET") {
+        json = { notes: reviewNotes };
+      } else if (pathname.endsWith("/diff-review") && request.method() === "POST") {
+        const body = request.postDataJSON() as { version: string; anchor: DiffReviewNote["anchor"]; body: string };
+        const note: DiffReviewNote = { id: "fixture-review-note", version: body.version, head: taskHead,
+          taskBranch: "feat/fixture", revision: 1, anchor: body.anchor, body: body.body };
+        reviewNotes.push(note);
+        json = note;
+        status = 201;
       } else if (pathname.endsWith("/milestones")) {
         json = { milestones: [], throughId: 1 };
       } else if (pathname.endsWith("/files")) {
@@ -98,7 +109,7 @@ try {
     const type = (value: string) => editor.pressSequentially(value);
     const lastLine = () => editor.locator(".cm-line").last();
     const submitted = async (action: () => Promise<unknown>) => {
-      const response = page.waitForResponse((item: any) => item.url().endsWith("/messages") && item.request().method() === "POST");
+      const response = page.waitForResponse((item) => item.url().endsWith("/messages") && item.request().method() === "POST");
       await action();
       assert.equal((await response).status(), 202);
       await editor.locator(".cm-placeholder").waitFor();
@@ -236,21 +247,23 @@ try {
     await page.getByRole("tab", { name: "变更" }).click();
     await page.getByRole("button", { name: "添加批注 README.md 变更后第 1 行" }).click();
     await page.getByRole("textbox", { name: /行内批注/ }).fill("请保留 **原文**");
+    const savedNote = page.waitForResponse((response) => response.url().endsWith("/diff-review") && response.request().method() === "POST");
     await page.getByRole("button", { name: "保存批注" }).click();
-    await page.getByRole("button", { name: "填入消息" }).click();
-    await page.getByRole("button", { name: "取消沿用当前任务提交" }).waitFor();
+    assert.equal((await savedNote).status(), 201);
+    await page.getByRole("region", { name: "Diff 审查", exact: true }).getByText("请保留 **原文**", { exact: true }).waitFor();
+    assert.equal(await page.getByRole("button", { name: "填入消息" }).count(), 0);
     const reviewDraft = await draft();
-    assert.equal(reviewDraft.reviewTaskHead, taskHead);
-    assert.match(reviewDraft.text, /请保留 \*\*原文\*\*[\s\S]+- @测试角色 $/u);
+    assert.equal(reviewDraft.reviewTaskHead, undefined);
+    assert.match(reviewDraft.text, /- @测试角色 $/u);
     const final = await submitted(() => send.click());
     assert.equal(final.text, reviewDraft.text);
-    assert.equal(final.reviewTaskHead, taskHead);
+    assert.equal(final.reviewTaskHead, undefined);
     assert.deepEqual(final.fileReferences, [{ source: "repo", path: "README.md" }]);
     assert.deepEqual(final.attachments?.map(({ name, data }) => ({ name, data })), [
       { name: "pasted.png", data: image }, { name: "dropped.png", data: image },
     ]);
     assert.deepEqual(errors, []);
-    console.log("Composer: Chromium composition + role/file completion, image paste/drop, room draft and Diff commit binding passed.");
+    console.log("Composer: Chromium composition + role/file completion, image paste/drop, room draft and persistent Diff notes passed.");
   } finally {
     await browser.close();
   }

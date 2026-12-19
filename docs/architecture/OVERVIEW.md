@@ -30,8 +30,8 @@ flowchart LR
 | 分层 | 核心模块 | 当前职责 | 备注（Phase 1 演进） |
 | --- | --- | --- | --- |
 | **共享层** `packages/shared/src/` | [index.ts](../../packages/shared/src/index.ts) · [mainline.ts](../../packages/shared/src/mainline.ts) · [room.ts](../../packages/shared/src/room.ts) · [conversation-work.ts](../../packages/shared/src/conversation-work.ts) · [delegation.ts](../../packages/shared/src/delegation.ts) | 跨端类型、主线契约、对话意图与委派纯函数（零 Node 依赖） | 待清理子模块反向导入 `index.ts` 导致的循环依赖 |
-| **传输层** `packages/server/src/transport/` | [http-server.ts](../../packages/server/src/transport/http-server.ts) · [mcp-bridge.ts](../../packages/server/src/transport/mcp-bridge.ts) · [role-presets.ts](../../packages/server/src/transport/role-presets.ts) · [room-files.ts](../../packages/server/src/transport/room-files.ts) | REST 路由、WS 推送、当轮 MCP 令牌桥接、安全文件浏览与角色预设探测 | 待拆路由、移除 V8 归档直连、抽离访问鉴权薄层 |
-| **编排层** `packages/server/src/runtime/` | [room-runtime.ts](../../packages/server/src/runtime/room-runtime.ts) · [organization.ts](../../packages/server/src/runtime/organization.ts) · [mainline-state.ts](../../packages/server/src/runtime/mainline-state.ts) · [work-proposals.ts](../../packages/server/src/runtime/work-proposals.ts) · [work-plan.ts](../../packages/server/src/runtime/work-plan.ts) | 消息分发、主线维护、提案核对、多阶段工程调度、并行派工、独立审查与发布 | 待按域拆分上帝类、引入每房间串行队列、移除 Neon 前台态 |
+| **传输层** `packages/server/src/transport/` | [http-server.ts](../../packages/server/src/transport/http-server.ts) · [mcp-bridge.ts](../../packages/server/src/transport/mcp-bridge.ts) · [role-presets.ts](../../packages/server/src/transport/role-presets.ts) · [room-files.ts](../../packages/server/src/transport/room-files.ts) | REST 路由、WS 推送、当轮 MCP 令牌桥接、安全文件浏览与角色预设探测 | 待拆路由、抽离访问鉴权薄层 |
+| **编排层** `packages/server/src/runtime/` | [room-runtime.ts](../../packages/server/src/runtime/room-runtime.ts) · [organization.ts](../../packages/server/src/runtime/organization.ts) · [mainline-state.ts](../../packages/server/src/runtime/mainline-state.ts) · [work-proposals.ts](../../packages/server/src/runtime/work-proposals.ts) · [work-plan.ts](../../packages/server/src/runtime/work-plan.ts) | 消息分发、主线维护、提案核对、多阶段工程调度、并行派工、独立审查与发布 | 待按域拆分上帝类、引入每房间串行队列 |
 | **执行与上下文** `packages/server/src/runtime/` | [turn-runner.ts](../../packages/server/src/runtime/turn-runner.ts) · [work-context.ts](../../packages/server/src/runtime/work-context.ts) · [permission-policy.ts](../../packages/server/src/runtime/permission-policy.ts) · [delivery-service.ts](../../packages/server/src/runtime/delivery-service.ts) | 单回合执行、上下文裁剪、工具权限门禁、Git 交付协调 | 待拆分 `runRoleAttempt` 并去除个人插件硬编码 |
 | **记忆与检索** `packages/server/src/runtime/` & `storage/` | [retention.ts](../../packages/server/src/runtime/retention.ts) · [turn-memory.ts](../../packages/server/src/runtime/turn-memory.ts) · [recall.ts](../../packages/server/src/runtime/recall.ts) · [task-memory.ts](../../packages/server/src/runtime/task-memory.ts) · [handoff.ts](../../packages/server/src/runtime/handoff.ts) · [memory-profiles.ts](../../packages/server/src/storage/memory-profiles.ts) | 偏好/事实沉淀、本轮权限召回、工作经验聚合、跨会话只读接手 | 详见 [MEMORY-RETRIEVAL.md](MEMORY-RETRIEVAL.md)；待收口为 SQLite 单真相 |
 | **持久化层** `packages/server/src/storage/` | [store.ts](../../packages/server/src/storage/store.ts) · [schema.ts](../../packages/server/src/storage/schema.ts) · [task-index.ts](../../packages/server/src/storage/task-index.ts) · [knowledge.ts](../../packages/server/src/storage/knowledge.ts) | SQLite 建表、原位迁移、事件/房间/队列/知识/工作经验读写 | 待按业务域拆分 `store.ts`（127 方法），消除反向引用 `runtime` |
@@ -55,7 +55,7 @@ flowchart LR
 
 1. **单主脑职责模型（Single Brain）**
    - **Astra** 为唯一工程主脑与交付负责人，负责规划、派工、整合、技术正确性审计与分歧裁决。
-   - **Neon / Gemini 系列**不再承担前台接待或任务主权（移除 `phase: "neon"`、`planWithNeon`、`assign_astra`、`takeoverProposalId`），专注三件事：**只读技术解说、对 Astra 方案的独立补充与挑刺、交付前的独立工程质量复检**（以及用户显式点名的独立文档/单次任务）。
+   - **Neon / Gemini 系列**专注**只读技术解说、对 Astra 方案的独立补充与挑刺、交付前的独立工程质量复检**（以及用户显式点名的独立文档/单次任务）。
 2. **严格单向依赖，零循环依赖**
    - `packages/shared`：零 Node 依赖，内部按领域分文件且严禁子模块反向导入 `index.ts`；其他包一律通过 `@myharness/shared` 引用，禁止越界相对路径导入。
    - `packages/server`：严格保持 `transport → runtime → {storage, acp, git, process}` 单向依赖；共享错误类型（如 `HttpError`）下沉至独立基础模块，禁止 `storage` 反向引用 `runtime` 或 `acp`，禁止 `runtime` 反向引用 `transport`。
@@ -64,7 +64,7 @@ flowchart LR
    - 对同一房间的状态变更命令（消息入队、授权、纠偏、停止、恢复、交付）统一进入每房间串行队列，替代分散的手动乐观重读检查。
    - 守护进程主连接为 SQLite **唯一写者**；禁止子进程/Worker 直接打开第二条可写 `DatabaseSync` 连接（如 `semantic-worker.mjs` 仅负责计算，由主进程统一落库）。
 4. **SQLite 唯一真相的极简三层记忆演进**
-   - 记忆演进收敛为三层：**L1 活主线（目标/约束/验收矩阵/证据指针）**、**L2 经验证经验（仅在验收或分歧裁决后沉淀）**、**L3 偏好与项目规则（数据库表行历史替代磁盘字节偏移撤销）**。逐步淘汰磁盘 Markdown 双写真相与 V8 独立归档链路。
+   - 记忆演进收敛为三层：**L1 活主线（目标/约束/验收矩阵/证据指针）**、**L2 经验证经验（仅在验收或分歧裁决后沉淀）**、**L3 偏好与项目规则（数据库表行历史替代磁盘字节偏移撤销）**。逐步淘汰磁盘 Markdown 双写真相。
 5. **面向未来手机同步的 5 条低成本地基约束**
    - **业务态迁出 `localStorage`**：房间已读游标、默认团队、通知偏好与待决状态存服务端 SQLite；浏览器本地仅保留纯视口偏好（栏宽、折叠、字体、输入草稿）。
    - **服务端 ViewModel（瘦客户端）**：主线摘要卡片、待决事项、验收矩阵由服务端统一投影下发，前端不重复推导状态机逻辑。

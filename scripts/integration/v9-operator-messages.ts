@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir,mkdtemp,readFile,writeFile,rm,realpath } from "node:fs/promises";
+import { appendFile,mkdir,mkdtemp,readFile,writeFile,rm,realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
@@ -35,19 +35,28 @@ async function peer(handle:string,root:string) {
     .onRequest(methods.agent.session.setMode,()=>({})).onRequest(methods.agent.session.prompt,async({params,client})=>{
       const text=params.prompt.map(b=>b.type==="text"?b.text:"").join("");
       let out:string;
-      if(handle==="neon"&&text.includes("communicating an accepted result")) {
-        assert(text.includes("Material delta 47"));out="范围内可以交付判断；耗时未测。";
-      } else if(handle==="neon") {
-        await call("propose_work",{summary:"Trace cause without editing; keep both histories."});out="已经有可授权的提案。";
-      } else if(text.includes("You are Astra, the engineering owner.")) {
+      if (handle !== "astra") assert.fail("Neon must not receive default intake or post-delivery narration");
+      if (text.includes("You are Astra, the engineering owner.")) {
         assert(text.includes("original baseline 91"));assert(text.includes("Trace cause without editing"));
-        await writeFile(join(root,"main"),params.sessionId);
-        await until(()=>readFile(join(root,"release"),"utf8").catch(()=>""),Boolean);
+        const firstTurn=!(await readFile(join(root,"main"),"utf8").catch(()=>""));
+        if (firstTurn) {
+          assert(!text.includes("Material delta 47"));
+          await writeFile(join(root,"main"),params.sessionId);
+          await until(()=>readFile(join(root,"release"),"utf8").catch(()=>""),Boolean);
+        } else {
+          assert.notEqual(await readFile(join(root,"main"),"utf8"),params.sessionId);
+          assert.notEqual(await readFile(join(root,"consult"),"utf8"),params.sessionId);
+          assert(text.includes("Material delta 47"),"The retry engineering turn must include the operator supplement");
+        }
+        await appendFile(join(root,"reports"),firstTurn?"initial\n":"retry\n");
         const id=Number(await readFile(join(root,"source"),"utf8"));
         await call("report",{kind:"diagnosis",summary:"原因已由原始材料核实",evidenceEventIds:[id],limitations:["耗时未测"]});out="工程判断已经存档。";
-      } else {
-        assert.equal(handle,"astra");assert(text.includes("original baseline 91"));
+      } else if (text.includes("查一下原约束")) {
+        assert(text.includes("original baseline 91"));
         await writeFile(join(root,"consult"),params.sessionId);out="原约束仍在，此轮只查资料。";
+      } else {
+        assert(text.includes("original baseline 91") && text.includes("propose a scoped diagnosis"));
+        await call("propose_work",{summary:"Trace cause without editing; keep both histories."});out="已经有可授权的提案。";
       }
       await client.notify(methods.client.session.update,{sessionId:params.sessionId,update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text:out}}});
       return {stopReason:"end_turn"};
@@ -76,7 +85,7 @@ async function verify() {
     const done=()=>until(()=>api<View>(p),s=>!s.hasActiveJob);
     const source=await send({text:"original baseline 91; propose a scoped diagnosis"});await writeFile(join(root,"source"),String(source.id));
     const proposed=await done();assert(proposed.events.some(e=>e.kind==="work_proposed"));
-    const request={text:"go",requestId:"go-1"};const [a,b]=await Promise.all([send(request),send(request)]);
+    const request={text:"go",mode:"work",requestId:"go-1"};const [a,b]=await Promise.all([send(request),send(request)]);
     assert.equal(a.id,b.id); await send({...request,text:"edit instead"},409);
     const main=await until(()=>readFile(join(root,"main"),"utf8").catch(()=>""),Boolean);
     await send({text:"@astra go"},409);
@@ -85,8 +94,8 @@ async function verify() {
     assert(active.taskState.organization?.sourceEventIds?.includes(source.id));
     const supplement={mode:"supplement",text:"Material delta 47",expectedEpoch:epoch,requestId:"material-47"};
     const note=await send(supplement);assert.equal((await send(supplement)).id,note.id);
-    await send({...supplement,requestId:"old",expectedEpoch:epoch-1},409);
-    const question=await send({text:"@astra 查一下原约束",mode:"consult"});
+    await send({...supplement,requestId:"old",expectedEpoch:epoch+1},409);
+    const question=await send({text:"@astra 查一下原约束",mode:"consult",sourceEventIds:[source.id]});
     assert(question.id);const side=await until(()=>readFile(join(root,"consult"),"utf8").catch(()=>""),Boolean);
     assert.notEqual(main,side);
     const during=await api<View>(p);assert.equal(during.taskState.mandateEpoch,epoch);assert.equal(during.taskState.taskSourceEventId,a.id);
@@ -102,6 +111,7 @@ async function verify() {
     } finally {store.close();}
     await writeFile(join(root,"release"),"go");
     const settled=await done();assert.equal(settled.status,"idle",settled.taskState.pauseReason);
+    assert.deepEqual((await readFile(join(root,"reports"),"utf8")).trim().split("\n"),["initial","retry"]);
     assert.equal(settled.taskState.organization?.engineering?.result?.kind,"diagnosis");assert.equal(settled.taskState.worktreePath,undefined);
     assert.equal(settled.events.filter(e=>e.kind==="technical_result").length,1);
     assert.equal(settled.events.filter(e=>e.kind==="briefing"&&e.mandateEpoch===epoch).length,1);
@@ -110,7 +120,7 @@ async function verify() {
     assert.equal((await send(request)).id,a.id);
     const later=await api<View>(p);assert.equal(later.taskState.organization?.flowVersion,9);
     assert.equal(later.events.filter(e => e.kind === "technical_result").length, 1);
-    console.log("PASS versioned proposal → go, exact request receipts across restart, live same-role consult, supplement, epoch and primary session isolation");
+    console.log("PASS Astra default proposal → explicit work, exact request receipts across restart, live same-role consult, supplement, epoch and primary session isolation");
   } finally {
     await daemon?.close();await rm(root,{recursive:true,force:true});
   }

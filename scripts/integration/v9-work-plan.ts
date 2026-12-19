@@ -9,10 +9,12 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { agent, methods, ndJsonStream, RequestError } from "@agentclientprotocol/sdk/unstable";
-import { isRoomActivity, type RoleProfile, type RoomProposal, type WorkerFeedback } from "../../packages/shared/src/index.js";
+import { isRoomActivity, parseWorkIntent, type RoleProfile, type RoomProposal, type WorkerFeedback } from "../../packages/shared/src/index.js";
 import { startDaemon } from "../../packages/server/src/index.js";
 import { prepareWorkContext } from "../../packages/server/src/runtime/work-context.js";
+import { registerAssignments } from "../../packages/server/src/runtime/work-plan.js";
 import { Store, type RoomEvent, type RoomRecord } from "../../packages/server/src/storage/store.js";
+import { allRoomEvents } from "./fixtures/room-events.js";
 
 interface Scene { worker: string; reviewer: string }
 type Room = RoomRecord & { hasActiveJob: boolean; events: RoomEvent[]; liveTurns: Array<{ roleId: string }> };
@@ -48,11 +50,16 @@ async function fixture(handle: string, root: string) {
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
     });
     assert.equal(response.status, 200);
-    return await response.json() as { result?: { tools?: { name: string }[]; isError?: boolean }; error?: unknown };
+    return await response.json() as {
+      result?: { tools?: { name: string }[]; isError?: boolean; content?: Array<{ type?: string; text?: string }> };
+      error?: unknown;
+    };
   }
   async function call(name: string, args: unknown, succeeds = true) {
-    const result = await rpc("tools/call", { name, arguments: args });
-    assert.equal(!!result.result && !result.result.isError && !result.error, succeeds, JSON.stringify(result));
+    const response = await rpc("tools/call", { name, arguments: args });
+    const result = response.result;
+    assert.equal(!!result && !result.isError && !response.error, succeeds, JSON.stringify(response));
+    return result;
   }
   const open = (directory: string, servers: readonly { name: string }[]) => {
     cwd = directory;
@@ -76,9 +83,11 @@ async function fixture(handle: string, root: string) {
       const tools = (await rpc("tools/list", {})).result!.tools!.map(tool => tool.name);
       const prompt = params.prompt.map(block => block.type === "text" ? block.text : "").join("\n");
       let answer = "Completed " + handle;
-      if (handle === "neon" && tools.includes("assign_astra") && prompt.includes("FOLLOW_AFTER_REMOVAL")) {
+      if (handle === "astra" && tools.includes("propose_work") && !tools.includes("begin_engineering") &&
+          prompt.trimEnd().endsWith("FOLLOW_AFTER_REMOVAL")) {
         answer = "The previous delivery is still available.";
-      } else if (handle === "neon" && tools.includes("assign_astra") && prompt.includes("LEGACY_INTAKE")) {
+      } else if (handle === "astra" && tools.includes("propose_work") && !tools.includes("begin_engineering") &&
+          prompt.trimEnd().endsWith("LEGACY_INTAKE")) {
         await readFile(join(cwd, "main.txt"), "utf8");
         await client.notify(methods.client.session.update, {
           sessionId, update: { sessionUpdate: "tool_call", toolCallId: "intake-read", kind: "read", title: "Read initial file", status: "completed" },
@@ -115,24 +124,19 @@ async function fixture(handle: string, root: string) {
         assert(!prompt.includes("PLAN_ANCHOR"));
         await appendFile(join(root, "dialogue-trace"), "continued " + sessionId + "\n");
         answer = "I still have the plan";
-      } else if (handle === "astra" && (prompt.endsWith("LEGACY_PLAN_COMPAT") || prompt.endsWith("LEGACY_PLAN_BUTTON"))) {
+      } else if (handle === "astra" && prompt.trimEnd().endsWith("LEGACY_PLAN_COMPAT")) {
         answer = "LEGACY_DIAGNOSIS: use feature-checkout for the repo and run the existing regression.";
-      } else if (handle === "astra" && prompt.endsWith("LEGACY_PLAN_AMBIGUOUS")) {
+      } else if (handle === "astra" && prompt.trimEnd().endsWith("LEGACY_PLAN_BUTTON")) {
+        await call("propose_work", { summary: "Use feature-checkout for the existing regression", worktree: "feat/existing" });
+        answer = "LEGACY_DIAGNOSIS: use feature-checkout for the repo and run the existing regression.";
+      } else if (handle === "astra" && prompt.trimEnd().endsWith("LEGACY_PLAN_AMBIGUOUS")) {
         answer = "LEGACY_DIAGNOSIS: both feature-checkout and alternative-checkout are plausible.";
-      } else if (handle === "neon" && prompt.endsWith("MID_RUN_STATUS")) {
+      } else if (handle === "neon" && prompt.trimEnd().endsWith("MID_RUN_STATUS")) {
         assert(prompt.includes('"key":"a"') && prompt.includes('"key":"b"'));
         answer = "A and B are running; C is waiting.";
       } else if (tools.includes("propose_work") && !tools.includes("begin_engineering") && handle === "astra") {
         assert(!tools.includes("assign_workers"));
         answer = "This is a dialogue, with no new work.";
-      } else if (handle === "neon" && tools.includes("assign_workers")) {
-        assert.equal(mode, "edit");
-        assert(!tools.includes("accept_result") && !tools.includes("begin_engineering"));
-        const original = assignment(scene.worker, "b");
-        const changed = prompt.trimEnd().endsWith("RESUBMIT_CHANGED");
-        await call("assign_workers", { tasks: [{ ...original, ...(changed && { task: "A different task for the same key" }) }] }, !changed);
-        await appendFile(join(root, "neon-results"), changed ? "changed rejected\n" : "same accepted\n");
-        answer = changed ? "Changed arguments were rejected" : "The existing work item was reused";
       } else if (tools.includes("begin_engineering")) {
         assert.equal(handle, "astra");
         assert.equal(mode, "edit");
@@ -149,8 +153,30 @@ async function fixture(handle: string, root: string) {
         assert.equal(mode, "edit");
         const prior = await lines(join(root, "astra-implementation"));
         await appendFile(join(root, "astra-implementation"), "turn\n");
-        if (!prior.length) await call("assign_workers", { tasks: ["a", "b", "c"].map(key => assignment(scene.worker, key)) });
-        else {
+        if (!prior.length) {
+          assert.throws(() => registerAssignments([], "astra-node", [{ ...assignment(scene.worker, "a"), writeScope: ["../outside"] }]),
+            /writeScope must contain relative paths/u);
+          const assigned = await call("assign_workers", { tasks: ["a", "b", "c"].map(key => assignment(scene.worker, key)) });
+          const assignedText = assigned?.content?.[0]?.text;
+          assert(assignedText, JSON.stringify(assigned));
+          const assignedItems = (JSON.parse(assignedText) as { items: Array<{ planItemKey: string; nodeId: string }> }).items;
+          assert.deepEqual(assignedItems.map(item => item.planItemKey), ["a", "b", "c"]);
+          await writeFile(join(root, "assigned-b"), assignedItems.find(item => item.planItemKey === "b")!.nodeId);
+        } else if (prior.length === 1) {
+          const rejected = await call("assign_workers", {
+            tasks: [{ ...assignment(scene.worker, "b"), task: "A different task for the same key" }],
+          }, false);
+          assert.equal(rejected?.isError, true);
+          assert.match(rejected?.content?.map(part => part.text ?? "").join("\n") ?? "", /different parameters/u);
+          const replayed = await call("assign_workers", { tasks: [assignment(scene.worker, "b")] });
+          const replayedText = replayed?.content?.[0]?.text;
+          assert(replayedText, JSON.stringify(replayed));
+          const replayedItems = (JSON.parse(replayedText) as { items: Array<{ planItemKey: string; nodeId: string }> }).items;
+          assert.equal(replayedItems.length, 1);
+          assert.equal(replayedItems[0]!.planItemKey, "b");
+          assert.equal(replayedItems[0]!.nodeId, await readFile(join(root, "assigned-b"), "utf8"));
+        } else {
+          assert.equal(prior.length, 2, "Expected the original report on the third implementation turn");
           assert.equal(await readFile(join(cwd, "a.txt"), "utf8"), "a");
           assert.equal(await readFile(join(cwd, "b.txt"), "utf8"), "b");
           assert.equal(await readFile(join(cwd, "c.txt"), "utf8"), "ab");
@@ -197,11 +223,7 @@ async function fixture(handle: string, root: string) {
           await writeFile(join(cwd, "c.txt"), a + b);
           await writeFile(join(root, "observed-c-inputs.json"), JSON.stringify(meta.inputs));
         }
-      } else {
-        assert.equal(handle, "neon");
-        assert.equal(mode, "readonly");
-        answer = "The three outputs were accepted after recovery.";
-      }
+      } else assert.fail("Unexpected fixture turn for " + handle);
       await client.notify(methods.client.session.update, {
         sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: answer } },
       });
@@ -259,7 +281,12 @@ async function verify() {
       return !current.hasActiveJob ? current : undefined;
     }, message);
     await api(path + "/messages", 202, "POST", { text: "LEGACY_INTAKE" });
-    assert.equal((await settled("Neon did not pause")).taskState.organization?.phase, "neon");
+    const intake = await settled("Astra direct intake did not settle");
+    assert.equal(intake.status, "idle");
+    assert.equal(intake.taskState.inboxGroup, "idle");
+    assert.equal(intake.taskState.organization, undefined);
+    assert.equal(intake.taskState.team?.neonRoleId, roles.neon);
+    assert.equal(intake.taskState.conversation?.roleId, roles.astra);
     const inquiry = await api<RoomEvent>(path + "/messages", 202, "POST", { text: "@astra 只读调查 INVESTIGATE_MARKER" });
     const replies = (await settled("Inquiry did not settle")).events.filter(event => event.id > inquiry.id && event.kind === "agent_message");
     assert.deepEqual(replies.filter(isRoomActivity).map(event => event.contentText), ["Research finished"]);
@@ -273,7 +300,8 @@ async function verify() {
     await api(path + "/messages", 202, "POST", { text: "@astra PLAN_ANCHOR" });
     const planned = await settled("Astra did not propose work");
     const proposal = planned.events.find(event => event.kind === "work_proposed")!;
-    assert(proposal && planned.taskState.organization?.phase === "neon");
+    assert(proposal && planned.taskState.organization === undefined);
+    assert.equal(planned.taskState.conversation?.roleId, roles.astra);
     const plan = (await api<{ proposal: RoomProposal }>(path + "/proposal", 200)).proposal;
     assert.equal(plan.eventId, proposal.id);
     assert.equal(plan.suggestedBranch, "feat/existing");
@@ -289,7 +317,9 @@ async function verify() {
     const [first, second] = await lines(join(root, "dialogue-trace"));
     assert.equal(first!.split(" ")[1], second!.split(" ")[1]);
     await api(path + "/messages", 202, "POST", { text: "@astra 如果按这个方案继续？" });
-    assert.equal((await settled("Question did not settle")).taskState.organization?.phase, "neon");
+    const questioned = await settled("Question did not settle");
+    assert.equal(questioned.taskState.organization, undefined);
+    assert.equal((await api<{ proposal: RoomProposal }>(path + "/proposal", 200)).proposal.eventId, plan.eventId);
     const approval = { text: "@astra 按照这个思路选择合适的subagent去完成推进", requestId: "approve-plan" };
     const approved = await api<RoomEvent>(path + "/messages", 202, "POST", approval);
     assert.equal((await api<RoomEvent>(path + "/messages", 202, "POST", approval)).id, approved.id);
@@ -302,6 +332,7 @@ async function verify() {
     const nodes = () => active.taskState.organization!.nodes.filter(n => n.planItemKey);
     assert.equal(nodes().length, 3);
     assert.equal(nodes().find(n => n.planItemKey === "c")!.workerStage, "queued");
+    assert.equal(nodes().find(n => n.planItemKey === "b")!.id, await readFile(join(root, "assigned-b"), "utf8"));
     assert.deepEqual((await lines(join(root, "workers-started"))).sort(), ["a", "b"]);
 
     await api(path + "/messages", 202, "POST", { text: "@neon MID_RUN_STATUS" });
@@ -309,10 +340,12 @@ async function verify() {
       "Neon could not describe the running task");
 
     const currentBatch = active.taskState.organization!.workerBatch!.id;
-    await api(path + "/messages", 202, "POST", { text: "@neon RESUBMIT_SAME", mode: "work" });
-    await until(async () => (await lines(join(root, "neon-results"))).includes("same accepted") ? true : undefined, "Neon failed to join the same plan");
-    await api(path + "/messages", 202, "POST", { text: "@neon RESUBMIT_CHANGED", mode: "work" });
-    await until(async () => (await lines(join(root, "neon-results"))).includes("changed rejected") ? true : undefined, "Neon failed to reject changed arguments");
+    const astraNode = active.taskState.organization!.nodes.find(node => node.tier === "astra")!;
+    assert.equal(astraNode.roleId, roles.astra);
+    assert.deepEqual(registerAssignments(active.taskState.organization!.nodes, astraNode.id, [assignment(roles.worker!, "b")]), []);
+    assert.throws(() => registerAssignments(active.taskState.organization!.nodes, astraNode.id, [
+      { ...assignment(roles.worker!, "b"), task: "A different task for the same key" },
+    ]), /different parameters/u);
     active = await view();
     assert.equal(nodes().length, 3);
     assert.equal(active.taskState.organization!.workerBatch!.id, currentBatch);
@@ -357,6 +390,7 @@ async function verify() {
     assert.equal((await lines(join(root, "a-starts"))).length, 1);
     assert.equal((await lines(join(root, "b-starts"))).length, 2);
     assert.equal((await lines(join(root, "c-starts"))).length, 1);
+    assert.equal((await lines(join(root, "astra-implementation"))).length, 3);
     assert.deepEqual(finalC.inputs, boundInputs);
     assert.deepEqual(JSON.parse(await readFile(join(root, "observed-c-inputs.json"), "utf8")), boundInputs);
     assert(done.taskState.finalCommitSha);
@@ -385,7 +419,7 @@ async function verify() {
     const checkout = (await api<{ id: string; path: string }[]>(worktrees, 200))
       .find(entry => entry.path === done.taskState.worktreePath)!;
     await api(worktrees + "/" + checkout.id, 200, "DELETE", { expectedHead: delivery.taskHead });
-    await api(path + "/messages", 202, "POST", { text: "FOLLOW_AFTER_REMOVAL", recipient: "team" });
+    await api(path + "/messages", 202, "POST", { text: "FOLLOW_AFTER_REMOVAL" });
     const afterRemoval = await settled("Follow-up after cleaning the checkout");
     assert.equal(afterRemoval.taskState.worktreePath, undefined);
     assert.equal(afterRemoval.taskState.deliveryTarget?.defaultBranch, "feat/existing");
@@ -410,11 +444,11 @@ async function verify() {
     assert.equal(cBinding?.kind,"work_inputs_bound");
     assert.deepEqual((cBinding!.payload as {inputs:unknown[]}).inputs,boundInputs);
     assert.equal(store.workAssignments(room.id,source!,[source!]).length,0);
-    const childResults = store.listEvents(room.id).filter(e => e.kind === "test_result" && (e.payload as { nodeId?: string }).nodeId === b.id);
+    const childResults = allRoomEvents(store, room.id).filter(e => e.kind === "test_result" && (e.payload as { nodeId?: string }).nodeId === b.id);
     const archivedPlan = store.getRoom(room.id)!;
     const nextRequest = store.appendEvent(archivedPlan,{kind:"human_message",actorType:"human",actorId:"operator",contentText:"Explain C's inputs from the previous job"});
     const subsequent: RoomRecord = {...archivedPlan,taskState:{...archivedPlan.taskState,taskSourceEventId:nextRequest.id,
-      organization:{flowVersion:9,request:nextRequest.contentText!,phase:"neon",nodes:[],revisionCount:0,sourceEventIds:[source!]} }};
+      organization:{flowVersion:9,request:nextRequest.contentText!,phase:"astra",nodes:[],revisionCount:0,sourceEventIds:[source!]} }};
     store.updateRoom(subsequent);
     const later = prepareWorkContext(store,store.getRoom(room.id)!,{requestEventId:nextRequest.id,throughEventId:nextRequest.id});
     assert(later.delivery.eventIds.includes(cBinding!.id) && boundInputs.every(input=>later.prompt.includes(input.commit)));
@@ -459,29 +493,21 @@ async function verify() {
       if (variant === "COMPAT") {
         await api(legacyPath, 200, "PATCH", { team: { ...legacy.taskState.team, neonRoleId: roles.neon } });
         await api(legacyPath + "/messages", 202, "POST", { text: "LEGACY_INTAKE" });
-        assert.equal((await settledLegacy()).status, "paused");
+        const intake = await settledLegacy();
+        assert.equal(intake.status, "idle");
+        assert.equal(intake.taskState.inboxGroup, "idle");
+        assert.equal(intake.taskState.organization, undefined);
+        assert.equal(intake.taskState.team?.neonRoleId, roles.neon);
+        assert.equal(intake.taskState.conversation?.roleId, roles.astra);
       }
       await api(legacyPath + "/messages", 202, "POST", { text: "@astra 简短告诉我后续应该怎么做？ LEGACY_PLAN_" + variant });
       const beforeApproval = await settledLegacy();
-      assert(!beforeApproval.events.some(event => event.kind === "work_proposed"));
-      if (variant === "COMPAT") {
-        const proposal = async () => (await api<{proposal: RoomProposal}>(legacyPath + "/proposal", 200)).proposal;
-        const pending = await proposal();
-        assert.equal(pending.canSwitchToAstra, true);
-        const team = { ...legacy.taskState.team, neonRoleId: undefined };
-        await api(legacyPath, 409, "PATCH", { team });
-        await api(legacyPath, 409, "PATCH", { team, takeoverProposalId: pending.eventId + 1 });
-        await api(legacyPath, 409, "PATCH", { team: { ...team, astraRoleId: roles.worker }, takeoverProposalId: pending.eventId });
-        await api(legacyPath, 200, "PATCH", { team, takeoverProposalId: pending.eventId });
-        const switched = await settledLegacy();
-        assert.equal(switched.status, "idle");
-        assert.equal(switched.taskState.team?.neonRoleId, undefined);
-        assert.deepEqual(switched.taskState.conversation, beforeApproval.taskState.conversation);
-        assert.deepEqual(switched.events, beforeApproval.events);
-        assert.equal((await proposal()).eventId, pending.eventId);
-        assert.equal((await proposal()).canSwitchToAstra, undefined);
-        await api(legacyPath, 409, "PATCH", { team, takeoverProposalId: pending.eventId });
-      }
+      if (variant === "BUTTON") {
+        const pending = (await api<{proposal: RoomProposal}>(legacyPath + "/proposal", 200)).proposal;
+        assert(pending.eventId > 0);
+        assert.equal(pending.suggestedBranch, "feat/existing");
+        assert.equal(pending.branches.find(item => item.branch === pending.suggestedBranch)?.head, delivery.taskHead);
+      } else assert(!beforeApproval.events.some(event => event.kind === "work_proposed"));
       const approvalText = "@astra 好，直接按上轮方案推进吧";
       if (variant === "AMBIGUOUS") {
         const rejected = await api<{ error: string }>(legacyPath + "/messages", 409, "POST", { text: approvalText });
@@ -500,6 +526,7 @@ async function verify() {
         assert.equal((await api<RoomEvent>(legacyPath + "/messages", 202, "POST", choose)).id, first.id);
       } else {
         const text = variant === "AMBIGUOUS" ? approvalText + "，目标工作树：feat/existing" : "按照路线持续推进吧";
+        assert.equal(parseWorkIntent(text, { roleHandle: "astra" }).kind, "authorize");
         await api(legacyPath + "/messages", 202, "POST", { text });
       }
       const resumed = await settledLegacy();
@@ -508,7 +535,7 @@ async function verify() {
       assert.equal(resumed.status, "paused");
       assert.match(resumed.taskState.pauseReason!, /adapter cancelled/iu);
     }
-    console.log("PASS V9 dialogue proposals, cold ACP reuse, linked targets and ambiguity, concurrent Neon status, request replay, and work recovery with A once, B twice, C once");
+    console.log("PASS V9 direct Astra proposals, cold ACP reuse, linked targets and ambiguity, explicit Neon status, request replay, and work recovery with A once, B twice, C once");
   } finally {
     await daemon?.close();
     await rm(root, { recursive: true, force: true });

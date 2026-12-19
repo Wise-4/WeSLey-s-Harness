@@ -252,7 +252,7 @@ async function verify() {
     assert.deepEqual(seedEvents.map(keyOf), ["response-format", "build-mode"]);
     const firstFactEvent = seedEvents[1]!;
     for (const event of seedEvents) {
-      assert.equal(event.actorId, role.id);
+      assert.equal(event.actorId, astra.id);
       const payload = event.payload as MemoryUpdatedPayload;
       assert.equal(payload.workspaceId, payload.target === "facts" ? repositoryA.id : undefined);
       assert.equal(payload.section, "Pinned");

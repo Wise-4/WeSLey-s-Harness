@@ -16,6 +16,7 @@ import { Store, type RoomRecord } from "../../packages/server/src/storage/store.
 import { Recall } from "../../packages/server/src/runtime/recall.js";
 import { Retention } from "../../packages/server/src/runtime/retention.js";
 import { MemoryProfiles } from "../../packages/server/src/storage/memory-profiles.js";
+import { allRoomEvents } from "./fixtures/room-events.js";
 
 const privateMarker = "ExternalOriginal-8217";
 const rawForeign = "订单窗口使用稳定排序，先验证跨页记录 " + privateMarker;
@@ -225,7 +226,7 @@ async function verify() {
     seed=new Store(dbPath);
     const profiles=new MemoryProfiles(seed,data);
     const retention=new Retention(seed,profiles,()=>{});
-    const first=seed.listEvents(local.id).find(e=>e.kind==="agent_message")!;
+    const first=allRoomEvents(seed, local.id).find(e=>e.kind==="agent_message")!;
     retention.onReply(local,first);retention.flush();
     assert.equal(profiles.read("preference").markdown,"","Replay must not revive a revoked preference");
     const recall=new Recall(seed,data);

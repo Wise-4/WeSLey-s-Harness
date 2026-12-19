@@ -42,7 +42,7 @@ export class Retention {
     this.enqueue(source.id, () => {
       const current = this.store.getRoom(room.id);
       if (!current || current.archivedAt != null || this.store.memorySourceUsed(source.id) ||
-          ![current.taskState.team?.astraRoleId,current.taskState.team?.neonRoleId].includes(event.actorId)) return;
+          ![current.taskState.team?.astraRoleId, current.taskState.team?.neonRoleId].includes(event.actorId)) return;
       if (repeated) {
         if (this.store.previousPreference(source, repeated)) this.profiles.suggestPreference(source, repeated);
         return;

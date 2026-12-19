@@ -12,34 +12,36 @@ const roles = [{ id: "engineer", handle: "astra" }, { id: "interpreter", handle:
 const taskState: RoomDetail["taskState"] = {
   roomId, mandateEpoch: 3, inboxGroup: "decision", pauseReason: "Turn stopped by operator",
   team: { neonRoleId: "interpreter", astraRoleId: "engineer", subagentRoleIds: [], maxConcurrency: 2 },
-  organization: { phase: "neon", flowVersion: 9, request: "original task", revisionCount: 0, nodes: [] },
+  organization: { phase: "astra", flowVersion: 9, request: "original task", revisionCount: 0, nodes: [] },
 };
 const background = "这是 agy 对话 id：abc-123 @astra\n1、核对现状\n2、验证 neon 的审计";
 const astra = { kind: "direct", roleId: "engineer" };
-const neon = { kind: "neon", roleId: "interpreter" };
+const neon = { kind: "direct", roleId: "interpreter" };
+const teamRoute = { kind: "team", roleId: "engineer" };
 const preview = (text: string, roleId?: string, team?: "team") => resolveMessageRoutePreview(
   { text, recipient: team }, roles, { taskState }, { conversationRoleId: roleId });
 assert.deepEqual(preview(background), astra);
 assert.deepEqual(preview("背景已经写清楚了。\n@astra\n请核对。"), astra);
 assert.deepEqual(preview("没有点名的追问", "engineer"), astra);
-assert.deepEqual(preview("回到方案", "engineer", "team"), neon);
+assert.deepEqual(preview("回到方案", "engineer", "team"), teamRoute);
 assert.deepEqual(preview("  @neon 帮我解释", "engineer"), { kind: "direct", roleId: "interpreter" });
 assert.deepEqual(preview("@astra 直接继续", undefined, "team"), astra);
 for (const text of ["引用旧消息里的 @astra 来举例", "只是提到了 @astra", "已经核对。 @astra", "请看 `@astra`",
   "> @astra\n\n讲讲这段引文", "~~~text\n@astra\n~~~", "    @astra\n\n解释这段代码", "contact@astra.example"]) {
-  assert.deepEqual(preview(text), neon, text);
+  assert.deepEqual(preview(text), teamRoute, text);
 }
 for (const text of ["@astra @neon 请接手", "背景 @astra @neon\n后续问题", "@astra 请核对\n@neon", "资料如下\n@astra @neon @未知", "@missing 请核对"]) {
   assert.equal(preview(text).kind, "invalid", text);
 }
 assert.deepEqual(resolveMessageRoutePreview({ text: background }, roles, { taskState }), astra);
+assert.deepEqual(resolveMessageRoutePreview({ text: "没有点名的追问" }, roles, { taskState }), teamRoute);
 assert.deepEqual(resolveMessageRoutePreview({ text: "@astra 原路由" }, roles, { taskState }), astra);
 
 const room: RoomDetail = {
   id: roomId, workspaceId, title: "实际问题复现", status: "paused", taskState, createdAt: 1, updatedAt: 1, archivedAt: null,
   events: [], sessions: [], liveTurns: [], streamSeq: 1, conversationRoleId: "engineer",
   displayState: {status:"paused",inboxGroup:"decision",conversationRoleId:"engineer"},
-  resumeTarget: { kind: "conversation", roleId: "engineer", requestEventId: 18 }, organizationResumeRoleId: "interpreter",
+  resumeTarget: { kind: "conversation", roleId: "engineer", requestEventId: 18 }, organizationResumeRoleId: "engineer",
 };
 room.events = Array.from({ length: 26 }, (_, n) => ({
   workspaceId, roomId, id: n + 23, seq: n + 1, actorId: n % 2 ? "engineer" : "operator", actorType: n % 2 ? "agent" : "human",
@@ -103,7 +105,7 @@ try {
       else if (pathname.endsWith("/proposal")) {
         proposalLoads++;
         json = showProposal ? {
-        proposal: {eventId: 51, seq: 28, summary: "优先修正执行风险，再验证真实链路。", roleId: "engineer", canSwitchToAstra: true,
+        proposal: {eventId: 51, seq: 28, summary: "优先修正执行风险，再验证真实链路。", roleId: "engineer",
           branches: [{branch:"main",head:"b".repeat(40)},{branch,head}], suggestedBranch: branch},
         } : {};
       }
@@ -171,7 +173,7 @@ try {
     await action("/resume",()=>page.getByRole("button",{name:"继续与 @astra 对话",exact:true}).click(),{target:"conversation",requestEventId:18});
     assert(!(await page.getByRole("button",{name:"恢复 @neon 的主任务"}).isVisible()));
     await backgroundTask.locator("summary").click();
-    await action("/resume",()=>page.getByRole("button",{name:"恢复 @neon 的主任务"}).click(),{target:"organization"});
+    await action("/resume",()=>page.getByRole("button",{name:"恢复 @astra 的主任务"}).click(),{target:"organization"});
     await editor.fill("沿用原对话，不重新点名");
     assert.equal((await address.innerText()).trim(),"直聊 @astra");
     await action("/messages",()=>send.click(),{text:"沿用原对话，不重新点名"});
@@ -181,7 +183,7 @@ try {
     assert.equal((await address.innerText()).trim(),"直聊 @astra");
     await page.getByRole("button",{name:"切回团队"}).click();
     await editor.fill("提交新的问题");
-    assert.equal((await address.innerText()).trim(),"团队 · @neon");
+    assert.equal((await address.innerText()).trim(),"团队 · @astra");
     await action("/messages",()=>send.click(),{text:"提交新的问题",recipient:"team"});
     await editor.locator(".cm-placeholder").waitFor();
     assert(socket,"the real room socket should be subscribed");
@@ -192,7 +194,7 @@ try {
     socket.send(JSON.stringify({roomId,seq:2,type:"room.state_changed",ts:2,payload:{
       status:room.status,taskState:room.taskState,hasActiveJob:false,
     }}));
-    await address.filter({hasText:"团队 · @neon"}).waitFor();
+    await address.filter({hasText:"团队 · @astra"}).waitFor();
     assert.equal(await page.getByRole("button",{name:"继续与 @astra 对话",exact:true}).count(),0);
     assert.equal((await badge.innerText()).trim(),"空闲");
     await row("idle","实际问题复现，空闲").waitFor();
@@ -214,9 +216,9 @@ try {
     Object.assign(room,{streamSeq:4,displayState:undefined,conversationRoleId:undefined,resumeTarget:undefined});
     socket.send(JSON.stringify({roomId,seq:4,type:"room.state_changed",ts:4,payload:{status:"idle",taskState:room.taskState,
       conversationRoleId:null,resumeTarget:null}}));
-    await address.filter({hasText:"团队 · @neon"}).waitFor();
+    await address.filter({hasText:"团队 · @astra"}).waitFor();
     assert.equal(await page.getByRole("button",{name:"继续与 @astra 对话",exact:true}).count(),0);
-    // The durable Neon task stays paused in every frame; all primary surfaces follow Astra.
+    // The durable Astra main task stays paused in every frame; all primary surfaces follow Astra.
     assert(workspaceSocket);
     function frame(seq:number, displayState:RoomDetail["displayState"], patch:Partial<RoomDetail>={}) {
       Object.assign(room,{...patch,displayState,streamSeq:seq});
@@ -276,7 +278,7 @@ try {
     await row("decision","列表已刷新，已暂停").waitFor();
     await row("idle","另一个房间，可继续与 @astra 对话").waitFor();
 
-    frame(6,ready,{hasActiveJob:false,resumeTarget:{kind:"organization",roleId:"interpreter"},organizationResumeRoleId:"interpreter"});
+    frame(6,ready,{hasActiveJob:false,resumeTarget:{kind:"organization",roleId:"engineer"},organizationResumeRoleId:"engineer"});
     await badge.filter({hasText:"可继续与 @astra 对话"}).waitFor();
     await row("idle","实际问题复现，可继续与 @astra 对话").waitFor();
     const count = requests.length;
@@ -285,7 +287,7 @@ try {
     assert.equal(requests.length,count);
     assert.equal(await page.getByRole("button",{name:"继续与 @astra 对话",exact:true}).count(),0);
     await backgroundTask.locator("summary").click();
-    assert(await page.getByRole("button",{name:"恢复 @neon 的主任务"}).isVisible());
+    assert(await page.getByRole("button",{name:"恢复 @astra 的主任务"}).isVisible());
     assert((await backgroundTask.innerText()).includes("主任务已暂停"));
 
     const decision = {kind:"functional" as const,id:"plan",question:"选择验收范围",options:[{id:"current",label:"当前版本"}]};
@@ -326,7 +328,7 @@ try {
     await editor.locator(".cm-placeholder").waitFor();
     assert.equal(diffLoads, 0, "Reading a V9 room must not fetch unrelated worktree changes");
     showProposal = true;
-    frame(10,ready,{status:"paused",conversationRoleId:"engineer",taskState:{...taskState,mandateEpoch:5}});
+    frame(10,ready,{status:"paused",conversationRoleId:"engineer",taskState:{...taskState,organization:undefined,mandateEpoch:5}});
     const panel = page.getByRole("complementary",{name:"活体工作舞台"});
     const plan = panel.getByRole("region",{name:"待执行方案"});
     await plan.waitFor();
@@ -335,7 +337,8 @@ try {
     await plan.waitFor();
     assert.equal(await page.locator(".room-task-context").count(),0,"A superseded intake must not cover the new answer");
     await page.getByRole("button",{name:"团队配置",exact:true}).click();
-    await page.getByRole("button",{name:"保留方案，改由 Astra 负责"}).waitFor();
+    await page.getByRole("dialog",{name:"团队配置"}).waitFor();
+    assert.equal(await page.getByRole("button",{name:"保留方案，改由 Astra 负责"}).count(),0,"Neon-to-Astra handoff must not return");
     await page.getByRole("button",{name:"取消",exact:true}).click();
     assert.equal(await plan.getByLabel("执行基线").inputValue(),branch);
     await editor.fill("这条草稿要保留");
@@ -414,7 +417,7 @@ try {
       coverage:{functional:{status:"passed",detail:"边界样例 4/4"},quality:{status:"passed",detail:"接口未改"},
         performance:{status:"unverified",detail:"尚未测试峰值负载"}} as const };
     const finished: RoomDetail["taskState"] = { ...work, finalCommitSha: commit, inboxGroup: "merge",
-      deliveryTarget:{repoRoot:"fixture", defaultBranch:branch}, team:{...taskState.team!,neonRoleId:undefined},
+      deliveryTarget:{repoRoot:"fixture", defaultBranch:branch}, team:taskState.team!,
       organization:{ ...work.organization!, phase:"done",
         nodes:[...work.organization!.nodes.map(node=>({...node,status:"completed" as const,workerStage:"merged" as const})),
           {id:"audit",roleId:"engineer",tier:"subagent",status:"completed",summary:audit.summary,startedAt:1}],

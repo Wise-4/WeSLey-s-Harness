@@ -1,57 +1,11 @@
 import { Fragment, useEffect, useMemo, useState, type FormEvent } from "react";
-import { Check, MessageSquarePlus, Pencil, Send, Trash2 } from "lucide-react";
-import { diffAnchor, diffAnchorKey, diffReviewBatchLimit, diffReviewBodyLimit, diffSideLabel, findDiffAnchor, formatDiffReview,
+import { Check, Pencil, Send, Trash2 } from "lucide-react";
+import { diffAnchor, diffAnchorKey, diffReviewBatchLimit, diffReviewBodyLimit, diffSideLabel, findDiffAnchor,
   type DiffAnchor, type DiffComment, type DiffReviewNote, type DiffReviewVersion, type PatchFile, type PatchLine } from "@myharness/shared";
 import { api, errorText, roomPath } from "./api.js";
 import "./diff-review.css";
 
 export type DiffView = "unified" | "split";
-
-function savedComments(key: string): DiffComment[] {
-  try {
-    const saved = JSON.parse(sessionStorage.getItem(key) ?? "[]") as unknown;
-    if (!Array.isArray(saved)) return [];
-    return saved.filter(item => typeof item?.body === "string" && typeof item.anchor?.path === "string" &&
-      (item.anchor.side === "before" || item.anchor.side === "after") &&
-      Number.isSafeInteger(item.anchor.line) && typeof item.anchor.code === "string");
-  }
-  catch { return []; }
-}
-
-export function useDiffComments(roomId: string) {
-  const key = `myharness.diff-comments.${roomId}`;
-  const [comments, setComments] = useState(() => savedComments(key));
-  const [editing, setEditing] = useState<DiffComment>();
-  const byAnchor = useMemo(() => new Map(comments.map(comment => [diffAnchorKey(comment.anchor), comment])), [comments]);
-
-  function update(next: DiffComment[]) {
-    setComments(next);
-    try {
-      if (next.length) sessionStorage.setItem(key, JSON.stringify(next));
-      else sessionStorage.removeItem(key);
-    } catch { /* Keep the local draft usable when browser storage is unavailable. */ }
-  }
-
-  function save(comment: DiffComment) {
-    const id = diffAnchorKey(comment.anchor);
-    update(byAnchor.has(id)
-      ? comments.map(item => diffAnchorKey(item.anchor) === id ? comment : item)
-      : [...comments, comment]);
-    setEditing(undefined);
-  }
-
-  function remove(id: string) {
-    update(comments.filter(({ anchor }) => diffAnchorKey(anchor) !== id));
-    if (editing && diffAnchorKey(editing.anchor) === id) setEditing(undefined);
-  }
-
-  function clear() {
-    update([]);
-    setEditing(undefined);
-  }
-
-  return { comments, byAnchor, editing, setEditing, save, remove, clear };
-}
 
 interface ReviewDraft {
   byAnchor: ReadonlyMap<string, DiffComment>;
@@ -64,7 +18,7 @@ interface ReviewDraft {
   bodyLimit?: number;
 }
 
-function CommentRow({ review, id, moved }: { review: ReviewDraft; id: string; moved?: boolean }) {
+function CommentRow({ review, id }: { review: ReviewDraft; id: string }) {
   const comment = review.byAnchor.get(id);
   const editing = review.editing && diffAnchorKey(review.editing.anchor) === id ? review.editing : undefined;
   const anchor = editing?.anchor ?? comment?.anchor;
@@ -84,7 +38,6 @@ function CommentRow({ review, id, moved }: { review: ReviewDraft; id: string; mo
         <button type="button" className="icon-button" aria-label={`删除批注 ${position}`} disabled={review.pending} onClick={() => review.remove(id)}><Trash2 size={13} /></button>
       </>}
     </div>
-    {moved && <pre>{anchor.code}</pre>}
     {editing ? <form onSubmit={submit}>
       <textarea className="field" aria-label={`行内批注 ${position}`} rows={2} autoFocus required maxLength={review.bodyLimit}
         value={editing.body} onChange={(event) => review.setEditing({ ...editing, body: event.currentTarget.value })} />
@@ -179,43 +132,6 @@ export function PatchView({ file, view, headers, review }: { file: PatchFile; vi
       </Fragment>;
     })}
   </div>;
-}
-
-function hasAnchor(file: PatchFile, { path, side, line, code }: DiffAnchor): boolean {
-  const rowPath = side === "before" ? file.previousPath ?? file.path : file.path;
-  return path === rowPath && file.lines.some((row) => row[side] === line && row.text.slice(1) === code);
-}
-
-export function DiffReviewActions({ files, review, onCompose, showAll, stale }: {
-  files: PatchFile[];
-  review: ReturnType<typeof useDiffComments>;
-  onCompose(text: string): void;
-  showAll?: boolean;
-  stale?: boolean;
-}) {
-  const moved = useMemo(() => review.comments.filter(({ anchor }) => !files.some((file) => hasAnchor(file, anchor))), [review.comments, files]);
-  if (!review.comments.length) return null;
-  const drafts = (showAll ? review.comments : moved).map(({ anchor }) => {
-    const id = diffAnchorKey(anchor);
-    return <CommentRow key={id} id={id} review={review} moved />;
-  });
-  return <section className="mh-diff-review" aria-label="Diff 批注草稿">
-    <div className="mh-diff-review-heading">
-      <strong>批注草稿</strong>
-      <small aria-live="polite">{review.comments.length} 条</small>
-      <button type="button" className="button secondary mh-diff-clear" onClick={review.clear}>清空全部</button>
-    </div>
-    {showAll ? drafts : moved.length > 0 && <details className="mh-diff-moved">
-      <summary>{moved.length} 条原始位置已变化</summary>
-      {drafts}
-    </details>}
-    <div className="mh-diff-review-controls">
-      <button type="button" className="button secondary" disabled={stale || moved.length > 0} onClick={() => {
-        onCompose(formatDiffReview(review.comments));
-      }}><MessageSquarePlus size={14} aria-hidden="true" />填入消息</button>
-      {(stale || moved.length > 0) && <small>请在当前已验收 Diff 重新核对草稿锚点。</small>}
-    </div>
-  </section>;
 }
 
 export function usePersistentDiffReview(roomId: string, version: DiffReviewVersion | undefined, enabled: boolean, changeId: string) {

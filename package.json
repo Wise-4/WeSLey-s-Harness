@@ -16,8 +16,7 @@
     "probe:acp": "node --import tsx scripts/probes/probe-acp.ts",
     "probe:git-proc": "node --import tsx scripts/probes/probe-git-proc.ts",
     "probe:memory": "node --import tsx scripts/probes/probe-memory.ts",
-    "probe:all": "pnpm probe:memory && pnpm probe:git-proc && pnpm probe:acp",
-    "ops:index-v8": "tsx scripts/ops/import-v8-archive.ts"
+    "probe:all": "pnpm probe:memory && pnpm probe:git-proc && pnpm probe:acp"
   },
   "devDependencies": {
     "@agentclientprotocol/claude-agent-acp": "0.114.0",

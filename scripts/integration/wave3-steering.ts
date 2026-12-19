@@ -1,4 +1,4 @@
-import { auditResult, roster } from "./fixtures/engineering.js";
+import { auditResult, roster, taskRequest } from "./fixtures/engineering.js";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -87,7 +87,9 @@ async function peer(role: string, root: string) {
     })
     .onRequest(methods.agent.session.setMode, ({ params }) => { mode = params.modeId; return {}; })
     .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
-      const prompt = params.prompt.flatMap((part) => part.type === "text" ? [part.text] : []).join("").split("</work_context>").at(-1)!;
+      const fullPrompt = params.prompt.flatMap((part) => part.type === "text" ? [part.text] : []).join("");
+      const prompt = fullPrompt.split("</work_context>").at(-1)!;
+      const request = taskRequest(fullPrompt);
       const tools = (await rpc("tools/list", {})).tools!.map(({ name }) => name);
       const scenario = await control(root, "scenario");
       const marker = (name: string, content: unknown) => writeFile(join(root, name), JSON.stringify(content));
@@ -108,22 +110,26 @@ async function peer(role: string, root: string) {
         await output("Side conversation completed.");
         return { stopReason: "end_turn" };
       }
-      if (tools.includes("assign_astra")) {
-        if (prompt.includes("Start decision")) await call("escalate_functional", decision);
-        else if (prompt.includes("Start follow-up discussion")) {
+      if (tools.includes("propose_work") && !tools.includes("begin_engineering")) {
+        const currentLine = request.trimEnd().split("\n").at(-1)!.trim();
+        const queued = /^Queue (first|second)$/u.exec(currentLine)?.[0];
+        assert(queued && !prompt.includes(workerCorrection), prompt);
+        await appendFile(join(root, "queue-calls"), queued + "\n");
+      } else if (tools.includes("begin_engineering")) {
+        if (request.includes("Start decision")) {
+          await call("escalate_functional", decision);
+        } else if (request.includes("Start follow-up discussion")) {
           if (!prompt.includes(discussionCorrection)) {
             await marker("discussion", { pid: process.pid, endpoint });
             return hold();
           }
-        } else if (prompt.includes("Start steering")) {
-          await call("assign_astra", { background: "Steering acceptance", goal: scenario, constraints: ["Only edit the worktree"], preferences: "" });
+          const packet = JSON.parse(fullPrompt.split("\n").find(line => line.startsWith('{"version":1,"roomId":'))!) as { requestEventId: number };
+          assert(Number.isInteger(packet.requestEventId) && packet.requestEventId > 0, "Missing requestEventId for diagnosis report");
+          await call("report", { kind: "diagnosis", summary: "Follow-up discussion resolved without replacing the delivered task",
+            evidenceEventIds: [packet.requestEventId], limitations: ["Diagnosis only; the previously delivered commit remains unchanged"] });
         } else {
-          const queued = /Queue (first|second)/u.exec(prompt)?.[0];
-          assert(queued && !prompt.includes(workerCorrection), prompt);
-          await appendFile(join(root, "queue-calls"), queued + "\n");
+          await call("begin_engineering", { acceptance: [scenario], reviewerRoleId: roster(prompt).neonRoleId });
         }
-      } else if (tools.includes("begin_engineering")) {
-        await call("begin_engineering", { acceptance: [scenario], reviewerRoleId: roster(prompt).neonRoleId });
       } else if (tools.includes("assign_workers")) {
         if (scenario === "stop") {
           const roleId = await control(root, "worker-id");
@@ -423,7 +429,7 @@ async function verify() {
     const setupCommand = { command: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"] };
     await request(`/workspaces/${workspace.id}`, 200, { setupCommand }, "PATCH");
     await writeFile(join(root, "scenario"), "setup");
-    await send(setup, "Start steering setup");
+    await send(setup, "Start steering setup", { mode: "work" });
     const initializing = await until("workspace initialization", async () => {
       const current = await get(setup);
       assert(!["idle", "paused", "needs_check"].includes(current.status), JSON.stringify(current.events.slice(-5)));
@@ -437,7 +443,7 @@ async function verify() {
     const room = await open("Parallel steering");
     await send(room, "Rejected before any execution", { mode: "steer", expectedEpoch: 1 }, 409);
     await send(room, "Missing revision", { mode: "steer" }, 400);
-    const origin = await send(room, "Start steering workers");
+    const origin = await send(room, "Start steering workers", { mode: "work" });
     const partial = await turn("partial", room);
     const running = await get(room);
     const [done, active, waiting] = workers(running);
@@ -476,33 +482,45 @@ async function verify() {
     assert(processIdMayBeActive(direct.pid), JSON.stringify(shipped.events.filter(({ actorId }) => actorId === roles.get("side"))));
     assert(shipped.liveTurns.some(({ roleId }) => roleId === roles.get("side")));
     assert.deepEqual(shipped.queue.map(({ text }) => text), ["Queue first", "Queue second", "@queued-side Queue direct"]);
+    const followUpTask = await send<{ queued: true; item: { id: string } }>(room, "Start follow-up discussion", { mode: "work", recipient: "team" });
+    assert(followUpTask.queued);
     const followUp = "@side Ask about the original work";
     const automatic = await send<{ queued: true; item: { id: string } }>(room, followUp);
     assert(automatic.queued);
     await writeFile(join(root, "release-side"), "release");
-    const drained = await settled(room);
-    assert(drained.events.some(({ contentText }) => contentText?.endsWith("Side conversation completed.")));
-    // Explicit FIFO messages keep their recipients. An implicit follow-up cannot move to a different task.
-    const rejected = drained.events.filter(event => event.kind === "stopped" && (event.payload as { queueItemId?: string })?.queueItemId);
-    assert.deepEqual(rejected.map(event => (event.payload as { queueItemId: string }).queueItemId), [automatic.item.id]);
-    assert.match(rejected[0]!.contentText!, /原委托已变更/u);
-    assert(!drained.events.some(event => event.kind === "human_message" && event.contentText === followUp));
-    assert.equal(await control(root, "queue-calls"), "Queue first\nQueue second\nQueue direct\n");
-    console.log("PASS production Chromium queue/steer, multipart context in verified ACP prompt, frozen Git batch, side turn and FIFO");
-
-    await send(room, "Start follow-up discussion", { recipient: "team" });
+    await until("new task is dispatched", async () => {
+      const current = await get(room);
+      return current.taskState.taskSourceEventId !== shipped.taskState.taskSourceEventId &&
+        current.taskState.organization?.request.includes("Start follow-up discussion") &&
+        current.hasActiveJob ? current : undefined;
+    });
     const discussion = await turn("discussion", room);
-    await send(room, discussionCorrection, steering(await get(room)));
+    const activeFollowUp = await get(room);
+    const followUpEvent = activeFollowUp.events.find(({ kind, contentText }) =>
+      kind === "human_message" && contentText === "Start follow-up discussion")!;
+    assert(followUpEvent, "Queued follow-up must become a real task");
+    assert.equal(activeFollowUp.taskState.taskSourceEventId, followUpEvent.id);
+    assert.notEqual(activeFollowUp.taskState.taskSourceEventId, shipped.taskState.taskSourceEventId);
+    assert.equal(await control(root, "queue-calls"), "Queue first\nQueue second\nQueue direct\n");
+    await send(room, discussionCorrection, steering(activeFollowUp));
     await obsolete(discussion);
     const discussed = await settled(room);
+    assert(discussed.events.some(({ contentText }) => contentText?.endsWith("Side conversation completed.")));
+    // Explicit FIFO messages keep their recipients. An implicit follow-up cannot move to a different task.
+    const rejected = discussed.events.filter(event => event.kind === "stopped" && (event.payload as { queueItemId?: string })?.queueItemId);
+    assert.deepEqual(rejected.map(event => (event.payload as { queueItemId: string }).queueItemId), [automatic.item.id]);
+    assert.match(rejected[0]!.contentText!, /原委托已变更/u);
+    assert(!discussed.events.some(event => event.kind === "human_message" && event.contentText === followUp));
+    assert.equal(await control(root, "queue-calls"), "Queue first\nQueue second\nQueue direct\n");
     assert.equal(discussed.taskState.finalCommitSha, shipped.taskState.finalCommitSha);
     assert.equal(discussed.taskState.lastAuditedTreeSha, shipped.taskState.lastAuditedTreeSha);
     assert.equal(discussed.taskState.lastTestCommand, shipped.taskState.lastTestCommand);
     assert.equal(discussed.taskState.lastTestExitCode, 0);
+    console.log("PASS production Chromium queue/steer, multipart context in verified ACP prompt, frozen Git batch, side turn, FIFO and stale follow-up rejection");
 
     await writeFile(join(root, "scenario"), "small");
     const small = await open("Short task verification steering");
-    const smallOrigin = await send(small, "Start steering small");
+    const smallOrigin = await send(small, "Start steering small", { mode: "work" });
     const smallVerificationPid = Number(await until("small verification PID", () => control(root, "small-obsolete-pid")));
     const smallVerifying = await get(small);
     const [smallWorker] = workers(smallVerifying);
@@ -515,11 +533,11 @@ async function verify() {
     assert.equal(await git(repo, "show", smallShipped.taskState.finalCommitSha + ":result.txt"), "verified-small");
     assert.deepEqual(workers(smallShipped).map(({ id, commit }) => [id, commit]), [[smallWorker.id, smallWorker.commit]]);
     assert.equal(await control(root, "small-worker-calls"), "small\n");
-    console.log("PASS previous delivery preserved during Neon discussion and completed short-task worker retained during fresh verification");
+    console.log("PASS previous delivery preserved during Astra follow-up and completed short-task worker retained during fresh verification");
 
     await writeFile(join(root, "scenario"), "small-editing");
     const editing = await open("Short task worker steering");
-    const editingOrigin = await send(editing, "Start steering small editing");
+    const editingOrigin = await send(editing, "Start steering small editing", { mode: "work" });
     const editor = await turn("small-editing", editing);
     const beforeEditing = await get(editing);
     const [editingWorker] = workers(beforeEditing);
@@ -536,7 +554,7 @@ async function verify() {
 
     await writeFile(join(root, "scenario"), "checks");
     const checks = await open("Verification and review steering");
-    const first = await send(checks, "Start steering checks");
+    const first = await send(checks, "Start steering checks", { mode: "work" });
     const verificationPid = Number(await until("verification PID", () => control(root, "obsolete-pid")));
     const verifying = await get(checks);
     const race = await Promise.all(Array.from({ length: 2 }, () => fetch(url + "/api" + path(checks) + "/messages", {
@@ -599,7 +617,7 @@ async function verify() {
 
     await writeFile(join(root, "scenario"), "regression");
     const failedCheck = await open("Integrated regression");
-    await send(failedCheck, "Start steering regression");
+    await send(failedCheck, "Start steering regression", { mode: "work" });
     const repaired = await settled(failedCheck);
     const checksRun = repaired.events.filter(event => event.kind === "test_result")
       .map(event => event.payload as { code: number; tree: string });
@@ -610,7 +628,7 @@ async function verify() {
 
     await writeFile(join(root, "scenario"), "stop");
     const batchRoom = await open("Stop simultaneous workers", 2);
-    await send(batchRoom, "Start steering stop");
+    await send(batchRoom, "Start steering stop", { mode: "work" });
     const writing = await until("two independent edits", async () => {
       const current = await get(batchRoom);
       assert(current.hasActiveJob, JSON.stringify(current.taskState));
@@ -633,7 +651,7 @@ async function verify() {
     console.log("PASS regression repair on a new tree, parallel Stop preserves dirty and queued worker nodes");
 
     const pending = await open("Decision gate");
-    await send(pending, "Start decision");
+    await send(pending, "Start decision", { mode: "work" });
     const awaiting = await until("decision", async () => {
       const current = await get(pending);
       return org(current)?.decision && current;

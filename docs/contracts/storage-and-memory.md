@@ -5,6 +5,8 @@
 
 ## 存储与知识
 
+行内批注统一保存在 `diff_review_notes`。前端从房间批注接口加载、按版本提交和交办，聊天草稿单独保留。工作区记忆查询统一使用 `GET /memory?scope=workspace&workspaceId=…&query=…`，手动记录使用 `POST /memory/notes`。
+
 ### 工作经验
 
 - `GET /memory/cases?workspaceId=…&beforeId=…&limit=…&archive=active|archived|all` 返回 `{cases:TaskMemory[],beforeId?}`，按最新来源事件倒序，仅一个工作区。`archive` 默认 `active`，已归档来源的工作经验不出现在默认列表，可切换查看；自动接手是显式历史请求，仍可检索已归档任务并标注。默认 12，范围 1–50，`beforeId` 是排除式游标。字段以 [TaskMemory](../../packages/shared/src/memory.ts) 为准。`taskEventId` 绑定该次委托，`sourceEventId` 绑定当前原件，档案和任务分别管理。

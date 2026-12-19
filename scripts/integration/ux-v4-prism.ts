@@ -102,7 +102,7 @@ try {
     dialog: { kind: "team", room: configuredRoom }, roles,
     room: configuredRoom, onClose: () => {},
   }));
-  assert(settings.includes("接待与说明 Neon（可选）") && settings.includes("负责人 Astra") && settings.includes("执行池"));
+  assert(settings.includes("解说与复检 Neon（可选）") && settings.includes("负责人 Astra") && settings.includes("执行池"));
   assert(settings.includes('value="20"') && settings.includes("保存团队") && settings.includes("新房间默认"));
   assert(settings.includes("留空 = 由 astra 从全部角色中自主选择"));
   const renderDefaults = () => renderToStaticMarkup(createElement(Dialogs, { dialog: { kind: "team" }, roles, onClose: () => {} }));
@@ -125,7 +125,7 @@ try {
     options: [{ id: "keep", label: "沿用接口" }, { id: "switch", label: "切换接口" }] };
   const now = Date.now();
   const nodes: ExecutionNode[] = [
-    { id: "n", tier: "neon", roleId: "neon", status: "waiting", summary: "等待拍板", startedAt: now - 4000 },
+    { id: "n", tier: "astra", roleId: "astra", status: "waiting", summary: "等待拍板", startedAt: now - 4000 },
     { id: "a", tier: "astra", parentId: "n", roleId: "astra", status: "completed",
       summary: "### 验证通过\n\n- [验证报告](https://example.com/report)\n- **接口兼容**\n\n第五行\n第六行只在展开后可见",
       startedAt: now - 3500, endedAt: now - 1000 },

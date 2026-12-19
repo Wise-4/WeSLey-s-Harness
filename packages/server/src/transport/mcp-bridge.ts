@@ -42,10 +42,6 @@ const actionSchemas = {
   explore: taskBatch,
   assign_workers: z.object({ tasks: z.array(workerAssignment).min(1).max(100) }).strict(),
   resolve_worker: z.object({ planItemKey: textField, test: testCommand }).strict(),
-  assign_astra: z.object({
-    background: textField, goal: textField, constraints: z.array(textField), preferences: z.string().max(4096),
-    sourceEventIds: z.array(z.number().int().positive()).max(100).optional(),
-  }).strict(),
   begin_engineering: z.object({
     acceptance: z.array(textField).min(1).max(30), reviewerRoleId: textField,
   }).strict(),
@@ -102,7 +98,6 @@ const actionDescriptions = {
   resolve_worker: "Confirm a manually integrated conflicting plan item. Supply a real regression command for the integrated parent candidate.",
   assign_workers: "Every editing task requires a stable planItemKey, writeScope (relative paths or named ownership units), rationale and optional dependsOn keys. Dispatch isolated editing tasks. A role may be used more than once. An optional test command runs in that worker's worktree. " +
     "Set reworkOf to a prior worker node ID only for a follow-up to that worker's assignment.",
-  assign_astra: "Delegate engineering ownership with background, goal, constraints and a summary of applicable engineering preferences.",
   begin_engineering: "Begin authorized implementation in the isolated task worktree. Freeze its acceptance criteria and choose a configured independent review role.",
   propose_work: "Record a concrete proposal and its source events for the operator to authorize later. Use worktree ONLY for existing checkouts. For a new branch set baseBranch and newBranch separately. Bind explicitly requested workers and reviewer by roster ID in workerRoleIds and reviewerRoleId. For a revision include basedOnEventId and keep the previous version intact. Put long A/B choices in options so the operator can bind the exact option without relying on a truncated preview. Include goal, unresolved differences and explicit operator constraints when present. selectedOptionId is only a recommendation; the operator chooses separately.",
   report: "Report a result. Engineering changes require a local verification command (program and argv). A diagnosis or POC includes public event evidence and explicit limitations. When reviewing a proposal, include proposalReview with the exact proposalEventId, verdict, differences and evidence instead of replacing the current proposal. For a conditional work check, include conditionCheck bound to the original request, proposal version, satisfied result, related result IDs or fileChecks (repo-relative path and exact single-line contains text at the pinned commit), and detail. The report only records the check receipt; the host releases work only after a normal successful turn and a fresh recheck.",

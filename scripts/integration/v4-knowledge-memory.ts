@@ -15,7 +15,7 @@ import type { KnowledgeDoc, KnowledgeDocIndex, KnowledgeImportResult, MemoryCont
   ScopedMemoryHit } from "../../packages/shared/src/index.js";
 import { startDaemon } from "../../packages/server/src/index.js";
 import { tokenizeForMemory } from "../../packages/server/src/storage/memory-tokenizer.js";
-import { Store, type MemoryHit, type RoomEvent, type RoomRecord, type WorkspaceRecord } from "../../packages/server/src/storage/store.js";
+import { Store, type RoomEvent, type RoomRecord, type WorkspaceRecord } from "../../packages/server/src/storage/store.js";
 
 const run = promisify(execFile);
 const fixtureFlag = "--v4-memory-acp";
@@ -213,10 +213,12 @@ async function verify() {
     const bRoom = await createRoom(bId);
     const a = { workspaceId, roomId };
     const b = { workspaceId: bId, roomId: bRoom.id };
-    const old = await request<MemoryHit[]>(`/workspaces/${workspaceId}/memory?query=空表`);
-    assert.deepEqual(Object.keys(old[0]!).sort(), ["id", "roomId", "sourceEventId", "sourceKind", "title", "snippet", "createdAt"].sort());
-    assert.equal(old[0]?.id, legacyId);
-    assert.equal(old[0]?.sourceEventId, eventId);
+    const legacy = (await request<{ hits: ScopedMemoryHit[] }>(endpoint("/memory", { workspaceId }, { query: "空表", scope: "workspace" }))).hits;
+    assert.deepEqual(Object.keys(legacy[0]!).sort(),
+      ["id", "roomId", "sourceEventId", "sourceKind", "scope", "title", "snippet", "createdAt"].sort());
+    assert.equal(legacy[0]?.scope, "workspace");
+    assert.equal(legacy[0]?.id, legacyId);
+    assert.equal(legacy[0]?.sourceEventId, eventId);
     assert.equal((await request<RoomEvent>(`/workspaces/${workspaceId}/events/${eventId}`)).contentText, oldText);
     assert.equal((await search(a, "空表", "workspace"))[0]?.scope, "workspace");
     const truncated = await request<MemorySectionResult>(endpoint("/memory/section", a, { itemId: String(legacyId + 1) }));
@@ -233,7 +235,8 @@ async function verify() {
     assert.deepEqual((await search(a, "范围试验", "room")).map(({ docId }) => docId), [roomDoc.docId]);
     assert.deepEqual((await catalog({}, "global")).map(({ docId }) => docId), [global.docId]);
     assert.deepEqual((await request<WorkspaceRecord[]>("/workspaces")).map(({ id }) => id).sort(), [workspaceId, bId].sort());
-    await request(`/workspaces/${workspaceId}/memory?query=GLOBAL_INDEX`).then((hits) => assert.deepEqual(hits, []));
+    const globalSearch = await request<{ hits: ScopedMemoryHit[] }>(endpoint("/memory", { workspaceId }, { query: "GLOBAL_INDEX", scope: "workspace" }));
+    assert.deepEqual(globalSearch.hits, []);
     await request(endpoint("/memory/section", b, { docId: aDoc.docId }), 404);
     await request(endpoint("/memory/section", { workspaceId, roomId: otherRoom.id }, { docId: roomDoc.docId }), 404);
     await request(endpoint(`/memory/docs/${aDoc.docId}`, b), 404, { method: "DELETE" });

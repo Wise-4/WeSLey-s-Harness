@@ -441,7 +441,7 @@ export function RoomProgress(props: ProgressProps) {
     {loading ? <p className="mh-inspector-empty" role="status">正在核对当前方案…</p>
       : proposal ? <Plan room={room} onEndTask={props.onEndTask} proposal={proposal} plan={props.plan} busy={busy || !!room.hasActiveJob || !!room.queue?.length} key={proposal.eventId}
         roles={roles} onSend={props.onSend} onLocateEvent={onLocateEvent} />
-      : !preview && org && !(org.phase === "neon" && room.status === "paused" && room.displayState?.status === "discussing")
+      : !preview && org
         ? <Work {...props} /> : !headline && <header className="mh-conversation-overview">
           <div className="mh-progress-heading"><MessageCircle size={15} /><span>{room.hasActiveJob ? "正在对话" : "当前对话"}</span></div>
           <h2>{room.title}</h2>

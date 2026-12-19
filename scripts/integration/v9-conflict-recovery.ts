@@ -12,6 +12,7 @@ import { agent, methods, ndJsonStream } from "@agentclientprotocol/sdk/unstable"
 import type { ExecutionNode, RoleProfile, WsEnvelope } from "../../packages/shared/src/index.js";
 import { startDaemon } from "../../packages/server/src/index.js";
 import { Store, type RoomEvent, type RoomRecord } from "../../packages/server/src/storage/store.js";
+import { allRoomEvents } from "./fixtures/room-events.js";
 
 const run = promisify(execFile);
 const producers = ["p1", "p2", "p3", "p4", "p5"];
@@ -226,7 +227,7 @@ async function verify() {
     const starts = await lines(join(root, "worker-starts"));
     for (const key of [...producers, "c"]) assert.equal(starts.filter(k => k === key).length, 1);
     const store = new Store(join(data, "data.sqlite"));
-    const events = store.listEvents(room.id);
+    const events = allRoomEvents(store, room.id);
     store.close();
     for (const node of resolutions) {
       assert.notEqual(node.resolution!.commit, node.commit);

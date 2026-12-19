@@ -179,7 +179,7 @@ async function verify() {
       return queued.item;
     };
 
-    await send("Fix the fixture");
+    await send("Fix the fixture", { mode: "work" });
     const coding = await wait("writer starts", ({ liveTurns }) => liveTurns.some(({ text }) => text.includes("WRITER_ACTIVE")));
     const epoch = coding.taskState.mandateEpoch;
     const writerTurn = coding.liveTurns.find(({ roleId }) => roleId === writer.id)!;

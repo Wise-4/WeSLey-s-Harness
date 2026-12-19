@@ -7,7 +7,7 @@ export function useProposal(room?: RoomDetail) {
   const org = room?.taskState.organization;
   const team = room?.taskState.team;
   const id = room && team && room.hasProposal !== false && !room.archivedAt && !room.taskState.processCheck &&
-    (!org || org.phase === "done" || org.phase === "neon") ? room.id : undefined;
+    (!org || org.phase === "done") ? room.id : undefined;
   const currentPlan = room?.taskState.mainline?.proposal;
   const preview = id && currentPlan?.status === "open" ? currentPlan : undefined;
   const [expanded, setExpanded] = useState<number>();
@@ -17,7 +17,7 @@ export function useProposal(room?: RoomDetail) {
   const [attempt, setAttempt] = useState(0);
   const [snapshot, setSnapshot] = useState<{ key: string; proposal?: RoomProposal; error?: string }>();
   const [drafts, setDrafts] = useState<Record<string, { eventId: number; version: number; create: boolean; branch?: string; name: string; confirmed?: string }>>({});
-  const key = JSON.stringify([id, team?.astraRoleId, team?.neonRoleId, room?.taskState.mandateEpoch, preview?.eventId,
+  const key = JSON.stringify([id, team?.astraRoleId, room?.taskState.mandateEpoch, preview?.eventId,
     preview?.version, room?.events.at(-1)?.id, attempt]);
 
   useEffect(() => {

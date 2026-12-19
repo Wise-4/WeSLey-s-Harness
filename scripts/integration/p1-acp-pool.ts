@@ -18,6 +18,7 @@ import { startDaemon } from "../../packages/server/src/index.js";
 import { processTreeIsAlive, ProcessSupervisor } from "../../packages/server/src/process/process-supervisor.js";
 import type { RoomRuntime } from "../../packages/server/src/runtime/room-runtime.js";
 import { Store, type RoomRecord } from "../../packages/server/src/storage/store.js";
+import { turnTools } from "./fixtures/engineering.js";
 
 const flag = "--p1-pool-fixture";
 const fixtureArgs = ["--import", import.meta.resolve("tsx"), fileURLToPath(import.meta.url), flag];
@@ -140,6 +141,12 @@ async function fixture() {
     assert.equal(result.status, 200);
     const memory = await result.text();
     assert.match(memory, /fixture memory/);
+    if (text.includes("You are Astra, the engineering owner.")) {
+      const packet = JSON.parse(text.split("\n").find(line => line.startsWith('{"version":1,"roomId":'))!) as { requestEventId: number };
+      const { call } = await turnTools(url);
+      await call("report", { kind: "diagnosis", summary: "Fixture recovery diagnosis",
+        evidenceEventIds: [packet.requestEventId], limitations: ["Fixture recovery scenario only"] });
+    }
     await client.notify(methods.client.session.update, { sessionId, update: { sessionUpdate: "agent_message_chunk",
       content: { type: "text", text: JSON.stringify({ pid: process.pid, sessionId, loaded, model, url, serverName, priorTokenStatus,
         sawHistory: text.split("</work_context>")[0]!.includes("reset-history-seed") }) },
@@ -345,7 +352,7 @@ async function verifyRuntime(root: string) {
   }
   try {
     const { id: ws } = await request<{ id: string }>("/api/workspaces", { name: "fixture", repoRoot: cwd }, 201);
-    await request(`/api/workspaces/${ws}/memory/import`, { title: "fixture memory 空表", text: "fixture memory for 空表" }, 201);
+    await request("/api/memory/notes", { scope: "workspace", workspaceId: ws, title: "fixture memory 空表", text: "fixture memory for 空表" }, 201);
     const role = { handle: "fixture", displayName: "Fixture", acpCommand: process.execPath, acpArgs: fixtureArgs, rolePrompt: "Fixture" };
     const { id: roleId } = await request<{ id: string }>("/api/roles", role, 201);
     async function newRoom(title: string) {
@@ -475,7 +482,7 @@ async function verifyRecovery(root: string) {
     if (process.platform !== "win32") assert.equal(processTreeIsAlive(foreignPid), false, "The foreign PID is not itself a process group");
     daemon = await startDaemon(dataDir, 0);
     const { id: workspaceId } = await request<{ id: string }>("/workspaces", { name: "fixture", repoRoot: cwd }, 201);
-    await request(`/workspaces/${workspaceId}/memory/import`, { title: "fixture memory 空表", text: "fixture memory for 空表" }, 201);
+    await request("/memory/notes", { scope: "workspace", workspaceId, title: "fixture memory 空表", text: "fixture memory for 空表" }, 201);
     const roleInput = { handle: "fixture", displayName: "Fixture", acpCommand: process.execPath,
       acpArgs: [...fixtureArgs, "--p1-reject-cold-load"], rolePrompt: "Fixture" };
     const { id: roleId } = await request<{ id: string }>("/roles", roleInput, 201);
@@ -485,6 +492,7 @@ async function verifyRecovery(root: string) {
     const deadRoom = await room("Exited previous PID");
     const taskRoom = await room("Unfinished task");
     const decisionRoom = await room("Pending decision");
+    const legacyRoom = await room("Legacy Neon phase");
     const resetPath = `roles/${roleId}/reset-session`;
     await request(`/rooms/${sessionRoom}/roles/${roleId}/override`, { model: "fixture-large" });
     await request(`/rooms/${sessionRoom}/messages`, { text: "@fixture reset-history-seed" }, 202);
@@ -507,6 +515,7 @@ async function verifyRecovery(root: string) {
     const location = await createTaskWorktree(cwd, join(root, "preserved"), branch);
     const store = new Store(join(dataDir, "data.sqlite"));
     const card = { id: "fixture-decision", kind: "functional" as const, question: "Continue?", options: [{ id: "yes", label: "Yes" }] };
+    let legacyHistoryId = 0;
     try {
       const seed = (id: string, status: RoomRecord["status"], state: Partial<RoomRecord["taskState"]>) => {
         const current = store.getRoom(id)!;
@@ -516,15 +525,43 @@ async function verifyRecovery(root: string) {
         ownedProcessIds: [previousPid] });
       seed(deadRoom, "needs_check", { pauseReason: "Could not verify ACP process tree exited", ownedProcessIds: [deadPid] });
       const team = { neonRoleId: roleId, astraRoleId: otherRoleId, subagentRoleIds: [], maxConcurrency: 2 };
-      seed(taskRoom, "coding", { team, ownedProcessIds: [previousPid],
-        organization: { flowVersion: 9, request: "resume fixture", phase: "neon", revisionCount: 0, nodes: [] } });
-      seed(decisionRoom, "awaiting_approval", { team, ownedProcessIds: [previousPid, foreignPid],
-        organization: { flowVersion: 9, request: "decide fixture", phase: "decision", decision: card, resumePhase: "neon", revisionCount: 0, nodes: [] } });
+      const taskRequest = store.appendEvent(store.getRoom(taskRoom)!, {
+        kind: "human_message", actorType: "human", actorId: "operator", contentText: "resume fixture",
+      });
+      seed(taskRoom, "coding", { team, ownedProcessIds: [previousPid], taskSourceEventId: taskRequest.id,
+        organization: { flowVersion: 9, request: "resume fixture", phase: "astra", revisionCount: 0, nodes: [], sourceEventIds: [taskRequest.id] } });
+      const decisionRequest = store.appendEvent(store.getRoom(decisionRoom)!, {
+        kind: "human_message", actorType: "human", actorId: "operator", contentText: "decide fixture",
+      });
+      seed(decisionRoom, "awaiting_approval", { team, ownedProcessIds: [previousPid, foreignPid], taskSourceEventId: decisionRequest.id,
+        organization: { flowVersion: 9, request: "decide fixture", phase: "decision", decision: card, resumePhase: "astra", revisionCount: 0, nodes: [], sourceEventIds: [decisionRequest.id] } });
+      seed(legacyRoom, "idle", { team, organization: {
+        flowVersion: 9, request: "legacy neon phase", phase: "astra", resumePhase: "astra", revisionCount: 0, nodes: [],
+      } });
+      legacyHistoryId = store.appendEvent(store.getRoom(legacyRoom)!, {
+        kind: "human_message", actorType: "human", actorId: "operator", contentText: "legacy history preserved",
+      }).id;
     } finally {
       store.close();
     }
+    const legacyDb = new DatabaseSync(join(dataDir, "data.sqlite"));
+    try {
+      // Seed the retired Neon phase directly in persisted JSON so normalization sees the old record.
+      legacyDb.prepare(`UPDATE rooms SET task_state_json = json_set(task_state_json,
+        '$.organization.phase', 'neon', '$.organization.resumePhase', 'neon') WHERE id = ?`).run(legacyRoom);
+    } finally {
+      legacyDb.close();
+    }
 
     daemon = await startDaemon(dataDir, 0);
+    const legacy = await view(legacyRoom);
+    assert.equal(legacy.status, "idle");
+    assert.equal(legacy.taskState.organization?.phase, "done");
+    assert.equal(legacy.taskState.organization?.resumePhase, undefined);
+    assert.equal(legacy.taskState.inboxGroup, "idle");
+    assert.equal(legacy.resumeTarget, undefined);
+    assert(legacy.events.some(event => event.id === legacyHistoryId && event.kind === "human_message" && event.contentText === "legacy history preserved"),
+      "Legacy history must survive normalization");
     const dead = await view(deadRoom);
     assert.equal(dead.status, "idle");
     assert.equal(dead.taskState.ownedProcessIds, undefined);

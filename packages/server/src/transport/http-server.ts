@@ -1,15 +1,12 @@
 import { createServer, STATUS_CODES, type IncomingMessage, type ServerResponse } from "node:http";
-import { existsSync } from "node:fs";
 import type { AddressInfo } from "node:net";
-import { isAbsolute, resolve } from "node:path";
 import type { Duplex } from "node:stream";
-import { DatabaseSync } from "node:sqlite";
 import { WebSocket, WebSocketServer } from "ws";
 import { isRoomActivity, type MemoryContext, type MemoryScopeFilter, type MemorySectionSelector,
   type RoomActivityUpdate, type RoomStateChanged, type WsEnvelope } from "@myharness/shared";
 import {
   decisionInput, deliveryHeadsInput, deliveryTargetInput, diffReviewCreateInput, diffReviewDeleteInput, diffReviewDispatchInput, diffReviewResolveInput, diffReviewUpdateInput,
-  HttpError, endTaskInput, roomResumeInput, memoryInput, memoryProfileSaveInput, memoryProfileTarget, memoryUndoInput, messageInput, overrideInput, revertInput, roleInput, roomInput,
+  HttpError, endTaskInput, roomResumeInput, memoryProfileSaveInput, memoryProfileTarget, memoryUndoInput, messageInput, overrideInput, revertInput, roleInput, roomInput,
   operatorInstructionsInput, processAcknowledgementInput, roomUpdateInput, workerExperienceInput, workspaceInput, workspaceOpenInput, workspaceSettingsInput, worktreeRemovalInput,
 } from "../runtime/inputs.js";
 import type { RoomRuntime } from "../runtime/room-runtime.js";
@@ -20,7 +17,6 @@ import { importKnowledgePath, knowledgeImportLimits, resyncKnowledgeDoc, saveKno
 import { memoryProfileDocPrefix } from "../storage/knowledge.js";
 import { rolePresetOptions, rolePresets } from "./role-presets.js";
 import { workspaceDirectories } from "./workspace-directories.js";
-import { buildSearchMatch } from "../storage/memory-tokenizer.js";
 import { readRoomDirectory, readRoomFile, roomFileError, roomFileLimits, roomFileSource, searchRoomFiles, searchRoomFilesAcross } from "./room-files.js";
 
 const bindAddress = "127.0.0.1";
@@ -337,36 +333,6 @@ async function handleApi(
     const docIds = whitelist(body.docIds, "docIds");
     return respond(response, 200, runtime.archiveHistory({ before, workspaceId, roomIds, docIds }));
   }
-  if (resource === "maintenance" && id === "archive-query" && post && parts.length === 3) {
-    const body = await readJsonBody(request) as Record<string, unknown>;
-    const path = typeof body.path === "string" && body.path.trim() ? body.path.trim() : runtime.archiveIndexPath();
-    const text = typeof body.query === "string" ? body.query.trim() : "";
-    if (!isAbsolute(path) || !/\.(?:sqlite|sqlite3|db)$/iu.test(path)) throw new HttpError(400, "Archive path must be an absolute SQLite file");
-    if (resolve(path) === resolve(runtime.store.dbPath)) throw new HttpError(400, "Query the independent archive, not the live database");
-    if (!text || Buffer.byteLength(text) > 512) throw new HttpError(400, "Archive query is required");
-    if (!existsSync(path)) throw new HttpError(404, "独立归档索引尚未生成：" + path);
-    const archive = new DatabaseSync(resolve(path), { readOnly: true });
-    try {
-      const tables = new Set(archive.prepare("SELECT name FROM sqlite_master WHERE type='table'").all()
-        .map((row) => String((row as { name: unknown }).name)));
-      if (!tables.has("archive_messages") || !tables.has("archive_rooms")) throw new HttpError(400, "Not a myHarness V8 archive index");
-      const match = buildSearchMatch(text);
-      const rows = match ? archive.prepare(`SELECT m.room_id AS roomId, r.title, m.actor_type AS actorType,
-        m.created_at AS createdAt, substr(m.content, 1, 4000) AS content
-        FROM archive_search JOIN archive_messages AS m ON m.id = archive_search.rowid
-        JOIN archive_rooms AS r ON r.room_id = m.room_id WHERE archive_search MATCH ? ORDER BY rank LIMIT 20`).all(match)
-        : archive.prepare(`SELECT m.room_id AS roomId, r.title, m.actor_type AS actorType, m.created_at AS createdAt,
-          substr(m.content, 1, 4000) AS content FROM archive_messages AS m JOIN archive_rooms AS r ON r.room_id = m.room_id
-          WHERE m.content LIKE ? ORDER BY m.created_at DESC LIMIT 20`).all(`%${text}%`);
-      return respond(response, 200, { query: text, hits: rows });
-    } catch (error) {
-      if (error instanceof HttpError) throw error;
-      throw new HttpError(400, "Could not read the independent archive index");
-    } finally {
-      archive.close();
-    }
-  }
-
   if (resource === "instructions" && parts.length === 2) {
     if (get) return respond(response, 200, runtime.store.operatorInstructions());
     if (request.method === "PUT") {
@@ -431,16 +397,6 @@ async function handleApi(
         const beforeId = memoryNumber(url.searchParams.get("beforeId") ?? String(Number.MAX_SAFE_INTEGER), "beforeId", 1);
         const limit = memoryNumber(url.searchParams.get("limit") ?? "20", "limit", 1, 50);
         return respond(response, 200, runtime.store.searchRooms(id, query, beforeId, limit));
-      }
-      if (action === "memory") {
-        if (get && parts.length === 4) {
-          const query = url.searchParams.get("query");
-          if (!query?.trim()) throw new HttpError(400, "query is required");
-          return respond(response, 200, await runtime.searchMemory(id, query));
-        }
-        if (post && key === "import" && parts.length === 5) {
-          return respond(response, 201, await runtime.importMemory(id, memoryInput(await readJsonBody(request))));
-        }
       }
       if (get && action === "events" && key && parts.length === 5) {
         const eventId = Number(key);

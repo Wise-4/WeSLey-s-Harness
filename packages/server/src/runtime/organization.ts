@@ -216,49 +216,6 @@ export class Organization {
     }
 }
 
-  async planWithNeon(job: Job, prompt: string) {
-    const opening = this.rooms.current(job);
-    const sourceEventId = opening.taskState.taskSourceEventId;
-    const acceptanceRevision = opening.taskState.organization?.engineering?.acceptanceRevision;
-    const requirePlan = () => {
-      const current = this.rooms.current(job);
-      const org = current.taskState.organization;
-      const owner = this.rooms.job(job.roomId);
-      if (!job.side || !owner || owner === job || owner.epoch !== job.epoch || !this.rooms.active(owner) ||
-        owner.publishingCommit || current.taskState.taskSourceEventId !== sourceEventId ||
-        !org || org.phase !== "astra" || org.engineering?.stage !== "implement" ||
-        org.engineering.acceptanceRevision !== acceptanceRevision || org.engineering.result ||
-        org.decision || org.revisionLimitReview) {
-        throw new HttpError(409, "The authorized engineering plan changed or is no longer accepting assignments");
-      }
-      return current;
-    };
-    const room = requirePlan();
-    const team = room.taskState.team!;
-    if (!team.neonRoleId) throw new HttpError(409, "当前团队未启用 Neon");
-    const role = this.role(team.neonRoleId);
-    const original = room.taskState.organization!;
-    const text = [
-      "You are Neon assisting the current authorized engineering plan. You may declare concrete worker assignments that meet this plan's acceptance criteria. Preserve an existing planItemKey when retrying the same assignment. Astra remains responsible for engineering decisions and integration. Use your private checkout for planning checks. The main engineering job executes queued workers.",
-      await this.astraRoster(job,this.routingRedactor(team.neonRoleId)), original.request,
-      encodeContext({ taskSourceEventId: sourceEventId, acceptance: original.engineering!.acceptance,
-        acceptanceRevision, nodes: original.nodes.filter(node => node.planItemKey) }),
-      prompt,
-    ].join("\n\n");
-    await this.inspect(job, role, text, {
-      tier: "direct", instanceId: randomUUID(), actions: ["assign_workers"],
-      onAction: async (action, checkTurn) => {
-        const current = requirePlan();
-        if (action.type !== "assign_workers") throw new Error("Only worker assignments are available in this conversation");
-        const astra = current.taskState.organization!.nodes.find(node => node.tier === "astra")!;
-        return this.queueWorkers(job, astra.id, action.tasks, () => {
-          checkTurn();
-          requirePlan();
-        });
-      },
-    });
-  }
-
   private repoRoot(job: Job) {
     return this.delivery.taskWorkspace(this.rooms.current(job)).repoRoot;
   }
@@ -286,7 +243,7 @@ export class Organization {
     let lastProgress: string | undefined;
     const options: TurnOptions = {
       personalDialogue: dialogue,
-      checkout: cwd && !dialogue && mode === "edit" && node.tier !== "neon" ? "task" : undefined,
+      checkout: cwd && !dialogue && mode === "edit" ? "task" : undefined,
       tier: node.tier, nodeId: node.id, instanceId: node.tier === "subagent" || !cwd ? node.id : undefined, actions, worker, astraRouting,
       onAction: async (selected, checkTurn) => {
         this.rooms.current(job);
@@ -408,14 +365,12 @@ export class Organization {
 
   async run(job: Job) {
     const room = this.rooms.current(job);
-    const team = room.taskState.team!;
     const org = room.taskState.organization!;
-    if (!team.neonRoleId && org.engineering?.result) return this.finish(job, org.engineering.result.summary);
+    if (org.engineering?.result) return this.finish(job, org.engineering.result.summary);
     if (org.target?.pendingCreation) {
       await this.delivery.createTarget(job, org.target);
       this.update(job, { target: { ...org.target, pendingCreation: undefined } });
     } else if (org.target) await this.delivery.validateTaskTarget(room);
-    if (org.phase === "neon") await this.delivery.checkTaskWorktree(job);
     return this.runEngineering(job);
   }
 
@@ -522,7 +477,7 @@ export class Organization {
     };
     const current = room.taskState.mainline?.proposal;
     // 迟到的旁聊答复只能留在历史中。正在执行的范围由用户纠偏，不能被新提案覆盖。
-    const working = scope === "dialogue" && org && org.phase !== "done" && org.phase !== "neon";
+    const working = scope === "dialogue" && org && org.phase !== "done";
     const stale = current && (payload.basedOnEventId !== undefined
       ? payload.basedOnEventId !== current.eventId
       : job.sourceEventId !== undefined && job.sourceEventId < current.eventId);
@@ -653,7 +608,6 @@ export class Organization {
     if (!this.org(job).engineering) {
       this.update(job, { engineering: { stage: "understand", acceptance: [], acceptanceRevision: 0 } });
     }
-    const neon = team.neonRoleId && this.node(job, "neon", team.neonRoleId, this.org(job).request);
     let astraThrough: number | undefined;
     for (;;) {
       const org = this.org(job);
@@ -663,38 +617,10 @@ export class Organization {
         continue;
       }
       if (org.engineering!.result) {
-        if (neon) await this.communicate(job, neon);
-        else this.finish(job, org.engineering!.result.summary);
+        this.finish(job, org.engineering!.result.summary);
         return;
       }
-      if (org.phase === "neon") {
-        if (!neon) throw new Error("当前工作需要原先的 Neon 角色");
-        const prompt = [
-          "You are Neon, the communication partner. Answer ordinary conversation directly. For substantive diagnosis, experiments, or implementation, give Astra the operator's original request and source references. Astra owns the solution and technical acceptance. You may use project tools for the requested task and dispatch independent investigations from the configured pool. Honor requests to analyze or propose before editing.",
-          this.roster(job), org.request, org.feedback,
-        ].filter(Boolean).join("\n\n");
-        const { action, text } = await this.turn(job, neon, prompt,
-          ["explore", "assign_astra", "propose_work", "escalate_functional"], this.repoRoot(job), { dialogue: true });
-        if (!action) {
-          this.finish(job, text);
-          return;
-        }
-        if (action.type === "explore") await this.investigate(job, neon, action.tasks);
-        else if (action.type === "assign_astra") {
-          const sourceEventIds = this.sources(job, [
-            ...(org.sourceEventIds ?? []), ...(action.sourceEventIds ?? []),
-            ...(job.sourceEventId === undefined ? [] : [job.sourceEventId]),
-          ]);
-          this.update(job, {
-            phase: "astra", sourceEventIds, feedback: undefined,
-            assignment: { background: action.background, goal: action.goal, constraints: action.constraints, preferences: action.preferences },
-          });
-        } else if (action.type === "propose_work") this.propose(job, action);
-        else if (action.type === "escalate_functional") this.decision(job, action, "neon");
-        continue;
-      }
-
-      const astra = this.node(job, "astra", team.astraRoleId, org.assignment?.goal ?? org.request, neon);
+      const astra = this.node(job, "astra", team.astraRoleId, org.assignment?.goal ?? org.request);
       if (org.engineering!.stage === "verify") {
         const intent = org.engineering!.verificationIntent!;
         if (org.phase !== "review" || !org.evidence || !this.verificationEvent(job,org.evidence,org.engineering!.acceptanceRevision)) {
@@ -733,7 +659,7 @@ export class Organization {
       const prompt = [
         instructions,
         "Choose eligible workers by task fit, cost preferences and independent tests for the same task kind and configuration. Implementation advice only breaks ties after task fit and operator requirements. Unconfigured failures are availability evidence, not worker quality. Do not rank by wall time including queueing. Only delegate work that serves this request. Give the reason, dependencies, write ownership and regression check for each assignment. A separate instance of the same role can review or implement. If the operator requires a different model and none is available, surface that choice before proceeding.",
-        !neon && "You also own the final answer. In the operator's language, summarize outcome, cause, evidence and remaining uncertainty in report or accept_result.",
+        "You also own the final answer. In the operator's language, summarize outcome, cause, evidence and remaining uncertainty in report or accept_result.",
         "For reusable findings include a concise lesson in the final diagnosis or POC report. Distinguish demonstrated causes from hypotheses.",
         await this.astraRoster(job, redact), org.request,
         org.delegation && "Mandatory operator assignment. Use begin_engineering with the requested reviewerRoleId, then assign_workers to every designated worker before reporting. Do not ask to approve again. " + encodeContext(org.delegation),
@@ -807,7 +733,7 @@ export class Organization {
 
   private propose(job: Job, action: Extract<OrganizationAction, { type: "propose_work" }>) {
     const org = this.org(job);
-    const roleId = org.nodes.find(node => node.tier === org.phase)?.roleId;
+    const roleId = org.nodes.find(node => node.tier === "astra")?.roleId ?? this.rooms.current(job).taskState.team!.astraRoleId;
     const { applied } = this.recordProposal(job, action, roleId!, "formal");
     if (!applied) {
       this.update(job, { feedback: "This proposal targets an older version. Keep it as history and continue with the current plan instead of replacing it." });
@@ -835,7 +761,7 @@ export class Organization {
     const org = this.org(job);
     this.rooms.change(room, "auditing", {
       ...state, organization: {
-        ...org, phase: room.taskState.team!.neonRoleId ? "neon" : "astra",
+        ...org, phase: "astra",
         nodes: org.nodes.map(node => node.tier === "astra" ? {
           ...node, status: "completed", endedAt: Date.now(), summary: result.summary,
         } : node),
@@ -1005,16 +931,6 @@ export class Organization {
         proposalEventId: org.conversationPlanEventId, sourceEventId: job.sourceEventId } }, dispatched === undefined ? undefined :
       () => this.store.recordDiffRemediation(job.roomId, dispatched, intent.snapshot.worktreeTree, sha));
     job.publishingCommit = false;
-  }
-
-  private async communicate(job: Job, neon: string) {
-    const result = this.engineering(job).result!;
-    const prompt = [
-      "You are Neon, communicating an accepted result. Explain its background, established cause, solution, evidence, effect and remaining uncertainty concisely. Preserve every stated limitation. The accepted technical result is already stored; no implementation, approval or verification action is needed. Answer the operator in their language.",
-      this.org(job).request, encodeContext(result),
-    ].join("\n\n");
-    const { text } = await this.turn(job, neon, prompt, [], this.repoRoot(job), { mode: "readonly" });
-    this.finish(job, text);
   }
 
   private async edit(job: Job, id: string, prompt: string, actions: ActionName[]) {
@@ -1455,15 +1371,15 @@ export class Organization {
     const org = this.org(job);
     const result = org.engineering?.result;
     const briefing = { summary, files: org.evidence?.files ?? [], verification: org.evidence?.verification ?? "" };
-    const nodes = org.nodes.map((node) => node.tier === "neon" || node.status === "running"
+    const nodes = org.nodes.map((node) => node.status === "running"
       ? { ...node, status: "completed" as const, endedAt: Date.now(), summary } : node);
     const team = this.rooms.current(job).taskState.team!;
     this.update(job, { phase: "done", nodes, briefing }, "idle", undefined, system("briefing", summary, {
-      ...briefing, taskSourceEventId: job.sourceEventId, authorRoleId: team.neonRoleId ?? team.astraRoleId,
+      ...briefing, taskSourceEventId: job.sourceEventId, authorRoleId: team.astraRoleId, technical: true,
       ...(result && {
         technicalResultEventId: this.store.acceptedEventId(job.roomId, job.sourceEventId!, result.acceptedAt),
         limitations: result.limitations, evidenceEventIds: result.evidenceEventIds,
-        commit: result.commit, tree: result.snapshot?.worktreeTree, ...(!team.neonRoleId && { technical: true }),
+        commit: result.commit, tree: result.snapshot?.worktreeTree,
       }),
     }));
   }

@@ -132,12 +132,12 @@ async function verify() {
     await configureTestRoom(daemon.url, room.id, team);
     const delivery = () => until(() => api<RoomRecord & { hasActiveJob: boolean }>(roomPath),
       (value) => value.status === "idle" && !value.hasActiveJob && !!value.taskState.finalCommitSha);
-    await api(roomPath + "/messages", { text: "Modify sample.txt first-revision" }, 202);
+    await api(roomPath + "/messages", { text: "Modify sample.txt first-revision", mode: "work" }, 202);
     const firstDelivery = await delivery();
     const checkpoints = () => api<TaskCheckpoint[]>(roomPath + "/checkpoints");
     const [first] = await until(checkpoints, (value) => value.length === 1);
     assert(first && first.id === first.eventId && first.summary.includes("first"));
-    await api(roomPath + "/messages", { text: "Modify sample.txt second-revision", reviewTaskHead: firstDelivery.taskState.finalCommitSha }, 202);
+    await api(roomPath + "/messages", { text: "Modify sample.txt second-revision", reviewTaskHead: firstDelivery.taskState.finalCommitSha, mode: "work" }, 202);
     await until(() => access(operatorGate + ".ready").then(() => true, () => false), Boolean);
     await api(roomPath + `/checkpoints/${first.id}/restore`, {}, 409);
     await api(terminal + "/run", { command: terminalCommand("echo") }, 409);
@@ -204,7 +204,7 @@ async function verify() {
     const cancelled = await api<RoomRecord>(`/workspaces/${workspace.id}/rooms`, { title: "Cancelled writer checkpoint" }, 201);
     const cancelledPath = `/rooms/${cancelled.id}`;
     await configureTestRoom(daemon.url, cancelled.id, team);
-    await api(cancelledPath + "/messages", { text: "Modify sample.txt cancelled-checkpoint" }, 202);
+    await api(cancelledPath + "/messages", { text: "Modify sample.txt cancelled-checkpoint", mode: "work" }, 202);
     const running = await until(() => api<RoomRecord & { liveTurns: unknown[] }>(cancelledPath), (value) =>
       value.status === "coding" && !!value.taskState.worktreePath && value.liveTurns.length === 1);
     const cancelledCwd = running.taskState.worktreePath!;

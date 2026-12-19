@@ -17,6 +17,7 @@ import { startDaemon } from "../../packages/server/src/index.js";
 import { processTreeIsAlive, ProcessSupervisor } from "../../packages/server/src/process/process-supervisor.js";
 import { RoomRuntime } from "../../packages/server/src/runtime/room-runtime.js";
 import type { RoomEvent, RoomRecord, WorkspaceRecord } from "../../packages/server/src/storage/store.js";
+import { taskRequest } from "./fixtures/engineering.js";
 import { configureTestRoom } from "./short-task-peer.js";
 
 const script = fileURLToPath(import.meta.url);
@@ -29,6 +30,15 @@ async function peer(control: string) {
   const sessionId = randomUUID();
   let endpoint: string | undefined;
   let active: AbortController | undefined;
+  async function call(name: string, args: object) {
+    assert(endpoint);
+    const response = await fetch(endpoint, { method: "POST", headers: {
+      "content-type": "application/json", accept: "application/json, text/event-stream",
+    }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
+    const body = await response.json() as { error?: object; result?: { isError?: boolean } };
+    assert.equal(response.status, 200);
+    assert(body.result && !body.error && !body.result.isError, JSON.stringify(body));
+  }
   await agent()
     .onRequest(methods.agent.initialize, ({ params }) => ({
       protocolVersion: params.protocolVersion, agentCapabilities: { mcpCapabilities: { http: true } },
@@ -41,8 +51,11 @@ async function peer(control: string) {
     .onRequest(methods.agent.session.setMode, () => ({}))
     .onNotification(methods.agent.session.cancel, () => { active?.abort(); })
     .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
-      const text = params.prompt.flatMap((part) => part.type === "text" ? part.text : []).join("\n").split("</work_context>").at(-1)!;
-      const hold = /\bHOLD_[A-Z]+\b/u.exec(text)?.[0];
+      const fullPrompt = params.prompt.flatMap((part) => part.type === "text" ? part.text : []).join("\n");
+      const text = fullPrompt.split("</work_context>").at(-1)!;
+      const request = taskRequest(fullPrompt);
+      const hold = /\bHOLD_[A-Z]+\b/u.exec(request)?.[0];
+      const orgMarker = /\b(HOLD_ORG|HOLD_PENDING|ORG_TAIL)\b/u.exec(request)?.[0];
       const controller = new AbortController();
       active = controller;
       try {
@@ -52,14 +65,19 @@ async function peer(control: string) {
         if (hold) {
           while (!existsSync(join(control, hold))) await delay(20, undefined, { signal: controller.signal });
         }
-        if (hold === "HOLD_ORG" && !text.includes("Operator decision:")) {
-          assert(endpoint);
-          const response = await fetch(endpoint, { method: "POST", headers: {
-            "content-type": "application/json", accept: "application/json, text/event-stream",
-          }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "escalate_functional", arguments: card } }) });
-          const body = await response.json() as { error?: object; result?: { isError?: boolean } };
-          assert.equal(response.status, 200);
-          assert(body.result && !body.error && !body.result.isError, JSON.stringify(body));
+        const decisionLine = text.split("\n").findLast(line => line.startsWith("Operator decision: "));
+        const operatorDecision = decisionLine
+          ? JSON.parse(decisionLine.slice("Operator decision: ".length)) as { kind?: string; question?: string; option?: { id?: string } }
+          : undefined;
+        const functionalAnswered = operatorDecision?.kind === "functional" && operatorDecision.question === card.question &&
+          operatorDecision.option?.id === "yes";
+        if (orgMarker === "HOLD_ORG" && !functionalAnswered) {
+          await call("escalate_functional", card);
+        } else if (orgMarker) {
+          const packet = JSON.parse(fullPrompt.split("\n").find(line => line.startsWith('{"version":1,"roomId":'))!) as { requestEventId: number };
+          assert(Number.isInteger(packet.requestEventId) && packet.requestEventId > 0, "Missing requestEventId for diagnosis report");
+          await call("report", { kind: "diagnosis", summary: "Durable queue fixture completed",
+            evidenceEventIds: [packet.requestEventId], limitations: ["Fixture diagnosis only; no repository changes were requested"] });
         }
         return { stopReason: "end_turn" };
       } catch (error) {
@@ -135,7 +153,8 @@ async function verify() {
     if (matches(view)) return view;
   });
   const sending = (room: string, marker: string) => wait(room, marker, ({ liveTurns }) => liveTurns.some(({ text }) => text === marker));
-  const post = (room: string, text: string, extra?: object) => api(room + "/messages", 202, "POST", { text, ...extra });
+  const post = (room: string, text: string, extra?: object) => api(room + "/messages", 202, "POST",
+    { text, ...(!text.startsWith("@") && { mode: "work" }), ...extra });
   async function enqueue(room: string, text: string, extra?: object) {
     const result = await api<{ queued: true; item: RoomQueueItem }>(room + "/messages", 202, "POST", { text, ...extra });
     assert.equal(result.queued, true);
@@ -191,14 +210,14 @@ async function verify() {
     await until("preview-only WS removal", () => changes.some(({ type, payload }) => type === "room.queue_changed" &&
       JSON.stringify(payload) === JSON.stringify({ queue: saved.queue })));
     assert.deepEqual(JSON.parse(String(sqlite((db) => db.prepare("SELECT input_json FROM room_message_queue WHERE id = ?").get(media.id)?.input_json))),
-      { text: media.text, attachments: [image], fileReferences: [file], queuedTarget: { plan: false },
+      { text: media.text, attachments: [image], fileReferences: [file], queuedTarget: {},
         queuedRoute: { kind: "direct", roleId: side.id }, queuedConversation: { selected: saved.taskState.conversation, access: "edit" } });
 
     await post(organization, "HOLD_ORG");
     const before = await sending(organization, "HOLD_ORG");
     const test = { command: "git", args: ["diff", "--check"], timeoutMs: 1000 };
-    const pending = await enqueue(organization, "HOLD_PENDING", { test });
-    const tail = await enqueue(organization, "ORG_TAIL");
+    const pending = await enqueue(organization, "HOLD_PENDING", { test, mode: "work" });
+    const tail = await enqueue(organization, "ORG_TAIL", { mode: "work" });
     await post(deleted, "HOLD_DELETED");
     await sending(deleted, "HOLD_DELETED");
     const deletedItem = await enqueue(deleted, "NEVER_SENT");
@@ -240,8 +259,18 @@ async function verify() {
     assert.deepEqual(interrupted.queue, [pending, tail]);
     await release("HOLD_ORG");
     await api(organization + "/resume", 202, "POST");
-    const decision = (await wait(organization, "decision card", (view) => view.status === "awaiting_approval" && !view.hasActiveJob))
-      .taskState.organization?.decision!;
+    const nextDecision = async (afterId?: string) => (await wait(organization, "decision card", (view) =>
+      view.status === "awaiting_approval" && !view.hasActiveJob &&
+      !!view.taskState.organization?.decision && view.taskState.organization.decision.id !== afterId))
+      .taskState.organization!.decision!;
+    const interruptedCard = await nextDecision();
+    assert.equal(interruptedCard.kind, "functional");
+    assert.deepEqual(interruptedCard.options, [{ id: "reconciled", label: "已核对，按现有结果续做" }]);
+    await api(organization + "/decision", 202, "POST", { cardId: interruptedCard.id, optionId: "reconciled" });
+    const decision = await nextDecision(interruptedCard.id);
+    assert.equal(decision.kind, "functional");
+    assert.equal(decision.question, card.question);
+    assert.deepEqual(decision.options, card.options);
     await stop();
     await start();
     const awaiting = await get(organization);
@@ -256,7 +285,7 @@ async function verify() {
     const rolledBack = await get(organization);
     assert(idle(rolledBack));
     assert.deepEqual(rolledBack.queue, [pending, tail]);
-    assert.deepEqual(humanTexts(rolledBack), ["HOLD_ORG", "Continue"]);
+    assert.deepEqual(humanTexts(rolledBack), ["HOLD_ORG", "已核对，按现有结果续做", "Continue"]);
     sqlite((db) => db.exec("DROP TRIGGER fail_queue_state"));
     await stop();
     await start();
@@ -266,7 +295,7 @@ async function verify() {
     assert.deepEqual(recovered.queue, [tail]);
     await release("HOLD_PENDING");
     const complete = await wait(organization, "organization queue completes", (view) => idle(view) && !view.queue.length);
-    assert.deepEqual(humanTexts(complete), ["HOLD_ORG", "Continue", pending.text, tail.text]);
+    assert.deepEqual(humanTexts(complete), ["HOLD_ORG", "已核对，按现有结果续做", "Continue", pending.text, tail.text]);
 
     await post(direct, "@side HOLD_RACE");
     await sending(direct, "HOLD_RACE");

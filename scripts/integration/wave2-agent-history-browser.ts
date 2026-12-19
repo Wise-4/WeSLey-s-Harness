@@ -50,6 +50,10 @@ export async function checkAgentHistoryBrowser(fixture: BrowserFixture, phase: "
       const node = (id: string) => tree.locator(`[data-node-id="${id}"]`);
       const row = (text: string | RegExp) => history.locator(".mh-history-entry").filter({ hasText: text });
       const participant = (handle: string) => tree.locator(".mh-participant-node").filter({ hasText: `@${handle}` });
+      const expandParticipants = async () => {
+        const toggle = tree.getByRole("button", { name: /房间参与角色/ });
+        if (await toggle.getAttribute("aria-expanded") !== "true") await toggle.click();
+      };
       const expandDiff = async (label: string) => {
         const summary = history.locator("summary").getByText(label, { exact: true }).or(
           history.locator("summary").filter({ hasText: new RegExp(`^${label}$`) }));
@@ -114,6 +118,7 @@ export async function checkAgentHistoryBrowser(fixture: BrowserFixture, phase: "
         assert.equal(await history.getByText("Internal reasoning fixture", { exact: true }).count(), 0);
         await row("Legacy worker without a node").waitFor();
 
+        await expandParticipants();
         await participant("archivist").click();
         await row("archivist public reply").click();
         await history.locator(".mh-history-detail").getByText("archivist public reply", { exact: true }).waitFor();
@@ -128,7 +133,8 @@ export async function checkAgentHistoryBrowser(fixture: BrowserFixture, phase: "
         assert.equal(await row("archivist public reply").count(), 0);
         console.log("PASS Chromium: vertical collapse, same-role selection, stale response, old participant, room switch, two scopes and long reply on the next page");
       } else {
-        await participant("astra").click();
+        await tree.locator(".mh-stage-node").filter({ hasText: "astra · @astra" }).click();
+        await history.getByRole("button", { name: "本房间全部", exact: true }).click();
         await row(/任务验证.*退出 0/u).click();
         await history.locator(".mh-history-detail").getByText(/fixture verification output/u).waitFor();
         assert.equal(diffs.length, 0);
@@ -136,6 +142,7 @@ export async function checkAgentHistoryBrowser(fixture: BrowserFixture, phase: "
         await history.locator(".mh-history-detail").getByRole("button", { name: /left\.txt/ }).waitFor();
         await history.locator(".mh-history-detail").getByRole("button", { name: /right\.txt/ }).waitFor();
         assert.equal(diffs.length, 1);
+        await expandParticipants();
         await participant("worker").click();
         await history.getByRole("button", { name: "较早", exact: true }).click();
         const leftArtifact = row(/子任务产出/u).filter({ has: page.locator(`[title="${fixture.leftId}"]`) });

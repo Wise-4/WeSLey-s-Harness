@@ -127,8 +127,8 @@ function storeSelection(selection: Selection) {
   savePreference(selectionKey, selection);
 }
 
-function Notices({ room, roles, busy, hasProposal, onResume, onEndTask, onAsk, onTeam, onModel, onDismiss, onRecheck, onDetach }: {
-  room: RoomDetail; roles: RoleProfile[]; busy: boolean; hasProposal: boolean; onResume(input?: RoomResumeInput): void; onEndTask(): void; onAsk(): void; onTeam(): void; onModel(roleId: string): void; onDismiss(): void; onRecheck(): void;
+function Notices({ room, roles, busy, onResume, onEndTask, onAsk, onTeam, onModel, onDismiss, onRecheck, onDetach }: {
+  room: RoomDetail; roles: RoleProfile[]; busy: boolean; onResume(input?: RoomResumeInput): void; onEndTask(): void; onAsk(): void; onTeam(): void; onModel(roleId: string): void; onDismiss(): void; onRecheck(): void;
   onDetach(acknowledgement: PreviousProcessAcknowledgement): void;
 }) {
   const { taskState, status } = room;
@@ -139,7 +139,6 @@ function Notices({ room, roles, busy, hasProposal, onResume, onEndTask, onAsk, o
   const direct = resumeTarget?.kind === "conversation" && !room.hasActiveJob && !taskState.processCheck && status !== "stopping" && !room.archivedAt
     ? resumeTarget : undefined;
   if (taskState.organization?.decision && !taskState.processCheck && !direct) return null;
-  if (hasProposal && !direct && taskState.organization?.phase === "neon") return null;
   if (taskPaused || status === "needs_check" || direct) {
     const quotaRole = status === "awaiting_approval" ? taskState.organization?.nodes.findLast(({ status }) => status === "failed")?.roleId : undefined;
     const restart = status === "interrupted_on_restart" ? room.events.findLast(({ kind }) => kind === "restart_detected")?.payload as {
@@ -723,8 +722,8 @@ export function App() {
     }
   }
 
-  async function saveTeam(id: string, team: TeamConfig, takeoverProposalId?: number) {
-    await api<RoomSummary>(roomPath(id), { method: "PATCH", body: { team, takeoverProposalId } });
+  async function saveTeam(id: string, team: TeamConfig) {
+    await api<RoomSummary>(roomPath(id), { method: "PATCH", body: { team } });
     if (visibleRoom.current === id) refresh();
   }
 
@@ -846,8 +845,7 @@ export function App() {
   }
 
   const openRoleModel = (roleId: string) => setDialog({ kind: "override", roleId });
-  const openTeam = () => setDialog({ kind: "team", room: room ?? selectedRoom,
-    takeoverProposalId: plan.proposal?.canSwitchToAstra ? plan.proposal.eventId : undefined });
+  const openTeam = () => setDialog({ kind: "team", room: room ?? selectedRoom });
   const toggleCollapseAll = () => setCollapseAll((current) => ({ collapsed: !current.collapsed, version: current.version + 1 }));
   const changeTheme = (value: Theme) => { applyTheme(value); setTheme(value); };
   const openStage = useCallback((request: Omit<StageRequest, "roomId"> = {}) => {
@@ -1067,7 +1065,7 @@ export function App() {
       {inspector && room && <Suspense fallback={null}>
         <Inspector room={room} plan={plan} onEndTask={openEndTask} archived={selectedArchived} onSend={send} onResume={() => resume({ target: "organization" })}
           chatRight={chatRight} onTop={setWorkTop} onRecords={setWorkRecords}
-          notices={<Notices room={room} roles={roles} onEndTask={openEndTask} busy={busy} hasProposal={plan.loading || !!plan.eventId}
+          notices={<Notices room={room} roles={roles} onEndTask={openEndTask} busy={busy}
             onResume={resume} onAsk={() => { if (!wide) setInspector(false); composer.current?.focus(); }}
             onModel={openRoleModel} onTeam={openTeam} onDismiss={dismissNotice}
             onRecheck={() => { void roomAction("/recheck-processes", {}).catch(() => {}); }}
@@ -1083,10 +1081,7 @@ export function App() {
         }} onClose={() => setInspector(false)} onRevert={revert} onOpenSource={hit => openMemoryBadge(hit, true)}
           workspaces={workspaces}
           onOpenMemory={() => setMemoryOpen(true)} onModel={openRoleModel} busy={busy} collapsedSidebar={sidebarCollapsed}
-          roles={roles} stageRequest={stageRequest} onRestored={refresh} onComposeReview={(text) => {
-            composer.current?.insertReviewDraft(text, room.taskState.worktreePath ? room.taskState.finalCommitSha : undefined);
-            if (!wide) setInspector(false);
-          }}
+          roles={roles} stageRequest={stageRequest} onRestored={refresh}
           deliveryActions={workspace && <div className="mh-stage-toolbar-actions">
             {room.taskState.inboxGroup === "merge" && <button type="button" className="button primary mh-stage-merge-btn" disabled={busy || room.hasActiveJob}
               onClick={() => setDialog({ kind: "delivery", room })}><GitMerge size={14} aria-hidden="true" />

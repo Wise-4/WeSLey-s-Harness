@@ -26,10 +26,6 @@ export async function configureTestRoom(url: string, roomId: string, team: TeamC
 
 export async function shortTaskTurn(endpoint: string, prompt: string, edit: () => Promise<string>) {
   const { tools, call } = await turnTools(endpoint);
-  if (tools.includes("assign_astra")) {
-    await call("assign_astra", { background: "Fixture", goal: taskRequest(prompt), constraints: [], preferences: "" });
-    return "Dispatched";
-  }
   if (tools.includes("begin_engineering")) {
     const [reviewerRoleId] = roster(prompt).subagentRoleIds;
     await call("begin_engineering", { acceptance: [taskRequest(prompt)], reviewerRoleId });

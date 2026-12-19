@@ -36,7 +36,7 @@ const reviewFollowupCard = {
 type Scenario = "preset" | "supplement" | "custom" | "revision";
 type Room = RoomRecord & { hasActiveJob: boolean; events: RoomEvent[] };
 type PromptAnswer = { kind: DecisionCard["kind"]; question: string; option?: DecisionCard["options"][number]; text?: string };
-type TurnRecord = { stage: "neon" | "begin" | "astra" | "review" | "accept" | "explain"; answer?: PromptAnswer };
+type TurnRecord = { stage: "begin" | "astra" | "review" | "accept" | "unexpected"; answer?: PromptAnswer };
 
 async function recordedTurns(root: string, scenario: Scenario): Promise<TurnRecord[]> {
   const content = await readFile(join(root, `${scenario}.jsonl`), "utf8").catch((error: NodeJS.ErrnoException) => {
@@ -67,27 +67,33 @@ async function fixture(root: string) {
     const scenario = await readFile(join(root, "scenario"), "utf8") as Scenario;
     const prompt = params.prompt.flatMap(block => block.type === "text" ? [block.text] : []).join("\n");
     const { tools, call } = await turnTools(url);
-    const stage: TurnRecord["stage"] = tools.includes("assign_astra") ? "neon" : tools.includes("begin_engineering") ? "begin"
+    const stage: TurnRecord["stage"] = tools.includes("begin_engineering") ? "begin"
       : tools.includes("assign_workers") ? "astra" : tools.includes("submit_audit") ? "review"
-      : tools.includes("accept_result") ? "accept" : "explain";
+      : tools.includes("accept_result") ? "accept" : "unexpected";
     const current = prompt.split("\n</work_context>\n\n").at(-1)!;
     const marker = "Operator decision: ";
     const line = current.split("\n").findLast(text => text.startsWith(marker));
     const answer = line ? JSON.parse(line.slice(marker.length)) as PromptAnswer : undefined;
     const previous = await recordedTurns(root, scenario);
     await appendFile(join(root, `${scenario}.jsonl`), JSON.stringify({ stage, answer }) + "\n");
-    assert.equal(mode, stage === "explain" ? "readonly" : "edit");
+    assert.equal(mode, "edit");
 
-    if (stage === "neon") {
+    if (stage === "begin") {
       if (scenario === "preset" || scenario === "custom") {
         if (!answer) await call("escalate_functional", functionalCard);
-        else assert.deepEqual(answer, { kind: "functional", question: functionalCard.question,
-          ...(scenario === "custom" ? { text: functionalAnswer } : { option: functionalCard.options[0] }) });
+        else {
+          assert.deepEqual(answer, { kind: "functional", question: functionalCard.question,
+            ...(scenario === "custom" ? { text: functionalAnswer } : { option: functionalCard.options[0] }) });
+          const source = Number(await readFile(join(root, "diagnosis-source"), "utf8"));
+          assert(Number.isInteger(source) && source > 0, "Missing diagnosis source event");
+          await call("report", { kind: "diagnosis", summary: "Decision fixture completed with a scoped diagnosis",
+            evidenceEventIds: [source], limitations: ["Only the configured decision fixture scenario is covered"] });
+        }
       } else {
-        await call("assign_astra", { background: "Decision regression", goal: scenario, constraints: [], preferences: "" });
+        await call("begin_engineering", { acceptance: [scenario], reviewerRoleId: roster(prompt).neonRoleId });
       }
-    } else if (stage === "begin") {
-      await call("begin_engineering", { acceptance: [scenario], reviewerRoleId: roster(prompt).neonRoleId });
+    } else if (stage === "unexpected") {
+      assert.fail("Direct chat no longer exposes decision routing");
     } else if (stage === "astra") {
       if (scenario === "supplement" && !answer) {
         await call("escalate_functional", functionalCard);
@@ -126,9 +132,7 @@ async function fixture(root: string) {
       }
     } else if (stage === "accept") {
       await call("accept_result", { summary: "Delivered verified changes" });
-    } else {
-      assert(prompt.includes("communicating an accepted result"));
-    }
+    } else assert.fail("Unexpected fixture stage: " + stage);
     await client.notify(methods.client.session.update, { sessionId: params.sessionId,
       update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Completed " + stage } } });
     return { stopReason: "end_turn" };
@@ -192,7 +196,7 @@ console.log("decision fixture passed");
       if (!existing) await configureTestRoom(daemon!.url, room.id, {
         neonRoleId: roles.neon!, astraRoleId: roles.astra!, subagentRoleIds: [], maxConcurrency: 2,
       });
-      await api(route(room) + "/messages", 202, { text: `Run decision scenario ${scenario}` });
+      await api(route(room) + "/messages", 202, { text: `Run decision scenario ${scenario}`, mode: "work" });
       return settled(room, "decision");
     }
     const decision = (room: Room) => room.taskState.organization!.decision!;
@@ -217,6 +221,8 @@ console.log("decision fixture passed");
     }
 
     const presetRoom = await open("preset");
+    assert(presetRoom.taskState.taskSourceEventId);
+    await writeFile(join(root, "diagnosis-source"), String(presetRoom.taskState.taskSourceEventId));
     const cardId = decision(presetRoom).id;
     const path = route(presetRoom) + "/decision";
     await api(path, 400, { cardId });
@@ -235,7 +241,7 @@ console.log("decision fixture passed");
     await Promise.all(responses.map(response => response.text()));
     const presetDone = await settled(presetRoom, "done");
     verifyStored(presetRoom, presetDone, legacyAnswer, "纯文本");
-    assert.deepEqual((await recordedTurns(root, "preset")).map(turn => turn.stage), ["neon", "neon"]);
+    assert.deepEqual((await recordedTurns(root, "preset")).map(turn => turn.stage), ["begin", "begin"]);
 
     const web = new URL("../../packages/web/", import.meta.url);
     const { preview } = await import(createRequire(new URL("package.json", web)).resolve("vite"));
@@ -287,6 +293,8 @@ console.log("decision fixture passed");
         await openPage(presetDone);
         await checkHistory(page, presetDone, legacyAnswer, "纯文本");
         const browserPreset = await open("preset", presetDone);
+        assert(browserPreset.taskState.taskSourceEventId);
+        await writeFile(join(root, "diagnosis-source"), String(browserPreset.taskState.taskSourceEventId));
         const browserLegacyAnswer = { cardId: decision(browserPreset).id, optionId: "plain" };
         await submit(browserPreset, "纯文本", browserLegacyAnswer);
         const browserPresetDone = await settled(browserPreset, "done");
@@ -307,10 +315,12 @@ console.log("decision fixture passed");
         await page.reload();
         await checkHistory(page, supplementDone, supplementChoice, "JSON");
         verifyStored(supplementRoom, supplementDone, supplementChoice, `JSON\n${supplement}`);
-        assert.deepEqual((await recordedTurns(root, "supplement")).map(turn => turn.stage), ["neon", "begin", "astra", "astra", "review", "accept", "explain"]);
+        assert.deepEqual((await recordedTurns(root, "supplement")).map(turn => turn.stage), ["begin", "astra", "astra", "review", "accept"]);
         assert(supplementDone.taskState.finalCommitSha);
 
         const functionalRoom = await open("custom");
+        assert(functionalRoom.taskState.taskSourceEventId);
+        await writeFile(join(root, "diagnosis-source"), String(functionalRoom.taskState.taskSourceEventId));
         const freeAnswer = { cardId: decision(functionalRoom).id, text: functionalAnswer };
         await openPage(functionalRoom);
         await textbox().fill(functionalAnswer);
@@ -319,7 +329,7 @@ console.log("decision fixture passed");
         await page.reload();
         await checkHistory(page, functionalDone, freeAnswer);
         verifyStored(functionalRoom, functionalDone, freeAnswer, functionalAnswer);
-        assert.deepEqual((await recordedTurns(root, "custom")).map(turn => turn.stage), ["neon", "neon"]);
+        assert.deepEqual((await recordedTurns(root, "custom")).map(turn => turn.stage), ["begin", "begin"]);
 
         const revisionRoom = await open("revision");
         const first = decision(revisionRoom);
@@ -361,7 +371,7 @@ console.log("decision fixture passed");
         assert.equal(reissued.taskState.finalCommitSha, undefined);
         assert.equal(decision(reissued).kind, "revision_limit");
         assert.deepEqual((await recordedTurns(root, "revision")).map(turn => turn.stage),
-          ["neon", "begin", "astra", "review", "astra", "review", "astra", "review", "review", "review", "review"]);
+          ["begin", "astra", "review", "astra", "review", "astra", "review", "review", "review", "review"]);
 
         const resultFile = join(reissued.taskState.worktreePath!, "result.txt");
         await writeFile(resultFile, "operator edit after verification");
@@ -370,7 +380,7 @@ console.log("decision fixture passed");
         const stale = await settled(reissued, "decision", staleReview.cardId);
         assert.equal(decision(stale).kind, "revision_limit");
         assert.match(decision(stale).question, /changed after verification/u);
-        assert.equal((await recordedTurns(root, "revision")).length, 11);
+        assert.equal((await recordedTurns(root, "revision")).length, 10);
         assert.equal(await readFile(resultFile, "utf8"), "operator edit after verification");
         verifyStored(reissued, stale, staleReview, "Reconsider the verified delivery");
         await page.reload();
@@ -380,7 +390,7 @@ console.log("decision fixture passed");
         await submit(stale, decision(stale).options.find(({ id }) => id === "revise")!.label, reviseAnswer);
         const revisionDone = await settled(stale, "done");
         verifyStored(stale, revisionDone, reviseAnswer, `Authorize another engineering revision\n${revisionNote}`);
-        assert.deepEqual((await recordedTurns(root, "revision")).slice(-4).map(turn => turn.stage), ["astra", "review", "accept", "explain"]);
+        assert.deepEqual((await recordedTurns(root, "revision")).slice(-3).map(turn => turn.stage), ["astra", "review", "accept"]);
         assert.equal(revisionDone.taskState.lastTestExitCode, 0);
         assert(revisionDone.taskState.finalCommitSha);
         assert.equal((await git("show", `${revisionDone.taskState.finalCommitSha}:result.txt`)).stdout, revisionNote);

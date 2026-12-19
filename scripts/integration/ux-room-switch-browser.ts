@@ -316,7 +316,6 @@ try {
     rooms.set("a", alpha);
     const blocked = await browser.newPage(options);
     await blocked.addInitScript(() => {
-      Object.defineProperty(window, "BroadcastChannel", { value: undefined });
       for (const method of ["getItem", "setItem", "removeItem"]) {
         Object.defineProperty(Storage.prototype, method, { value() { throw new Error("Fixture storage disabled"); } });
       }

@@ -13,7 +13,7 @@ import { agent, methods, ndJsonStream } from "@agentclientprotocol/sdk/unstable"
 import type { RoleProfile, RoomActivityUpdate, WsEnvelope } from "../../packages/shared/src/index.js";
 import { startDaemon } from "../../packages/server/src/index.js";
 import type { RoomEvent, RoomRecord, WorkspaceRecord } from "../../packages/server/src/storage/store.js";
-import { taskRequest } from "./fixtures/engineering.js";
+import { taskRequest, turnTools } from "./fixtures/engineering.js";
 import { configureTestRoom, installShortTaskTeam, runTaskPeer } from "./short-task-peer.js";
 
 const fixtureFlag = "--room-notifications-acp";
@@ -38,19 +38,21 @@ async function fixture(handle: string) {
     })
     .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
       const text = params.prompt.map((part) => part.type === "text" ? part.text : "").join("\n");
+      const packet = JSON.parse(text.split("\n").find(line => line.startsWith('{"version":1,"roomId":'))!) as { requestEventId: number };
       const request = taskRequest(text);
       if (request.includes("NOTIFICATION_FAILURE")) {
         throw new Error("Fixture room failed");
-      } else if (request.includes("NOTIFICATION_DECISION")) {
-        const response = await fetch(endpoint, {
-          method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
-          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {
-            name: "escalate_functional", arguments: { question: "Which option?", options: [{ id: "a", label: "A" }, { id: "b", label: "B" }] },
-          } }), signal: AbortSignal.timeout(5000),
+      }
+      const { tools, call } = await turnTools(endpoint);
+      if (request.includes("NOTIFICATION_DECISION")) {
+        assert(tools.includes("escalate_functional"), "Decision fixture must run as the engineering lead");
+        await call("escalate_functional", { question: "Which option?", options: [{ id: "a", label: "A" }, { id: "b", label: "B" }] });
+      } else if (tools.includes("begin_engineering")) {
+        assert(tools.includes("report"), "Engineering diagnosis requires report");
+        await call("report", {
+          kind: "diagnosis", summary: "Fixture diagnosis", evidenceEventIds: [packet.requestEventId],
+          limitations: ["Fixture notification scenario only"],
         });
-        assert(response.ok);
-        const result = await response.json() as { error?: unknown; result?: { isError?: boolean } };
-        assert(result.result && !result.result.isError && !result.error, JSON.stringify(result));
       }
       await client.notify(methods.client.session.update, { sessionId, update: {
         sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Fixture complete" },
@@ -104,7 +106,8 @@ async function verify() {
     return { socket, frames };
   }
   const roomPath = (room: RoomRecord) => `/rooms/${room.id}`;
-  const send = (room: RoomRecord, text: string) => api(roomPath(room) + "/messages", 202, "POST", { text });
+  const send = (room: RoomRecord, text: string) => api(roomPath(room) + "/messages", 202, "POST",
+    { text, ...(!text.startsWith("@") && { mode: "work" }) });
   const notices = (frames: Activity[], room: RoomRecord) => frames.filter(({ roomId, payload }) => roomId === room.id && payload.notice);
   const waitNotice = (frames: Activity[], room: RoomRecord, kind: NonNullable<RoomActivityUpdate["notice"]>) =>
     until(kind, () => notices(frames, room).find(({ payload }) => payload.notice === kind));
@@ -123,7 +126,7 @@ async function verify() {
     const writer = await register("writer");
     const dispatcher = await register("dispatcher");
     const team = await installShortTaskTeam(daemon.url, writer.id);
-    for (const room of [front, background]) await configureTestRoom(daemon.url, room.id, { ...team, neonRoleId: dispatcher.id });
+    for (const room of [front, background]) await configureTestRoom(daemon.url, room.id, { ...team, astraRoleId: dispatcher.id });
     await configureTestRoom(daemon.url, crossWorkspace.id, team);
 
     await send(front, "Finish a task before the subscription");

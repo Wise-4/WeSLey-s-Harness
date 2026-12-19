@@ -201,7 +201,7 @@ export function roomUpdateInput(value: unknown): RoomUpdateInput {
   const data = object(value);
   const title = optional(data.title, "title");
   if (data.team === undefined) {
-    if (!title || data.takeoverProposalId !== undefined) throw new HttpError(400, "Expected title or team");
+    if (!title) throw new HttpError(400, "Expected title or team");
     return { title };
   }
   const team = object(data.team);
@@ -211,8 +211,7 @@ export function roomUpdateInput(value: unknown): RoomUpdateInput {
   if (neonRoleId === astraRoleId || new Set(subagentRoleIds).size !== subagentRoleIds.length) {
     throw new HttpError(400, "Choose distinct leads and avoid duplicate execution roles");
   }
-  return { title, ...(data.takeoverProposalId !== undefined && { takeoverProposalId: number(data.takeoverProposalId, "takeoverProposalId") }),
-    team: { neonRoleId, astraRoleId, subagentRoleIds,
+  return { title, team: { neonRoleId, astraRoleId, subagentRoleIds,
     maxConcurrency: team.maxConcurrency === undefined ? 10 : number(team.maxConcurrency, "maxConcurrency") } };
 }
 
@@ -429,9 +428,4 @@ export function revertInput(value: unknown): { expected: GitSnapshot } {
   const expected = object(object(value).expected);
   return { expected: { head: gitOid(expected.head, "head"), worktreeTree: gitOid(expected.worktreeTree, "worktreeTree"),
     indexTree: gitOid(expected.indexTree, "indexTree") } };
-}
-
-export function memoryInput(value: unknown) {
-  const data = object(value);
-  return { title: required(data.title, "title"), text: required(data.text, "text") };
 }

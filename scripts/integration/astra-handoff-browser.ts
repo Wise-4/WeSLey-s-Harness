@@ -12,6 +12,7 @@ import { RoomRuntime } from "../../packages/server/src/runtime/room-runtime.js";
 import { Store, type RoomRecord } from "../../packages/server/src/storage/store.js";
 import { startHttpServer } from "../../packages/server/src/transport/http-server.js";
 import { McpBridge } from "../../packages/server/src/transport/mcp-bridge.js";
+import { allRoomEvents } from "./fixtures/room-events.js";
 import { launchTestBrowser } from "./fixtures/test-browser.js";
 
 const web = new URL("../../packages/web/", import.meta.url);
@@ -289,7 +290,7 @@ try {
   assert.equal(await draftValue(), saved);
   await page.locator('article[data-kind="agent_message"]').getByText("已核对所选任务，请查看原始依据。", { exact: true })
     .waitFor({ timeout: 15_000 });
-  const events = store.listEvents(origin.id, accepted.id);
+  const events = allRoomEvents(store, origin.id, accepted.id);
   const prepared = events.filter(row => row.kind === "context_prepared");
   assert.equal(prepared.length, 1);
   const context = prepared[0]!.payload as { access: string; requestEventId: number; handoff: HandoffReceipt };

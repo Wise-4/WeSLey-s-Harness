@@ -54,9 +54,7 @@ async function peer(role: string, control: string) {
       const prompt = params.prompt.flatMap(part => part.type === "text" ? [part.text] : []).join("").split("</work_context>").at(-1)!;
       const { tools, call } = await turnTools(endpoint);
       const test = { command: process.execPath, args: ["check.mjs", name] };
-      if (tools.includes("assign_astra")) {
-        await call("assign_astra", { background: "Worker recovery fixture", goal: name, constraints: [], preferences: "" });
-      } else if (tools.includes("begin_engineering")) {
+      if (tools.includes("begin_engineering")) {
         await call("begin_engineering", { acceptance: [name], reviewerRoleId: scene.worker });
       } else if (tools.includes("submit_audit")) {
         await call("submit_audit", auditResult(prompt, "Fixture passed"));
@@ -264,7 +262,7 @@ async function verify() {
       await writeFile(join(root, "scene"), JSON.stringify({ name, worker: roles.get("worker")! } satisfies Scene));
       const room = await api<View>(`/workspaces/${workspace.id}/rooms`, 201, "POST", { title: name });
       await api(`/rooms/${room.id}`, 200, "PATCH", { team: { ...room.taskState.team, neonRoleId: roles.get("neon"), maxConcurrency: 1 } });
-      await api(`/rooms/${room.id}/messages`, 202, "POST", { text: `Handle worker recovery ${name}` });
+      await api(`/rooms/${room.id}/messages`, 202, "POST", { text: `Handle worker recovery ${name}`, mode: "work" });
       return room;
     }
     const first = await open("mixed");

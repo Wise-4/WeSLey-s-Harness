@@ -1,9 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import type { RoomSearchHit, RoomSearchPage } from "@myharness/shared";
-import { api, errorText, workspacePath } from "./api.js";
+import { api, errorText, openHistory, workspacePath } from "./api.js";
 import type { RoomDetail } from "./types.js";
-import { useHistoryLoader } from "./use-history-loader.js";
 
 export type SearchSelection = RoomSearchHit & { opening?: RoomDetail };
 
@@ -17,7 +16,6 @@ export function RoomSearch({ workspaceId, currentRoomId, onSelect, onClose }: {
   const [error, setError] = useState<{ message: string; hit?: RoomSearchHit }>();
   const [loading, setLoading] = useState(false);
   const query = input.trim();
-  const load = useHistoryLoader();
   const jumping = useRef<AbortController | undefined>(undefined);
   useLayoutEffect(() => () => jumping.current?.abort(), [query, currentRoomId]);
 
@@ -29,7 +27,7 @@ export function RoomSearch({ workspaceId, currentRoomId, onSelect, onClose }: {
     setError(undefined);
     try {
       // 搜索首屏只挂载原文和前后各两条，翻页和阅读锚点恢复使用较大窗口。
-      const opening = await load(hit.roomId, hit.eventId, request.signal);
+      const opening = await openHistory(hit.roomId, hit.eventId, request.signal, 5);
       // 拿到原文后一次完成切房，避免先挂载空房间再滚动定位。
       if (!request.signal.aborted) flushSync(() => onSelect({ ...hit, opening }));
     } catch (failure) {

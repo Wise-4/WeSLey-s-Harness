@@ -64,7 +64,7 @@ async function verify() {
       acpArgs: ["--import", import.meta.resolve("tsx"), fileURLToPath(import.meta.url), fixture] }, 201);
     await configureTestRoom(daemon.url, room.id, await installShortTaskTeam(daemon.url, writer.id));
     const path = `/api/rooms/${room.id}`;
-    await api(path + "/messages", { text: "修复初始值" }, 202);
+    await api(path + "/messages", { text: "修复初始值", mode: "work" }, 202);
     const delivered = await complete(path);
     const { finalCommitSha: reviewed, taskBranch, worktreePath } = delivered;
     assert(reviewed && taskBranch && worktreePath);
@@ -74,9 +74,9 @@ async function verify() {
     const ref = "refs/heads/" + taskBranch;
     const extra = await git(worktreePath, "commit-tree", "--no-gpg-sign", reviewed + "^{tree}", "-p", reviewed, "-m", "Externally moved ref");
     await git(worktreePath, "update-ref", ref, extra, reviewed);
-    await api(path + "/messages", fix, 409);
+    await api(path + "/messages", { ...fix, mode: "work" }, 409);
     await git(worktreePath, "update-ref", ref, reviewed, extra);
-    await api(path + "/messages", fix, 202);
+    await api(path + "/messages", { ...fix, mode: "work" }, 202);
     const final = await complete(path, reviewed);
     assert.equal(final.taskBranch, taskBranch);
     assert.equal(final.worktreePath, worktreePath);
