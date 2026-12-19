@@ -17,7 +17,7 @@ export class DirectTurn extends OrganizationContext {
     super(turns, delivery, rooms, role, store, dataDir, dispatchWorkers);
   }
 
-async direct(job: Job, role: RoleProfile, prompt: string,
+  async direct(job: Job, role: RoleProfile, prompt: string,
     { access = "edit", allowActions = true, conditionCheck = false }: { access?: "edit" | "readonly"; allowActions?: boolean; conditionCheck?: boolean } = {}) {
     await this.delivery.checkTaskWorktree(job);
     const room = this.rooms.current(job);
@@ -99,7 +99,7 @@ async direct(job: Job, role: RoleProfile, prompt: string,
     }
 }
 
-private proposalFields(job: Job, action: Extract<OrganizationAction, {type:"propose_work"}>, fromRoleId: string) {
+  private proposalFields(job: Job, action: Extract<OrganizationAction, {type:"propose_work"}>, fromRoleId: string) {
     const { worktree, baseBranch, newBranch, reviewerRoleId, workerRoleIds, goal, basedOnEventId,
       options, selectedOptionId, unresolved, constraints } = action;
     for (const id of workerRoleIds ?? []) this.poolRole(job,id);
@@ -128,7 +128,7 @@ private proposalFields(job: Job, action: Extract<OrganizationAction, {type:"prop
         ? { fromRoleId, workerRoleIds: [...new Set(workerRoleIds ?? [])], reviewerRoleId } : undefined };
   }
 
-recordProposal(job: Job, action: Extract<OrganizationAction, { type: "propose_work" }>, fromRoleId: string,
+  recordProposal(job: Job, action: Extract<OrganizationAction, { type: "propose_work" }>, fromRoleId: string,
     scope: "dialogue" | "formal") {
     const room = this.rooms.current(job);
     const org = room.taskState.organization;
@@ -170,7 +170,7 @@ recordProposal(job: Job, action: Extract<OrganizationAction, { type: "propose_wo
     return { ...recorded, applied };
   }
 
-private recordProposalReview(job: Job, action: Extract<OrganizationAction, { type: "report" }>, roleId: string) {
+  private recordProposalReview(job: Job, action: Extract<OrganizationAction, { type: "report" }>, roleId: string) {
     const review = action.proposalReview!;
     const room = this.rooms.current(job);
     const visible = this.sources(job, [review.proposalEventId, ...(review.evidenceEventIds ?? [])]);
@@ -194,7 +194,7 @@ private recordProposalReview(job: Job, action: Extract<OrganizationAction, { typ
       });
   }
 
-private async recordConditionCheck(job: Job, action: Extract<OrganizationAction, { type: "report" }>, roleId: string, checkTurn: () => void) {
+  private async recordConditionCheck(job: Job, action: Extract<OrganizationAction, { type: "report" }>, roleId: string, checkTurn: () => void) {
     const check = action.conditionCheck!;
     const room = this.rooms.current(job);
     const mainline = room.taskState.mainline;

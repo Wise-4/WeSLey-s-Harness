@@ -285,7 +285,7 @@ async function verify() {
 
     const searchToggle = page.getByRole("button", { name: "搜索房间与消息" });
     const searchBox = page.getByRole("searchbox", { name: "输入房名或消息关键词" });
-    const hits = page.locator(".harness-search-hit");
+    const hits = page.locator(".mh-search-hit");
     await searchToggle.click();
     const requests: string[] = [];
     page.on("request", r => { if (r.url().includes("/room-search?")) requests.push(r.url()); });

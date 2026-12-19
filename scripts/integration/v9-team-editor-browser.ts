@@ -52,7 +52,7 @@ async function verifyWorkerHistory(page: Page, roomId: string, roleId: string) {
   assert(!(await dialog.innerText()).includes(model));
   await page.setViewportSize({ width: 390, height: 844 });
   await summary.press("Enter");
-  const history = dialog.locator(".harness-worker-groups");
+  const history = dialog.locator(".mh-worker-groups");
   await history.waitFor();
   const fix = await history.getByRole("listitem").filter({ hasText: model }).innerText();
   assert.match(fix, /实现 · codex[\s\S]*角色配置 v2 · 思考 high · 速度 标准[\s\S]*codex-acp 2.13.0/);

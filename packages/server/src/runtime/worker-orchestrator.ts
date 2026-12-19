@@ -29,7 +29,7 @@ export class WorkerOrchestrator extends OrganizationContext {
     super(turns, delivery, rooms, role, store, dataDir, dispatchWorkers);
   }
 
-async queueWorkers(job: Job, parentId: string, tasks: WorkerAssignment[], checkTurn: () => void) {
+  async queueWorkers(job: Job, parentId: string, tasks: WorkerAssignment[], checkTurn: () => void) {
     const workers = this.org(job).delegation?.workerRoleIds;
     for (const task of tasks) {
       this.poolRole(job, task.roleId);
@@ -68,7 +68,7 @@ async queueWorkers(job: Job, parentId: string, tasks: WorkerAssignment[], checkT
     }
   }
 
-async resolveWorker(job: Job, key: string, test: CommandSpec) {
+  async resolveWorker(job: Job, key: string, test: CommandSpec) {
     const n = this.org(job).nodes.find(n => n.planItemKey === key);
     if (n?.resolution) return;
     if (n?.workerStage !== "conflict" || !n.commit) throw new Error("Only an identified conflicting child output can be reconciled");
@@ -88,16 +88,16 @@ async resolveWorker(job: Job, key: string, test: CommandSpec) {
       resolution: { commit, tree: before.worktreeTree, testEventId: event.id } });
   }
 
-private batchRef(roomId: string, batchId: string, kind: "base" | "integration") {
+  private batchRef(roomId: string, batchId: string, kind: "base" | "integration") {
     return `refs/myharness/worker-batches/${roomId}/${batchId}/${kind}`;
   }
 
-private batchNodes(org: OrganizationState, batch: WorkerBatch) {
+  private batchNodes(org: OrganizationState, batch: WorkerBatch) {
     const ids = new Set(batch.nodeIds);
     return org.nodes.filter(({ id }) => ids.has(id));
   }
 
-async reconcileWorkers(room: RoomRecord, org: OrganizationState, inspectParent: boolean): Promise<OrganizationState> {
+  async reconcileWorkers(room: RoomRecord, org: OrganizationState, inspectParent: boolean): Promise<OrganizationState> {
     const batch = org.workerBatch;
     if (!batch) return org;
     const repo = this.rooms.project(room).repoRoot;
@@ -131,7 +131,7 @@ async reconcileWorkers(room: RoomRecord, org: OrganizationState, inspectParent: 
     return updates.size ? { ...org, nodes: org.nodes.map(node => updates.get(node.id) ?? node) } : org;
   }
 
-private async childOutput(room: RoomRecord, nodeId: string): Promise<string> {
+  private async childOutput(room: RoomRecord, nodeId: string): Promise<string> {
     const repo = this.rooms.project(room).repoRoot;
     const ref = this.childRef(room.id, nodeId);
     return (await git(repo, ["rev-parse", "--quiet", "--verify", `${ref}^{commit}`], { isolated: true }).catch((error: unknown) => {
@@ -140,11 +140,11 @@ private async childOutput(room: RoomRecord, nodeId: string): Promise<string> {
     })).trim();
   }
 
-private committedWorker(node: ExecutionNode, commit: string, changes: string): ExecutionNode {
+  private committedWorker(node: ExecutionNode, commit: string, changes: string): ExecutionNode {
     return { ...node, status: "completed", workerStage: "committed", endedAt: Date.now(), progress: "Child output committed.", commit, changes };
   }
 
-private async initializeWorker(job: Job, batch: WorkerBatch, id: string, workspace: WorkspaceRecord, cwd: string, retained: boolean) {
+  private async initializeWorker(job: Job, batch: WorkerBatch, id: string, workspace: WorkspaceRecord, cwd: string, retained: boolean) {
     const parent = this.rooms.current(job).taskState.worktreePath!;
     const paths = await protectedWorkspacePaths(parent);
     const command = workspace.settings?.setupCommand;
@@ -170,7 +170,7 @@ private async initializeWorker(job: Job, batch: WorkerBatch, id: string, workspa
     }
   }
 
-private async runWorker(job: Job, batch: WorkerBatch, node: ExecutionNode) {
+  private async runWorker(job: Job, batch: WorkerBatch, node: ExecutionNode) {
     const { id } = node;
     const room = this.rooms.current(job);
     const workspace = this.rooms.projectWorkspace(room);
@@ -230,7 +230,7 @@ private async runWorker(job: Job, batch: WorkerBatch, node: ExecutionNode) {
     }
   }
 
-private async releaseMergedWorker(job: Job, node: ExecutionNode) {
+  private async releaseMergedWorker(job: Job, node: ExecutionNode) {
     const room = this.rooms.current(job);
     const { repoRoot } = this.rooms.project(room);
     const branch = "feat/myharness-" + basename(node.worktree!);
@@ -246,7 +246,7 @@ private async releaseMergedWorker(job: Job, node: ExecutionNode) {
     });
   }
 
-async runWorkerBatch(job: Job, batch: WorkerBatch, resumed: boolean) {
+  async runWorkerBatch(job: Job, batch: WorkerBatch, resumed: boolean) {
     const room = this.rooms.current(job);
     const org = this.org(job);
     const reconciled = await this.reconcileWorkers(room, org, true);
@@ -281,7 +281,7 @@ async runWorkerBatch(job: Job, batch: WorkerBatch, resumed: boolean) {
     }
   }
 
-private async integrateWorkers(job: Job, cwd: string, batch: WorkerBatch): Promise<GitSnapshot | undefined> {
+  private async integrateWorkers(job: Job, cwd: string, batch: WorkerBatch): Promise<GitSnapshot | undefined> {
     const committed = this.batchNodes(this.org(job), batch).filter(node => node.workerStage === "committed");
     let plan = batch.integration;
     if (!plan && committed.length) {
@@ -330,7 +330,7 @@ private async integrateWorkers(job: Job, cwd: string, batch: WorkerBatch): Promi
     return conflict ? undefined : target;
   }
 
-private async retainedDiff(repo: string, roomId: string, refId: string) {
+  private async retainedDiff(repo: string, roomId: string, refId: string) {
     const ref = this.childRef(roomId, refId);
     const commit = (await git(repo, ["rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}"]).catch(() => "")).trim();
     if (!commit) return;
@@ -338,7 +338,7 @@ private async retainedDiff(repo: string, roomId: string, refId: string) {
     return { ...await compareDiff(repo, [base, commit]), source: "task" as const, base, target: commit, reviewable: false };
   }
 
-async childDiff(roomId: string, nodeId: string, dataDir: string) {
+  async childDiff(roomId: string, nodeId: string, dataDir: string) {
     const room = this.rooms.getRoom(roomId);
     const repo = this.rooms.project(room).repoRoot;
     if (!/^[a-f0-9-]{36}$/u.test(nodeId)) throw new HttpError(404, "Subtask not found");
@@ -352,7 +352,7 @@ async childDiff(roomId: string, nodeId: string, dataDir: string) {
     return { ...await diff(cwd, base, current), source: "task" as const, base, target: current.worktreeTree, reviewable: false };
   }
 
-async verificationDiff(roomId: string, refId: string) {
+  async verificationDiff(roomId: string, refId: string) {
     const room = this.rooms.getRoom(roomId);
     const repo = this.rooms.project(room).repoRoot;
     const result = await this.retainedDiff(repo, roomId, refId);
@@ -360,7 +360,7 @@ async verificationDiff(roomId: string, refId: string) {
     return result;
   }
 
-async retainedChildren(roomId: string) {
+  async retainedChildren(roomId: string) {
     const room = this.rooms.getRoom(roomId);
     const repo = this.rooms.project(room).repoRoot;
     const refs = (await git(repo, ["for-each-ref", "--format=%(refname) %(objectname)",

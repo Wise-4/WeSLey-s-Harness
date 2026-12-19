@@ -53,16 +53,16 @@ const server = await createServer({
 let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined;
 let data = "";
 try {
-  const { Composer } = await server.ssrLoadModule("/src/Composer.tsx");
-  const { ChatTimeline } = await server.ssrLoadModule("/src/ChatTimeline.tsx");
-  const { Dialogs } = await server.ssrLoadModule("/src/Dialogs.tsx");
-  const { Sidebar } = await server.ssrLoadModule("/src/Sidebar.tsx");
-  const { ProfileDialog } = await server.ssrLoadModule("/src/Profile.tsx");
-  const { RoleAvatar } = await server.ssrLoadModule("/src/Avatar.tsx");
-  const { ExecutionTree, NodeDetails, Verification } = await server.ssrLoadModule("/src/LiveStage.tsx");
-  const { FileBrowser } = await server.ssrLoadModule("/src/FileBrowser.tsx");
-  const { readTheme, themes } = await server.ssrLoadModule("/src/themes.ts");
-  const preferences = await server.ssrLoadModule("/src/preferences.ts") as ProfileModule;
+  const { Composer } = await server.ssrLoadModule("/src/chat/Composer.tsx");
+  const { ChatTimeline } = await server.ssrLoadModule("/src/chat/ChatTimeline.tsx");
+  const { Dialogs } = await server.ssrLoadModule("/src/settings/Dialogs.tsx");
+  const { Sidebar } = await server.ssrLoadModule("/src/app/Sidebar.tsx");
+  const { ProfileDialog } = await server.ssrLoadModule("/src/settings/Profile.tsx");
+  const { RoleAvatar } = await server.ssrLoadModule("/src/shared/Avatar.tsx");
+  const { ExecutionTree, NodeDetails, Verification } = await server.ssrLoadModule("/src/stage/LiveStage.tsx");
+  const { FileBrowser } = await server.ssrLoadModule("/src/stage/FileBrowser.tsx");
+  const { readTheme, themes } = await server.ssrLoadModule("/src/shared/themes.ts");
+  const preferences = await server.ssrLoadModule("/src/shared/preferences.ts") as ProfileModule;
 
   assert.deepEqual(preferences.readOperatorProfile(), { name: "你" });
   assert.deepEqual(preferences.saveOperatorProfile({ name: " 小林 ", avatar: "prism" }), { name: "小林", avatar: "prism" });
@@ -184,7 +184,7 @@ try {
   assert(tree.indexOf("neon · @neon") < tree.indexOf("astra · @astra"));
   assert.equal(tree.match(/class="mh-stage-node"/gu)?.length, 4);
   assert(tree.includes('aria-pressed="true"') && tree.includes("1 file changed"));
-  const { retainHistory, roomUpdate } = await server.ssrLoadModule("/src/use-room.ts");
+  const { retainHistory, roomUpdate } = await server.ssrLoadModule("/src/shared/use-room.ts");
   const runningWorker = { ...nodes[2]!, status: "running", summary: "running display summary" };
   const observed = retainHistory(undefined, { ...timelineProps.room,
     taskState: { ...configuredRoom.taskState, organization: { ...organization, nodes: [runningWorker] } } });
@@ -202,7 +202,7 @@ try {
   assert(renderToStaticMarkup(createElement(Verification, { evidence: { ...organization.evidence, exitCode: 7 } })).includes("回归验证失败"));
   assert.equal(renderToStaticMarkup(createElement(Verification, {})), "");
   assert.equal(renderToStaticMarkup(createElement(ExecutionTree, { nodes: [], roles, updatedAt: now, onSelect: () => {} })), "");
-  const { roomParticipants, ParticipantDetails } = await server.ssrLoadModule("/src/LiveStage.tsx");
+  const { roomParticipants, ParticipantDetails } = await server.ssrLoadModule("/src/stage/LiveStage.tsx");
   const participants = roomParticipants({
     agentParticipants: [{ roleId: "worker", turns: 1, lastAt: now }],
     liveTurns: [{ roleId: "neon", turnId: "live", startedAt: now, lastSeq: 0, text: "回复中", thought: "", tool: [], configOptions: [] }],
@@ -236,12 +236,12 @@ try {
     onAddRoom: () => {}, onManageRoles: () => {}, onRenameRoom: () => {}, onDeleteRoom: () => {},
     onConfigureTeam: () => {}, onOpenProfile: () => {}, onThemeChange: () => {}, onCollapseSidebar: () => {},
   }));
-  assert.equal(sidebar.match(/class="harness-section-count"/gu)?.length, 3);
+  assert.equal(sidebar.match(/class="mh-section-count"/gu)?.length, 3);
   assert(sidebar.indexOf("待我拍板") < sidebar.indexOf("执行中") && sidebar.indexOf("执行中") < sidebar.indexOf("待合入"));
-  assert(!sidebar.includes('data-group="idle"') && !sidebar.includes("harness-team-list"));
+  assert(!sidebar.includes('data-group="idle"') && !sidebar.includes("mh-team-list"));
   assert(sidebar.includes("演示房间") && sidebar.includes("个人资料") && sidebar.includes("小林"));
   assert(sidebar.includes("有未读消息") && sidebar.includes("团队配置"));
-  assert(sidebar.includes("Straw") && sidebar.includes('aria-label="收起侧栏"') && sidebar.includes("harness-brand-mark"));
+  assert(sidebar.includes("Straw") && sidebar.includes('aria-label="收起侧栏"') && sidebar.includes("mh-brand-mark"));
 
   const profileDialog = renderToStaticMarkup(createElement(ProfileDialog, {
     profile: { name: "小林", avatar: "prism" }, onSave: () => {}, onClose: () => {},

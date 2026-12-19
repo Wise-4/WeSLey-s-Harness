@@ -1,0 +1,43 @@
+.mh-settings-group {
+  display: grid;
+  gap: 9px;
+  min-width: 0;
+  margin: 0;
+  padding: 12px 13px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--canvas) 55%, transparent);
+}
+
+.mh-settings-group legend { padding-inline: 5px; color: var(--muted); font-size: var(--fs-meta); font-weight: 600; }
+.mh-inline-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.mh-inline-actions label { display: inline-flex; gap: 5px; align-items: center; padding-right: 8px; }
+.mh-worktree-list { display: grid; gap: 7px; padding: 0; margin: 0; list-style: none; }
+.mh-worktree-list > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--canvas) 45%, transparent);
+}
+
+.mh-worktree-meta { display: grid; min-width: 0; gap: 3px; overflow-wrap: anywhere; }
+.mh-worktree-meta > span, .mh-worktree-meta > code { color: var(--muted); font-size: var(--fs-meta); }
+.mh-worktree-confirm { grid-column: 1 / -1; padding-top: 8px; border-top: 1px solid var(--line); }
+.mh-worktree-confirm > p { margin: 0 0 8px; color: var(--muted); }
+.mh-worktree-confirm .button + .button { margin-left: 6px; }
+.mh-merge-summary { display: grid; gap: 7px; margin: 0; }
+.mh-merge-summary > div { display: grid; grid-template-columns: 5em minmax(0, 1fr); gap: 7px; }
+.mh-merge-summary dt { color: var(--muted); }
+.mh-merge-summary dd { margin: 0; overflow-wrap: anywhere; }
+.mh-conflict-list { margin-block: 0; padding-inline-start: 1.3em; overflow-wrap: anywhere; }
+
+.mh-worktree-group h3 { margin: 0 0 6px; font-size: var(--fs-control); }
+.mh-worktree-group h3 span { color: var(--muted); font-size: var(--fs-meta); margin-inline-start: 3px; }
+
+.mh-delivery-choice { display:grid; gap:9px; padding:12px 14px; background:var(--canvas); border:1px solid var(--line); border-radius:9px; }
+.mh-delivery-choice code { overflow-wrap:anywhere; }
+.mh-delivery-choice select { min-width:0; max-width:100%; font-family:var(--mono); }

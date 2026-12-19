@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { launchTestBrowser } from "./fixtures/test-browser.js";
-import type { MessageDraft, RoomDetail, RoomEvent } from "../../packages/web/src/types.js";
+import type { MessageDraft, RoomDetail, RoomEvent } from "../../packages/web/src/shared/types.js";
 
 // Uses an installed Playwright and its Chromium. Set MYHARNESS_PLAYWRIGHT_MODULE for an external installation.
 const require = createRequire(import.meta.url);
@@ -344,7 +344,7 @@ try {
     await blocked.getByRole("button", { name: "搜索房间与消息" }).click();
     await blocked.getByRole("searchbox").fill("Beta history");
     const lagged = holdSnapshot("b");
-    await blocked.locator(".harness-search-hit").click();
+    await blocked.locator(".mh-search-hit").click();
     const oldRow = blocked.locator('#event-3[data-memory-target="true"]');
     await oldRow.waitFor();
     await lagged.requested;
@@ -371,7 +371,7 @@ try {
     assert.equal(await fallback.message("Obsolete tail").count(), 0);
     await blocked.getByRole("button", { name: "搜索房间与消息" }).click();
     await blocked.getByRole("searchbox").fill("Beta history");
-    await blocked.locator(".harness-search-hit").click();
+    await blocked.locator(".mh-search-hit").click();
     await oldRow.waitFor();
     await fallback.room("Alpha").click();
     await fallback.message("Alpha first message").waitFor();
@@ -399,7 +399,7 @@ try {
       const snapshot = blocked.waitForResponse((res: { url(): string }) => res.url().includes("/rooms/b?includeDiff=false"));
       await blocked.getByRole("button", { name: "搜索房间与消息" }).click();
       await blocked.getByRole("searchbox").fill("Beta history");
-      await blocked.locator(".harness-search-hit").click();
+      await blocked.locator(".mh-search-hit").click();
       await snapshot;
       await oldRow.waitFor();
       if (!await blocked.getByRole("tab", { name: "记录" }).isVisible()) await blocked.getByRole("button", {name: "打开工作舞台"}).click();

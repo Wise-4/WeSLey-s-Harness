@@ -143,7 +143,8 @@ function normalizeLegacyNeonState(database: StoreDatabase): void {
       (queuedTarget?.plan === true || (input.mode === "work" && route.roleId === row.neonRoleId));
     if (legacyRoute) input.queuedRoute = { kind: "direct", roleId: route.roleId };
     if (legacyRoute || legacyWork) {
-      input.mode = "consult";
+      // 保留旧显式 queue 的串行屏障，其他旧转交仍按只读咨询恢复。
+      if (input.mode !== "queue") input.mode = "consult";
       delete input.proposal;
       delete input.proposalRef;
       delete input.handoff;

@@ -12,10 +12,10 @@ const server = await createServer({
   server: { middlewareMode: true, hmr: false, ws: false, watch: null, preTransformRequests: false },
 });
 try {
-  const { MessageMarkdown } = await server.ssrLoadModule("/src/MessageMarkdown.tsx");
-  const { Composer } = await server.ssrLoadModule("/src/Composer.tsx");
-  const { ChatTimeline } = await server.ssrLoadModule("/src/ChatTimeline.tsx");
-  const { RoleAvatar } = await server.ssrLoadModule("/src/Avatar.tsx");
+  const { MessageMarkdown } = await server.ssrLoadModule("/src/chat/MessageMarkdown.tsx");
+  const { Composer } = await server.ssrLoadModule("/src/chat/Composer.tsx");
+  const { ChatTimeline } = await server.ssrLoadModule("/src/chat/ChatTimeline.tsx");
+  const { RoleAvatar } = await server.ssrLoadModule("/src/shared/Avatar.tsx");
   const role: RoleProfile = { id: "astra", handle: "astra", displayName: "Astra", avatar: "prism",
     acpCommand: "fixture", acpArgs: [], rolePrompt: "Fixture", profileVersion: 1, defaultAccess: "discuss" };
   const roles = new Map([[role.handle, role]]);
@@ -46,7 +46,7 @@ try {
     roles: [role], onOpenSource: () => {}, onStopTurn: () => {}, busy: false,
   }));
   for (const value of [briefing.summary, briefing.verification, briefing.files[0]]) assert(feed.includes(value));
-  const { roomUpdate, retainHistory } = await server.ssrLoadModule("/src/use-room.ts");
+  const { roomUpdate, retainHistory } = await server.ssrLoadModule("/src/shared/use-room.ts");
   const chunk = (seq: number, turnId: string, delta: string) => ({
     type: "agent.chunk", roomId: room.id, ts: seq, seq, payload: { turnId, roleId: role.id, channel: "text", delta },
   });

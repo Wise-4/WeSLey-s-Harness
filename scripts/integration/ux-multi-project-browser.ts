@@ -47,12 +47,12 @@ try {
   await picker.click();
   const menu = page.getByRole("menu", { name: "工作区选择" });
   await menu.waitFor();
-  const entries = await menu.locator(".harness-navigation-item").allTextContents();
+  const entries = await menu.locator(".mh-navigation-item").allTextContents();
   assert.equal(entries.filter((text) => text.includes("console")).length, 2);
   assert.equal(entries.some((text) => text.includes(firstRoot)), true, "same-name workspace shows first canonical path");
   assert.equal(entries.some((text) => text.includes(secondRoot)), true, "same-name workspace shows second canonical path");
-  await menu.locator(".harness-navigation-item", { hasText: firstRoot }).click();
-  const roomRow = page.locator(".harness-room-link").filter({ hasText: "跨项目会话" });
+  await menu.locator(".mh-navigation-item", { hasText: firstRoot }).click();
+  const roomRow = page.locator(".mh-room-link").filter({ hasText: "跨项目会话" });
   await roomRow.waitFor();
   assert.match(await roomRow.getAttribute("aria-label") ?? "", /api/u, "room row names its bound project");
   await roomRow.click();

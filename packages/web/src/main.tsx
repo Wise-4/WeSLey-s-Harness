@@ -1,8 +1,8 @@
 import { createRoot } from "react-dom/client";
-import "./themes.css";
-import "./styles.css";
-import { applyReading, applyTheme, readingPreferences, readTheme } from "./themes.js";
-import { App } from "./App.js";
+import "./styles/themes.css";
+import "./styles/styles.css";
+import { applyReading, applyTheme, readingPreferences, readTheme } from "./shared/themes.js";
+import { App } from "./app/App.js";
 
 applyTheme(readTheme());
 applyReading(readingPreferences());

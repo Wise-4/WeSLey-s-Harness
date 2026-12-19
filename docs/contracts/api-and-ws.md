@@ -49,6 +49,8 @@
 
 ### Web 客户端
 
+时间线和检查器在同一 React 布局内组合。打开记录区时按需生成工作记录行，关闭后仍保留事件 ID 和原文定位。工作台的挂载、切换和滚动不改变 HTTP、WS 事件形状或历史分页游标。
+
 对话窗口只呈现用户输入、公开答复、必要的附件与对话操作。历史提案、后台执行、回归、审批、记忆和错误记录归工作面板。技术结果有同一委托的最终简报时，优先展示对应答复，原始证据可从记录打开。当前回合、接手预览、待拍板和消息队列在工作面板呈现。切换布局不提交请求或修改事件顺序。
 
 - `myharness.conversation.side` 保存 `center` 或 `right`。并排布局从 1051 CSS 像素开始，右侧对话和右侧工作面板的宽度分别写入 `myharness.conversation.width` 和 `myharness.inspector.width`。
@@ -64,7 +66,7 @@
 - `GET /rooms/:id/agent-history/:eventId` 返回公开正文及已记录的工具摘要，`/diff` 按房间解析保留的子任务或验证引用。新事件 `agent_assigned`、`agent_artifact` 和对应节点状态在同一事务落库。`test_result` 记录可归属的节点。实时回合和首个增量帧可携带 nodeId、requestEventId。
 - `GET /rooms/:id/milestones?afterId=…` 返回 `{milestones,throughId}`，条目只含 id、kind、createdAt 和短摘要。目录按游标增量更新，选中旧消息时按事件 ID 补页、挂载和定位。
 
-热切房先显示标签页内缓存（最多 8 间，每间最近 120 条事件），新连接用 HTTP 快照重建序号基线，再合并 WS 帧。阅读位置按房间保留事件 ID 与相对偏移，回到更早的记录时可按游标补页。文本草稿和批注绑定的提交保存在本地浏览器，同标签内保留图片、文件引用和发送状态。
+热切房先显示标签页内缓存（最多 8 间，每间最近 120 条事件），新连接用 HTTP 快照重建序号基线，再合并 WS 帧。阅读位置按房间保留事件 ID 与相对偏移，回到更早的记录时可按游标补页。首次排版期间主动向上滚动离开尾部后，自动跟尾应让出阅读位置。文本草稿和批注绑定的提交保存在本地浏览器，同标签内保留图片、文件引用和发送状态。
 
 房间 WS 在取得执行槽后发送 `turn.progress`。其载荷为 `LiveTurn`，`phase` 为 `connecting`、`opening`、`restoring` 或 `waiting`。快照 `liveTurns` 使用相同的临时状态，`startedAt` 从取得执行槽起计。热进程可跳过连接，首个 `agent.chunk` 清除准备阶段。正常结束由 `agent_message` 收尾，准备失败或重试前发送 `{turnId,phase:"ended"}`。这些临时帧不增加历史事件和通知。已联网的发消息操作跟随序号应用推送，断连时通过快照重新对齐。
 

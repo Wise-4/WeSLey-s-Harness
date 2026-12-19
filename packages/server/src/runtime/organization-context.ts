@@ -56,14 +56,14 @@ export class OrganizationContext {
     protected readonly dispatchWorkers: QueueWorkers,
   ) {}
 
-protected org(job: Job) { return this.rooms.current(job).taskState.organization!; }
+  protected org(job: Job) { return this.rooms.current(job).taskState.organization!; }
 
-protected update(job: Job, patch: Partial<OrganizationState>, status?: RoomStatus, state?: Partial<TaskState>, event?: RoomEventInput) {
+  protected update(job: Job, patch: Partial<OrganizationState>, status?: RoomStatus, state?: Partial<TaskState>, event?: RoomEventInput) {
     const room = this.rooms.current(job);
     return this.rooms.change(room, status ?? room.status, { ...state, organization: { ...room.taskState.organization!, ...patch } }, event);
   }
 
-protected node(job: Job, tier: ExecutionNode["tier"], roleId: string, summary: string, parentId?: string) {
+  protected node(job: Job, tier: ExecutionNode["tier"], roleId: string, summary: string, parentId?: string) {
     const org = this.org(job);
     const previous = tier !== "subagent" && org.nodes.find((node) => node.tier === tier);
     if (previous) {
@@ -75,11 +75,11 @@ protected node(job: Job, tier: ExecutionNode["tier"], roleId: string, summary: s
     return node.id;
   }
 
-protected setNode(job: Job, id: string, patch: Partial<ExecutionNode>) {
+  protected setNode(job: Job, id: string, patch: Partial<ExecutionNode>) {
     this.update(job, { nodes: this.org(job).nodes.map((node) => node.id === id ? { ...node, ...patch } : node) });
   }
 
-protected async inspect(job: Job, role: RoleProfile, prompt: string, options: TurnOptions, candidate?: GitSnapshot) {
+  protected async inspect(job: Job, role: RoleProfile, prompt: string, options: TurnOptions, candidate?: GitSnapshot) {
     const room = this.rooms.current(job);
 
     const scene = candidate
@@ -114,7 +114,7 @@ protected async inspect(job: Job, role: RoleProfile, prompt: string, options: Tu
     }
   }
 
-protected repoRoot(job: Job) {
+  protected repoRoot(job: Job) {
     return this.delivery.taskWorkspace(this.rooms.current(job)).repoRoot;
   }
 
@@ -195,7 +195,7 @@ protected repoRoot(job: Job) {
     }
   }
 
-protected routingRedactor(astraRoleId: string) {
+  protected routingRedactor(astraRoleId: string) {
     const roles = this.store.roles.listRoles();
     const own = roles.find(({ id }) => id === astraRoleId)!.rolePrompt.trim();
     const foreign = roles.filter(({ id }) => id !== astraRoleId).map(({ rolePrompt }) => rolePrompt.trim())
@@ -215,7 +215,7 @@ protected routingRedactor(astraRoleId: string) {
     };
   }
 
-protected workerEvidenceNode(job: Job, parentId: string, nodeId: string) {
+  protected workerEvidenceNode(job: Job, parentId: string, nodeId: string) {
     const node = this.org(job).nodes.find((entry) => entry.id === nodeId && entry.parentId === parentId && entry.tier === "subagent");
     if (!node || node.status === "running" || node.status === "waiting" || !this.store.workers.hasFinishedWorkerAttempt(job.roomId, nodeId)) {
       throw new Error("Select a finished worker node from this Astra task");
@@ -223,7 +223,7 @@ protected workerEvidenceNode(job: Job, parentId: string, nodeId: string) {
     return node;
   }
 
-protected saveExperience(job: Job, parentId: string, astraRoleId: string, input: WorkerExperienceInput) {
+  protected saveExperience(job: Job, parentId: string, astraRoleId: string, input: WorkerExperienceInput) {
     const room = this.rooms.current(job);
     const node = this.workerEvidenceNode(job, parentId, input.nodeId);
     const saved = this.store.workers.saveWorkerExperience(room.workspaceId, node.roleId, input.note, input.expectedRevision,
@@ -232,7 +232,7 @@ protected saveExperience(job: Job, parentId: string, astraRoleId: string, input:
     return saved;
   }
 
-protected sources(job: Job, eventIds: number[]): number[] {
+  protected sources(job: Job, eventIds: number[]): number[] {
     const room = this.rooms.current(job);
     const latest = this.store.roomEvents.roomEventCursor(room.id);
     const ids = [...new Set(eventIds)];
@@ -245,7 +245,7 @@ protected sources(job: Job, eventIds: number[]): number[] {
     return ids;
   }
 
-protected checkDelegation(org: OrganizationState, assigned: Delegation, accepting: boolean) {
+  protected checkDelegation(org: OrganizationState, assigned: Delegation, accepting: boolean) {
     const missing = assigned.workerRoleIds.filter(id => !org.nodes.some(n =>
       n.roleId === id && n.planItemKey && n.workerStage === "merged" && n.commit));
     if (missing.length) throw new Error("须先用 assign_workers 派给指定角色并整合其提交：" + missing.join(", "));
@@ -255,7 +255,7 @@ protected checkDelegation(org: OrganizationState, assigned: Delegation, acceptin
     }
   }
 
-protected poolRole(job: Job, roleId: string) {
+  protected poolRole(job: Job, roleId: string) {
     const team = this.rooms.current(job).taskState.team!;
     const role = this.role(roleId);
     if (team.subagentRoleIds.length && !team.subagentRoleIds.includes(roleId)) {
@@ -264,16 +264,16 @@ protected poolRole(job: Job, roleId: string) {
     return role;
   }
 
-protected parentWorktree(room: RoomRecord) {
+  protected parentWorktree(room: RoomRecord) {
     const repo = this.rooms.project(room).repoRoot;
     return roomTaskFileRoot(repo, this.dataDir, room.id, room.taskState.worktreePath!, room.taskState.taskBranch!);
   }
 
-protected childRef(roomId: string, nodeId: string) {
+  protected childRef(roomId: string, nodeId: string) {
     return "refs/myharness/subtasks/" + roomId + "/" + nodeId;
   }
 
-protected async treeCommit(cwd: string, tree: string, parents: string[]) {
+  protected async treeCommit(cwd: string, tree: string, parents: string[]) {
     return (await git(cwd, ["commit-tree", "--no-gpg-sign", tree, ...parents.flatMap((sha) => ["-p", sha]), "-m", "Straw subtask snapshot"])).trim();
   }
 }

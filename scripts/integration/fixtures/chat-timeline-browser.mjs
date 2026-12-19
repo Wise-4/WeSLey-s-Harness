@@ -1,9 +1,9 @@
-import { createElement } from "react";
+import { createElement, Fragment } from "react";
 import { createRoot } from "react-dom/client";
-import { ChatTimeline } from "/src/ChatTimeline.tsx";
-import { retainHistory, roomUpdate } from "/src/use-room.ts";
-import "/src/themes.css";
-import "/src/styles.css";
+import { ChatTimeline } from "/src/chat/ChatTimeline.tsx";
+import { retainHistory, roomUpdate } from "/src/shared/use-room.ts";
+import "/src/styles/themes.css";
+import "/src/styles/styles.css";
 
 const frame = () => new Promise(requestAnimationFrame);
 const settle = async () => { for (let i = 0; i < 4; i++) await frame(); };
@@ -40,13 +40,20 @@ const room = (id, events, hasMoreEvents = false) => ({
   id, workspaceId: "ws", events, hasMoreEvents, liveTurns: [], sessions: [], streamSeq: 0,
   taskState: { roomId: id, mandateEpoch: 1, organization: id === "A" ? { nodes: [], decision: card } : undefined },
 });
-const root = createRoot(document.getElementById("root"));
-const workPanel = document.createElement("aside");
-workPanel.className = "mh-inspector-scroll";
-workPanel.style.cssText = "height: 450px; overflow-y: auto; width: 360px";
-const workTop = document.createElement("div"), workRecords = document.createElement("div");
-workPanel.append(workTop, workRecords);
-document.body.append(workPanel);
+const mount = document.getElementById("root");
+const root = createRoot(mount);
+const workPanel = () => document.querySelector(".mh-inspector-scroll");
+const renderLayout = ({ timeline, workTop, workRecords }) => createElement(Fragment, null,
+  createElement("main", { className: "room-panel", style: { flex: "1 1 0", minWidth: 0, minHeight: 0, height: "100%" } }, timeline),
+  createElement("aside", {
+    className: "mh-inspector-scroll", "aria-label": "工作面板",
+    style: { width: "360px", flex: "0 0 360px", height: "100%", minHeight: 0, overflowY: "auto" },
+  },
+    createElement("div", { className: "mh-work-top" }, workTop),
+    createElement("div", { className: "mh-inspector-content", "data-panel": "records" },
+      createElement("div", { className: "mh-work-records" }, workRecords)),
+  ),
+);
 let props;
 const calls = [];
 let releasePage;
@@ -68,7 +75,7 @@ async function loadEarlier(until, signal) {
   return true;
 }
 props = {
-  workTop, workRecords,
+  recordsOpen: true, renderLayout,
   room: room("A", history.slice(50), true), roles: [role], display: "timeline", onLoadHistory: loadEarlier,
   onOpenSource: () => {}, onStopTurn: () => {}, busy: false,
   onDecide: async (input) => { decision = input; },
@@ -94,6 +101,7 @@ function firstVisible() {
 
 async function run() {
   await update({});
+  check(mount.scrollHeight === mount.clientHeight, "Side panel changed the fixture root scroll height");
   check(atTail() && article(10000) && !article(51), "Initial render should show the tail range");
   check(document.querySelectorAll(".mh-decision").length === 1, "Active decision is present without a loaded event");
   document.querySelector(".mh-decision button").click();
@@ -214,14 +222,18 @@ async function run() {
   const hidden = { ...answer, id: 40001, seq: 40001, roomId: "D", payload: { audience: "progress" } };
   const resultRoom = room("D", [hidden, ...Array.from({ length: 40 }, (_, i) => event(40002 + i, "D"))]);
   await update({ room: resultRoom, historyTarget: { roomId: "D", id: hidden.id } });
-  const workOffset = () => article(hidden.id).getBoundingClientRect().top - workPanel.getBoundingClientRect().top;
-  check(!view().contains(article(hidden.id)) && workPanel.contains(article(hidden.id)), "Worker output must be in the work panel");
-  workPanel.scrollTop += workOffset() + 1100;
+  const workOffset = () => article(hidden.id).getBoundingClientRect().top - workPanel().getBoundingClientRect().top;
+  check(!view().contains(article(hidden.id)) && workPanel().contains(article(hidden.id)), "Worker output must be in the work panel");
+  workPanel().scrollTop += workOffset() + 1100;
   await settle();
   await update({ room: room("B", [event(20001, "B")]), historyTarget: undefined });
   await update({ room: resultRoom });
   check(article(hidden.id) && near(workOffset(), -1100),
     "Scrolling within a search result lost the revealed row on room switch");
+  await update({ recordsOpen: false });
+  check(!workPanel().querySelector(".mh-activity-log"), "Collapsed records still rendered work rows");
+  await update({ recordsOpen: true });
+  check(article(hidden.id) && near(workOffset(), -1100), "Reopening records lost the revealed row offset");
 
   const oldTail = room("E", Array.from({ length: 5 }, (_, i) => event(50001 + i, "E")));
   const opening = { ...room("E", []), openingHistory: true,
@@ -245,6 +257,87 @@ async function run() {
   check(resolvedFlags(), "Live replies were not linked to the historical window");
   await update({ room: retainHistory(resolved, room("F", [event(60120, "F")], true)) });
   check(resolvedFlags(), "Replacing a disjoint tail lost a decision answer or memory undo");
+
+  // 新房间真实行首次挂载后第一帧滚到中部，验证等待中的原生 scroll 不被 restore 覆盖。
+  const firstFrameEvents = Array.from({ length: 80 }, (_, i) => ({
+    ...event(70001 + i, "G"),
+    contentText: Array.from({ length: 4 }, (_, paragraph) => `Long history paragraph ${i + 1}.${paragraph + 1}`).join("\n\n"),
+  }));
+  const firstFrameRoom = room("G", firstFrameEvents);
+  const firstFrameIndexById = new Map(firstFrameEvents.map((item, index) => [item.id, index]));
+  const lastFirstFrameId = firstFrameEvents.at(-1).id;
+  // 未测量占位沿用 use-timeline-window 的 estimatedHeight。
+  const estimatedHeight = 84;
+  let firstFrameMiddle = 0;
+  let firstFrameMax = 0;
+  let firstFrameHistoryTop = 0;
+  let firstFrameMountedIndex = -1;
+  let firstFrameTargetIndex = -1;
+  let firstFrameTargetId = 0;
+  let firstFrameTargetOffset = 0;
+  let firstScrollSeen = false;
+  let firstScrollAtTail = true;
+  let firstScrollTop = 0;
+  let firstScrollOk = false;
+  let firstFrameScrollElement;
+  let firstScrollListener;
+  const firstFrameScrolled = new Promise((resolve, reject) => {
+    let timer;
+    const observer = new MutationObserver(() => {
+      if (!row(lastFirstFrameId)) return;
+      observer.disconnect();
+      requestAnimationFrame(() => {
+        clearTimeout(timer);
+        const scroll = view();
+        const history = scroll.querySelector(".mh-timeline-history");
+        firstFrameMiddle = Math.floor(scroll.scrollHeight / 2);
+        firstFrameMax = scroll.scrollHeight - scroll.clientHeight;
+        firstFrameHistoryTop = scroll.scrollTop + history.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+        const relative = firstFrameMiddle - firstFrameHistoryTop;
+        firstFrameTargetIndex = Math.floor(relative / estimatedHeight);
+        firstFrameTargetId = firstFrameEvents[firstFrameTargetIndex]?.id ?? 0;
+        // historyTop 与 firstFrameMiddle 同为内容坐标；firstVisible/topOf 以视口顶为原点，目标偏移取负。
+        firstFrameTargetOffset = -(relative - firstFrameTargetIndex * estimatedHeight);
+        const mountedIndexes = rows()
+          .map((element) => firstFrameIndexById.get(Number(element.dataset.timelineRow)))
+          .filter((index) => index !== undefined);
+        firstFrameMountedIndex = mountedIndexes.length ? Math.min(...mountedIndexes) : -1;
+        firstFrameScrollElement = scroll;
+        firstScrollListener = () => {
+          firstScrollSeen = true;
+          firstScrollAtTail = atTail();
+          firstScrollTop = view().scrollTop;
+          firstScrollOk = !firstScrollAtTail && near(firstScrollTop, firstFrameMiddle);
+        };
+        scroll.addEventListener("scroll", firstScrollListener, { once: true });
+        scroll.scrollTop = firstFrameMiddle;
+        resolve();
+      });
+    });
+    observer.observe(mount, { childList: true, subtree: true });
+    timer = setTimeout(() => {
+      observer.disconnect();
+      reject(new Error("Long room history rows did not mount"));
+    }, 4000);
+  });
+  const rendering = update({ room: firstFrameRoom, display: "full" });
+  await firstFrameScrolled;
+  await rendering;
+  await settle();
+  firstFrameScrollElement?.removeEventListener("scroll", firstScrollListener);
+  check(firstFrameMiddle > 0 && firstFrameMiddle < firstFrameMax,
+    `Long room page was too short for the middle scroll: ${firstFrameMiddle}/${firstFrameMax}`);
+  check(firstScrollSeen, "First-frame native scroll event did not fire");
+  check(firstScrollOk,
+    `First-frame native scroll was overwritten: ${firstScrollTop} vs ${firstFrameMiddle}, atTail=${firstScrollAtTail}`);
+  check(firstFrameTargetIndex >= 0 && firstFrameTargetIndex < firstFrameMountedIndex && firstFrameTargetId > 0,
+    `First-frame target was not in the front unmeasured placeholder: index=${firstFrameTargetIndex}, mounted=${firstFrameMountedIndex}, historyTop=${firstFrameHistoryTop}`);
+  check(!atTail(), "First-frame scroll returned to the tail after reflow");
+  const firstVisibleRow = firstVisible();
+  const firstVisibleId = Number(firstVisibleRow?.dataset.timelineRow);
+  const firstVisibleOffset = firstVisibleRow ? topOf(firstVisibleRow) : Number.NaN;
+  check(firstVisibleId === firstFrameTargetId && near(firstVisibleOffset, firstFrameTargetOffset),
+    `First-frame anchor changed after reflow: ${firstVisibleId}@${firstVisibleOffset}, expected ${firstFrameTargetId}@${firstFrameTargetOffset}`);
 
   return `Timeline browser: ${historyRows} mounted rows at a middle viewport, 0 historical body reads over 8 stream updates, anchor ${id} preserved within 2 px. Pagination, source focus, expansion, display modes, decisions and tail following passed.`;
 }

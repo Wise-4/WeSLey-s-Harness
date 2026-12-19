@@ -32,7 +32,7 @@
 2. **严格单向依赖，零循环依赖**：跨包只经 `@myharness/shared` 导入，禁止越界相对导入；服务端严格遵循 `transport → runtime → {storage, acp, git, process}`；`packages/shared` 子模块禁止反向导入 `index.ts`。核心业务单文件目标 `< 600` 行。
 3. **单写者与串行命令队列**：守护进程主连接为 SQLite 唯一写者（禁止子进程/Worker 另开可写连接）；同房间状态变更经由每房间串行命令队列收敛。
 4. **面向手机同步的 5 条边界**：业务态（已读游标、默认团队、待决状态）存服务端 SQLite 而非 `localStorage`；由服务端下发主线 ViewModel；用游标 WS 替代定时轮询；保持 `transport/` 访问鉴权中间件与通知分级出口独立。
-5. **保护稳固地基**：`server/src/process/`、`server/src/acp/`、`server/src/git/` 与 `web/src/use-timeline-window.ts` 已经过大量真实进程验证，非明确缺陷禁止推倒重写。
+5. **保护稳固地基**：`server/src/process/`、`server/src/acp/`、`server/src/git/` 与 `web/src/chat/use-timeline-window.ts` 已经过大量真实进程验证，非明确缺陷禁止推倒重写。
 
 ## 5. 工程纪律、验收与安全边界
 

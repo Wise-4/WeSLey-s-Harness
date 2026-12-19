@@ -26,7 +26,7 @@ export class EngineeringLoop extends OrganizationContext {
     super(turns, delivery, rooms, role, store, dataDir, dispatchWorkers);
   }
 
-async run(job: Job) {
+  async run(job: Job) {
     const room = this.rooms.current(job);
     const org = room.taskState.organization!;
     if (org.engineering?.result) return this.finish(job, org.engineering.result.summary);
@@ -37,19 +37,19 @@ async run(job: Job) {
     return this.runEngineering(job);
   }
 
-private engineering(job: Job): EngineeringState {
+  private engineering(job: Job): EngineeringState {
     return this.org(job).engineering!;
   }
 
-private setEngineering(job: Job, patch: Partial<EngineeringState>, changes: Partial<OrganizationState> = {}, status?: RoomStatus) {
+  private setEngineering(job: Job, patch: Partial<EngineeringState>, changes: Partial<OrganizationState> = {}, status?: RoomStatus) {
     return this.update(job, { ...changes, engineering: { ...this.engineering(job), ...patch } }, status);
   }
 
-private newerMaterial(job: Job, through: number | undefined) {
+  private newerMaterial(job: Job, through: number | undefined) {
     return (this.org(job).materialEventIds?.at(-1) ?? 0) > (through ?? 0);
   }
 
-private isAuthorizedTask(job: Job) {
+  private isAuthorizedTask(job: Job) {
     const room = this.rooms.current(job);
     const org = room.taskState.organization;
     const auth = room.taskState.mainline?.authorization;
@@ -57,7 +57,7 @@ private isAuthorizedTask(job: Job) {
       (!auth && !!org?.conversationPlanEventId && !!room.taskState.taskSourceEventId);
   }
 
-private sameAuthorizedScope(job: Job, action: Extract<OrganizationAction, { type: "propose_work" }>) {
+  private sameAuthorizedScope(job: Job, action: Extract<OrganizationAction, { type: "propose_work" }>) {
     const room = this.rooms.current(job);
     const org = room.taskState.organization;
     const normalize = (value: string | undefined) => (value ?? "").trim().replace(/\s+/gu, " ");
@@ -70,7 +70,7 @@ private sameAuthorizedScope(job: Job, action: Extract<OrganizationAction, { type
     return action.basedOnEventId !== undefined && action.basedOnEventId === org?.conversationPlanEventId;
   }
 
-private async astraRoster(job: Job, redact: (text: string) => string) {
+  private async astraRoster(job: Job, redact: (text: string) => string) {
     const room = this.rooms.current(job);
     const team = room.taskState.team!;
     const overrides = new Map(this.store.sessions.listRoomRoleSessions(room.id).map(({ roleId, override }) => [roleId, override]));
@@ -91,7 +91,7 @@ private async astraRoster(job: Job, redact: (text: string) => string) {
     return JSON.stringify({ ...team, workerSampleLimit: workerFeedbackSampleSize, roles });
   }
 
-private async investigate(job: Job, parentId: string, tasks: Array<{ roleId: string; task: string }>) {
+  private async investigate(job: Job, parentId: string, tasks: Array<{ roleId: string; task: string }>) {
     const team = this.rooms.current(job).taskState.team!;
     const reports = await bounded(tasks, team.maxConcurrency, async ({ roleId, task }) => {
       const id = this.node(job, "subagent", roleId, task, parentId);
@@ -103,7 +103,7 @@ private async investigate(job: Job, parentId: string, tasks: Array<{ roleId: str
     this.update(job, { feedback: encodeContext(reports) });
   }
 
-private async runEngineering(job: Job) {
+  private async runEngineering(job: Job) {
     const team = this.rooms.current(job).taskState.team!;
     if (!this.org(job).engineering) {
       this.update(job, { engineering: { stage: "understand", acceptance: [], acceptanceRevision: 0 } });
@@ -231,7 +231,7 @@ private async runEngineering(job: Job) {
     }
   }
 
-private propose(job: Job, action: Extract<OrganizationAction, { type: "propose_work" }>) {
+  private propose(job: Job, action: Extract<OrganizationAction, { type: "propose_work" }>) {
     const org = this.org(job);
     const roleId = org.nodes.find(node => node.tier === "astra")?.roleId ?? this.rooms.current(job).taskState.team!.astraRoleId;
     const { applied } = this.direct.recordProposal(job, action, roleId!, "formal");
@@ -242,7 +242,7 @@ private propose(job: Job, action: Extract<OrganizationAction, { type: "propose_w
     this.finish(job, action.summary);
   }
 
-private recordInvestigation(job: Job, action: Extract<OrganizationAction, { type: "report" }>) {
+  private recordInvestigation(job: Job, action: Extract<OrganizationAction, { type: "report" }>) {
     if (action.kind !== "diagnosis" && action.kind !== "poc") throw new Error("An investigation report requires kind diagnosis or poc");
     if (!action.evidenceEventIds?.length || action.limitations === undefined) {
       throw new Error("A result requires event evidence and explicit limitations");
@@ -256,7 +256,7 @@ private recordInvestigation(job: Job, action: Extract<OrganizationAction, { type
     this.accepted(job, result);
   }
 
-private accepted(job: Job, result: EngineeringResult, state: Partial<TaskState> = {}, persist?: () => void) {
+  private accepted(job: Job, result: EngineeringResult, state: Partial<TaskState> = {}, persist?: () => void) {
     const room = this.rooms.current(job);
     const org = this.org(job);
     this.rooms.change(room, "auditing", {
@@ -270,12 +270,12 @@ private accepted(job: Job, result: EngineeringResult, state: Partial<TaskState> 
     }, system("technical_result", result.summary, { ...result, acceptanceRevision: org.engineering!.acceptanceRevision, taskSourceEventId: job.sourceEventId }), persist);
   }
 
-private verificationEvent(job: Job, evidence: Evidence, acceptanceRevision: number) {
+  private verificationEvent(job: Job, evidence: Evidence, acceptanceRevision: number) {
     return job.sourceEventId === undefined ? undefined :
       this.store.roomEvents.workVerificationEvent(job.roomId, job.sourceEventId, evidence.tree, acceptanceRevision, evidence.test);
   }
 
-private async engineeringReview(job: Job, astra: string) {
+  private async engineeringReview(job: Job, astra: string) {
     const org = this.org(job);
     const engine = this.engineering(job);
     const evidence = org.evidence;
@@ -397,7 +397,7 @@ private async engineeringReview(job: Job, astra: string) {
     await this.publishAcceptedChange(job);
   }
 
-private async publishAcceptedChange(job: Job) {
+  private async publishAcceptedChange(job: Job) {
     const org = this.org(job);
     const engine = this.engineering(job);
     if (org.delegation) this.checkDelegation(org, org.delegation, true);
@@ -433,7 +433,7 @@ private async publishAcceptedChange(job: Job) {
     job.publishingCommit = false;
   }
 
-private async edit(job: Job, id: string, prompt: string, actions: ActionName[]) {
+  private async edit(job: Job, id: string, prompt: string, actions: ActionName[]) {
     const review = this.org(job).diffReview;
     const opening = review?.opening;
     if (opening) await this.delivery.fileRoot(job.roomId, "task");
@@ -453,7 +453,7 @@ private async edit(job: Job, id: string, prompt: string, actions: ActionName[]) 
     return result;
   }
 
-private async verify(job: Job, nodeId: string, test: CommandSpec, summary: string) {
+  private async verify(job: Job, nodeId: string, test: CommandSpec, summary: string) {
     const room = this.rooms.current(job);
     const cwd = room.taskState.worktreePath!;
     const before = await snapshot(cwd);
@@ -494,13 +494,13 @@ private async verify(job: Job, nodeId: string, test: CommandSpec, summary: strin
     if (stalled) throw new Error("Regression failed twice on the same unchanged tree; inspect the verification result before resuming");
   }
 
-private revisionLimit(job: Job, question: string) {
+  private revisionLimit(job: Job, question: string) {
     this.decision(job, { question,
       options: [{ id: "revise", label: "Authorize another engineering revision" }, { id: "review", label: "Reconsider the verified delivery" }],
     }, "review", "revision_limit");
   }
 
-private decision(job: Job, card: { question: string; options: { id: string; label: string }[] }, resumePhase: OrganizationState["resumePhase"], kind: "functional" | "revision_limit" = "functional") {
+  private decision(job: Job, card: { question: string; options: { id: string; label: string }[] }, resumePhase: OrganizationState["resumePhase"], kind: "functional" | "revision_limit" = "functional") {
     const decision = { id: randomUUID(), kind, question: card.question, options: card.options };
     const org = this.org(job);
     const nodes = org.nodes.map((node) => node.status === "running" ? { ...node, status: "waiting" as const } : node);
@@ -508,7 +508,7 @@ private decision(job: Job, card: { question: string; options: { id: string; labe
       undefined, system("decision_requested", decision.question, { ...decision, taskSourceEventId: job.sourceEventId }));
   }
 
-private finish(job: Job, summary: string) {
+  private finish(job: Job, summary: string) {
     const org = this.org(job);
     const result = org.engineering?.result;
     const briefing = { summary, files: org.evidence?.files ?? [], verification: org.evidence?.verification ?? "" };

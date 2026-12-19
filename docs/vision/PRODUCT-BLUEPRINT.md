@@ -885,15 +885,15 @@ flowchart TD
 
 | 问题 | 建议从这里读 |
 |---|---|
-| 输入框为什么显示“执行”“只读”或“补充” | [Composer](../../packages/web/src/Composer.tsx#L117) → [parseWorkIntent](../../packages/shared/src/conversation-work.ts#L66) → [delegationIntent](../../packages/shared/src/delegation.ts#L22) |
-| 谁能真正启动任务 | [messageRoute](../../packages/server/src/runtime/room-runtime.ts#L1316) → [dispatchMessage](../../packages/server/src/runtime/room-runtime.ts#L1459) → [acceptDialogueWork](../../packages/server/src/runtime/room-runtime.ts#L1721) |
-| 方案、选项和分支怎样绑定 | [extractProposalOptions](../../packages/shared/src/mainline.ts#L163) · [WorkProposals](../../packages/server/src/runtime/work-proposals.ts) · [DeliveryService](../../packages/server/src/runtime/delivery-service.ts#L61) |
+| 输入框为什么显示“执行”“只读”或“补充” | [Composer](../../packages/web/src/chat/Composer.tsx#L117) → [parseWorkIntent](../../packages/shared/src/conversation-work.ts#L66) → [delegationIntent](../../packages/shared/src/delegation.ts#L17) |
+| 谁能真正启动任务 | [messageRoute](../../packages/server/src/runtime/message-dispatcher.ts#L280) → [attemptDispatch](../../packages/server/src/runtime/message-dispatcher.ts#L128) → [commitDialogue](../../packages/server/src/runtime/work-authorization.ts#L280) |
+| 方案、选项和分支怎样绑定 | [extractProposalOptions](../../packages/shared/src/mainline.ts#L163) · [WorkProposals](../../packages/server/src/runtime/work-proposals.ts) · [DeliveryService](../../packages/server/src/runtime/delivery-service.ts) |
 | 谁保存当前决定，谁保存历史 | [RoomMainline](../../packages/shared/src/mainline.ts) · [主线更新](../../packages/server/src/runtime/mainline-state.ts) · [SQLite Store](../../packages/server/src/storage/store.ts) |
-| Astra 和 Neon 分别拿到什么 | [prepareWorkContext](../../packages/server/src/runtime/work-context.ts#L110) · [TurnRunner](../../packages/server/src/runtime/turn-runner.ts#L574) · [记忆与检索](../architecture/MEMORY-RETRIEVAL.md) |
-| 为什么回报通过仍然可以不开工 | [recordConditionCheck](../../packages/server/src/runtime/organization.ts#L573) → [completeConditionalCheck](../../packages/server/src/runtime/room-runtime.ts#L1648) |
-| 什么会让旧审查失效 | [recordProposalReview](../../packages/server/src/runtime/organization.ts#L549) · [runEngineering](../../packages/server/src/runtime/organization.ts#L651) · [engineeringReview](../../packages/server/src/runtime/organization.ts#L852) |
+| Astra 和 Neon 分别拿到什么 | [prepareWorkContext](../../packages/server/src/runtime/work-context.ts#L110) · [prepareTurnPrompt](../../packages/server/src/runtime/turn-session.ts#L396) · [记忆与检索](../architecture/MEMORY-RETRIEVAL.md) |
+| 为什么回报通过仍然可以不开工 | [recordConditionCheck](../../packages/server/src/runtime/direct-turn.ts#L197) → [completeConditionalCheck](../../packages/server/src/runtime/work-authorization.ts#L375) |
+| 什么会让旧审查失效 | [recordProposalReview](../../packages/server/src/runtime/direct-turn.ts#L173) · [runEngineering](../../packages/server/src/runtime/engineering-loop.ts#L106) · [engineeringReview](../../packages/server/src/runtime/engineering-loop.ts#L278) |
 | 从别的对话接手有什么权限 | [Handoffs](../../packages/server/src/runtime/handoff.ts#L100) · [任务经验](../../packages/server/src/runtime/task-memory.ts#L176) · [本轮原件读取](../../packages/server/src/runtime/turn-memory.ts) |
-| 进度与提醒到底来自哪里 | [RoomProgress](../../packages/web/src/RoomProgress.tsx#L428) · [RoomNotifications](../../packages/web/src/RoomNotifications.tsx#L8) · [TimelineMessages](../../packages/web/src/TimelineMessages.tsx#L547) |
+| 进度与提醒到底来自哪里 | [RoomProgress](../../packages/web/src/stage/RoomProgress.tsx#L421) · [RoomNotifications](../../packages/web/src/app/RoomNotifications.tsx#L45) · [TimelineMessages](../../packages/web/src/chat/TimelineMessages.tsx#L247) |
 
 ### 下一次演示，用这几道题
 

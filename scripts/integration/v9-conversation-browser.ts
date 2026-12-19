@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import type { WebSocketRoute } from "playwright";
 import { resolveMessageRoutePreview } from "../../packages/shared/src/index.js";
-import type { MessageDraft, RoomDetail } from "../../packages/web/src/types.js";
+import type { MessageDraft, RoomDetail } from "../../packages/web/src/shared/types.js";
 import { launchTestBrowser } from "./fixtures/test-browser.js";
 
 const workspaceId = "addressed-workspace";
@@ -143,7 +143,7 @@ try {
     }
     const badge = page.getByRole("status",{name:"房间状态"});
     const backgroundTask = page.locator(".room-task-context details");
-    const row = (group: string, text: string) => page.locator(`.harness-inbox-group[data-group="${group}"]`).getByRole("button",{name:text,exact:true});
+    const row = (group: string, text: string) => page.locator(`.mh-inbox-group[data-group="${group}"]`).getByRole("button",{name:text,exact:true});
     const atBottom = async () => {
       const transcript = page.locator(".mh-timeline-scroll");
       await transcript.waitFor();

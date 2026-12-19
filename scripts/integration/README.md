@@ -58,7 +58,7 @@ node scripts/integration/ux-room-notifications-browser.mjs
 node --import tsx scripts/integration/ux-chat-timeline-browser.ts
 ```
 
-切房和时间线已纳入完整回归。断线错过超过一页的拍板答复和记忆撤销时，按事件 ID 补状态，不重拉正文。切房用例通过可控 HTTP 和 WS 时序验证热切首帧、草稿、断线重连、迟到响应和历史窗口恢复。时间线用例检查万条事件下的挂载量、流更新期间历史正文读取次数、阅读锚点漂移和不连续快照。通知用例覆盖交互与权限。以相同的 Playwright 配置运行 `node --import tsx scripts/integration/p1-acp-pool.ts --browser`，可经由真实 daemon 和 Vite 代理验证人工解绑的 PID 展示、取消、二次确认及时间线记录。系统桌面横幅及商业模型单独实机验收。
+切房和时间线已纳入完整回归。阅读设置用例逐条核对非 GET 请求，只有打开房间对应的已读游标更新，不得发消息或改变团队。断线错过超过一页的拍板答复和记忆撤销时，按事件 ID 补状态，不重拉正文。切房用例通过可控 HTTP 和 WS 时序验证热切首帧、草稿、断线重连、迟到响应和历史窗口恢复。时间线用例检查万条事件下的挂载量、流更新期间历史正文读取次数、阅读锚点漂移和不连续快照。通知用例覆盖交互与权限。以相同的 Playwright 配置运行 `node --import tsx scripts/integration/p1-acp-pool.ts --browser`，可经由真实 daemon 和 Vite 代理验证人工解绑的 PID 展示、取消、二次确认及时间线记录。系统桌面横幅及商业模型单独实机验收。
 
 ### 跨房间历史定位基准
 

@@ -13,7 +13,7 @@ import { agent, methods, ndJsonStream } from "@agentclientprotocol/sdk/unstable"
 import type { AgentHistoryDetail, AgentHistoryPage, DiffSourceResult, ExecutionNode, RoleProfile } from "../../packages/shared/src/index.js";
 import { startDaemon } from "../../packages/server/src/index.js";
 import { Store, type RoomEvent } from "../../packages/server/src/storage/store.js";
-import type { RoomDetail } from "../../packages/web/src/types.js";
+import type { RoomDetail } from "../../packages/web/src/shared/types.js";
 
 const longReply = "Left worker begins.\n\n" + "公开的长回复。\n".repeat(20_000) + "Left worker tail.";
 const privateThought = "Internal reasoning fixture";

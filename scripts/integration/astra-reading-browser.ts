@@ -29,6 +29,8 @@ const body = [
 try {
   await promisify(execFile)("git", ["init", "--initial-branch=main", "--template="], { cwd: root });
   const store = new Store(join(root, "data.sqlite"));
+  let reportsLastActivityId = 0;
+  let historyLastActivityId = 0;
   const now = Date.now();
   const room: RoomRecord = {
     id: "reports", workspaceId: "sample", title: "导出报表漏数", status: "idle", createdAt: now, updatedAt: now,
@@ -67,7 +69,11 @@ kind: "agent_message", actorId: "astra", actorType: "agent", contentText: body, 
         timing: { firstTextMs: 930, acquiredMs: 0, initializedMs: 170, configuredMs: 350, submittedMs: 380, firstActivityMs: 420 },
       }
 });
+    const listedRooms = store.rooms.listRooms("sample");
+    reportsLastActivityId = listedRooms.find(({ id }) => id === "reports")?.lastActivityId ?? 0;
+    historyLastActivityId = listedRooms.find(({ id }) => id === "history")?.lastActivityId ?? 0;
   } finally { store.close(); }
+  assert(reportsLastActivityId > 0 && historyLastActivityId > 0);
   server = await startDaemon(root, 0);
   const proxy = { target: server.url, changeOrigin: true, headers: { origin: server.url } };
   vite = await preview({
@@ -77,9 +83,18 @@ root: fileURLToPath(web), configFile: false,
   browser = await launchTestBrowser();
   const page = await browser.newPage({ viewport: { width: 1480, height: 1070 } });
   page.setDefaultTimeout(8000);
-  const errors: string[] = [], sent: string[] = [];
+  const errors: string[] = [], sent: Array<{ method: string; path: string; body: unknown }> = [];
   page.on("pageerror", err => errors.push(err.message));
-  page.on("request", r => { if (r.method() !== "GET" && r.url().includes("/api/")) sent.push(r.url()); });
+  page.on("request", request => {
+    if (request.method() === "GET") return;
+    const url = new URL(request.url());
+    const raw = request.postData();
+    let body: unknown = raw;
+    if (raw) {
+      try { body = JSON.parse(raw); } catch { body = raw; }
+    }
+    sent.push({ method: request.method(), path: url.pathname + url.search, body });
+  });
   await page.addInitScript(() => { if (!localStorage.getItem("myharness.theme")) localStorage.setItem("myharness.theme", "light"); });
   await page.goto(vite.resolvedUrls.local[0] + "?workspace=sample&room=reports");
   const talk = page.locator(".room-panel"), stage = page.getByRole("complementary", { name: "活体工作舞台" });
@@ -227,8 +242,21 @@ root: fileURLToPath(web), configFile: false,
   await openSettings(); await setType("正文字号", "18"); await done(); await checkAnchor();
   await swap.click(); await sides(true); await checkAnchor();
   console.log("Reading anchor held across font changes and docking", anchor);
-  assert.deepEqual(errors, []); assert.deepEqual(sent, []);
-  console.log("PASS three fonts, code size, reading width, reset and persistence, drag both ways, keyboard, stored width, mobile, no message sent.");
+  assert.deepEqual(errors, []);
+  assert.deepEqual(sent, [
+    { method: "PATCH", path: "/api/operator-state", body: { readActivity: { reports: reportsLastActivityId } } },
+    { method: "PATCH", path: "/api/operator-state", body: { readActivity: { history: historyLastActivityId } } },
+  ]);
+  const savedOperatorState = await page.evaluate(async () => {
+    const response = await fetch("/api/operator-state");
+    return { status: response.status, body: await response.json() };
+  });
+  assert.equal(savedOperatorState.status, 200);
+  assert.deepEqual(savedOperatorState.body.readActivity, {
+    reports: reportsLastActivityId,
+    history: historyLastActivityId,
+  });
+  console.log("PASS three fonts, code size, reading width, reset and persistence, drag both ways, keyboard, stored width, mobile, no message sent, only two read-activity PATCHes.");
 } finally {
   await browser?.close(); await vite?.close(); await server?.close(); await rm(root, { recursive: true, force: true, maxRetries: 3 });
 }

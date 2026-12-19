@@ -477,6 +477,22 @@ async function verify() {
             ...(kind === "direct" && {queuedConversation:{selected:null,access}}) }), 0);
       }
     } finally { saved.close(); }
+    // 迁移后的第二条旧 Neon 排队必须保留显式 queue 屏障与只读收件人，避免在首条回合结束前抢跑。
+    const migrated = new Store(join(data, "data.sqlite"));
+    migrated.close();
+    const queueDb = new DatabaseSync(join(data, "data.sqlite"), { readOnly: true });
+    try {
+      const migratedQueue = queueDb.prepare("SELECT input_json AS inputJson FROM room_message_queue WHERE room_id = ? ORDER BY position").all(oldQueueRoom.id);
+      assert.equal(migratedQueue.length, 4);
+      const neonQueue = JSON.parse(String(migratedQueue[1]?.inputJson)) as {
+        mode?: string;
+        queuedRoute?: { kind?: string; roleId?: string };
+        queuedConversation?: { access?: string };
+      };
+      assert.equal(neonQueue.mode, "queue");
+      assert.deepEqual(neonQueue.queuedRoute, { kind: "direct", roleId: ids.neon });
+      assert.equal(neonQueue.queuedConversation?.access, "readonly");
+    } finally { queueDb.close(); }
     await step("legacy-queued","ok");
     daemon = await startDaemon(data,0);
     const upgraded = await until(()=>read(oldQueueRoom.id),r=>!r.hasActiveJob&&r.events.filter(e=>e.contentText==="legacy-queued reply").length===4,

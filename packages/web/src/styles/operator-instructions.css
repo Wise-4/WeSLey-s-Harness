@@ -1,0 +1,30 @@
+.mh-dialog.mh-operator-instructions { width: min(620px, calc(100vw - 28px)); }
+.mh-operator-instructions .mh-dialog-body { grid-template-columns: minmax(0, 1fr); }
+.mh-instructions-row { display: flex; align-items: baseline; gap: 12px; }
+.mh-instructions-row small { color: var(--muted); font-size: var(--fs-meta); font-weight: 400; }
+.mh-operator-instructions .mh-field small { margin-left: auto; }
+.mh-operator-instructions fieldset {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 20px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font-size: var(--fs-control);
+}
+.mh-operator-instructions legend { padding: 0 0 6px; font-weight: 540; }
+.mh-operator-instructions fieldset label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.mh-operator-instructions fieldset input { margin: 0; accent-color: var(--accent); }
+.mh-operator-instructions fieldset p { width: 100%; }
+.mh-operator-instructions textarea { min-height: 100px; max-height: 46dvh; }
+.mh-operator-instructions pre {
+  margin: 0;
+  max-height: 18dvh;
+  white-space: pre-wrap;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  font-size: var(--fs-control);
+  line-height: 1.6;
+  font-family: inherit;
+}

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import type { Route } from "playwright";
 import { launchTestBrowser } from "./fixtures/test-browser.js";
 
@@ -37,14 +38,23 @@ async function verify() {
 
     // Deliberately hold the discovery requests. Interacting before they resolve is the performance contract.
     const pending: Route[] = [];
-    const writes: unknown[] = [];
+    const writeRequests: Array<{ method: string; path: string; body: unknown }> = [];
     let emptyRoom = false;
+    page.on("request", request => {
+      if (request.method() === "GET") return;
+      const url = new URL(request.url());
+      const raw = request.postData();
+      let body: unknown = raw;
+      if (raw) {
+        try { body = JSON.parse(raw); } catch { body = raw; }
+      }
+      writeRequests.push({ method: request.method(), path: url.pathname + url.search, body });
+    });
     await page.routeWebSocket("**/ws?*", () => {});
     await page.route("**/api/**", async route => {
       const request = route.request();
       const path = new URL(request.url()).pathname;
       if (path.endsWith("/options")) { pending.push(route); return; }
-      if (request.method() !== "GET") writes.push(request.postDataJSON());
       const json = path === "/api/roles" ? roles
         : path === "/api/roles/presets" ? [{...codex,recent:[
           {roleId:"astra",profileVersion:1,...options("a",["a","recovered"],["high","low"],[false])},
@@ -157,6 +167,14 @@ async function verify() {
     await save.click();
     await saved;
     await page.getByRole("dialog").waitFor({state:"hidden"});
+    const readWrite = {
+      method: "PATCH",
+      path: "/api/operator-state",
+      body: { readActivity: { room: room.events.findLast(({ kind }) => kind === "agent_message")!.id } },
+    };
+    const readWrites = writeRequests.filter(request => isDeepStrictEqual(request, readWrite));
+    assert.deepEqual(readWrites, [readWrite]);
+    const writes = writeRequests.filter(request => !isDeepStrictEqual(request, readWrite)).map(request => request.body);
     assert.deepEqual(writes,[{model:"b",effort:"low"}]);
     emptyRoom = true;
     await page.reload({ waitUntil:"networkidle" });

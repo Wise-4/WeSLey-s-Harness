@@ -150,11 +150,11 @@ async function measure(page: Page, target: Target) {
   });
   await input.fill(target.query);
   await page.waitForFunction(() => {
-    if (!document.querySelector(".harness-search-hit")?.getBoundingClientRect().height) return false;
+    if (!document.querySelector(".mh-search-hit")?.getBoundingClientRect().height) return false;
     performance.mark("hit");
     return true;
   });
-  const hit = page.locator(".harness-search-hit");
+  const hit = page.locator(".mh-search-hit");
   const snippet = await hit.innerText();
   assert(snippet.includes(target.title) && !snippet.includes(target.marker));
   await hit.evaluate((element, { id, roomId, marker, previous, next }) => {

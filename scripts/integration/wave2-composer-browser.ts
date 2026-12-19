@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Route } from "playwright";
 import type { DiffReviewNote, DiffReviewVersion } from "../../packages/shared/src/index.js";
-import type { MessageDraft, RoomDetail } from "../../packages/web/src/types.js";
+import type { MessageDraft, RoomDetail } from "../../packages/web/src/shared/types.js";
 
 const webRequire = createRequire(new URL("../../packages/web/package.json", import.meta.url));
 const { createServer, preview } = await import(webRequire.resolve("vite"));

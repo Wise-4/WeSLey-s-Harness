@@ -12,9 +12,9 @@
 
 ID 对应已注册角色。`neonRoleId` 可省略，指定时须与 `astraRoleId` 不同。`subagentRoleIds: []` 表示向调查与工程派单开放全部已注册角色。非空数组限定池内角色，允许包含主脑，ID 不重复。Astra 可亲自实现，也可多次实例化同一角色。并发上限须为正安全整数，省略为 10。显式设置的进程级 `MYHARNESS_ACP_POOL_MAX` 仍约束所有房间。新房间默认由已注册的 Astra 接收，保留用户选择的默认团队。未配团队时仍支持单角色直聊。
 
-`POST /rooms/:id/messages` 接受 `{text, attachments?, fileReferences?, test?, reviewTaskHead?, mode?, expectedEpoch?}`，返回 202 和已记录的事件或排队项。文件引用为 `{source,path,project?}`；`project` 是成员项目的规范根，发送时按它重新校验并保留到 ACP 上下文，成员 B 独有的同名路径不会退回主项目。显式收件人和点名优先，默认直接与 Astra 对话，详见下文。直聊以会话主项目为工作目录，工具权限取决于本轮访问模式。Diff 批注通过 `reviewTaskHead` 核对原审阅提交。用户提供的 `test` 优先于角色提出的回归命令，命令形状为 `{command,args,timeoutMs?}`。
+`POST /rooms/:id/messages` 接受 `{text, attachments?, fileReferences?, test?, reviewTaskHead?, mode?, expectedEpoch?}`，返回 202 和已记录的事件或排队项。文件引用为 `{source,path,project?}`；`project` 是成员项目的规范根，发送时按它重新校验并保留到 ACP 上下文，成员 B 独有的同名路径不会退回主项目。显式收件人和点名优先，默认直接与 Astra 对话。仅附图片时遵循相同路由。收件人不支持图像时，在答复前写入 `attachment_notice` 并向原收件人提供文字说明，保留本地图片。直聊以会话主项目为工作目录，工具权限取决于本轮访问模式。Diff 批注通过 `reviewTaskHead` 核对原审阅提交。用户提供的 `test` 优先于角色提出的回归命令，命令形状为 `{command,args,timeoutMs?}`。
 
-运行中显式传 `mode: "queue"` 将独立消息排在当前工作之后，冻结收件人和访问模式，按 FIFO 消费。自动排队的追问绑定原任务，若委托已替换则停止派发。显式只读请求进入只读直聊，不更新长期记忆。同时指定 `mode:work`、`mode:steer` 或 `proposal` 返回 409。旧队列按原收件人投递，只读原话优先。缺少编辑授权的旧直聊按只读投递，不能抢走用户后来选择的焦点。普通组织消息传 `mode: "steer"` 时同时提交当前 `expectedEpoch`。服务端在同一事务保存操作者事件、媒体引用、验证命令与新的授权纪元，再撤销旧回合、核验进程退出并续跑。续跑从 `organization.steeringEventIds` 按顺序恢复纠偏内容，保留原任务来源、子任务产出、旁聊和队列。工作树初始化、待拍板、受管进程待核查、正在发布提交或纪元过期时，纠偏返回 409。
+运行中显式传 `mode: "queue"` 将独立消息排在当前工作之后，冻结收件人和访问模式，按 FIFO 消费。自动排队的追问绑定原任务，若委托已替换则停止派发。显式只读请求进入只读直聊，不更新长期记忆。同时指定 `mode:work`、`mode:steer` 或 `proposal` 返回 409。旧队列按原收件人投递，只读原话优先。即使旧接待角色迁为只读直聊，显式排队也必须等待前一回合完成。缺少编辑授权的旧直聊按只读投递，不能抢走用户后来选择的焦点。普通组织消息传 `mode: "steer"` 时同时提交当前 `expectedEpoch`。服务端在同一事务保存操作者事件、媒体引用、验证命令与新的授权纪元，再撤销旧回合、核验进程退出并续跑。续跑从 `organization.steeringEventIds` 按顺序恢复纠偏内容，保留原任务来源、子任务产出、旁聊和队列。工作树初始化、待拍板、受管进程待核查、正在发布提交或纪元过期时，纠偏返回 409。
 
 ### 同房间命令顺序
 

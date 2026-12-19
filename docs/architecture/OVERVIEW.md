@@ -36,11 +36,15 @@ flowchart LR
 | **记忆与检索** `packages/server/src/runtime/` & `storage/` | [retention.ts](../../packages/server/src/runtime/retention.ts) · [turn-memory.ts](../../packages/server/src/runtime/turn-memory.ts) · [recall.ts](../../packages/server/src/runtime/recall.ts) · [task-memory.ts](../../packages/server/src/runtime/task-memory.ts) · [handoff.ts](../../packages/server/src/runtime/handoff.ts) · [memory-profiles.ts](../../packages/server/src/storage/memory-profiles.ts) | 偏好/事实沉淀、本轮权限召回、工作经验聚合、跨会话只读接手 | 详见 [MEMORY-RETRIEVAL.md](MEMORY-RETRIEVAL.md)；待收口为 SQLite 单真相 |
 | **持久化层** `packages/server/src/storage/` | [store.ts](../../packages/server/src/storage/store.ts) · [schema.ts](../../packages/server/src/storage/schema.ts) · [task-index.ts](../../packages/server/src/storage/task-index.ts) · [knowledge.ts](../../packages/server/src/storage/knowledge.ts) | SQLite 建表、原位迁移、事件/房间/队列/知识/工作经验读写 | 各领域使用同一个 StoreDatabase 和事务 |
 | **底层基础设施（稳固，保持）** | [acp/](../../packages/server/src/acp/acp-session-pool.ts) · [git/](../../packages/server/src/git/git-guard.ts) · [process/](../../packages/server/src/process/process-supervisor.ts) | ACP stdio 会话池、Git Worktree 隔离与防脏树保护、跨平台进程树强杀 | **已验证稳固的核心地基，重构期严禁推倒重写** |
-| **前端工作台** `packages/web/src/` | [App.tsx](../../packages/web/src/App.tsx) · [ChatTimeline.tsx](../../packages/web/src/ChatTimeline.tsx) · [Composer.tsx](../../packages/web/src/Composer.tsx) · [Inspector.tsx](../../packages/web/src/Inspector.tsx) · [RoomProgress.tsx](../../packages/web/src/RoomProgress.tsx) · [use-room.ts](../../packages/web/src/use-room.ts) · [use-timeline-window.ts](../../packages/web/src/use-timeline-window.ts) | 三栏工作台、虚拟时间线（稳固）、进展与 Diff 审阅、WS 状态同步 | 已接入服务端游标与文件变化订阅，待按业务域分目录 |
+| **前端工作台** `packages/web/src/` | [App.tsx](../../packages/web/src/app/App.tsx) · [ChatTimeline.tsx](../../packages/web/src/chat/ChatTimeline.tsx) · [Composer.tsx](../../packages/web/src/chat/Composer.tsx) · [Inspector.tsx](../../packages/web/src/stage/Inspector.tsx) · [RoomProgress.tsx](../../packages/web/src/stage/RoomProgress.tsx) · [use-room.ts](../../packages/web/src/shared/use-room.ts) · [use-timeline-window.ts](../../packages/web/src/chat/use-timeline-window.ts) | 三栏工作台、虚拟时间线（稳固）、进展与 Diff 审阅、WS 状态同步 | 按 app、chat、stage、memory、settings、shared 与 styles 分目录 |
 
 ---
 
 依赖规则覆盖静态值、类型和动态导入。共享状态、命令和 Git 快照定义在 [primitives.ts](../../packages/shared/src/primitives.ts)。服务端公共错误在 [errors.ts](../../packages/server/src/errors.ts)，[MCP 动作与绑定接口](../../packages/server/src/runtime/mcp-actions.ts) 和 [回合类型](../../packages/server/src/runtime/turn-types.ts) 由运行时持有。HTTP 桥接实现该接口。文件引用校验由 [runtime/room-files.ts](../../packages/server/src/runtime/room-files.ts) 提供，目录浏览和内容编码留在传输层。
+
+### Web 工作台
+
+[App](../../packages/web/src/app/App.tsx) 组装布局、工作区与房间操作。聊天模块提供时间线、当前活动和历史记录三块内容，由 [AppWorkbench](../../packages/web/src/app/AppWorkbench.tsx) 放入主区和工作台。检查器只上报记录区是否展开，聊天组件持有记录定位所需的本地引用。虚拟滚动、阅读锚点和分页仍由 [时间线窗口](../../packages/web/src/chat/use-timeline-window.ts) 维护。
 
 ### 房间的写入顺序
 
@@ -53,7 +57,7 @@ flowchart LR
 1. **房间主线与授权闭环**：[mainline-state.ts](../../packages/server/src/runtime/mainline-state.ts) 与来源事件在同一 SQLite 事务写入 `TaskState.mainline`（保存目标、有效约束、现行方案、未决复核、当轮授权和条件核对）。[work-proposals.ts](../../packages/server/src/runtime/work-proposals.ts) 校验候选版本与 Git 基线；正式执行由授权纪元（`mandateEpoch`）和验收版本（`acceptanceRevision`）双重保护，防止过期回执或旧操作越权写入。
 2. **隔离执行与真实交付**：[delivery-service.ts](../../packages/server/src/runtime/delivery-service.ts) 与 [git-guard.ts](../../packages/server/src/git/git-guard.ts) 为任务创建受管 worktree，并行子任务从冻结基线独立执行后收回本地 Git 对象合并；守护进程核验验证前后的 HEAD、索引与工作树快照一致，独立审查在私有检出上进行，本地合入默认分支必须经 `git merge-tree` 预检与用户显式确认。
 3. **会话与恢复**：直聊会话记在 `room_dialogue_sessions`，工程写者记在 `room_role_sessions`；独立审查与并行子实例使用隔离会话，不污染写者检查点。主动停止先撤销当轮 MCP 令牌，再通过 [process-supervisor.ts](../../packages/server/src/process/process-supervisor.ts) 核验进程树退出（POSIX 独立进程组 / Windows `taskkill /T /F`）。
-4. **前端渲染与状态同步**：[use-timeline-window.ts](../../packages/web/src/use-timeline-window.ts) 维护虚拟滚动与像素锚点；房间与工作区各用独立 WS 接收增量帧。断线后使用事件 ID 和持久状态版本补拉；目录变化与可见任务 Diff 通过订阅通知。已读与默认团队由服务端存储。详见 [api-and-ws.md](../contracts/api-and-ws.md)。
+4. **前端渲染与状态同步**：[use-timeline-window.ts](../../packages/web/src/chat/use-timeline-window.ts) 维护虚拟滚动与像素锚点；房间与工作区各用独立 WS 接收增量帧。断线后使用事件 ID 和持久状态版本补拉；目录变化与可见任务 Diff 通过订阅通知。已读与默认团队由服务端存储。详见 [api-and-ws.md](../contracts/api-and-ws.md)。
 
 ---
 

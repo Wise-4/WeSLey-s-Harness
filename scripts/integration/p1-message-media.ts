@@ -59,7 +59,9 @@ async function verify() {
     for (;;) {
       const room = await api<View>(path);
       const reply = room.events.findLast(({ id, kind }) => id > afterId && kind === "agent_message");
-      if (!room.hasActiveJob && room.status === "idle" && reply?.contentText) return { events: room.events, receipt: JSON.parse(reply.contentText) as Receipt };
+      if (!room.hasActiveJob && room.status === "idle" && reply?.contentText) {
+        return { events: room.events, actorId: reply.actorId, receipt: JSON.parse(reply.contentText) as Receipt };
+      }
       assert(!["paused", "needs_check"].includes(room.status) && Date.now() < deadline, JSON.stringify(room.events.slice(-3)));
       await delay(30);
     }
@@ -78,16 +80,20 @@ async function verify() {
     const createRoom = (title: string) => api<RoomRecord>(`/api/workspaces/${workspace.id}/rooms`, { title }, 201);
     const room = await createRoom("Image ACP");
     const secondRoom = await createRoom("Text-only ACP");
+    const fallbackRoom = await createRoom("Text-only team fallback");
     const path = `/api/rooms/${room.id}`;
     const secondPath = `/api/rooms/${secondRoom.id}`;
+    const fallbackPath = `/api/rooms/${fallbackRoom.id}`;
     const register = (handle: string, enabled: boolean) => api<RoleProfile>("/api/roles", {
       handle, rolePrompt: "Real ACP media fixture", displayName: handle, acpCommand: process.execPath,
       acpArgs: ["--import", import.meta.resolve("tsx"), fileURLToPath(import.meta.url), flag, String(enabled)],
     }, 201);
     const neon = await register("image", true);
-    const astra = await register("text", false);
+    const textOnly = await register("text", false);
+    const astra = await register("astra", true);
     const worker = await register("worker", true);
     await api(path, { team: { neonRoleId: neon.id, astraRoleId: astra.id, subagentRoleIds: [worker.id] } }, 200, "PATCH");
+    await api(fallbackPath, { team: { neonRoleId: neon.id, astraRoleId: textOnly.id, subagentRoleIds: [worker.id] } }, 200, "PATCH");
 
     await api(path + "/messages", { text: "@image 检查截图", attachments: [{ ...image, mimeType: "image/svg+xml" }] }, 415);
     await api(path + "/messages", { text: "@image 检查截图", attachments: [{ ...image, mimeType: "image/jpeg" }] }, 415);
@@ -102,7 +108,9 @@ async function verify() {
 
     const note = await api<RoomEvent>(path + "/messages", { text: "", attachments: [image] }, 202);
     const onlyImage = await finish(path, note.id);
+    assert.equal(onlyImage.actorId, astra.id);
     assert.deepEqual(onlyImage.receipt.images, [{ mimeType: image.mimeType, digest: digest(bytes) }]);
+    assert(!onlyImage.events.some(({ kind }) => kind === "attachment_notice"));
     assert.equal((note.payload as MessageMedia).attachments?.length, 1);
     await api(path + "/messages", { text: "@missing 拒绝后清理", attachments: [image] }, 400);
     assert.equal((await readdir(join(state, "attachments", room.id))).length, 1);
@@ -124,17 +132,34 @@ async function verify() {
     await api(`${path}/attachments/${randomUUID()}`, undefined, 404);
 
     const multimodal = await finish(path, event.id);
+    assert.equal(multimodal.actorId, neon.id);
     assert.deepEqual(multimodal.receipt.images, [{ mimeType: image.mimeType, digest: digest(bytes) }]);
     assert.match(multimodal.receipt.text, /<message_context>[\s\S]+"path":"源码\.ts"/u);
     assert(!multimodal.events.some(({ kind }) => kind === "attachment_notice"));
 
     await api(secondPath + "/messages", { text: "@text 查截图", attachments: [image] }, 202);
     const unsupported = await finish(secondPath);
+    assert.equal(unsupported.actorId, textOnly.id);
     assert.deepEqual(unsupported.receipt.images, []);
     assert(unsupported.receipt.text.includes(image.name) && unsupported.receipt.text.includes("cannot receive image blocks"));
     const notice = unsupported.events.find(({ kind }) => kind === "attachment_notice")!;
     assert(notice?.contentText?.includes("@text"));
+    assert.equal((notice.payload as { roleId?: string }).roleId, textOnly.id);
     assert(notice.seq < unsupported.events.find(({ kind }) => kind === "agent_message")!.seq);
+
+    const fallbackMessage = await api<RoomEvent>(fallbackPath + "/messages", { text: "", attachments: [image] }, 202);
+    assert.equal((fallbackMessage.payload as MessageMedia).attachments?.length, 1);
+    const degraded = await finish(fallbackPath, fallbackMessage.id);
+    assert.equal(degraded.actorId, textOnly.id);
+    assert.notEqual(degraded.actorId, neon.id);
+    assert.deepEqual(degraded.receipt.images, []);
+    assert(degraded.receipt.text.includes(image.name) && degraded.receipt.text.includes("cannot receive image blocks"));
+    const degradedNotice = degraded.events.find(({ kind }) => kind === "attachment_notice")!;
+    assert(degradedNotice?.contentText?.includes("@text"));
+    assert.equal((degradedNotice.payload as { roleId?: string }).roleId, textOnly.id);
+    assert(degradedNotice.seq < degraded.events.find(({ kind }) => kind === "agent_message")!.seq);
+    assert.deepEqual(degraded.events.filter(({ kind }) => kind === "agent_message").map(({ actorId }) => actorId), [textOnly.id]);
+    assert(!degraded.events.some(({ actorId }) => actorId === neon.id));
 
     await daemon.close();
     daemon = await startDaemon(state, 0);
@@ -142,7 +167,7 @@ async function verify() {
     await api(path, undefined, 200, "DELETE");
     await assert.rejects(access(join(state, "attachments", room.id)), { code: "ENOENT" });
     await api(imageUrl, undefined, 404);
-    console.log("P1 media: disk bytes, same-origin and room isolation, validated refs, real ACP image blocks and explicit text-only fallback passed.");
+    console.log("P1 media: disk bytes, same-origin and room isolation, validated refs, real ACP main-brain/Neon image blocks and explicit/default text-only fallbacks passed.");
   } finally {
     await daemon?.close();
     await rm(root, { recursive: true, force: true });

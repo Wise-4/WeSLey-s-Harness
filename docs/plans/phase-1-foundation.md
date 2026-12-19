@@ -4,17 +4,19 @@
 
 ---
 
+> 本文保留初始问题、任务范围和验收口径。文件链接已指向重构后的位置，原始行号与规模仅用于识别基线。实测记录见 [里程碑](../MILESTONES.md)。
+
 ## 1. 背景：为什么要先停下来打地基？
 
 截至 2026-12-18，Straw 已能跑通真实的本地多 Agent 协作，并且**四块底层基础设施非常稳固**（无需重写）：
 - 跨平台进程树监管：[packages/server/src/process/](../../packages/server/src/process)（302 行）
 - ACP stdio 连接池：[packages/server/src/acp/](../../packages/server/src/acp)（1,100 行）
 - Git Worktree 隔离与防脏树保护：[packages/server/src/git/](../../packages/server/src/git)（1,490 行）
-- 前端虚拟滚动时间线：[packages/web/src/use-timeline-window.ts](../../packages/web/src/use-timeline-window.ts)（251 行）
+- 前端虚拟滚动时间线：[packages/web/src/chat/use-timeline-window.ts](../../packages/web/src/chat/use-timeline-window.ts)（251 行）
 
 但上层业务代码在快速迭代中积累了 **5 个会拖垮后续迭代的结构性问题**：
 1. **旧逻辑未退场**：产品已确定改为“单主脑 Astra + 独立解说/复检 Neon”，且不再需要 V8 归档，但旧的 `phase: "neon"` 接单转交链路与 V8 归档索引仍横跨十几个文件。
-2. **核心模块过度膨胀**：[room-runtime.ts](../../packages/server/src/runtime/room-runtime.ts)（2,357 行）、[store.ts](../../packages/server/src/storage/store.ts)（1,583 行，127 个方法）、[organization.ts](../../packages/server/src/runtime/organization.ts)（1,471 行）、[App.tsx](../../packages/web/src/App.tsx)（1,141 行，38 个状态/引用 Hook）、[turn-runner.ts](../../packages/server/src/runtime/turn-runner.ts)（单函数 676 行）把 8–10 种职责混在一起。
+2. **核心模块过度膨胀**：[room-runtime.ts](../../packages/server/src/runtime/room-runtime.ts)（2,357 行）、[store.ts](../../packages/server/src/storage/store.ts)（1,583 行，127 个方法）、[organization.ts](../../packages/server/src/runtime/organization.ts)（1,471 行）、[App.tsx](../../packages/web/src/app/App.tsx)（1,141 行，38 个状态/引用 Hook）、[turn-runner.ts](../../packages/server/src/runtime/turn-runner.ts)（单函数 676 行）把 8–10 种职责混在一起。
 3. **依赖反向与环路**：全仓存在 **21 处循环依赖**（`shared` 14 处、`server` 4 处、`web` 3 处）及 3 处越界相对导入（`../../../shared/src/...`），修改底层极易引发连锁副作用。
 4. **并发与多端隐患**：房间状态变更依赖手写乐观重读，缺少统一串行队列；业务态（已读游标、默认团队）锁在桌面浏览器 `localStorage`，前端仍存在 5.7s/4.5s 定时轮询；`semantic-worker.mjs` 在子进程直接打开第二条可写 SQLite 连接。
 5. **前端平铺失序**：`packages/web/src/` 下 67 个文件 0 个子目录，18 个全局 CSS 文件混杂 `mh-` / `harness-` / `p2-` 与无前缀类名；且 `main` 分支当前挂着 76 个未提交改动。
@@ -62,8 +64,8 @@
 - **精确删除清单**：
   1. **V8 归档链路**：
      - [http-server.ts](../../packages/server/src/transport/http-server.ts) 中 `/maintenance/archive-query` 路由（约 L340–368）及顶部裸 `DatabaseSync` 导入；`room-runtime.ts` 中的 `archiveIndexPath` 辅助方法。
-     - [Memory.tsx](../../packages/web/src/Memory.tsx) 中的 `ArchiveIndexSearch` 组件（约 L463–504）。
-     - [scripts/ops/import-v8-archive.ts](../../scripts/ops/import-v8-archive.ts) 及其在 `package.json` 中的 `ops:index-v8` 入口与对应测试断言。
+     - [Memory.tsx](../../packages/web/src/memory/Memory.tsx) 中的 `ArchiveIndexSearch` 组件（约 L463–504）。
+     - `scripts/ops/import-v8-archive.ts` 及其在 `package.json` 中的 `ops:index-v8` 入口与对应测试断言。
   2. **Neon 前台接待与转交 Astra 补丁**（**重要**：保留 Neon 作为只读解说、提案复核 `MainlineReview`、独立工程复检及显式点名任务角色）：
      - [room.ts](../../packages/shared/src/room.ts)：状态机 `phase` 移除 `"neon"`；移除 `takeoverProposalId`。
      - [organization.ts](../../packages/server/src/runtime/organization.ts)：移除 `planWithNeon`、`org.phase === "neon"` 分支（约 L418、L670–695）及交付后强制切回 `phase: "neon"` 转述路径（`communicate(job, neon)`）。
@@ -75,8 +77,8 @@
      - [http-server.ts](../../packages/server/src/transport/http-server.ts) / `room-runtime.ts` / `store.ts`：移除 0 Web 调用方的遗留 `/workspaces/:id/memory*` 路由。
      - [conversation-work.ts](../../packages/shared/src/conversation-work.ts)：移除脚本独占死分支 `explicitWorktree`。
      - [permission-policy.ts](../../packages/server/src/runtime/permission-policy.ts)：移除硬编码的个人插件名 `agy-fast_fast`（L132、L171）。
-     - [DiffReview.tsx](../../packages/web/src/DiffReview.tsx) 与 [Inspector.tsx](../../packages/web/src/Inspector.tsx)：移除 `sessionStorage` 旧草稿双轨（`useDiffComments` / `legacyReview`），统一走 SQLite `diff_review_notes`。
-     - [use-history-loader.ts](../../packages/web/src/use-history-loader.ts) 与 [history-worker.ts](../../packages/web/src/history-worker.ts)：移除为 5 条本地请求开 Web Worker + BroadcastChannel 的过度封装，改为直接 `AbortController` 请求。
+     - [DiffReview.tsx](../../packages/web/src/stage/DiffReview.tsx) 与 [Inspector.tsx](../../packages/web/src/stage/Inspector.tsx)：移除 `sessionStorage` 旧草稿双轨（`useDiffComments` / `legacyReview`），统一走 SQLite `diff_review_notes`。
+     - `use-history-loader.ts` 与 `history-worker.ts`：移除为 5 条本地请求开 Web Worker + BroadcastChannel 的过度封装，改为直接 `AbortController` 请求。
 - **验收**：`pnpm typecheck` + Web 构建 + 串行运行受影响的集成测试（`v9-collaboration`、`v9-work-plan`、`v9-single-lead`、`v9-engineering-ownership`、`astra-delegation`、`ux-multi-project-workspace`、`wave3-diff-review`、`wave3-room-search`）；同步删掉 `docs/contracts/` 和 `docs/guides/OPERATIONS.md` 中对应旧条款。
 
 ---
@@ -135,7 +137,7 @@
 - **目标**：现在只花少量改动立好边界，以后接手机端（PWA + Tailscale）无需推倒重来，同时消除 SQLite 并发写风险。
 - **具体改动**：
   1. **业务状态迁出浏览器 `localStorage` → SQLite**：
-     - 将房间已读游标（原 `App.tsx` 中 `myharness.rooms.read-activity`）、操作者默认团队配置（原 [preferences.ts](../../packages/web/src/preferences.ts) `myharness.team.default`）迁入 SQLite 并提供读写接口；`localStorage` 仅保留纯视口态（侧栏折叠、分栏宽度、字体阅读偏好、未发送草稿）。
+     - 将房间已读游标（原 `App.tsx` 中 `myharness.rooms.read-activity`）、操作者默认团队配置（原 [preferences.ts](../../packages/web/src/shared/preferences.ts) `myharness.team.default`）迁入 SQLite 并提供读写接口；`localStorage` 仅保留纯视口态（侧栏折叠、分栏宽度、字体阅读偏好、未发送草稿）。
   2. **服务端 ViewModel 下发**：
      - 在 `room-projection.ts` 中直接组装“主线卡片摘要（目标、阶段、有效约束、是否需要操作者决定、未决复核计数）”下发前端，逐步减少 `App.tsx` / `RoomProgress.tsx` 里的重复状态推导。
   3. **拔除定时轮询，统一为游标 WS 增量流**：

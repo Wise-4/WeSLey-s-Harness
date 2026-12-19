@@ -209,7 +209,7 @@ async function browserCheck(url: string, workspace: string) {
       const page = await browser.newPage();
       await page.goto(server.resolvedUrls.local[0] + "?workspace=" + workspace);
       await page.getByRole("button", { name: "角色管理", exact: true }).click();
-      await page.locator(".harness-role-item").filter({ hasText: "@worker" }).click();
+      await page.locator(".mh-role-item").filter({ hasText: "@worker" }).click();
       const note = page.locator('input[name="workerExperience"]');
       await waitFor("workspace note", async () => await note.inputValue() === workerNote || undefined);
       assert.equal(await page.locator("[name=capabilityLabel]").inputValue(), routing.capabilityLabel);

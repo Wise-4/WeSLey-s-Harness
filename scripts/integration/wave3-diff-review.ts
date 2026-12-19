@@ -14,7 +14,7 @@ import { promisify } from "node:util";
 import { agent, methods, ndJsonStream } from "@agentclientprotocol/sdk/unstable";
 import { checkProtectedCommitRange } from "../../packages/server/src/git/git-guard.js";
 import type { DeliveryPreview, DiffReviewNote, DiffSourceResult } from "../../packages/shared/src/index.js";
-import type { RoomDetail } from "../../packages/web/src/types.js";
+import type { RoomDetail } from "../../packages/web/src/shared/types.js";
 
 const flag = "--wave3-diff-review-fixture";
 const run = promisify(execFile);
