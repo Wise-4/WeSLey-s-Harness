@@ -29,6 +29,23 @@ function promptPinned(prompt: string) {
   return body ? JSON.parse(body) as { mainline?: { proposal?: { eventId: number; version: number } } } : {};
 }
 
+interface ContextProposal { eventId: number; version?: number; status?: string }
+interface ContextSource { eventId: number; kind: string; proposal?: ContextProposal; references?: { sourceEventIds?: number[] } }
+interface PromptContext { requestEventId?: number; sources?: ContextSource[] }
+
+function promptContext(prompt: string): PromptContext {
+  const line = prompt.split("\n").find(item => item.startsWith('{"version":1,"roomId":'));
+  return line ? JSON.parse(line) as PromptContext : {};
+}
+
+function promptProposalSources(prompt: string): ContextSource[] {
+  return (promptContext(prompt).sources ?? []).filter(source => source.kind === "work_proposed" && source.proposal);
+}
+
+function assertNoMainline(prompt: string) {
+  assert.equal(promptPinned(prompt).mainline, undefined, "non-lead direct turns must not receive pinned mainline");
+}
+
 function promptRequestId(prompt: string) {
   const line = prompt.split("\n").find(item => item.startsWith('{"version":1,"roomId":'));
   return line ? (JSON.parse(line) as { requestEventId: number }).requestEventId : 0;
@@ -47,7 +64,45 @@ async function until<T>(read: () => Promise<T>, done: (value: T) => boolean, mes
 async function fixture(handle: string, root: string) {
   let endpoint = "";
   let sessionId = "";
-  const modes = { currentModeId: "edit", availableModes: [{ id: "readonly", name: "Read only" }, { id: "edit", name: "Edit" }] };
+  let currentMode = "edit";
+  const proposalsBySession = new Map<string, ContextProposal>();
+  const modes = () => ({ currentModeId: currentMode, availableModes: [{ id: "readonly", name: "Read only" }, { id: "edit", name: "Edit" }] });
+  async function rejectedTool(name: string, args: object) {
+    const response = await fetch(endpoint, { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
+    assert.equal(response.status, 200);
+    const body = await response.json() as { result?: { isError?: boolean }; error?: unknown };
+    assert(!body.error && body.result?.isError === true, JSON.stringify(body));
+  }
+  function proposalFromContext(prompt: string, status: "open" | "accepted", version: number) {
+    const source = promptProposalSources(prompt).find(({ eventId, proposal }) =>
+      proposal?.eventId === eventId && proposal.status === status && proposal.version === version);
+    assert(source?.proposal, `review context must include ${status} proposal v${version}`);
+    const proposal = source.proposal as ContextProposal & { version: number; status: string };
+    assert.equal(proposal.eventId, source.eventId);
+    assert.equal(proposal.version, version);
+    assert.equal(proposal.status, status);
+    proposalsBySession.set(sessionId, proposal);
+    return proposal;
+  }
+  function proposalForFollowUp(prompt: string) {
+    if (promptProposalSources(prompt).length) return proposalFromContext(prompt, "open", 1);
+    const cached = proposalsBySession.get(sessionId);
+    assert(cached, "incremental review context must reuse the proposal cached for this session");
+    assert.equal(cached.version, 1);
+    assert.equal(cached.status, "open");
+    return cached as ContextProposal & { version: number; status: string };
+  }
+  function oldProposalFromContext(prompt: string) {
+    const sources = promptContext(prompt).sources ?? [];
+    const current = sources.find(({ eventId, kind, proposal }) => kind === "work_proposed" && proposal?.eventId === eventId && proposal.status === "open");
+    assert(current, "review context must still include the current proposal");
+    const referenced = new Set(sources.flatMap(source => source.references?.sourceEventIds ?? []));
+    const old = sources.find(({ eventId, kind, proposal }) =>
+      kind === "work_proposed" && proposal?.eventId === eventId && referenced.has(eventId) && eventId !== current.eventId);
+    assert(old, "late review must carry its explicitly referenced proposal source");
+    return old.proposal!;
+  }
   await agent().onRequest(methods.agent.initialize, ({ params }) => ({
     protocolVersion: params.protocolVersion, agentCapabilities: { mcpCapabilities: { http: true }, loadSession: true },
   })).onRequest(methods.agent.session.new, ({ params }) => {
@@ -55,14 +110,14 @@ async function fixture(handle: string, root: string) {
     const server = params.mcpServers[0];
     assert(server && "url" in server);
     endpoint = server.url;
-    return { sessionId, modes };
+    return { sessionId, modes: modes() };
   }).onRequest(methods.agent.session.load, ({ params }) => {
     sessionId = params.sessionId;
     const server = params.mcpServers[0];
     assert(server && "url" in server);
     endpoint = server.url;
-    return { modes };
-  }).onRequest(methods.agent.session.setMode, () => ({})).onRequest(methods.agent.session.prompt, async ({ params, client }) => {
+    return { modes: modes() };
+  }).onRequest(methods.agent.session.setMode, ({ params }) => { currentMode = params.modeId; return {}; }).onRequest(methods.agent.session.prompt, async ({ params, client }) => {
     const prompt = params.prompt.flatMap(block => block.type === "text" ? [block.text] : []).join("\n");
     const { tools, call } = await turnTools(endpoint);
     let reply = handle + " reply";
@@ -86,6 +141,70 @@ async function fixture(handle: string, root: string) {
       reply = "已保留为版本意见。";
     } else if (handle === "neon" && prompt.endsWith("SIDE_CHAT")) {
       reply = "旁聊独立回答。";
+    } else if (handle === "neon" && prompt.includes("conditional work request")) {
+      assert.equal(currentMode, "readonly");
+      assert(tools.includes("report") && !tools.includes("explore") && !tools.includes("propose_work") && !tools.includes("begin_engineering"));
+      if (await readFile(join(root, `condition-error-${roomId}`), "utf8").catch(() => "")) {
+        await rejectedTool("report", { summary: "empty condition report" });
+        await writeFile(join(root, `condition-error-rejected-${roomId}`), "1");
+        throw new Error("fixture condition validation error");
+      }
+      const proposal = promptPinned(prompt).mainline?.proposal;
+      assert(proposal, "Neon conditional check needs the bound proposal");
+      const evidence = Number(await readFile(join(root, `evidence-id-${roomId}`), "utf8"));
+      await call("report", { summary: "Neon premises verified", conditionCheck: {
+        requestEventId: promptRequestId(prompt), proposalEventId: proposal.eventId, proposalVersion: proposal.version,
+        satisfied: true, evidenceEventIds: [evidence], detail: "Neon checked the evidence without auto-work",
+      } });
+      reply = "Neon condition verified.";
+    } else if (handle === "reviewer" && prompt.includes("Complete the operator's original request using these investigation results.")) {
+      assertNoMainline(prompt);
+      assert.equal(currentMode, "readonly");
+      assert(tools.includes("report") && !tools.includes("explore") && !tools.includes("propose_work") && !tools.includes("begin_engineering"));
+      assert(prompt.includes("Investigation evidence for review."), "follow-up must include the real explore result");
+      await rejectedTool("report", { summary: "empty review follow-up" });
+      const proposal = proposalForFollowUp(prompt);
+      await call("report", { summary: "Independent review after investigation", proposalReview: {
+        proposalEventId: proposal.eventId, verdict: "disagree", differences: ["scope needs narrowing"],
+      } });
+      reply = "Review recorded after investigation.";
+    } else if (handle === "reviewer" && prompt.endsWith("INVESTIGATE_REVIEW")) {
+      assertNoMainline(prompt);
+      assert.equal(currentMode, "readonly");
+      assert(!tools.includes("explore") && !tools.includes("report") && !tools.includes("propose_work") && !tools.includes("begin_engineering"));
+      reply = "Investigation evidence for review.";
+    } else if (handle === "reviewer" && prompt.endsWith("REVIEW_AFTER_EXPLORE")) {
+      assertNoMainline(prompt);
+      assert.equal(currentMode, "readonly");
+      assert(tools.includes("explore") && tools.includes("report") && !tools.includes("propose_work") && !tools.includes("begin_engineering"));
+      const proposal = proposalFromContext(prompt, "open", 1);
+      await rejectedTool("report", { summary: "empty review report" });
+      await rejectedTool("report", { summary: "generic report", kind: "diagnosis" });
+      await rejectedTool("report", { summary: "wrong report branch", conditionCheck: {
+        requestEventId: promptRequestId(prompt), proposalEventId: proposal.eventId, proposalVersion: proposal.version,
+        satisfied: true, detail: "wrong branch",
+      } });
+      const scene = JSON.parse(await readFile(join(root, "scene.json"), "utf8")) as Scene;
+      await call("explore", { tasks: [{ roleId: scene.reviewer, task: "INVESTIGATE_REVIEW" }] });
+      reply = "Review investigation started.";
+    } else if (handle === "reviewer" && prompt.endsWith("REVIEW_OLD_PROPOSAL")) {
+      assertNoMainline(prompt);
+      assert.equal(currentMode, "readonly");
+      assert(tools.includes("explore") && tools.includes("report") && !tools.includes("propose_work") && !tools.includes("begin_engineering"));
+      const proposal = oldProposalFromContext(prompt);
+      await call("report", { summary: "Late opinion kept as history", proposalReview: {
+        proposalEventId: proposal.eventId, verdict: "uncertain", differences: ["old scope remains incomplete"],
+      } });
+      reply = "Late opinion retained.";
+    } else if (handle === "reviewer" && prompt.endsWith("REVIEW_ACCEPTED")) {
+      assertNoMainline(prompt);
+      assert.equal(currentMode, "readonly");
+      assert(tools.includes("explore") && tools.includes("report") && !tools.includes("propose_work") && !tools.includes("begin_engineering"));
+      const proposal = proposalFromContext(prompt, "accepted", 1);
+      await call("report", { summary: "Accepted proposal reviewed", proposalReview: {
+        proposalEventId: proposal.eventId, verdict: "disagree", differences: ["accepted scope still needs a check"],
+      } });
+      reply = "Accepted proposal reviewed.";
     } else if (handle === "astra" && prompt.includes("conditional work request")) {
       const mode = await readFile(join(root, `condition-mode-${roomId}`), "utf8").catch(() => "plain");
       if (mode === "plain") {
@@ -548,6 +667,97 @@ async function verifyBackend() {
     const delegated = await settleRoom(delegatedRoom.id, "delegation did not settle");
     assert.deepEqual(delegated.taskState.organization?.delegation?.workerRoleIds, [roles.reviewer!.id]);
     assert.equal(delegated.taskState.organization?.delegation?.reviewerRoleId, roles.astra!.id);
+
+    const neonConditional = await makeRoom("Neon conditional", "Neon Conditional Feature");
+    await writeFile(join(root, `condition-mode-${neonConditional.id}`), "files");
+    await api("/rooms/" + neonConditional.id + "/messages", 202, "POST", { text: "@neon MAKE_PROPOSAL" });
+    const neonProposed = await settleRoom(neonConditional.id, "Neon conditional proposal did not settle");
+    const neonProposal = neonProposed.events.find(event => event.kind === "work_proposed");
+    assert(neonProposal);
+    assert.equal(neonProposed.taskState.mainline?.proposal?.version, 1);
+    await appendEvidence(neonConditional.id, neonProposal.id);
+    const neonMessages = "/rooms/" + neonConditional.id + "/messages";
+    await api(neonMessages, 202, "POST", { text: "@neon 去吧，先查 ROW 和 TTP，两个字段都支持再改" });
+    const neonChecked = await settleRoom(neonConditional.id, "Neon conditional check did not settle");
+    assert.equal(neonChecked.taskState.mainline?.pendingConditional?.status, "blocked");
+    assert.equal(neonChecked.taskState.organization, undefined);
+    assert(neonChecked.events.some(event => event.kind === "work_audit" &&
+      (event.payload as { stage?: string; satisfied?: boolean }).stage === "condition_check" &&
+      (event.payload as { satisfied?: boolean }).satisfied === true));
+    assert(!neonChecked.events.some(event => event.kind === "work_progress" &&
+      (event.payload as { stage?: string }).stage === "conditional_authorized"));
+    assert.equal(neonChecked.taskState.mainline?.proposal?.status, "open");
+    await api(neonMessages, 202, "POST", { text: "@astra 去吧，先查 ROW 和 TTP，两个字段都支持再改" });
+    const astraApproved = await until(() => roomView(neonConditional.id), current =>
+      current.taskState.organization?.engineering?.stage === "implement" && !current.hasActiveJob,
+      "Astra did not auto-start after Neon verify-only check");
+    assert.equal(astraApproved.taskState.mainline?.authorization?.status, "active");
+    assert.equal(astraApproved.taskState.mainline?.proposal?.status, "accepted");
+    assert.equal(astraApproved.taskState.mainline?.proposal?.version, 1);
+    await api(neonMessages, 202, "POST", { text: "@reviewer 只读复核 REVIEW_ACCEPTED" });
+    const acceptedReview = await settleRoom(neonConditional.id, "accepted proposal review did not settle");
+    assert.equal(acceptedReview.taskState.mainline?.proposal?.status, "accepted");
+    assert.equal(acceptedReview.taskState.mainline?.proposal?.version, 1);
+    assert(acceptedReview.taskState.mainline?.reviews.some(review =>
+      review.proposalEventId === neonProposal.id && review.roleId === roles.reviewer!.id));
+
+    const conditionError = await makeRoom("Neon condition error", "Conditional Error Feature");
+    await writeFile(join(root, `condition-error-${conditionError.id}`), "1");
+    await api("/rooms/" + conditionError.id + "/messages", 202, "POST", { text: "@neon MAKE_PROPOSAL" });
+    await settleRoom(conditionError.id, "Neon error proposal did not settle");
+    await api("/rooms/" + conditionError.id + "/messages", 202, "POST", { text: "@neon 去吧，先查 ROW 和 TTP，两个字段都支持再改" });
+    const errored = await settleRoom(conditionError.id, "Neon condition error did not settle");
+    assert.equal(errored.taskState.mainline?.pendingConditional?.status, "blocked");
+    assert.equal(errored.taskState.organization, undefined);
+    assert.equal(await readFile(join(root, `condition-error-rejected-${conditionError.id}`), "utf8"), "1");
+    assert.equal(errored.events.filter(event => event.kind === "paused").length, 1,
+      "condition check failure must emit exactly one pause");
+
+    const reviewRoom = await makeRoom("Review after explore", "Review Feature");
+    await api("/rooms/" + reviewRoom.id + "/messages", 202, "POST", { text: "@neon MAKE_PROPOSAL" });
+    const reviewProposed = await settleRoom(reviewRoom.id, "review proposal did not settle");
+    const reviewProposal = reviewProposed.events.find(event => event.kind === "work_proposed");
+    assert(reviewProposal);
+    assert.equal(reviewProposed.taskState.mainline?.proposal?.status, "open");
+    assert.equal(reviewProposed.taskState.mainline?.proposal?.version, 1);
+    await api("/rooms/" + reviewRoom.id + "/messages", 202, "POST", { text: "@reviewer 只读复核 REVIEW_AFTER_EXPLORE" });
+    const reviewDone = await settleRoom(reviewRoom.id, "review after explore did not settle");
+    assert.equal(reviewDone.taskState.organization, undefined);
+    assert.equal(reviewDone.taskState.mainline?.authorization, undefined);
+    assert.equal(reviewDone.taskState.mainline?.proposal?.version, 1);
+    assert(reviewDone.events.some(event => event.kind === "work_audit" &&
+      (event.payload as { stage?: string; proposalEventId?: number; verdict?: string }).stage === "proposal_review" &&
+      (event.payload as { proposalEventId?: number }).proposalEventId === reviewProposal.id &&
+      (event.payload as { verdict?: string }).verdict === "disagree"));
+    assert(reviewDone.taskState.mainline?.reviews.some(review =>
+      review.proposalEventId === reviewProposal.id && review.roleId === roles.reviewer!.id));
+    assert(!reviewDone.events.some(event => event.kind === "work_proposed" && event.actorId === roles.reviewer!.id));
+
+    const oldRoom = await makeRoom("Late review history", "Old Proposal");
+    await api("/rooms/" + oldRoom.id + "/messages", 202, "POST", { text: "@neon MAKE_PROPOSAL" });
+    const oldSettled = await settleRoom(oldRoom.id, "old proposal did not settle");
+    const oldProposal = oldSettled.events.find(event => event.kind === "work_proposed");
+    assert(oldProposal);
+    assert.equal(oldSettled.taskState.mainline?.proposal?.version, 1);
+    await writeFile(join(root, `proposal-summary-${oldRoom.id}`), "New Proposal");
+    await api("/rooms/" + oldRoom.id + "/messages", 202, "POST", { text: "@neon MAKE_PROPOSAL" });
+    const newSettled = await settleRoom(oldRoom.id, "new proposal did not settle");
+    const newProposal = newSettled.events.filter(event => event.kind === "work_proposed").at(-1);
+    assert(newProposal && newProposal.id !== oldProposal.id);
+    assert.equal(newSettled.taskState.mainline?.proposal?.version, (oldSettled.taskState.mainline?.proposal?.version ?? 0) + 1);
+    await api("/rooms/" + oldRoom.id + "/messages", 202, "POST", {
+      text: "@reviewer 只读复核 REVIEW_OLD_PROPOSAL",
+      sourceEventIds: [oldProposal.id],
+    });
+    const late = await settleRoom(oldRoom.id, "late proposal opinion did not settle");
+    assert.equal(late.taskState.mainline?.proposal?.eventId, newProposal.id);
+    assert.equal(late.taskState.mainline?.proposal?.version, newSettled.taskState.mainline?.proposal?.version);
+    assert(late.events.some(event => event.kind === "work_audit" &&
+      (event.payload as { stage?: string; proposalEventId?: number }).stage === "proposal_review" &&
+      (event.payload as { proposalEventId?: number }).proposalEventId === oldProposal.id));
+    assert(!late.taskState.mainline?.reviews.some(review => review.proposalEventId === oldProposal.id));
+    assert.equal(late.taskState.organization, undefined);
+    assert.equal(late.taskState.mainline?.authorization, undefined);
 
     console.log("PASS P0 collaboration: markdown options, proposalRef, constraints, conditional lifecycle, evidence, target scoping, retries, delegation and proposalReview");
   } finally {

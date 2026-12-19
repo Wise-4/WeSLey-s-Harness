@@ -15,6 +15,7 @@ const fallbackIntervalMs = 4500;
 export class LiveDiffWatcher {
   private socket: WebSocket | undefined;
   private watchSent = false;
+  private watchedEpoch: number | undefined;
   private running: AbortController | undefined;
   private pending = false;
   private unavailable = false;
@@ -32,21 +33,32 @@ export class LiveDiffWatcher {
   attach(socket: WebSocket): void {
     this.socket = socket;
     this.watchSent = false;
+    this.watchedEpoch = undefined;
     this.stopFallback();
     this.unavailable = false;
+    this.running?.abort();
+    this.running = undefined;
   }
 
   detach(socket: WebSocket): void {
     if (this.socket !== socket) return;
     this.socket = undefined;
     this.watchSent = false;
+    this.watchedEpoch = undefined;
     this.stopFallback();
     this.unavailable = false;
+    this.running?.abort();
+    this.running = undefined;
   }
 
   invalidated(payload: DiffInvalidatedPayload = {}): void {
     if (this.disposed || !this.options.isEligible()) return;
     if (typeof payload.mandateEpoch === "number" && this.options.currentMandateEpoch() !== payload.mandateEpoch) return;
+    this.applyInvalidation(payload);
+  }
+
+  private applyInvalidation(payload: DiffInvalidatedPayload): void {
+    if (typeof payload.mandateEpoch === "number" && this.watchSent) this.watchedEpoch = payload.mandateEpoch;
     if (payload.unavailable) {
       this.unavailable = true;
       if (this.isVisible()) this.startFallback();
@@ -57,7 +69,7 @@ export class LiveDiffWatcher {
     this.requestRefresh();
   }
 
-  sync(): void {
+  sync(resubscribeIfStale = false): void {
     if (this.disposed) return;
     const eligible = this.options.isEligible();
     const visible = this.isVisible();
@@ -75,7 +87,7 @@ export class LiveDiffWatcher {
         this.running.abort();
       }
     }
-    this.syncWatch(want);
+    this.syncWatch(want, resubscribeIfStale);
     if (want) {
       if (this.unavailable) this.startFallback();
       this.pump();
@@ -97,15 +109,45 @@ export class LiveDiffWatcher {
     return document.visibilityState !== "hidden";
   }
 
-  private syncWatch(enabled: boolean): void {
+  private syncWatch(enabled: boolean, resubscribeIfStale = false): void {
     const socket = this.socket;
     if (!socket || socket.readyState !== WebSocket.OPEN) {
       this.watchSent = false;
+      this.watchedEpoch = undefined;
       return;
     }
-    if (enabled === this.watchSent) return;
-    socket.send(JSON.stringify({ type: "diff.watch", enabled }));
-    this.watchSent = enabled;
+    if (!enabled) {
+      if (!this.watchSent) return;
+      this.sendWatch(socket, false);
+      this.watchSent = false;
+      this.watchedEpoch = undefined;
+      return;
+    }
+    const epoch = this.options.currentMandateEpoch();
+    if (!this.watchSent) {
+      if (!this.sendWatch(socket, true)) return;
+      this.watchSent = true;
+      this.watchedEpoch = epoch;
+      return;
+    }
+    if (resubscribeIfStale && epoch !== undefined && this.watchedEpoch !== epoch) {
+      if (!this.sendWatch(socket, false)) return;
+      if (!this.sendWatch(socket, true)) return;
+      this.watchedEpoch = epoch;
+    } else if (this.watchedEpoch === undefined && epoch !== undefined) {
+      this.watchedEpoch = epoch;
+    }
+  }
+
+  private sendWatch(socket: WebSocket, enabled: boolean): boolean {
+    try {
+      socket.send(JSON.stringify({ type: "diff.watch", enabled }));
+      return true;
+    } catch {
+      this.watchSent = false;
+      this.watchedEpoch = undefined;
+      return false;
+    }
   }
 
   private requestRefresh(): void {

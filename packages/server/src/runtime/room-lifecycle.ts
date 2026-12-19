@@ -106,6 +106,8 @@ export class RoomLifecycle {
   async setRoomArchived(roomId: string, archived: boolean): Promise<RoomRecord> {
     return this.core.queue.run(roomId, () => {
       const room = this.core.getRoom(roomId);
+      if (this.core.isClosing()) conflict("The daemon is closing");
+      if (this.core.maintenance.has(roomId)) conflict("Room maintenance is in progress");
       if ((room.archivedAt != null) === archived) return room;
       if (archived) {
         this.core.available(room);
@@ -330,7 +332,7 @@ export class RoomLifecycle {
           ...(mainline && { mainline }),
           separateTaskPath: last.separateTaskPath || (last.worktreePath || prepared.job ? true : undefined),
           ...(pending && { taskBranch: last.taskBranch, lastAuditedTreeSha: last.lastAuditedTreeSha,
-            finalCommitSha: last.finalCommitSha, deliveryTarget: last.deliveryTarget }),
+            baseCommitSha: last.baseCommitSha, finalCommitSha: last.finalCommitSha, deliveryTarget: last.deliveryTarget }),
         }, system("work_progress", "已结束主任务，聊天和工作树已保留。", {
           stage: "ended", taskSourceEventId: input.taskSourceEventId, taskBranch: last.taskBranch,
           worktreePath: last.worktreePath, target: prepared.org.target,

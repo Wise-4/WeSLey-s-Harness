@@ -10,6 +10,7 @@ export type DiffView = "unified" | "split";
 interface ReviewDraft {
   byAnchor: ReadonlyMap<string, DiffComment>;
   editing?: DiffComment;
+  editingBlocked?: boolean;
   setEditing(comment?: DiffComment): void;
   save(comment: DiffComment): void;
   remove(id: string): void;
@@ -34,7 +35,8 @@ function CommentRow({ review, id }: { review: ReviewDraft; id: string }) {
     <div className="mh-diff-comment-head">
       <code title={position}>{position}</code>
       {!editing && comment && (review.canEdit?.(id) ?? true) && <>
-        <button type="button" className="icon-button" aria-label={`编辑批注 ${position}`} disabled={review.pending} onClick={() => review.setEditing(comment)}><Pencil size={13} /></button>
+        <button type="button" className="icon-button" aria-label={`编辑批注 ${position}`} disabled={review.pending || review.editingBlocked}
+          onClick={() => review.setEditing(comment)}><Pencil size={13} /></button>
         <button type="button" className="icon-button" aria-label={`删除批注 ${position}`} disabled={review.pending} onClick={() => review.remove(id)}><Trash2 size={13} /></button>
       </>}
     </div>
@@ -98,7 +100,7 @@ export function PatchView({ file, view, headers, review }: { file: PatchFile; vi
     const label = `${comment ? editable ? "编辑" : "查看" : "添加"}批注 ${anchor.path} ${diffSideLabel(anchor.side)}第 ${anchor.line} 行`;
     return <button type="button" className="mh-inspector-line-number mh-diff-gutter"
       aria-label={label} title={label} data-commented={!!comment || active === id || undefined}
-      disabled={!editable || review.pending}
+      disabled={!editable || review.pending || review.editingBlocked}
       onClick={() => review.setEditing(comment ?? { anchor, body: "" })}>{number}</button>;
   }
 
@@ -170,6 +172,14 @@ export function usePersistentDiffReview(roomId: string, version: DiffReviewVersi
     });
   }
 
+  function saveEditing(target: { version: string; comment: DiffComment; note?: DiffReviewNote }) {
+    if (target.note) {
+      mutate(path + "/" + target.note.id, { method: "PATCH", body: { body: target.comment.body, revision: target.note.revision } }, () => setEditing(undefined));
+    } else {
+      mutate(path, { body: { version: target.version, anchor: target.comment.anchor, body: target.comment.body } }, () => setEditing(undefined));
+    }
+  }
+
   function remove({ id, revision }: DiffReviewNote) {
     mutate(path + "/" + id, { method: "DELETE", body: { revision } });
   }
@@ -177,22 +187,28 @@ export function usePersistentDiffReview(roomId: string, version: DiffReviewVersi
   const draft: ReviewDraft | undefined = versionId && enabled ? {
     byAnchor,
     editing: editing?.version === versionId ? editing.comment : undefined,
+    editingBlocked: !!editing && editing.version !== versionId && !!editing.comment.body.trim(),
     setEditing: (comment) => setEditing(comment && { version: versionId, comment,
       note: editing?.version === versionId && diffAnchorKey(editing.comment.anchor) === diffAnchorKey(comment.anchor)
         ? editing.note : byAnchor.get(diffAnchorKey(comment.anchor)) }),
-    save: ({ anchor, body }) => {
-      const note = editing?.note;
-      if (note) mutate(path + "/" + note.id, { method: "PATCH", body: { body, revision: note.revision } }, () => setEditing(undefined));
-      else mutate(path, { body: { version: versionId, anchor, body } }, () => setEditing(undefined));
-    },
+    save: (comment) => saveEditing(editing && editing.version === versionId
+      ? { ...editing, comment } : { version: versionId, comment, note: byAnchor.get(diffAnchorKey(comment.anchor)) }),
     remove: (id) => remove(byAnchor.get(id)!),
     canEdit: (id) => !byAnchor.get(id)?.dispatchEventId,
     bodyLimit: diffReviewBodyLimit,
     pending,
   } : undefined;
 
+  // 版本切换时保留草稿及原始版本号，避免静默清空或写进新版本。
+  const staleEditing = enabled && editing && editing.version !== versionId ? editing : undefined;
+  const staleDraft = staleEditing ? {
+    version: staleEditing.version,
+    comment: staleEditing.comment,
+    discard: () => setEditing(undefined),
+  } : undefined;
+
   return {
-    notes, draft, pending, remove, error: mutationError || loadError,
+    notes, draft, staleDraft, pending, remove, error: mutationError || loadError,
     dispatch: (selected: DiffReviewNote[]) => mutate(path + "/dispatch", { body: {
       version: versionId, notes: selected.map(({ id, revision }) => ({ id, revision })),
     } }),
@@ -209,12 +225,14 @@ export function PersistentDiffReview({ review, version, files, taskBranch, busy,
   busy: boolean;
   onLocateEvent(id: number): void;
 }) {
-  if (!review.notes.length && !review.error) return null;
+  if (!review.notes.length && !review.error && !review.staleDraft) return null;
   const ready = review.notes.filter((note) => note.version === version?.id && !note.dispatchEventId);
   const batch = ready.slice(0, diffReviewBatchLimit);
   const available = !archived && !!version?.dispatchable && !busy && !review.pending;
   const open = review.notes.filter((note) => !note.resolvedHead);
   const resolved = review.notes.filter((note) => note.resolvedHead);
+  const stale = review.staleDraft;
+  const stalePosition = stale ? `${stale.comment.anchor.path} · ${diffSideLabel(stale.comment.anchor.side)}第 ${stale.comment.anchor.line} 行` : "";
 
   function item(note: DiffReviewNote) {
     const position = `${note.anchor.path} · ${diffSideLabel(note.anchor.side)}第 ${note.anchor.line} 行`;
@@ -252,6 +270,20 @@ export function PersistentDiffReview({ review, version, files, taskBranch, busy,
     </div>
     {archived ? <small>请先点击「恢复房间」后交办整改。</small> : batch.length > 0 && !version?.dispatchable && <small>任务通过验收后可交办当前版本的批注。</small>}
     {review.error && <p className="mh-inspector-error" role="alert">{review.error}</p>}
+    {stale && <div className="mh-diff-comment mh-diff-review-note" data-stale="true">
+      <div className="mh-diff-comment-head"><code title={stalePosition}>{stalePosition}</code><small>旧版本 {stale.version.slice(0, 8)}</small></div>
+      <textarea className="field" aria-label={`旧版本未保存的行内批注 ${stalePosition}`} rows={2} readOnly
+        value={stale.comment.body} onFocus={(event) => event.currentTarget.select()} />
+      <div className="mh-diff-comment-actions">
+        <button type="button" className="button secondary" disabled={!stale.comment.body.trim()}
+          onClick={() => {
+            const clipboard: Clipboard | undefined = navigator.clipboard;
+            if (clipboard) void clipboard.writeText(stale.comment.body).catch(() => undefined);
+          }}>复制批注</button>
+        <button type="button" className="button secondary" onClick={stale.discard}>放弃</button>
+      </div>
+      <small>当前 Diff 已更新，旧稿不会提交到新版本。</small>
+    </div>}
     {open.map(item)}
     {resolved.length > 0 && <details><summary>{resolved.length} 条已核销</summary>{resolved.map(item)}</details>}
   </section>;

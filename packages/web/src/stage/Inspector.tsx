@@ -127,8 +127,8 @@ function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, o
   const [branch, setBranch] = useState<string>();
   const [branches, setBranches] = useState<LocalBranches>();
   const [branchesError, setBranchesError] = useState("");
-  const [remote, setRemote] = useState<{ source: DiffSourceKind; ref?: string; taskStamp?: string; project?: string; value: DiffSourceResult }>();
-  const [remoteError, setRemoteError] = useState("");
+  const [remote, setRemote] = useState<{ source: DiffSourceKind; ref?: string; taskStamp?: string; taskDiffGeneration?: number; project?: string;
+    value?: DiffSourceResult; error?: string }>();
   const [remoteLoading, setRemoteLoading] = useState(false);
   const [remoteAttempt, setRemoteAttempt] = useState(0);
   function changeProject(project: string) {
@@ -136,17 +136,24 @@ function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, o
     setBranches(undefined);
     setBranch(undefined);
     setRemote(undefined);
-    setRemoteError("");
   }
   const taskDiff = room.diff && "patch" in room.diff ? room.diff : undefined;
   const taskError = room.diff && "error" in room.diff ? room.diff.error : undefined;
-  const taskVersionId = taskDiff?.review?.id;
-  const taskStamp = [archived, task.taskBranch, task.mandateEpoch, task.finalCommitSha, room.status, room.hasActiveJob, taskVersionId].join(":");
-  const requestTaskStamp = source === "task" ? taskStamp : undefined;
+  const taskDiffRef = useRef<typeof taskDiff>(undefined);
+  const taskDiffGenerationRef = useRef(0);
+  if (taskDiffRef.current !== taskDiff) {
+    if (taskDiff) taskDiffGenerationRef.current += 1;
+    taskDiffRef.current = taskDiff;
+  }
+  const taskDiffGeneration = taskDiffGenerationRef.current;
+  const taskIdentity = [archived, task.taskBranch, task.worktreePath, task.baseCommitSha, task.mandateEpoch, task.finalCommitSha,
+    room.status, room.hasActiveJob].join(":");
+  const requestTaskStamp = source === "task" ? taskIdentity : undefined;
   const remoteMatches = remote?.source === source && remote.taskStamp === requestTaskStamp && (source !== "branch" || remote.ref === branch) &&
-    (source === "task" || remote.project === projectRoot);
+    (source === "task" || remote.project === projectRoot) &&
+    (source !== "task" || remote.taskDiffGeneration === taskDiffGeneration);
   const activeDiff = remoteMatches ? remote.value : source === "task" ? taskDiff : undefined;
-  const activeError = remoteError || (source === "task" && !remoteMatches ? taskError : undefined);
+  const activeError = remoteMatches ? remote.error : source === "task" ? taskError : undefined;
   const version = source === "task" && !activeError ? activeDiff?.review : undefined;
   const reviewRefresh = [task.mandateEpoch, task.finalCommitSha, room.status, remoteAttempt].join(":");
   const persistentReview = usePersistentDiffReview(room.id, version, tab === "diff", reviewRefresh);
@@ -184,34 +191,37 @@ function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, o
   }, [source, branch, branches]);
 
   useEffect(() => {
-    if (tab !== "diff") return;
-    if ((source === "task" && (!hasTask || taskVersionId)) || (source === "branch" && !branch)) {
+    if (tab !== "diff") {
+      setRemoteLoading(false);
+      return;
+    }
+    if ((source === "task" && !hasTask) || (source === "branch" && !branch)) {
       setRemote(undefined);
-      setRemoteError("");
       setRemoteLoading(false);
       return;
     }
     const controller = new AbortController();
+    const requestStamp = requestTaskStamp;
+    const requestGeneration = taskDiffGeneration;
     setRemoteLoading(true);
-    setRemoteError("");
+    setRemote((current) => current?.error !== undefined ? undefined : current);
     const query = new URLSearchParams({ source });
     if (source === "branch" && branch) query.set("ref", branch);
     if (source !== "task" && projectRoot) query.set("project", projectRoot);
     void api<DiffSourceResult>(roomPath(room.id) + "/diffs?" + query, { signal: controller.signal })
       .then((value) => {
-        if (!controller.signal.aborted) setRemote({ source, ref: branch, taskStamp: requestTaskStamp, project: projectRoot, value });
+        if (!controller.signal.aborted) setRemote({ source, ref: branch, taskStamp: requestStamp, taskDiffGeneration: requestGeneration, project: projectRoot, value });
       })
       .catch((error: unknown) => {
         if (!controller.signal.aborted) {
-          setRemote(undefined);
-          setRemoteError(errorText(error));
+          setRemote({ source, ref: branch, taskStamp: requestStamp, taskDiffGeneration: requestGeneration, project: projectRoot, error: errorText(error) });
         }
       })
       .finally(() => {
         if (!controller.signal.aborted) setRemoteLoading(false);
       });
     return () => controller.abort();
-  }, [room.id, tab, source, branch, hasTask, taskVersionId, requestTaskStamp, remoteAttempt, projectRoot]);
+  }, [room.id, tab, source, branch, hasTask, requestTaskStamp, remoteAttempt, projectRoot]);
 
   useLayoutEffect(() => {
     if (scroller.current) scroller.current.scrollTop = tab === "progress" ? positions.current[section] : 0;
@@ -289,10 +299,7 @@ function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, o
           review={source === "task" && !archived ? persistentReview.draft : undefined} sourcePicker={<DiffSourcePicker source={source} onSourceChange={setSource} hasTask={hasTask}
             projects={projects} projectRoot={projectRoot} onProjectChange={changeProject}
             branches={branches} branch={branch} onBranchChange={setBranch} branchesError={branchesError}
-            loading={remoteLoading} onRefresh={() => {
-              setRemoteAttempt((attempt) => attempt + 1);
-              if (source === "task" && taskVersionId) onRestored?.();
-            }} />}>
+            loading={remoteLoading && !activeDiff} onRefresh={() => setRemoteAttempt((attempt) => attempt + 1)} />}>
           <section className="mh-stage-delivery" aria-label="本地交付">
             {(task.taskBranch || task.finalCommitSha || task.setup) && <div className="mh-stage-delivery-meta">
               <span>任务交付</span>

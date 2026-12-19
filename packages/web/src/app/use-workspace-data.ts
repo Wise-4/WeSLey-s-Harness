@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import type { RoleProfile } from "@myharness/shared";
 import { api, errorText, workspacePath, workspaceRooms } from "../shared/api.js";
 import { mergeRoomActivity, savedSelection, type ObservedActivity, type RoomLists, type Selection } from "./app-model.js";
@@ -7,7 +7,13 @@ import type { RolePreset, RoomSummary, Workspace } from "../shared/types.js";
 export function useWorkspaceData() {
   const [selection, setSelection] = useState<Selection>(savedSelection);
   const [archiveWorkspace, setArchiveWorkspace] = useState<string | undefined>(selection.archived ? selection.workspaceId : undefined);
-  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
+  const [workspaces, setWorkspaceState] = useState<Workspace[]>([]);
+  const workspaceRevision = useRef(0);
+  const catalogRefresh = useRef<{ controller: AbortController } | undefined>(undefined);
+  const setWorkspaces = useCallback<Dispatch<SetStateAction<Workspace[]>>>((update) => {
+    workspaceRevision.current++;
+    setWorkspaceState(update);
+  }, []);
   const [removedWorkspaces, setRemovedWorkspaces] = useState<Workspace[]>([]);
   const [roles, setRoles] = useState<RoleProfile[]>([]);
   const [presets, setPresets] = useState<RolePreset[]>([]);
@@ -38,18 +44,29 @@ export function useWorkspaceData() {
       setCatalogAttempt((value) => value + 1);
       return;
     }
+    catalogRefresh.current?.controller.abort();
+    const controller = new AbortController();
+    catalogRefresh.current = { controller };
+    const revision = workspaceRevision.current;
     try {
-      setWorkspaces(await api<Workspace[]>("/workspaces"));
+      const latest = await api<Workspace[]>("/workspaces", { signal: controller.signal });
+      if (controller.signal.aborted || catalogRefresh.current?.controller !== controller || workspaceRevision.current !== revision) return;
+      setWorkspaceState(latest);
     } catch {
-      // Keep the current catalog while the daemon is unreachable.
+      // 守护进程不可达或请求已被新请求替代时保留当前目录。
+    } finally {
+      if (catalogRefresh.current?.controller === controller) catalogRefresh.current = undefined;
     }
   });
 
   const onWorkspaceRoomsChanged = useEffectEvent((workspace: string, room: string, action?: string) => {
     if (action === "deleted" && room) {
       workspaceActivity.current.delete(room);
-      setRoomLists((current) => current?.workspaceId === workspace && current.rooms.some(({ id }) => id === room)
-        ? { ...current, rooms: current.rooms.filter(({ id }) => id !== room) } : current);
+      if (workspace === workspaceId) {
+        roomListRevision.current++;
+        setRoomLists((current) => current?.workspaceId === workspace && current.rooms.some(({ id }) => id === room)
+          ? { ...current, rooms: current.rooms.filter(({ id }) => id !== room) } : current);
+      }
     }
     if (workspace !== workspaceId) return;
     setRoomsAttempt((value) => value + 1);
@@ -57,18 +74,25 @@ export function useWorkspaceData() {
 
   useEffect(() => {
     const controller = new AbortController();
+    const revision = workspaceRevision.current;
     setCatalogError("");
     void Promise.all([
       api<Workspace[]>("/workspaces", { signal: controller.signal }),
       api<RoleProfile[]>("/roles", { signal: controller.signal }),
     ]).then(([spaces, profiles]) => {
-      setWorkspaces(spaces);
+      if (controller.signal.aborted) return;
+      if (workspaceRevision.current === revision) setWorkspaceState(spaces);
       setRoles(profiles);
       setCatalogReady(true);
     }).catch((error: unknown) => { if (!controller.signal.aborted) setCatalogError(errorText(error)); });
     void api<RolePreset[]>("/roles/presets", { signal: controller.signal }).then(setPresets).catch(() => {});
     return () => controller.abort();
   }, [catalogAttempt]);
+
+  useEffect(() => () => {
+    catalogRefresh.current?.controller.abort();
+    catalogRefresh.current = undefined;
+  }, []);
 
   useEffect(() => {
     const restore = () => {

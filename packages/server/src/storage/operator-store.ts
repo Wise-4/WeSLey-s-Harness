@@ -19,7 +19,8 @@ export class OperatorStore {
   }
 
   roomExists(roomId: string): boolean {
-    return !!this.database.get("SELECT 1 FROM rooms WHERE id = ?", roomId);
+    return !!this.database.get(`SELECT 1 FROM rooms AS r JOIN workspaces AS w ON w.id = r.workspace_id
+      WHERE r.id = ? AND w.deleted_at IS NULL`, roomId);
   }
 
   isVisibleActivity(roomId: string, eventId: number): boolean {
@@ -35,11 +36,15 @@ export class OperatorStore {
   /** MAX merge; returns only cursors that moved forward. */
   mergeReadActivity(cursors: Record<string, number>, updatedAt: number): Record<string, number> {
     const changed: Record<string, number> = {};
-    const upsert = this.database.statement(`INSERT INTO operator_read_activity (room_id, event_id, updated_at) VALUES (?, ?, ?)
+    const upsertVisible = this.database.statement(`INSERT INTO operator_read_activity (room_id, event_id, updated_at)
+      SELECT ?, ?, ? WHERE EXISTS (
+        SELECT 1 FROM rooms AS r JOIN workspaces AS w ON w.id = r.workspace_id
+        WHERE r.id = ? AND w.deleted_at IS NULL
+      )
       ON CONFLICT (room_id) DO UPDATE SET event_id = excluded.event_id, updated_at = excluded.updated_at
       WHERE excluded.event_id > operator_read_activity.event_id`);
     for (const [roomId, eventId] of Object.entries(cursors)) {
-      if (Number(upsert.run(roomId, eventId, updatedAt).changes) > 0) changed[roomId] = eventId;
+      if (Number(upsertVisible.run(roomId, eventId, updatedAt, roomId).changes) > 0) changed[roomId] = eventId;
     }
     return changed;
   }

@@ -256,6 +256,8 @@ export function useRoom(id: string | undefined, watchDiff: boolean, target?: { r
     let disposed = false;
     let synced = false;
     let frames: WsEnvelope[] = [];
+    // 快照或普通补拉期间只保留最新一条适用的失效帧，避免按旧 epoch 丢弃（含 unavailable）。
+    let pendingInvalidation: DiffInvalidatedPayload | undefined;
     let request: AbortController | undefined;
     let historyRequest: AbortController | undefined;
     let contextRequest: AbortController | undefined;
@@ -321,6 +323,8 @@ export function useRoom(id: string | undefined, watchDiff: boolean, target?: { r
         synced = socket?.readyState === WebSocket.OPEN;
         setError("");
         publish();
+        flushInvalidation();
+        liveDiff.sync(true);
         const first = snapshot.events[0];
         if (current.history && (retryContext || (last && snapshot.sync?.mode !== "incremental" && first && first.seq > last.seq + 1))) {
           void refreshContext(current.history, current.events);
@@ -336,6 +340,7 @@ export function useRoom(id: string | undefined, watchDiff: boolean, target?: { r
           current = frames.reduce(roomUpdate, current);
           frames = [];
           publish();
+          flushInvalidation();
         } else if (socket?.readyState === WebSocket.OPEN) {
           window.clearTimeout(scheduled);
           scheduled = window.setTimeout(() => {
@@ -346,7 +351,10 @@ export function useRoom(id: string | undefined, watchDiff: boolean, target?: { r
       }).finally(() => {
         if (request === controller) {
           request = undefined;
-          if (!disposed) liveDiff.sync();
+          if (!disposed) {
+            flushInvalidation();
+            liveDiff.sync();
+          }
         }
       });
     }
@@ -409,13 +417,37 @@ export function useRoom(id: string | undefined, watchDiff: boolean, target?: { r
     }
 
     const liveDiff = new LiveDiffWatcher({
-      isEligible: () => !disposed && watchDiffRef.current && current?.status === "coding" && !!current.taskState.worktreePath,
+      isEligible: () => !disposed && synced && watchDiffRef.current && current?.status === "coding" && !!current.taskState.worktreePath,
       canRefresh: () => !disposed && synced && !request && !!current && current.status === "coding" && !!current.taskState.worktreePath,
       currentMandateEpoch: () => current?.taskState.mandateEpoch,
       refresh: (signal) => refreshDiff(signal),
     });
     liveDiff.start();
     liveDiffRef.current = liveDiff;
+
+    function queueInvalidation(payload: DiffInvalidatedPayload) {
+      const epoch = current?.taskState.mandateEpoch;
+      if (typeof payload.mandateEpoch === "number" && epoch !== undefined && payload.mandateEpoch < epoch) return;
+      pendingInvalidation = payload;
+    }
+
+    function flushInvalidation() {
+      const payload = pendingInvalidation;
+      if (!payload || !synced) return;
+      const epoch = current?.taskState.mandateEpoch;
+      if (typeof payload.mandateEpoch === "number" && epoch !== undefined) {
+        if (payload.mandateEpoch < epoch) {
+          pendingInvalidation = undefined;
+          return;
+        }
+        if (payload.mandateEpoch > epoch) {
+          refreshSoon();
+          return;
+        }
+      }
+      pendingInvalidation = undefined;
+      liveDiff.invalidated(payload);
+    }
 
     function refreshSoon() {
       if (scheduled !== undefined) return;
@@ -436,10 +468,10 @@ export function useRoom(id: string | undefined, watchDiff: boolean, target?: { r
         if (disposed || socket !== client) return;
         delay = 400;
         setConnection("online");
-        liveDiff.sync();
         window.clearTimeout(scheduled);
         scheduled = undefined;
         frames = [];
+        pendingInvalidation = undefined;
         replaceSnapshot(true);
       };
       client.onmessage = ({ data }) => {
@@ -452,7 +484,15 @@ export function useRoom(id: string | undefined, watchDiff: boolean, target?: { r
         }
         if (envelope.roomId !== id) return;
         if (envelope.type === "diff.invalidated") {
-          liveDiff.invalidated(envelope.payload as DiffInvalidatedPayload);
+          const payload = envelope.payload as DiffInvalidatedPayload;
+          if (!synced || request) {
+            queueInvalidation(payload);
+          } else if (typeof payload.mandateEpoch === "number" && current && payload.mandateEpoch > current.taskState.mandateEpoch) {
+            queueInvalidation(payload);
+            refreshSoon();
+          } else {
+            liveDiff.invalidated(payload);
+          }
           return;
         }
         if (!envelope.seq) return;
@@ -484,6 +524,7 @@ export function useRoom(id: string | undefined, watchDiff: boolean, target?: { r
         socket = undefined;
         synced = false;
         frames = [];
+        pendingInvalidation = undefined;
         setTerminalUpdate(undefined);
         setConnection("reconnecting");
         replaceSnapshot(true);
@@ -496,6 +537,7 @@ export function useRoom(id: string | undefined, watchDiff: boolean, target?: { r
       if (disposed) return;
       disposed = true;
       if (save && current) rememberRoom(cache.current, current);
+      pendingInvalidation = undefined;
       refreshRef.current = undefined;
       liveDiff.dispose();
       liveDiffRef.current = undefined;

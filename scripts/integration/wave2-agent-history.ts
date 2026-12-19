@@ -81,7 +81,7 @@ async function fixture(handle: string, root: string) {
         await call("begin_engineering", { acceptance: [currentRequest], reviewerRoleId: roster(prompt).neonRoleId });
       }
     } else if (tools.includes("assign_workers")) {
-      const single = prompt.includes("Start small history task");
+      const single = taskRequest(prompt) === "Start small history task";
       if (!prompt.includes('"stage":"merged"') && !prompt.includes('"workerStage":"merged"')) {
         const files = single ? ["small.txt"] : ["left.txt", "right.txt"];
         await call("assign_workers", { tasks: files.map(file => ({
@@ -191,7 +191,9 @@ console.log("fixture verification output");\n`);
     assert.equal(liveTurn.roleId, astraId);
     assert.equal(liveTurn.requestEventId, source.id);
     const liveNode = live.taskState.organization?.nodes.find(({ id }) => id === liveTurn.nodeId);
-    if (liveNode) assert.equal(liveNode.roleId, astraId);
+    assert(liveNode, "Live Astra turn must reference an organization node");
+    assert.equal(liveNode.roleId, astraId);
+    assert.equal(liveNode.tier, "astra");
     await api(room.path + "/stop", 200, "POST", {});
     const oldPort = daemon.url;
     await daemon.close();
@@ -206,8 +208,9 @@ console.log("fixture verification output");\n`);
     const select = (goal: string): ExecutionNode => nodes.find((node) => node.goal === goal)!;
     const left = select("Write left.txt");
     const right = select("Write right.txt");
-    const astra = nodes.find(({ roleId }) => roleId === astraId)!;
+    const astra = nodes.find(({ roleId }) => roleId === astraId);
     assert(astra);
+    assert.equal(astra.id, liveNode.id);
     assert.equal(left.roleId, right.roleId);
     const leftHistory = await history(room.path, workerId, "task", { nodeId: left.id });
     assert.deepEqual(leftHistory.entries.map(({ kind }) => kind), ["agent_artifact", "agent_message", "agent_assigned"]);
@@ -224,10 +227,30 @@ console.log("fixture verification output");\n`);
     assert.equal((await detail(rightHistory.entries.find(({ kind }) => kind === "agent_message")!.id)).text, "right worker response");
     const astraRoomHistory = await history(room.path, astraId, "room");
     const astraTaskHistory = await history(room.path, astraId, "task", { nodeId: astra.id });
-    const astraHistory = [...astraRoomHistory.entries, ...astraTaskHistory.entries];
-    assert(astraHistory.some(({ stopReason, preview }) => stopReason === "cancelled" && preview?.includes("before operator stop")));
-    assert(astraHistory.some(({ preview }) => preview === "Astra resumed the same task"));
-    const verification = astraTaskHistory.entries.find(({ kind }) => kind === "test_result")!;
+    const cancelledIn = (entries: typeof astraRoomHistory.entries, scope: string) => {
+      const entry = entries.find(({ stopReason, preview }) => stopReason === "cancelled" && preview?.includes("before operator stop"));
+      assert(entry, `${scope} history must retain the cancelled Astra turn`);
+      assert.equal(entry.nodeId, astra.id);
+      return entry;
+    };
+    const resumedIn = (entries: typeof astraRoomHistory.entries, scope: string) => {
+      const entry = entries.find(({ preview }) => preview === "Astra resumed the same task");
+      assert(entry, `${scope} history must retain the resumed Astra turn`);
+      assert.equal(entry.nodeId, astra.id);
+      return entry;
+    };
+    const roomCancelled = cancelledIn(astraRoomHistory.entries, "room");
+    const taskCancelled = cancelledIn(astraTaskHistory.entries, "task");
+    const roomResumed = resumedIn(astraRoomHistory.entries, "room");
+    const taskResumed = resumedIn(astraTaskHistory.entries, "task");
+    assert.equal(roomCancelled.id, taskCancelled.id);
+    assert.equal(roomResumed.id, taskResumed.id);
+    const roomVerification = astraRoomHistory.entries.find(({ kind }) => kind === "test_result");
+    const verification = astraTaskHistory.entries.find(({ kind }) => kind === "test_result");
+    assert(roomVerification, "Room history must retain the verification result");
+    assert(verification, "Task history must retain the verification result");
+    assert.equal(roomVerification.id, verification.id);
+    assert.equal(verification.nodeId, astra.id);
     assert.equal(verification.exitCode, 0);
     assert(astraTaskHistory.entries.some(({ id }) => id === verification.id));
     assert((await detail(verification.id)).text?.includes("fixture verification output"));

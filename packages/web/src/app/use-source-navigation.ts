@@ -38,15 +38,33 @@ export function useSourceNavigation(deps: SourceNavigationDependencies) {
     setMemoryOpen, setStageRequest, setAlert } = deps;
   const [sourceReturn, setSourceReturn] = useState<SourceReturn>();
   const sourceRequest = useRef<AbortController | undefined>(undefined);
+  const sourceRequestTarget = useRef<{ workspaceId: string; roomId?: string } | undefined>(undefined);
 
-  useEffect(() => () => sourceRequest.current?.abort(), []);
+  useEffect(() => () => {
+    sourceRequest.current?.abort();
+    sourceRequestTarget.current = undefined;
+  }, []);
 
   function selectRoom(next: Selection) {
     sourceRequest.current?.abort();
+    sourceRequest.current = undefined;
+    sourceRequestTarget.current = undefined;
     setSourceReturn(undefined);
     setFocusedSource(undefined);
     setHistoryTarget(undefined);
     setSelection(next);
+  }
+
+  function discardRoom(targetWorkspace: string, targetRoom: string) {
+    const target = sourceRequestTarget.current;
+    if (target && target.workspaceId === targetWorkspace && (!target.roomId || target.roomId === targetRoom)) {
+      sourceRequest.current?.abort();
+      sourceRequest.current = undefined;
+      sourceRequestTarget.current = undefined;
+    }
+    setSourceReturn((current) => current && current.workspaceId === targetWorkspace && current.roomId === targetRoom ? undefined : current);
+    setFocusedSource((current) => current && current.workspaceId === targetWorkspace && current.roomId === targetRoom ? undefined : current);
+    setHistoryTarget((current) => current && current.roomId === targetRoom ? undefined : current);
   }
 
   function openRoomNotice({ workspaceId: targetWorkspace, roomId: targetRoom }: { workspaceId: string; roomId: string }) {
@@ -77,6 +95,7 @@ export function useSourceNavigation(deps: SourceNavigationDependencies) {
     sourceRequest.current?.abort();
     const controller = new AbortController();
     sourceRequest.current = controller;
+    sourceRequestTarget.current = { workspaceId: target, roomId: hit.roomId };
     const signal = callerSignal ? AbortSignal.any([controller.signal, callerSignal]) : controller.signal;
     try {
       const event = await api<RoomEvent>(`${workspacePath(target)}/events/${id}`, { signal });
@@ -84,6 +103,7 @@ export function useSourceNavigation(deps: SourceNavigationDependencies) {
       if (event.id !== id || event.workspaceId !== target || (hit.roomId && event.roomId !== hit.roomId)) {
         throw new Error("原话与该记忆的房间信息不一致。");
       }
+      if (sourceRequest.current === controller) sourceRequestTarget.current = { workspaceId: target, roomId: event.roomId };
       if (!workspaces.some((item) => item.id === target)) {
         const latest = await api<Workspace[]>("/workspaces", { signal });
         if (signal.aborted) return;
@@ -107,7 +127,10 @@ export function useSourceNavigation(deps: SourceNavigationDependencies) {
       if (error instanceof ApiError && error.status === 404) throw new Error("来源工作区中找不到这条原话。");
       throw error;
     } finally {
-      if (sourceRequest.current === controller) sourceRequest.current = undefined;
+      if (sourceRequest.current === controller) {
+        sourceRequest.current = undefined;
+        sourceRequestTarget.current = undefined;
+      }
     }
   }, [workspaceId, workspace?.name, roomId, selectedArchived, documentTitle, workspaces, rooms, wide, recordsOpen]);
 
@@ -129,6 +152,8 @@ export function useSourceNavigation(deps: SourceNavigationDependencies) {
 
   function locateEvent(targetRoomId: string, id: number) {
     sourceRequest.current?.abort();
+    sourceRequest.current = undefined;
+    sourceRequestTarget.current = undefined;
     setFocusedSource(undefined);
     setHistoryTarget({ roomId: targetRoomId, id });
     if (!wide) setInspector(false);
@@ -139,7 +164,7 @@ export function useSourceNavigation(deps: SourceNavigationDependencies) {
   }, [source, selectedArchived]);
 
   return {
-    sourceReturn, selectRoom, openRoomNotice, openRoomSearchResult,
+    sourceReturn, selectRoom, discardRoom, openRoomNotice, openRoomSearchResult,
     toggleArchives, openMemorySource, openMemoryBadge, returnFromSource, locateEvent,
   };
 }

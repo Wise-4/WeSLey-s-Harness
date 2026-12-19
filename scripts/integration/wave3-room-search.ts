@@ -419,6 +419,29 @@ async function verify() {
     assert.equal(await anchor.count(), 0);
     assert.deepEqual(historyCalls.slice(priorCalls).map(url => new URL(url).searchParams.get("aroundId")),
       [oldEventId, middle, middle].map(String));
+    const doomedTitle = "RemoteDeletedSearchTarget";
+    const doomed = await request<RoomRecord>(roomsPath, { method: "POST", status: 201, body: { title: doomedTitle } });
+    await searchToggle.click();
+    await searchBox.fill(doomedTitle);
+    await hits.getByText(doomedTitle).waitFor();
+    const doomedSocket = page.waitForEvent("websocket", socket => new URL(socket.url()).searchParams.get("roomId") === doomed.id);
+    await hits.getByText(doomedTitle).click();
+    const socket = await doomedSocket;
+    const socketClosed = new Promise<void>(resolve => socket.on("close", () => resolve()));
+    await heading(doomedTitle).waitFor();
+    assert.equal(new URL(page.url()).searchParams.get("room"), doomed.id);
+    await request(roomPath(doomed.id), { method: "DELETE" });
+    await Promise.race([
+      socketClosed,
+      delay(8000, undefined, { ref: false }).then(() => assert.fail("旧房间 WebSocket 未在删除后关闭")),
+    ]);
+    await page.waitForFunction((deletedId) => {
+      const room = new URL(location.href).searchParams.get("room");
+      return !!room && room !== deletedId;
+    }, doomed.id);
+    const nextRoomId = new URL(page.url()).searchParams.get("room")!;
+    assert((await ids()).has(nextRoomId));
+    assert.equal(await heading(doomedTitle).count(), 0);
     console.log("Chromium: direct cancellation, explicit retry, no Worker, archive visibility, restore, pagination, stale request, title search, single-window jumps to archived full text, adjacent records and latest passed.");
   } finally {
     try { await browser?.close(); }

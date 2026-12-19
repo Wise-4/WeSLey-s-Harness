@@ -32,10 +32,10 @@ export class AttentionRouter {
 
   private attention(room: RoomRecord, event: RoomEvent | undefined, notice: RoomActivityUpdate["notice"]): AttentionLevel {
     if (notice === "approval" || notice === "failure" || notice === "reply_failed" ||
-        room.status === "needs_check" || room.status === "awaiting_approval" ||
+        room.status === "needs_check" || room.status === "awaiting_approval" || room.status === "interrupted_on_restart" ||
         !!room.taskState.organization?.decision ||
-        (!event && (room.taskState.mainline?.proposal?.status === "open" ||
-          room.taskState.mainline?.pendingConditional?.status === "blocked"))) return "P0";
+        room.taskState.mainline?.proposal?.status === "open" ||
+        room.taskState.mainline?.pendingConditional?.status === "blocked") return "P0";
     if (notice === "delivery" || notice === "completed" || event?.kind === "briefing") return "P1";
     return "P2";
   }

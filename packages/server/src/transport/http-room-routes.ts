@@ -68,8 +68,8 @@ async function handleRoomFileRead(
   response.once("close", cancel);
   try {
     const projectParam = url.searchParams.get("project") ?? undefined;
-    const room = runtime.store.rooms.getRoom(id)!;
-    const workspace = runtime.store.workspaces.getWorkspace(room.workspaceId)!;
+    const room = runtime.getRoom(id);
+    const workspace = runtime.projectWorkspace(room);
     let root: string;
     let result;
     if (query !== null && !projectParam && source === "repo") {

@@ -125,6 +125,14 @@ export interface SessionIdentity {
   permittedMcpTools: string[];
 }
 
+// 无团队时只认 Astra 句柄；已配置团队沿用双角色，子代理不继承私人指令。
+export function receivesLeadInstructions(role: Pick<RoleProfile, "id" | "handle">, team: TaskState["team"],
+  tier: SessionIdentity["tier"]): boolean {
+  if (tier === "astra") return true;
+  if (tier !== "direct") return false;
+  return team ? role.id === team.astraRoleId || role.id === team.neonRoleId : role.handle === "astra";
+}
+
 export interface AcquiredTurn {
   job: Job;
   role: RoleProfile;
@@ -201,9 +209,7 @@ export async function acquireTurnLease(deps: AcquireTurnDeps, request: AcquireTu
     tier === "direct" && !!options.dialogueSession && (!!job.handoff || historyScope(text)==="all"));
   if (job.handoff && (!owner || mode!=="readonly" || tier!=="direct")) throw new Error("Only the current lead can read task history");
   const operator = deps.store.workspaces.operatorInstructions();
-  const lead = tier === "astra" || tier === "direct" && (state.team
-    ? role.id === state.team.neonRoleId || role.id === state.team.astraRoleId
-    : role.handle === "neon" || role.handle === "astra");
+  const lead = receivesLeadInstructions(role, state.team, tier);
   const personal = (operator.scope === "all" || lead) ? operator.text : "";
   const { model, effort, speedTier } = acpConfig(role, settings?.override);
   const route = options.dialogueSession ? JSON.stringify([model, effort, speedTier]) :

@@ -1,7 +1,8 @@
-import { existsSync, watch, type FSWatcher } from "node:fs";
+import { statSync, watch, type FSWatcher } from "node:fs";
 import type { WsEnvelope } from "@myharness/shared";
-import { WebSocket } from "ws";
+import type { RawData, WebSocket } from "ws";
 import type { RoomRuntime } from "../runtime/room-runtime.js";
+import { sendFrame } from "./ws-send.js";
 
 const coalesceMs = 200;
 
@@ -27,14 +28,22 @@ function signature(path: string, epoch: number): string {
   return `${path}\0${epoch}`;
 }
 
+function directoryAvailable(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 export class DiffWatchHub {
   private readonly rooms = new Map<string, RoomWatch>();
   private closed = false;
 
   constructor(private readonly runtime: Pick<RoomRuntime, "getRoom">) {}
 
-  listen(roomId: string, client: WebSocket): void {
-    client.on("message", (data, isBinary) => {
+  listen(roomId: string, client: WebSocket): () => void {
+    const onMessage = (data: RawData, isBinary: boolean) => {
       if (isBinary) return;
       const text = Array.isArray(data) ? Buffer.concat(data).toString("utf8")
         : data instanceof ArrayBuffer ? Buffer.from(data).toString("utf8") : data.toString("utf8");
@@ -45,7 +54,12 @@ export class DiffWatchHub {
       if (input.type !== "diff.watch" || typeof input.enabled !== "boolean") return;
       if (input.enabled) this.subscribe(roomId, client);
       else this.unsubscribe(roomId, client);
-    });
+    };
+    client.on("message", onMessage);
+    return () => {
+      client.off("message", onMessage);
+      this.unsubscribe(roomId, client);
+    };
   }
 
   subscribe(roomId: string, client: WebSocket): void {
@@ -119,7 +133,7 @@ export class DiffWatchHub {
     let watcher: FSWatcher;
     try {
       watcher = watch(path, { recursive: true }, (_event, filename) => {
-        this.onEvent(roomId, state, watcher, path, filename);
+        this.onEvent(roomId, state, watcher, filename);
       });
     } catch {
       state.failedSignature = signature(path, epoch);
@@ -134,15 +148,11 @@ export class DiffWatchHub {
     this.send(roomId, state, epoch);
   }
 
-  private onEvent(roomId: string, state: RoomWatch, watcher: FSWatcher, path: string,
+  private onEvent(roomId: string, state: RoomWatch, watcher: FSWatcher,
     filename: string | Buffer | null): void {
     if (state.watcher !== watcher) return;
     const name = filename === null ? null : Buffer.isBuffer(filename) ? filename.toString("utf8") : filename;
     if (name !== null && isGitMetadata(name)) return;
-    if (name === null && !existsSync(path)) {
-      this.fail(roomId, state, watcher);
-      return;
-    }
     if (state.timer) return;
     state.timer = setTimeout(() => {
       state.timer = undefined;
@@ -155,6 +165,11 @@ export class DiffWatchHub {
       }
       if (target.path !== state.path) {
         this.sync(roomId, state);
+        return;
+      }
+      // 合并后再检查目录，避免逐事件同步 I/O；filename 非空时根目录也可能已经丢失。
+      if (!directoryAvailable(target.path)) {
+        this.fail(roomId, state, watcher);
         return;
       }
       state.epoch = target.epoch;
@@ -200,16 +215,11 @@ export class DiffWatchHub {
 
   private send(roomId: string, state: RoomWatch, mandateEpoch: number, unavailable = false): void {
     const frame = this.frame(roomId, mandateEpoch, unavailable);
-    for (const client of state.clients) this.sendFrame(client, frame);
+    for (const client of state.clients) sendFrame(client, frame);
   }
 
   private sendTo(roomId: string, client: WebSocket, mandateEpoch: number, unavailable = false): void {
-    this.sendFrame(client, this.frame(roomId, mandateEpoch, unavailable));
-  }
-
-  private sendFrame(client: WebSocket, frame: string): void {
-    if (client.readyState !== WebSocket.OPEN) return;
-    try { client.send(frame); } catch { /* Socket error/close handlers remove stale clients. */ }
+    sendFrame(client, this.frame(roomId, mandateEpoch, unavailable));
   }
 
   private frame(roomId: string, mandateEpoch: number, unavailable: boolean): string {

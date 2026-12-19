@@ -52,47 +52,99 @@ export function useOperatorState() {
   const [teamRevision, setTeamRevision] = useState(0);
   const [ready, setReady] = useState(false);
   const readActivityRef = useRef(readActivity);
+  const confirmedReadsRef = useRef<Record<string, number>>({});
+  const legacyReadsRef = useRef<Record<string, number>>(readActivity);
   const teamRevisionRef = useRef(0);
   const readyRef = useRef(false);
   const migratedRef = useRef(false);
   const pendingReadsRef = useRef<Record<string, number>>({});
   const flushingRef = useRef(false);
+  const flushAgainRef = useRef(false);
   const refreshChainRef = useRef<Promise<void>>(Promise.resolve());
+
+  const syncReadActivity = useCallback(() => {
+    const next = mergeReadActivity(mergeReadActivity(confirmedReadsRef.current, legacyReadsRef.current), pendingReadsRef.current);
+    if (next === readActivityRef.current) return;
+    readActivityRef.current = next;
+    setReadActivity(next);
+  }, []);
+
+  const applyConfirmed = useCallback((incoming?: Record<string, number>) => {
+    const confirmed = mergeReadActivity(confirmedReadsRef.current, incoming);
+    let changed = false;
+    if (confirmed !== confirmedReadsRef.current) {
+      confirmedReadsRef.current = confirmed;
+      changed = true;
+    }
+    for (const roomId of Object.keys(pendingReadsRef.current)) {
+      if (pendingReadsRef.current[roomId]! <= (confirmedReadsRef.current[roomId] ?? 0)) {
+        delete pendingReadsRef.current[roomId];
+        changed = true;
+      }
+    }
+    if (changed) syncReadActivity();
+  }, [syncReadActivity]);
 
   const applyChange = useCallback((change: OperatorStateChange) => {
     if (!change || typeof change !== "object") return;
-    if (change.readActivity && typeof change.readActivity === "object") {
-      const merged = mergeReadActivity(readActivityRef.current, change.readActivity);
-      if (merged !== readActivityRef.current) {
-        readActivityRef.current = merged;
-        setReadActivity(merged);
-      }
-    }
+    if (change.readActivity && typeof change.readActivity === "object") applyConfirmed(change.readActivity);
     if (typeof change.teamRevision === "number" && change.teamRevision >= teamRevisionRef.current) {
       teamRevisionRef.current = change.teamRevision;
       setTeamRevision(change.teamRevision);
       setDefaultTeam(change.defaultTeam ?? null);
     }
-  }, []);
+  }, [applyConfirmed]);
 
   const flushReads = useCallback(async () => {
-    if (flushingRef.current) return;
+    if (flushingRef.current) {
+      flushAgainRef.current = true;
+      return;
+    }
     flushingRef.current = true;
-    let failed = false;
-    try {
-      while (Object.keys(pendingReadsRef.current).length) {
-        const batch = pendingReadsRef.current;
-        pendingReadsRef.current = {};
-        try {
-          const change = await api<OperatorStateChange>("/operator-state", { method: "PATCH", body: { readActivity: batch } });
-          applyChange(change);
-        } catch (error) {
-          if (!(error instanceof ApiError) || error.status >= 500) {
-            for (const [roomId, eventId] of Object.entries(batch)) {
-              pendingReadsRef.current[roomId] = Math.max(pendingReadsRef.current[roomId] ?? 0, eventId);
-            }
+    flushAgainRef.current = false;
+    let transient = false;
+
+    // 400 可能只是批次里单个房间的游标失效；对半拆分直到隔离坏项，保留同批正常房间。
+    async function sendBatch(batch: Record<string, number>): Promise<boolean> {
+      const entries = Object.entries(batch);
+      if (!entries.length) return true;
+      try {
+        const change = await api<OperatorStateChange>("/operator-state", { method: "PATCH", body: { readActivity: batch } });
+        applyConfirmed(batch);
+        applyChange(change);
+        return true;
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 400) {
+          if (entries.length === 1) {
+            const [roomId, eventId] = entries[0]!;
+            if ((pendingReadsRef.current[roomId] ?? 0) <= eventId) delete pendingReadsRef.current[roomId];
+            syncReadActivity();
+            return true;
           }
-          failed = true;
+          const mid = Math.ceil(entries.length / 2);
+          const left = Object.fromEntries(entries.slice(0, mid)) as Record<string, number>;
+          const right = Object.fromEntries(entries.slice(mid)) as Record<string, number>;
+          return await sendBatch(left) && await sendBatch(right);
+        }
+        if (!(error instanceof ApiError) || error.status >= 500) return false;
+        for (const [roomId, eventId] of entries) {
+          if ((pendingReadsRef.current[roomId] ?? 0) <= eventId) delete pendingReadsRef.current[roomId];
+        }
+        syncReadActivity();
+        return true;
+      }
+    }
+
+    try {
+      for (;;) {
+        const batch: Record<string, number> = {};
+        for (const [roomId, eventId] of Object.entries(pendingReadsRef.current)) {
+          if (eventId > (confirmedReadsRef.current[roomId] ?? 0)) batch[roomId] = eventId;
+          else delete pendingReadsRef.current[roomId];
+        }
+        if (!Object.keys(batch).length) break;
+        if (!await sendBatch(batch)) {
+          transient = true;
           break;
         }
       }
@@ -100,17 +152,20 @@ export function useOperatorState() {
       flushingRef.current = false;
     }
     if (migratedRef.current && !Object.keys(pendingReadsRef.current).length) removePreference(legacyReadActivityKey);
-    if (!failed && Object.keys(pendingReadsRef.current).length) void flushReads();
-  }, [applyChange]);
+    if (transient) {
+      if (flushAgainRef.current) {
+        flushAgainRef.current = false;
+        void flushReads();
+      }
+    } else if (Object.keys(pendingReadsRef.current).length) void flushReads();
+  }, [applyChange, applyConfirmed, syncReadActivity]);
 
   const markRead = useCallback((roomId: string, eventId: number) => {
     if (!roomId || !Number.isSafeInteger(eventId) || eventId <= (readActivityRef.current[roomId] ?? 0)) return;
-    const next = { ...readActivityRef.current, [roomId]: eventId };
-    readActivityRef.current = next;
-    setReadActivity(next);
     pendingReadsRef.current[roomId] = Math.max(pendingReadsRef.current[roomId] ?? 0, eventId);
+    syncReadActivity();
     void flushReads();
-  }, [flushReads]);
+  }, [flushReads, syncReadActivity]);
 
   const importLegacy = useCallback(async () => {
     const hasRead = readPreference(legacyReadActivityKey) !== null;
@@ -120,7 +175,7 @@ export function useOperatorState() {
       return;
     }
     const team = legacyDefaultTeam();
-    const sent = readActivityRef.current;
+    const sent = { ...readActivityRef.current };
     try {
       const change = await api<OperatorStateChange>("/operator-state", {
         method: "PATCH", body: { readActivity: sent, ...(team && { defaultTeam: team }), importLegacy: true },
@@ -128,22 +183,22 @@ export function useOperatorState() {
       applyChange(change);
       migratedRef.current = true;
       if (hasTeam) removePreference(legacyDefaultTeamKey);
+      legacyReadsRef.current = {};
       for (const [roomId, eventId] of Object.entries(sent)) {
         if ((pendingReadsRef.current[roomId] ?? 0) <= eventId) delete pendingReadsRef.current[roomId];
       }
+      syncReadActivity();
       if (!Object.keys(pendingReadsRef.current).length) removePreference(legacyReadActivityKey);
     } catch {
       // Keep legacy keys and local read state for a later retry.
     }
-  }, [applyChange]);
+  }, [applyChange, syncReadActivity]);
 
   const refresh = useCallback(() => {
     const run = refreshChainRef.current.catch(() => undefined).then(async () => {
       try {
         const snapshot = await api<OperatorState>("/operator-state");
-        const merged = mergeReadActivity(readActivityRef.current, snapshot.readActivity);
-        readActivityRef.current = merged;
-        setReadActivity(merged);
+        applyConfirmed(snapshot.readActivity);
         if (snapshot.teamRevision >= teamRevisionRef.current) {
           teamRevisionRef.current = snapshot.teamRevision;
           setTeamRevision(snapshot.teamRevision);
@@ -159,7 +214,7 @@ export function useOperatorState() {
     });
     refreshChainRef.current = run;
     return run;
-  }, [flushReads, importLegacy]);
+  }, [applyConfirmed, flushReads, importLegacy]);
 
   const saveDefaultTeam = useCallback(async (team: TeamConfig | null, expectedTeamRevision: number) => {
     if (!readyRef.current) throw new Error("默认团队尚未加载，请稍后重试。");

@@ -10,6 +10,9 @@ import { validateRequest } from "./access-guard.js";
 import { AttentionRouter } from "./attention-router.js";
 import { DiffWatchHub } from "./diff-watch.js";
 import { errorResponse, httpNumber, maxBodySize, rejectUpgrade } from "./http-common.js";
+import { sendFrame } from "./ws-send.js";
+
+type RoomRecord = ReturnType<RoomRuntime["getRoom"]>;
 
 export function createHttpRealtime(runtime: RoomRuntime, getPort: () => number) {
   const sockets = new WebSocketServer({ noServer: true, maxPayload: maxBodySize });
@@ -19,7 +22,48 @@ export function createHttpRealtime(runtime: RoomRuntime, getPort: () => number) 
   const diffWatch = new DiffWatchHub(runtime);
   let unsubscribe: (() => void) | undefined;
 
+  function initializeClient(
+    client: WebSocket, room: RoomRecord | undefined, cursor: RoomSyncCursor | undefined, workspaceId: string | null,
+  ): void {
+    let stopDiffWatch: (() => void) | undefined;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      subscriptions.delete(client);
+      workspaceSubscriptions.delete(client);
+      stopDiffWatch?.();
+      stopDiffWatch = undefined;
+    };
+    try {
+      client.on("error", () => {
+        release();
+        client.terminate();
+      });
+      client.once("close", release);
+      if (room) {
+        subscriptions.set(client, room.id);
+        stopDiffWatch = diffWatch.listen(room.id, client);
+        const synced = cursor ? resolveRoomEventSync(runtime.store, room, cursor) : undefined;
+        const initial: WsEnvelope = { type: "room.state_changed", roomId: room.id, seq: 0, ts: Date.now(),
+          payload: {
+            ...runtime.roomState(room), archivedAt: room.archivedAt,
+            ...(synced && { sync: synced.sync, events: synced.events,
+              ...(synced.historyContext && { historyContext: synced.historyContext }),
+              ...(synced.hasMoreEvents !== undefined && { hasMoreEvents: synced.hasMoreEvents }) }),
+          } };
+        if (!sendFrame(client, JSON.stringify(initial))) release();
+      } else {
+        workspaceSubscriptions.set(client, workspaceId);
+      }
+    } catch {
+      release();
+      client.terminate();
+    }
+  }
+
   function upgrade(request: IncomingMessage, socket: Duplex, head: Buffer): void {
+    let upgraded = false;
     try {
       const url = validateRequest(request, getPort());
       if (url.pathname !== "/ws") throw new HttpError(404, "Route not found");
@@ -47,32 +91,14 @@ export function createHttpRealtime(runtime: RoomRuntime, getPort: () => number) 
       const room = roomId ? runtime.getRoom(roomId) : undefined;
       if (workspaceId && !runtime.store.workspaces.getWorkspace(workspaceId)) throw new HttpError(404, "Workspace not found");
       sockets.handleUpgrade(request, socket, head, (client) => {
-        client.on("error", () => client.terminate());
-        if (room) {
-          subscriptions.set(client, room.id);
-          const release = () => {
-            subscriptions.delete(client);
-            diffWatch.unsubscribe(room.id, client);
-          };
-          client.once("close", release);
-          client.once("error", release);
-          diffWatch.listen(room.id, client);
-          const current = runtime.getRoom(room.id);
-          const synced = cursor ? resolveRoomEventSync(runtime.store, current, cursor) : undefined;
-          const initial: WsEnvelope = { type: "room.state_changed", roomId: room.id, seq: 0, ts: Date.now(),
-            payload: {
-              ...runtime.roomState(current), archivedAt: current.archivedAt,
-              ...(synced && { sync: synced.sync, events: synced.events,
-                ...(synced.historyContext && { historyContext: synced.historyContext }),
-                ...(synced.hasMoreEvents !== undefined && { hasMoreEvents: synced.hasMoreEvents }) }),
-            } };
-          client.send(JSON.stringify(initial));
-        } else {
-          workspaceSubscriptions.set(client, allWorkspaces ? null : workspaceId);
-          client.once("close", () => workspaceSubscriptions.delete(client));
-        }
+        upgraded = true;
+        initializeClient(client, room, cursor, allWorkspaces ? null : workspaceId);
       });
     } catch (error) {
+      if (upgraded) {
+        socket.destroy();
+        return;
+      }
       const failure = errorResponse(error);
       rejectUpgrade(socket, failure.status, failure.error);
     }
@@ -93,8 +119,8 @@ export function createHttpRealtime(runtime: RoomRuntime, getPort: () => number) 
           }
         }
         const frame = JSON.stringify(envelope);
-        for (const client of subscriptions.keys()) if (client.readyState === WebSocket.OPEN) client.send(frame);
-        for (const client of workspaceSubscriptions.keys()) if (client.readyState === WebSocket.OPEN) client.send(frame);
+        for (const client of subscriptions.keys()) sendFrame(client, frame);
+        for (const client of workspaceSubscriptions.keys()) sendFrame(client, frame);
         return;
       }
       if (envelope.type === "workspace.rooms_changed") {
@@ -103,21 +129,19 @@ export function createHttpRealtime(runtime: RoomRuntime, getPort: () => number) 
         else if (payload.action === "updated") diffWatch.reconcile(payload.roomId);
         const frame = JSON.stringify(envelope);
         for (const [client, workspaceId] of workspaceSubscriptions) {
-          if ((workspaceId === null || workspaceId === payload.workspaceId) && client.readyState === WebSocket.OPEN) client.send(frame);
+          if (workspaceId === null || workspaceId === payload.workspaceId) sendFrame(client, frame);
         }
         return;
       }
       if (envelope.type === "operator.state_changed") {
         const frame = JSON.stringify(envelope);
         for (const [client, workspaceId] of workspaceSubscriptions) {
-          if (workspaceId === null && client.readyState === WebSocket.OPEN) client.send(frame);
+          if (workspaceId === null) sendFrame(client, frame);
         }
         return;
       }
       for (const [client, roomId] of subscriptions) {
-        if (roomId === envelope.roomId && client.readyState === WebSocket.OPEN) {
-          client.send(encoded ??= JSON.stringify(envelope));
-        }
+        if (roomId === envelope.roomId) sendFrame(client, encoded ??= JSON.stringify(envelope));
       }
       if (envelope.type === "room.state_changed" && envelope.roomId) diffWatch.reconcile(envelope.roomId);
       if (!workspaceSubscriptions.size) return;
@@ -136,9 +160,7 @@ export function createHttpRealtime(runtime: RoomRuntime, getPort: () => number) 
       };
       let activityFrame: string | undefined;
       for (const [client, workspaceId] of workspaceSubscriptions) {
-        if ((workspaceId === null || workspaceId === room.workspaceId) && client.readyState === WebSocket.OPEN) {
-          client.send(activityFrame ??= JSON.stringify(activity));
-        }
+        if (workspaceId === null || workspaceId === room.workspaceId) sendFrame(client, activityFrame ??= JSON.stringify(activity));
       }
     });
   }

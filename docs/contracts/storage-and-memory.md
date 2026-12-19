@@ -5,8 +5,8 @@
 
 ## 存储与知识
 
-- `rooms.state_revision` 原位添加，初始为 0。房间更新和归档递增该值。状态版本、事件游标和主线版本使用不同的计数范围。
-- `operator_read_activity` 以 `room_id` 为主键，房间删除时级联清理。单行 `operator_team_state` 记录默认团队 JSON 及修订号。新建房间优先取有效的服务端默认值，删除角色时清理相关引用。
+- `rooms.state_revision` 原位添加，初始为 0。房间更新、归档和旧接待状态迁移实际改变记录时递增该值。重复打开已迁移的库不会再次递增。状态版本、事件游标和主线版本使用不同的计数范围。
+- `operator_read_activity` 以 `room_id` 为主键，房间删除时级联清理。工作区软删除期间拒绝推进其房间的已读游标，恢复后保留原进度。单行 `operator_team_state` 记录默认团队 JSON 及修订号。新建房间优先取有效的服务端默认值，删除角色时清理相关引用。
 - 语义线程以 `readOnly` 和 `PRAGMA query_only` 访问索引源和检索结果，每批最多 8 项。主连接在同一事务复核当前原文、可复用范围和摘要后写入 `memory_vectors`，再确认批次。迟到结果不可复活已删除、已更新或已撤销的资料。
 
 行内批注统一保存在 `diff_review_notes`。前端从房间批注接口加载、按版本提交和交办，聊天草稿单独保留。工作区记忆查询统一使用 `GET /memory?scope=workspace&workspaceId=…&query=…`，手动记录使用 `POST /memory/notes`。
@@ -27,7 +27,7 @@
 - `search_memory` 保留房间、工作区、全局的可见范围。明确代码标识符和路径优先精确检索，材料不足时在首屏补查语义并合并排名。`expand:true` 可显式要求补查。后续分页保留全文检索顺序。检索重新核对可见范围和事件上界。冷查询最多等待 1.2 秒，热查询最多等待 300 毫秒。索引构建期间及不可用时继续全文检索。
 - `search_history` 仅向本次负责的 Astra 主脑开放，在工作台其他房间和工作区查找公开记录，命中项包含来源工作区、房间与事件 ID。跨工作区原文通过 `get_memory_source` 按本次命中读取，不能靠枚举 ID 获取。外部材料仅供参考，不得用作本次批准或验收。执行者与审查者只得到必要摘要。跨房命中为 `sourceKind:message`。记录来源时不保存外部正文片段，涉及外部资料的回复附 `externalHistory:true` 和 `historyIds`。续接前复核原始来源，失效时重建会话。相关回复不会进入其他角色的普通上下文、执行回执和原文展开路径。转交任务或写回前核对本轮和已续接的历史来源，拦截整段照搬。受限普通答复也不可回退为可批准的提案。助手负责按任务需要概括，程序无法判断任意改写是否足够精简。
 - `provenance:{kind,sourceEventId,quote?}` 绑定当前房间。`explicit` 要求本轮人类原话，写入内容须为准确摘录。只有对话主脑可写全局偏好。偏好要求明确的长期表达，不能截取否定句中的片段。删除偏好或项目事实要引用本轮完整的移除要求，范围必须一致。原话明确指定条目键时也要匹配。`observed` 由服务端从成功测试或已验收提交生成受限描述，不采用模型自行扩大的结论。`inferred` 仅可提交项目建议，用户确认前不进入生效档案。只读、私有检查及工具失败后的补答不能写记忆。
-- `memory_candidates` 按目标、工作区、键和正文去重。`memory_vectors` 是可重建的 BLOB 缓存，按来源类别和 ID 定位，记录模型、内容摘要和维数。推理与排序在后台执行，记录变更使旧向量失效，旧权限不能通过命中缓存恢复。删除房间会移除仍与来源一致的托管条目，保留人工改写。同键撤销时若上一版本依赖已删除的来源，只移除当前版本。
+- `memory_candidates` 按目标、工作区、键和正文去重。`memory_vectors` 是可重建的 BLOB 缓存，按来源类别和 ID 定位，记录模型、内容摘要和维数。向量维数为零、范数为零或非有限时跳过该次写入，无效查询向量返回空的语义候选。推理与排序在后台执行，记录变更使旧向量失效，旧权限不能通过命中缓存恢复。删除房间会移除仍与来源一致的托管条目，保留人工改写。同键撤销时若上一版本依赖已删除的来源，只移除当前版本。
 - `memory.undone` 与条目更正使旧原生回合失效。经验证的新版本回执只适用于它自己的版本。新会话更改读写模式或从主脑调为普通角色时，不能接续先前权限下的原生会话。
 
 `workspaces,workspace_projects,roles,rooms,events,room_role_sessions` 保存工作区、成员项目、角色、房间和消息。`workspace_projects` 以 `(workspace_id,repo_root)` 为主键保存规范成员根、显示名、默认分支、设置与顺序；`workspaces.repo_root` 对多项目工作区使用内部唯一键，公开记录由默认主项目回填 `repoRoot/defaultBranch/settings`。`workspaces.deleted_at` 是可恢复移除标记。`rooms.project_root` 持久化每个房间的主项目，旧库按原工作区根回填。`rooms.task_state_json` 保存团队槽位、组织阶段、节点、验证证据、Git 绑定及卡片。隔离子工作树沿用工作区的 `symlinkFiles` 副本和 `setupCommand`。节点可选 `workerSetup` 记录初始化状态、退出码及诊断。已完成初始化的节点沿原树恢复。重试未完成的初始化前核对冻结基线和暂存区。新波次复用目录时从主仓更新已核验的受保护副本。同一任务内，子树从主任务树复制这些文件，主仓其后的变化随下一波生效。子实例拥有独立 ACP 会话，避免覆盖同角色持久会话的游标。V7 数据原位迁移，保留事件、Git 绑定、角色覆盖、附件、已采纳方案的历史事件与记忆来源；旧工具信任和方案工作流表退役。
@@ -52,6 +52,6 @@
 
 ## 个人指令与记忆统计
 
-**个人指令。** `GET /api/instructions` 读取本地数据目录内唯一的 `{text,scope,revision}`。初值是空文本、`all`、0。`PUT /api/instructions` 接受 `{text,scope,expectedRevision}`，上限 8,192 个 UTF-16 码元。版本冲突返回 409，同内容同范围重复保存不递增。空文本清空指令。`leads` 只覆盖主脑回合和主脑直聊，同角色作为子代理不接收。`all` 扩至所有 V9 角色。写入 `operator_instructions` 后自下一回合生效，不改原生指令文件。配置参与会话续接检查。`context_prepared.payload.operatorInstructions` 只含 `revision,scope,applied`，不记录指令原文。
+**个人指令。** `GET /api/instructions` 读取本地数据目录内唯一的 `{text,scope,revision}`。初值是空文本、`all`、0。`PUT /api/instructions` 接受 `{text,scope,expectedRevision}`，上限 8,192 个 UTF-16 码元。版本冲突返回 409，同内容同范围重复保存不递增。空文本清空指令。`leads` 覆盖 Astra 主任务和团队配置中的 Astra、Neon 直聊。未配团队时只识别 Astra 句柄，同角色作为子代理不接收。`all` 扩至所有 V9 角色。写入 `operator_instructions` 后自下一回合生效，不改原生指令文件。配置参与会话续接检查。`context_prepared.payload.operatorInstructions` 只含 `revision,scope,applied`，不记录指令原文。
 
 **记忆和统计。** Markdown 保持偏好/项目事实的真源，SQLite 保存来源、可撤销更新和可搜索副本。执行开始后记录适配器实际配置及新建/续接状态；未知保持空值。按工作区、角色、宿主、模型、努力、角色配置版本和任务类别分组，节点、尝试、独立测试、超时、冲突分列。可选离线分析见 [worker-feedback.py](../../scripts/analysis/worker-feedback.py)，无在线 DuckDB 写入或新 daemon 依赖。

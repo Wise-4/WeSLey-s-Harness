@@ -17,7 +17,7 @@ import { Store, type RoomEvent, type RoomRecord } from "../../packages/server/sr
 import { allRoomEvents } from "./fixtures/room-events.js";
 
 interface Scene { worker: string; reviewer: string }
-type Room = RoomRecord & { hasActiveJob: boolean; events: RoomEvent[]; liveTurns: Array<{ roleId: string }> };
+type Room = RoomRecord & { hasActiveJob: boolean; events: RoomEvent[]; liveTurns: Array<{ roleId: string }>; queue: unknown[] };
 const run = promisify(execFile);
 
 async function waitFile(path: string) {
@@ -338,6 +338,18 @@ async function verify() {
     await api(path + "/messages", 202, "POST", { text: "@neon MID_RUN_STATUS" });
     await until(async () => (await view()).events.some(event => event.contentText === "A and B are running; C is waiting.") ? true : undefined,
       "Neon could not describe the running task");
+
+    const beforeNeonWork = await view();
+    const nodesBeforeNeonWork = beforeNeonWork.taskState.organization!.nodes.map(node => node.id);
+    for (const [text, requestId] of [
+      ["@neon RESUBMIT_SAME", "neon-resubmit-same"],
+      ["@neon RESUBMIT_CHANGED", "neon-resubmit-changed"],
+    ] as const) {
+      await api(path + "/messages", 400, "POST", { text, mode: "work", requestId });
+      const afterReject = await view();
+      assert.equal(afterReject.queue.length, 0);
+      assert.deepEqual(afterReject.taskState.organization!.nodes.map(node => node.id), nodesBeforeNeonWork);
+    }
 
     const currentBatch = active.taskState.organization!.workerBatch!.id;
     const astraNode = active.taskState.organization!.nodes.find(node => node.tier === "astra")!;

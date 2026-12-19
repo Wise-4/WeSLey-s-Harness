@@ -43,6 +43,7 @@ async function runPeer(): Promise<void> {
   await runTaskPeer(async (cwd) => {
     await writeFile(join(cwd, "peer-started.txt"), "started\n");
     await writeFile(join(control, "ready"), String(Date.now()));
+    process.chdir(control);
     await waitForFile(join(control, "release"));
     return "Held the live coding window";
   });
@@ -107,6 +108,13 @@ async function verify(): Promise<void> {
   async function waitInvalidation(view: SocketView, previous: number, label: string, roomId: string, epoch: number) {
     const frame = await until(label, () => invalidations(view.events)[previous], 10_000);
     assertInvalidation(frame, roomId, epoch);
+    return frame;
+  }
+
+  async function waitUnavailable(view: SocketView, previous: number, label: string, roomId: string, epoch: number) {
+    const frame = await until(label, () => invalidations(view.events).slice(previous)
+      .find((candidate) => (candidate.payload as DiffInvalidatedPayload).unavailable === true), 10_000);
+    assertInvalidation(frame, roomId, epoch, true);
     return frame;
   }
 
@@ -245,6 +253,27 @@ async function verify(): Promise<void> {
       assert.equal(normalFrames[index]!.seq, normalFrames[index - 1]!.seq + 1,
         `normal room sequence must stay contiguous at ${index}: ${normalFrames.map(({ seq }) => seq).join(",")}`);
     }
+
+    const fourth = await connectRoom(room.id);
+    sendWatch(fourth, true);
+    await waitInvalidation(fourth, 0, "fourth client catch-up", room.id, epoch);
+    const thirdBeforeLoss = invalidations(third.events).length;
+    const fourthBeforeLoss = invalidations(fourth.events).length;
+    const movedWorktree = join(scratch, "worktree-moved");
+    await rename(worktree, movedWorktree);
+    await waitUnavailable(third, thirdBeforeLoss, "directory loss unavailable for first watcher", room.id, epoch);
+    await waitUnavailable(fourth, fourthBeforeLoss, "directory loss unavailable for second watcher", room.id, epoch);
+    await rename(movedWorktree, worktree);
+    await until("watcher cleared after directory loss", () => watcherCount() === watcherBaseline ? true : undefined, 5000);
+    const thirdBeforeRecovery = invalidations(third.events).length;
+    sendWatch(third, false);
+    sendWatch(third, true);
+    await waitInvalidation(third, thirdBeforeRecovery, "watcher recovery after directory restored", room.id, epoch);
+    await until("watcher reopened after directory recovery", () => watcherCount() > watcherBaseline ? true : undefined, 5000);
+    sendWatch(fourth, false);
+    await delay(50);
+    fourth.socket.close();
+    await until("fourth client closed", () => fourth.socket.readyState === WebSocket.CLOSED ? true : undefined, 5000);
 
     await writeFile(join(control, "release"), "release\n");
     await until("coding phase ends", async () => {

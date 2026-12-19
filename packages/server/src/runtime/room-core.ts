@@ -21,6 +21,7 @@ import {
 } from "./room-context.js";
 import { Recall } from "./recall.js";
 import { Retention } from "./retention.js";
+import { processFailureState } from "./room-process-gate.js";
 import { TerminalService } from "./terminal-service.js";
 import { TurnCancelledError, TurnRunner } from "./turn-runner.js";
 import type { Job, LiveAgent } from "./turn-types.js";
@@ -326,17 +327,12 @@ export class RoomCore implements RoomStateOperations {
     this.projection.publishState(room, archivedAt);
   }
 
-  publishQueue(roomId: string) {
-    return this.projection.publishQueue(roomId);
-  }
+  publishQueue(roomId: string) { return this.projection.publishQueue(roomId); }
 
   available(room: RoomRecord): void {
-    if (this.closing || this.maintenance.has(room.id) || room.status === "stopping" || room.status === "needs_check") {
-      conflict("Room is waiting for process or Git verification");
-    }
-    if (this.previousProcessIds(room).length) {
-      conflict("The previous daemon's processes are still shutting down");
-    }
+    if (this.closing || this.maintenance.has(room.id) || room.taskState.processCheck ||
+        room.status === "stopping" || room.status === "needs_check") conflict("Room is waiting for process or Git verification");
+    if (this.previousProcessIds(room).length) conflict("The previous daemon's processes are still shutting down");
   }
 
   releaseMaintenance(roomId: string): void {
@@ -351,7 +347,8 @@ export class RoomCore implements RoomStateOperations {
   roomBusy(room: RoomRecord): boolean {
     return this.roomJobs(room.id).some(job => this.active(job, room.taskState.mandateEpoch)) ||
       this.store.queue.queueItems(room.id).length > 0 || this.terminal.state(room.id)?.status === "running" ||
-      this.maintenance.has(room.id) || this.turns.hasUnverifiedProcess(room.id);
+      this.maintenance.has(room.id) || this.turns.hasUnverifiedProcess(room.id) || this.previousProcessIds(room).length > 0 ||
+      !!room.taskState.processCheck || room.status === "stopping" || room.status === "needs_check";
   }
 
   requireRoomIdle(room: RoomRecord, busyMessage: string): void {
@@ -407,7 +404,7 @@ export class RoomCore implements RoomStateOperations {
         const active = this.active(job, current.taskState.mandateEpoch);
         if (job.side) {
           if (error instanceof ProcessExitUnconfirmedError) {
-            if (active) this.applyBackgroundFailure(current, error);
+            if (active) this.failSideProcess(current, error);
             return { rethrow: true };
           }
           if (active && !(error instanceof TurnCancelledError)) {
@@ -424,7 +421,7 @@ export class RoomCore implements RoomStateOperations {
         const blocked = provider && error.kind === "quota_exhausted";
         this.change(current, unverified ? "needs_check" : blocked ? "awaiting_approval" : "paused", {
           pauseReason: errorMessage(error),
-          ...this.processFailureState(current, error),
+          ...processFailureState(current, error),
           ...(job.protectionFailed && job.created && { ...taskLocation(job.created), setup: { status: "failed", detail: errorMessage(error) } }),
         }, system(blocked ? "quota_exhausted" : "paused", errorMessage(error),
           error instanceof AcpConfigurationError ? { configOptions: error.configOptions } : undefined));
@@ -457,31 +454,36 @@ export class RoomCore implements RoomStateOperations {
     }
   }
 
+  // 旁聊进程未确认退出时，在同一房间命令内失效并发主任务授权，避免其后续状态覆盖 needs_check。
+  private failSideProcess(room: RoomRecord, error: ProcessExitUnconfirmedError): void {
+    const main = this.jobs.get(room.id);
+    const revokeMain = !!main && this.active(main, room.taskState.mandateEpoch);
+    const gated = room.status === "needs_check" && !!room.taskState.processCheck;
+    if (!gated || revokeMain) {
+      const invalidation: Partial<TaskState> = revokeMain ? {
+        mandateEpoch: room.taskState.mandateEpoch + 1,
+        organization: interruptOrganization(room.taskState.organization),
+        ...(room.taskState.setup?.status === "running" && { setup: { status: "interrupted" as const, detail: errorMessage(error) } }),
+      } : {};
+      if (gated) this.change(room, "needs_check", invalidation);
+      else this.change(room, "needs_check", {
+        ...invalidation, pauseReason: errorMessage(error), ...processFailureState(room, error),
+      }, system("paused", errorMessage(error)));
+    }
+    if (revokeMain) for (const candidate of this.roomJobs(room.id)) this.turns.signalRevocation(candidate);
+  }
+
   private applyBackgroundFailure(room: RoomRecord, error: unknown): void {
     const unverified = error instanceof ProcessExitUnconfirmedError || error instanceof WorkspaceProvisioningError;
+    if (room.status === "needs_check" && room.taskState.processCheck) return;
     this.change(room, unverified ? "needs_check" : "paused", {
       pauseReason: errorMessage(error),
-      ...this.processFailureState(room, error),
+      ...processFailureState(room, error),
     }, system("paused", errorMessage(error)));
   }
 
   async backgroundFailure(roomId: string, error: unknown): Promise<void> {
-    await this.queue.run(roomId, () => {
-      this.applyBackgroundFailure(this.getRoom(roomId), error);
-    });
-  }
-
-  processFailureState(room: RoomRecord, error: unknown): Pick<TaskState, "processCheck"> {
-    const check = room.taskState.processCheck;
-    if (error instanceof ProcessExitUnconfirmedError) {
-      if (check) return { processCheck: check };
-      if (room.status === "needs_check") return { processCheck: { status: "needs_check", pauseReason: room.taskState.pauseReason } };
-      if (room.taskState.organization?.decision) return { processCheck: { status: "awaiting_approval" } };
-      return { processCheck: room.status === "stopping" || hasUnfinishedTask(room.taskState)
-        ? { status: "paused", pauseReason: room.taskState.pauseReason ?? errorMessage(error) } : { status: "idle" } };
-    }
-    return error instanceof WorkspaceProvisioningError && check
-      ? { processCheck: { status: "needs_check", pauseReason: errorMessage(error) } } : {};
+    await this.queue.run(roomId, () => this.applyBackgroundFailure(this.getRoom(roomId), error));
   }
 
   revoke(room: RoomRecord, reason: string, operatorStop: boolean, persist?: () => void): RoomRecord {

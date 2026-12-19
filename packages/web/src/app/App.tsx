@@ -7,6 +7,7 @@ import { Notices, RoomPanelStatus, WorkspaceEmpty } from "./AppNotices.js";
 import { RoomWorkbench } from "./AppWorkbench.js";
 import { mergeRoomActivity, storeSelection, type HistoryTarget } from "./app-model.js";
 import type { ComposerHandle } from "../chat/Composer.js";
+import { forgetRoomDraft } from "../chat/room-drafts.js";
 import { readPreference, saveOperatorProfile, savePreference } from "../shared/preferences.js";
 import { useRoomNotifications } from "./RoomNotifications.js";
 import { Sidebar } from "./Sidebar.js";
@@ -72,7 +73,20 @@ export function App() {
       workspaceData.bumpRoomsAttempt();
     },
     onOperatorStateChange: operatorState.applyChange,
-    onWorkspaceRoomsChanged: workspaceData.onWorkspaceRoomsChanged,
+    onWorkspaceRoomsChanged: (targetWorkspace, deletedRoom, action) => {
+      workspaceData.onWorkspaceRoomsChanged(targetWorkspace, deletedRoom, action);
+      if (action !== "deleted" || !deletedRoom) return;
+      const current = targetWorkspace === workspaceId && (
+        selection.roomId === deletedRoom || source?.roomId === deletedRoom ||
+        searchRoomId === deletedRoom || historyTarget?.roomId === deletedRoom || roomId === deletedRoom);
+      sourceNav.discardRoom(targetWorkspace, deletedRoom);
+      forgetRoom(deletedRoom);
+      forgetRoomDraft(deletedRoom);
+      notifications.clear(deletedRoom);
+      if (!current) return;
+      const remaining = rooms.filter(({ id }) => id !== deletedRoom);
+      sourceNav.selectRoom({ workspaceId, roomId: remaining.find(({ archivedAt }) => archivedAt == null)?.id, archived: false });
+    },
     onRoomActivity: (activityRoomId, payload, next) => {
       notifications.observe(activityRoomId, payload);
       setRoomLists((current) => current?.workspaceId === payload.workspaceId && current.rooms.some(({ id }) => id === activityRoomId) ? {

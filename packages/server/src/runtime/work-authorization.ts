@@ -54,8 +54,11 @@ export class WorkAuthorization {
         completed = this.core.active(job) && !job.unverified;
       }
     }, [role.id], focus.requestEventId, true);
-    if (check) void finished.then(() => this.completeConditionalCheck(room.id, focus.requestEventId, check, completed))
-      .catch(error => this.core.backgroundFailure(room.id, error));
+    if (check) {
+      const complete = (passed: boolean) => this.completeConditionalCheck(room.id, focus.requestEventId, check, passed);
+      void finished.then(() => complete(completed), () => complete(false))
+        .catch(error => this.core.backgroundFailure(room.id, error));
+    }
   }
 
   dispatchConditional(room: RoomRecord, input: MessageInput, routed: RoutedMessage, media: MessageMedia, onRecord?: () => void): DispatchOutcome {
@@ -63,11 +66,12 @@ export class WorkAuthorization {
     if (!team) conflict("请先配置房间团队。");
     const roleId = routed.route.kind === "direct" ? routed.route.roleId : team.astraRoleId;
     const role = this.core.role(roleId);
-    const lead = role.id === team.astraRoleId || role.id === team.neonRoleId;
+    // 只有 Astra 核对通过后可复用授权开工；Neon 即使被点名也只能核对，不能自动升级为写执行。
+    const canAutoWork = role.id === team.astraRoleId;
     const current = routed.proposal;
     const options = current?.options;
     const selectedOptionId = routed.intent.optionId;
-    const resolveTarget = !!current && lead && !hasUnfinishedTask(room.taskState) &&
+    const resolveTarget = !!current && canAutoWork && !hasUnfinishedTask(room.taskState) &&
       !this.core.store.tasks.afterProposal(room.id, current.event.id) && !routed.intent.optionUnresolved &&
       (!options?.length || !!selectedOptionId);
     if (resolveTarget) {

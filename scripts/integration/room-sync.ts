@@ -4,17 +4,31 @@ import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import type { RoomActivityUpdate, RoomMainlineView, RoomMainline, RoomStateChanged, RoomSync, WorkspaceRoomsChanged, WsEnvelope } from "../../packages/shared/src/index.js";
+import type { RoomActivityUpdate, RoomFileSearch, RoomMainlineView, RoomMainline, RoomStateChanged, RoomSync, WorkspaceRoomsChanged, WsEnvelope } from "../../packages/shared/src/index.js";
 import { RoomRuntime } from "../../packages/server/src/runtime/room-runtime.js";
 import { Store, type RoomEvent, type RoomEventInput, type RoomRecord, type WorkspaceRecord } from "../../packages/server/src/storage/store.js";
 import { startHttpServer } from "../../packages/server/src/transport/http-server.js";
 import { McpBridge } from "../../packages/server/src/transport/mcp-bridge.js";
 
 const git = promisify(execFile);
+
+type WsServerClient = {
+  readyState: number;
+  listenerCount(event: string): number;
+  terminate(): void;
+};
+type WsPrototype = {
+  send(this: WsServerClient, data: string | Buffer, ...args: unknown[]): void;
+  terminate(this: WsServerClient): void;
+};
+const serverWs = createRequire(new URL("../../packages/server/package.json", import.meta.url))("ws") as {
+  WebSocket: { OPEN: number; prototype: WsPrototype };
+};
 
 type Daemon = Awaited<ReturnType<typeof openDaemon>>;
 type RoomDetail = RoomRecord & {
@@ -104,6 +118,53 @@ function upgradeStatus(base: URL, path: string, headers: Record<string, string> 
   });
 }
 
+function rawUpgrade(base: URL, path: string): Promise<{ status: number; extra: string }> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let destroy: (() => void) | undefined;
+    let timer: NodeJS.Timeout | undefined;
+    const finish = (value: { status: number; extra: string }) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(value);
+    };
+    const fail = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      reject(error);
+    };
+    timer = setTimeout(() => {
+      destroy?.();
+      fail(new Error("Timed out waiting for websocket upgrade"));
+    }, 5000);
+    timer.unref();
+    const request = httpRequest(new URL(path, base), {
+      method: "GET",
+      headers: {
+        Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Version": "13",
+        "Sec-WebSocket-Key": randomBytes(16).toString("base64"),
+      },
+    }, (response) => {
+      let body = "";
+      response.setEncoding("utf8");
+      response.on("data", chunk => { body += chunk; });
+      response.on("end", () => finish({ status: response.statusCode ?? 0, extra: body }));
+    });
+    request.on("upgrade", (response, socket, head) => {
+      destroy = () => socket.destroy();
+      const chunks: Buffer[] = [];
+      if (head.length) chunks.push(head);
+      socket.on("data", chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+      socket.on("error", () => {});
+      socket.on("close", () => finish({ status: response.statusCode ?? 0, extra: Buffer.concat(chunks).toString("utf8") }));
+    });
+    request.on("error", error => fail(error));
+    request.end();
+  });
+}
+
 async function subscribe(daemon: Daemon, query: Record<string, string>, sockets: WebSocket[]) {
   const url = new URL("/ws", daemon.url);
   url.protocol = "ws:";
@@ -137,6 +198,14 @@ async function waitFrameCount<T extends WsEnvelope>(frames: T[], predicate: (fra
   for (;;) {
     const matches = frames.filter(predicate);
     if (matches.length >= count) return matches[count - 1]!;
+    assert(Date.now() < deadline, "Timed out waiting for " + label);
+    await delay(20);
+  }
+}
+
+async function waitUntil(label: string, condition: () => boolean, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
     assert(Date.now() < deadline, "Timed out waiting for " + label);
     await delay(20);
   }
@@ -364,6 +433,165 @@ async function verify() {
     const p2 = await waitFrame(all.frames, frame => activityFrame(frame, roomB.id, "reply"), "P2 activity");
     assert.equal((p2.payload as RoomActivityUpdate).attention, "P2");
     assert.equal(otherSub.frames.some(frame => frame.type === "workspace.room_activity" && frame.roomId === roomB.id), false);
+
+    const attentionRoom = await createRoom(primary.id, "注意力回归");
+    const proposalSource = append(daemon, attentionRoom.id, "work_proposed", "开放方案", {
+      summary: "开放方案", options: [{ id: "A", label: "方案 A" }],
+    });
+    const storedAttention = daemon.store.rooms.getRoom(attentionRoom.id)!;
+    const openMainline: RoomMainline = {
+      revision: 1, constraints: [], reviews: [], updatedAt: proposalSource.createdAt,
+      goal: { title: "开放方案", sourceEventId: proposalSource.id, createdAt: proposalSource.createdAt },
+      proposal: { eventId: proposalSource.id, version: 1, title: "开放方案", status: "open", createdAt: proposalSource.createdAt,
+        options: [{ id: "A", label: "方案 A" }] },
+    };
+    daemon.store.rooms.updateRoom({ ...storedAttention, taskState: { ...storedAttention.taskState, mainline: openMainline } });
+    const openActivityEvent = append(daemon, attentionRoom.id, "agent_message", "开放方案事件", { sideDiscussion: true, stopReason: "end_turn" });
+    const openActivity = await waitFrame(all.frames, frame => activityFrame(frame, attentionRoom.id) &&
+      (frame.payload as RoomActivityUpdate).lastActivityId === openActivityEvent.id, "open proposal P0 activity");
+    assert.equal((openActivity.payload as RoomActivityUpdate).attention, "P0");
+    assert.equal((openActivity.payload as RoomActivityUpdate).notice, "reply");
+
+    const conditionalRequest = append(daemon, attentionRoom.id, "human_message", "前置条件核对");
+    const currentAttention = daemon.store.rooms.getRoom(attentionRoom.id)!;
+    const blockedMainline: RoomMainline = {
+      ...openMainline,
+      proposal: { ...openMainline.proposal!, status: "accepted", selectedOptionId: "A" },
+      pendingConditional: {
+        requestEventId: conditionalRequest.id, proposalEventId: proposalSource.id, proposalVersion: 1, selectedOptionId: "A",
+        premises: ["前置条件"], allowNext: "verify_then_work", status: "blocked", createdAt: conditionalRequest.createdAt,
+      },
+    };
+    daemon.store.rooms.updateRoom({ ...currentAttention, taskState: { ...currentAttention.taskState, mainline: blockedMainline } });
+    const blockedActivityEvent = append(daemon, attentionRoom.id, "agent_message", "blocked 事件", { sideDiscussion: true, stopReason: "end_turn" });
+    const blockedActivity = await waitFrame(all.frames, frame => activityFrame(frame, attentionRoom.id) &&
+      (frame.payload as RoomActivityUpdate).lastActivityId === blockedActivityEvent.id, "blocked condition P0 activity");
+    assert.equal((blockedActivity.payload as RoomActivityUpdate).attention, "P0");
+    assert.equal((blockedActivity.payload as RoomActivityUpdate).notice, "reply");
+
+    const beforeInterrupted = daemon.store.rooms.getRoom(attentionRoom.id)!;
+    daemon.store.rooms.updateRoom({ ...beforeInterrupted, status: "interrupted_on_restart", updatedAt: Date.now(),
+      taskState: { ...beforeInterrupted.taskState, inboxGroup: "decision", mainline: undefined } });
+    const interrupted = daemon.store.rooms.getRoom(attentionRoom.id)!;
+    const runtime = daemon.runtime;
+    emit(runtime, attentionRoom.id, "room.state_changed", runtime["core"].projection.roomState(interrupted));
+    const interruptedActivity = await waitFrame(all.frames, frame => activityFrame(frame, attentionRoom.id) &&
+      (frame.payload as RoomActivityUpdate).status === "interrupted_on_restart", "interrupted_on_restart P0 activity");
+    assert.equal((interruptedActivity.payload as RoomActivityUpdate).attention, "P0");
+
+    const deliveryRoom = await createRoom(primary.id, "交付注意力回归");
+    const storedDelivery = daemon.store.rooms.getRoom(deliveryRoom.id)!;
+    const deliveryHead = (await git("git", ["rev-parse", "HEAD"], { cwd: primaryRepo, windowsHide: true })).stdout.trim();
+    const deliveryTree = (await git("git", ["rev-parse", "HEAD^{tree}"], { cwd: primaryRepo, windowsHide: true })).stdout.trim();
+    const deliveryIndexTree = (await git("git", ["write-tree"], { cwd: primaryRepo, windowsHide: true })).stdout.trim();
+    const deliveryTest = { command: "git", args: ["status", "--short"], timeoutMs: 5000 };
+    const deliveryStatus = await git("git", deliveryTest.args, { cwd: primaryRepo, windowsHide: true });
+    const deliveryFiles = (await git("git", ["diff", "--name-only", "HEAD"], { cwd: primaryRepo, windowsHide: true }))
+      .stdout.trim().split(/\r?\n/u).filter(Boolean);
+    const deliveryStat = (await git("git", ["diff", "--stat", "HEAD"], { cwd: primaryRepo, windowsHide: true })).stdout.trimEnd();
+    daemon.store.rooms.updateRoom({ ...storedDelivery, taskState: { ...storedDelivery.taskState,
+      finalCommitSha: deliveryHead,
+      organization: { flowVersion: 9, request: "delivery", revisionCount: 0, phase: "done", nodes: [],
+        evidence: { head: deliveryHead, tree: deliveryTree, indexTree: deliveryIndexTree, files: deliveryFiles, stat: deliveryStat,
+          verification: JSON.stringify([deliveryTest.command, ...deliveryTest.args]) + " exit=0\n" + deliveryStatus.stdout,
+          exitCode: 0, test: deliveryTest } } } });
+    const deliveryEvent = append(daemon, deliveryRoom.id, "briefing", "交付完成", { summary: "交付完成" });
+    const deliveryActivity = await waitFrame(all.frames, frame => activityFrame(frame, deliveryRoom.id) &&
+      (frame.payload as RoomActivityUpdate).lastActivityId === deliveryEvent.id, "delivery P1 activity");
+    assert.equal((deliveryActivity.payload as RoomActivityUpdate).notice, "delivery");
+    assert.equal((deliveryActivity.payload as RoomActivityUpdate).attention, "P1");
+
+    const originalGetRoom = runtime.getRoom;
+    const originalRoomState = runtime.roomState;
+    const readRoom = runtime.getRoom.bind(runtime);
+    const readRoomState = runtime.roomState.bind(runtime);
+    const wsProto = serverWs.WebSocket.prototype;
+    const originalTerminate = wsProto.terminate;
+    let roomReads = 0;
+    let initFailureInjected = false;
+    const terminatedClients: WsServerClient[] = [];
+    runtime.getRoom = (id) => {
+      roomReads += 1;
+      return readRoom(id);
+    };
+    runtime.roomState = (room, jobs) => {
+      if (!initFailureInjected) {
+        initFailureInjected = true;
+        throw new Error("injected websocket initialization failure");
+      }
+      return readRoomState(room, jobs);
+    };
+    wsProto.terminate = function (this: WsServerClient) {
+      terminatedClients.push(this);
+      return originalTerminate.call(this);
+    };
+    let failedUpgrade: { status: number; extra: string } | undefined;
+    try {
+      failedUpgrade = await rawUpgrade(new URL(daemon.url), "/ws?roomId=" + encodeURIComponent(roomB.id));
+    } finally {
+      runtime.getRoom = originalGetRoom;
+      runtime.roomState = originalRoomState;
+      wsProto.terminate = originalTerminate;
+    }
+    assert(initFailureInjected, "initialization failure must be injected after upgrade");
+    assert(failedUpgrade);
+    assert.equal(failedUpgrade!.status, 101);
+    assert.equal(failedUpgrade!.extra, "", "initialization failure after upgrade must not write an HTTP response");
+    assert.equal(roomReads, 1, "room websocket handshake must not read the room twice");
+    assert.equal(terminatedClients.length, 1);
+    assert.equal(terminatedClients[0]!.listenerCount("message"), 0, "failed initialization must release diff-watch listeners");
+    const healthyRoom = await subscribe(daemon, { roomId: roomB.id }, sockets);
+    await waitFrame(healthyRoom.frames, frame => frame.type === "room.state_changed" && frame.seq === 0,
+      "room reconnect after initialization failure");
+    await closeSocket(healthyRoom.socket);
+
+    const sendA = await subscribe(daemon, { roomId: roomB.id }, sockets);
+    const sendB = await subscribe(daemon, { roomId: roomB.id }, sockets);
+    await waitFrame(sendA.frames, frame => frame.type === "room.state_changed" && frame.seq === 0, "send failure subscriber A initial");
+    await waitFrame(sendB.frames, frame => frame.type === "room.state_changed" && frame.seq === 0, "send failure subscriber B initial");
+    const sendMarker = "单连接发送故障-" + Date.now();
+    const originalSend = wsProto.send;
+    let failedServerClient: WsServerClient | undefined;
+    wsProto.send = function (this: WsServerClient, data: string | Buffer, ...args: unknown[]) {
+      if (!failedServerClient && typeof data === "string" && data.includes(sendMarker)) {
+        failedServerClient = this;
+        throw new Error("injected single-client send failure");
+      }
+      return originalSend.call(this, data, ...args);
+    };
+    try {
+      const failedEvent = append(daemon, roomB.id, "agent_message", sendMarker, { sideDiscussion: true, stopReason: "end_turn" });
+      const hasEvent = (view: typeof sendA) => view.frames.some(frame => frame.type === "event.appended" &&
+        (frame.payload as RoomEvent).id === failedEvent.id);
+      await waitUntil("surviving room subscriber after send failure", () => hasEvent(sendA) || hasEvent(sendB));
+      const survivors = [sendA, sendB].filter(hasEvent);
+      assert.equal(survivors.length, 1, "one failed client must not block other room subscribers");
+      const failedSubscriber = survivors[0] === sendA ? sendB : sendA;
+      await waitUntil("failed websocket client to close", () => failedSubscriber.socket.readyState === WebSocket.CLOSED);
+      assert(failedServerClient && failedServerClient.readyState !== serverWs.WebSocket.OPEN,
+        "bad server-side client must be closed after send failure");
+      const followUp = append(daemon, roomB.id, "agent_message", "发送故障后继续-" + Date.now(), { sideDiscussion: true, stopReason: "end_turn" });
+      await waitFrame(survivors[0]!.frames, frame => frame.type === "event.appended" && (frame.payload as RoomEvent).id === followUp.id,
+        "follow-up event after send failure");
+      await waitFrame(all.frames, frame => activityFrame(frame, roomB.id) &&
+        (frame.payload as RoomActivityUpdate).lastActivityId === followUp.id, "workspace activity after send failure");
+    } finally {
+      wsProto.send = originalSend;
+      await closeSocket(sendA.socket);
+      await closeSocket(sendB.socket);
+    }
+
+    const multi = await api<WorkspaceRecord>(daemon, "/workspaces", 201, "POST", {
+      name: "多项目文件", projectRoots: [primaryRepo, otherRepo], primaryProjectRoot: primaryRepo,
+    });
+    const multiRoom = await createRoom(multi.id, "多项目搜索");
+    const multiSearch = await api<RoomFileSearch>(daemon, `/rooms/${multiRoom.id}/files?source=repo&query=README`);
+    assert.deepEqual(new Set(multiSearch.hits?.map(hit => hit.project)), new Set([primaryRepo, otherRepo]));
+    assert.equal(multiSearch.hits?.every(hit => hit.path === "README.md" && !!hit.projectName), true);
+    await api(daemon, "/rooms/missing-room/files?source=repo&query=README", 404);
+    await api(daemon, `/workspaces/${multi.id}`, 200, "DELETE");
+    await api(daemon, `/rooms/${multiRoom.id}/files?source=repo&query=README`, 404);
+    await api(daemon, `/rooms/${multiRoom.id}/files?source=repo`, 404);
 
     const beforeRestart = await api<RoomDetail>(daemon, `/rooms/${roomB.id}?includeDiff=false`);
     assert(beforeRestart.streamSeq > 0);

@@ -36,7 +36,14 @@ async function peer(handle:string,root:string) {
       const text=params.prompt.map(b=>b.type==="text"?b.text:"").join("");
       let out:string;
       if (handle !== "astra") assert.fail("Neon must not receive default intake or post-delivery narration");
-      if (text.includes("You are Astra, the engineering owner.")) {
+      if (text.includes("Start second epoch task")) {
+        await until(()=>readFile(join(root,"second-release"),"utf8").catch(()=>""),Boolean);
+        const context=text.split("\n").find(line=>line.startsWith('{"version":1,"roomId":'));
+        assert(context,"Second task work context is missing");
+        const requestEventId=(JSON.parse(context) as {requestEventId:number}).requestEventId;
+        await call("report",{kind:"diagnosis",summary:"第二个任务已完成",evidenceEventIds:[requestEventId],limitations:[]});
+        out="第二个任务已经存档。";
+      } else if (text.includes("You are Astra, the engineering owner.")) {
         assert(text.includes("original baseline 91"));assert(text.includes("Trace cause without editing"));
         const firstTurn=!(await readFile(join(root,"main"),"utf8").catch(()=>""));
         if (firstTurn) {
@@ -90,11 +97,12 @@ async function verify() {
     const main=await until(()=>readFile(join(root,"main"),"utf8").catch(()=>""),Boolean);
     await send({text:"@astra go"},409);
     await send({text:"go",mode:"queue"},409);
-    const active=await api<View>(p);const epoch=active.taskState.mandateEpoch;
+    const active=await api<View>(p);const epoch=active.taskState.mandateEpoch;assert.equal(epoch,1);
     assert(active.taskState.organization?.sourceEventIds?.includes(source.id));
     const supplement={mode:"supplement",text:"Material delta 47",expectedEpoch:epoch,requestId:"material-47"};
     const note=await send(supplement);assert.equal((await send(supplement)).id,note.id);
     await send({...supplement,requestId:"old",expectedEpoch:epoch+1},409);
+    await send({...supplement,requestId:"zero",expectedEpoch:0},400);
     const question=await send({text:"@astra 查一下原约束",mode:"consult",sourceEventIds:[source.id]});
     assert(question.id);const side=await until(()=>readFile(join(root,"consult"),"utf8").catch(()=>""),Boolean);
     assert.notEqual(main,side);
@@ -120,6 +128,13 @@ async function verify() {
     assert.equal((await send(request)).id,a.id);
     const later=await api<View>(p);assert.equal(later.taskState.organization?.flowVersion,9);
     assert.equal(later.events.filter(e => e.kind === "technical_result").length, 1);
+    // 推进到下一授权纪元后，再验证真实较早的正整数 epoch 会被拒绝。
+    await send({text:"Start second epoch task",mode:"work",requestId:"second-epoch"});
+    const secondActive=await until(()=>api<View>(p),s=>s.taskState.mandateEpoch>epoch&&s.hasActiveJob);
+    assert.equal(secondActive.taskState.mandateEpoch,epoch+1);
+    await send({...supplement,requestId:"earlier-epoch",expectedEpoch:epoch},409);
+    await writeFile(join(root,"second-release"),"go");
+    await done();
     console.log("PASS Astra default proposal → explicit work, exact request receipts across restart, live same-role consult, supplement, epoch and primary session isolation");
   } finally {
     await daemon?.close();await rm(root,{recursive:true,force:true});

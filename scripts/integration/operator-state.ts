@@ -71,7 +71,11 @@ async function verifyLegacyUpgrade(root: string) {
         VALUES ('role-astra', 'astra', 'Astra', 'node', '[]', '', 1, 'discuss', 1);
       INSERT INTO rooms (id, workspace_id, project_root, title, status, mandate_epoch, task_state_json, created_at, updated_at)
         VALUES ('room-legacy', 'ws-legacy', '/tmp/legacy', 'Legacy room', 'idle', 0,
-          '{"roomId":"room-legacy","mandateEpoch":0,"inboxGroup":"idle"}', 1, 1);
+          '{"roomId":"room-legacy","mandateEpoch":0,"inboxGroup":"idle"}', 1, 1),
+               ('room-neon', 'ws-legacy', '/tmp/legacy', 'Legacy neon room', 'coding', 0,
+          '{"roomId":"room-neon","mandateEpoch":0,"inboxGroup":"idle","organization":{"flowVersion":9,"request":"legacy","phase":"neon","resumePhase":"neon","revisionCount":0,"nodes":[]}}', 2, 2),
+               ('room-neon-resume', 'ws-legacy', '/tmp/legacy', 'Legacy neon resume', 'awaiting_approval', 0,
+          '{"roomId":"room-neon-resume","mandateEpoch":0,"inboxGroup":"decision","organization":{"flowVersion":9,"request":"legacy resume","phase":"decision","resumePhase":"neon","revisionCount":0,"nodes":[]},"mainline":{"revision":1,"constraints":[],"reviews":[],"updatedAt":2,"authorization":{"requestEventId":1,"taskSourceEventId":1,"proposalEventId":1,"selectedOptionId":"A","status":"active","createdAt":2}}}', 3, 3);
       INSERT INTO events (id, room_id, workspace_id, seq, kind, actor_type, actor_id, mandate_epoch, content_text, created_at)
         VALUES (1, 'room-legacy', 'ws-legacy', 1, 'human_message', 'human', 'operator', 0, 'hello', 1),
                (2, 'room-legacy', 'ws-legacy', 2, 'agent_message', 'agent', 'role-astra', 0, 'visible', 2);
@@ -86,12 +90,24 @@ async function verifyLegacyUpgrade(root: string) {
     assert.equal(store.operatorState.isVisibleActivity("room-legacy", 2), true);
     assert.equal(store.operatorState.isVisibleActivity("room-legacy", 1), false);
     assert.deepEqual(store.operatorState.mergeReadActivity({ "room-legacy": 2 }, Date.now()), { "room-legacy": 2 });
+    const neon = store.rooms.getRoom("room-neon");
+    assert.equal(neon?.status, "idle");
+    assert.equal(neon?.taskState.organization?.phase, "done");
+    assert.equal(neon?.taskState.organization?.resumePhase, undefined);
+    assert.equal(neon?.taskState.mandateEpoch, 1);
+    assert.equal(neon?.stateRevision, 1);
+    const neonResume = store.rooms.getRoom("room-neon-resume");
+    assert.equal(neonResume?.status, "awaiting_approval");
+    assert.equal(neonResume?.taskState.organization?.resumePhase, "astra");
+    assert.equal(neonResume?.stateRevision, 1);
   } finally { store.close(); }
 
   store = new Store(dbPath);
   try {
     assert.deepEqual(store.operatorState.snapshot(), { readActivity: { "room-legacy": 2 }, defaultTeam: null, teamRevision: 0 });
     assert.equal(store.rooms.getRoom("room-legacy")?.title, "Legacy room");
+    assert.equal(store.rooms.getRoom("room-neon")?.stateRevision, 1, "repeated migration must not bump state revision");
+    assert.equal(store.rooms.getRoom("room-neon-resume")?.stateRevision, 1, "repeated migration must not bump state revision");
   } finally { store.close(); }
 
   const raw = new DatabaseSync(dbPath, { readOnly: true });
@@ -101,6 +117,8 @@ async function verifyLegacyUpgrade(root: string) {
     assert(stateRevision && stateRevision.notnull === 1 && String(stateRevision.dflt_value) === "0");
     const legacyRevision = raw.prepare("SELECT state_revision AS revision FROM rooms WHERE id = 'room-legacy'").get() as { revision: number } | undefined;
     assert.equal(legacyRevision?.revision, 0);
+    const neonRevision = raw.prepare("SELECT state_revision AS revision FROM rooms WHERE id = 'room-neon'").get() as { revision: number } | undefined;
+    assert.equal(neonRevision?.revision, 1);
     const tables = (raw.prepare(`SELECT name FROM sqlite_schema WHERE type = 'table'
       AND name IN ('operator_read_activity', 'operator_team_state')`).all() as Array<{ name: string }>).map(({ name }) => name).sort();
     assert.deepEqual(tables, ["operator_read_activity", "operator_team_state"]);
@@ -200,6 +218,40 @@ async function verifyHttp(root: string) {
     assert.deepEqual(await api<OperatorState>(daemon.url, "GET", "/operator-state"), beforeRestart);
     await api(daemon.url, "DELETE", `/rooms/${roomB.id}`);
     assert.deepEqual((await api<OperatorState>(daemon.url, "GET", "/operator-state")).readActivity, { [roomA.id]: aActivity2.id });
+  } finally { await daemon.close(); }
+}
+
+async function verifySoftDeletedActivity(root: string) {
+  const dir = join(root, "soft-delete");
+  const dataDir = join(dir, "data");
+  await mkdir(dataDir, { recursive: true });
+  const store = new Store(join(dataDir, "data.sqlite"));
+  const now = Date.now();
+  await seedWorkspace(store, dir, "ws-soft", now);
+  store.rooms.createRoom({ id: "room-soft", workspaceId: "ws-soft", projectRoot: join(dir, "repo-ws-soft"),
+    title: "Soft deleted workspace room", status: "idle", createdAt: now, updatedAt: now, archivedAt: null,
+    taskState: { roomId: "room-soft", mandateEpoch: 0, inboxGroup: "idle" } });
+  const room = store.rooms.getRoom("room-soft")!;
+  const first = store.roomEvents.appendEvent(room, { kind: "agent_message", actorType: "agent", actorId: "astra", contentText: "one" });
+  const second = store.roomEvents.appendEvent(room, { kind: "agent_message", actorType: "agent", actorId: "astra", contentText: "two" });
+  assert.deepEqual(store.operatorState.mergeReadActivity({ "room-soft": first.id }, now), { "room-soft": first.id });
+  store.workspaces.setWorkspaceDeleted("ws-soft", now + 1);
+  assert.equal(store.operatorState.roomExists("room-soft"), false);
+  assert.deepEqual(store.operatorState.mergeReadActivity({ "room-soft": second.id }, now + 2), {});
+  assert.deepEqual(store.operatorState.snapshot().readActivity, { "room-soft": first.id });
+  store.workspaces.setWorkspaceDeleted("ws-soft", null);
+  store.close();
+
+  const daemon = await startDaemon(dataDir, 0);
+  try {
+    assert.deepEqual((await api<OperatorState>(daemon.url, "GET", "/operator-state")).readActivity, { "room-soft": first.id });
+    await api(daemon.url, "DELETE", "/workspaces/ws-soft", 200);
+    await api(daemon.url, "PATCH", "/operator-state", { readActivity: { "room-soft": second.id } }, 400);
+    assert.deepEqual((await api<OperatorState>(daemon.url, "GET", "/operator-state")).readActivity, { "room-soft": first.id });
+    await api(daemon.url, "POST", "/workspaces/ws-soft/restore", 200);
+    const advanced = await api<OperatorStateChange>(daemon.url, "PATCH", "/operator-state", { readActivity: { "room-soft": second.id } });
+    assert.deepEqual(advanced.readActivity, { "room-soft": second.id });
+    assert.deepEqual((await api<OperatorState>(daemon.url, "GET", "/operator-state")).readActivity, { "room-soft": second.id });
   } finally { await daemon.close(); }
 }
 
@@ -337,6 +389,7 @@ const root = await realpath(await mkdtemp(join(tmpdir(), "myharness-operator-sta
 try {
   await verifyLegacyUpgrade(root);
   await verifyHttp(root);
+  await verifySoftDeletedActivity(root);
   await verifyRoleDeletion(root);
   await verifyLegacyImport(root);
   await verifyBroadcast(root);

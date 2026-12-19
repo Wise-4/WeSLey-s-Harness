@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Plus, Type } from "lucide-react";
 import { implementationAdvice, routingCapabilityLimit, speedTierValues, suggestedTeam, summarizeWorkerAttempts,
   workerExperienceLimit, workerFeedbackSampleSize, type RoleProfile, type RoleRouting, type SpeedTier, type TeamConfig,
@@ -9,7 +9,7 @@ import { avatarGlyph, avatarPresets, RoleAvatar } from "../shared/Avatar.js";
 import { roleOptions, type ConfigOption, type OverrideInput, type RolePreset, type RoomDetail, type RoomSummary,
   type Workspace } from "../shared/types.js";
 import type { DialogsProps } from "../shared/dialog-types.js";
-import { field, type FormActions, Section, argv, settings, Footer } from "./DialogFrame.js";
+import { type FormActions, Section, argv, settings, Footer } from "./DialogFrame.js";
 
 const speedLabel: Record<SpeedTier, string> = { standard: "标准", fast: "快速" };
 const presetHandles: Record<RolePreset["id"], string> = { agy: "agy", "codex-acp": "codex", "claude-agent-acp": "claude" };
@@ -471,7 +471,8 @@ export function TeamSettings({ room, roles, actions, onSave, defaultTeam = null,
 }) {
   const [scope, setScope] = useState(room ? "room" : "default");
   const target = scope === "room" ? room : undefined;
-  const saved = target?.taskState.team ?? defaultTeam ?? suggestedTeam(roles);
+  const saved = useMemo(() => target?.taskState.team ?? defaultTeam ?? suggestedTeam(roles),
+    [target?.taskState.team, defaultTeam, roles]);
   const org = target?.taskState.organization;
   const locked = target?.hasActiveJob || target?.queue?.length || org && org.phase !== "done";
   return <>
@@ -483,32 +484,89 @@ export function TeamSettings({ room, roles, actions, onSave, defaultTeam = null,
     </div>}
     {!target && !operatorStateReady
       ? <p className="mh-dialog-body mh-dialog-hint">正在加载默认团队…</p>
-      : <TeamForm key={target ? "room" : `default:${teamRevision}:${defaultTeam ? JSON.stringify(defaultTeam) : ""}`}
-      saved={saved} roles={roles} actions={actions} locked={!!locked} isDefault={!target}
-      onSave={async (team) => {
+      : <TeamForm key={target ? `room:${target.id}` : "default"}
+      saved={saved} roles={roles} actions={actions} locked={!!locked} isDefault={!target} revision={target ? 0 : teamRevision}
+      onSave={async (team, expectedRevision) => {
         if (target) await onSave(target.id, team);
-        else if (onSaveDefaultTeam) await onSaveDefaultTeam(team, teamRevision);
+        else if (onSaveDefaultTeam) await onSaveDefaultTeam(team, expectedRevision);
         else throw new Error("默认团队保存不可用。");
       }} />}
   </>;
 }
 
-function TeamForm({ saved, roles, actions, isDefault, locked, onSave }: {
-  saved: TeamConfig; roles: RoleProfile[]; actions: FormActions; isDefault: boolean; locked: boolean;
-  onSave(team: TeamConfig): Promise<void>;
-}) {
+type TeamDraft = { astra: string; neon: string; pool: string[]; maxConcurrency: string };
+
+function teamDraft(team: TeamConfig, roles: RoleProfile[]): TeamDraft {
   const existing = (id?: string) => roles.find(role => role.id === id)?.id ?? "";
-  const [astra, setAstra] = useState(() => roles.length === 1 ? roles[0]!.id : existing(saved.astraRoleId));
-  const [neon, setNeon] = useState(() => saved.neonRoleId === astra ? "" : existing(saved.neonRoleId));
-  const [pool, setPool] = useState(saved.subagentRoleIds);
-  const subagentRoleIds = roles.filter(({ id }) => pool.includes(id)).map(({ id }) => id);
-  const owner = { label: "负责人 Astra", value: astra, set: setAstra, other: neon, required: true };
-  const reception = { label: "解说与复检 Neon（可选）", value: neon, set: setNeon, other: astra, required: false };
-  return <form className="mh-dialog-body" onSubmit={actions.submit((data) => onSave({
-    ...(neon && { neonRoleId: neon }), astraRoleId: astra, subagentRoleIds, maxConcurrency: Number(field(data, "maxConcurrency")),
-  }))}>
+  const astra = roles.length === 1 ? roles[0]!.id : existing(team.astraRoleId);
+  return { astra, neon: team.neonRoleId === astra ? "" : existing(team.neonRoleId),
+    pool: roles.filter(({ id }) => team.subagentRoleIds.includes(id)).map(({ id }) => id),
+    maxConcurrency: String(team.maxConcurrency) };
+}
+
+function teamConfig(draft: TeamDraft, roles: RoleProfile[]): TeamConfig {
+  return { ...(draft.neon && { neonRoleId: draft.neon }), astraRoleId: draft.astra,
+    subagentRoleIds: roles.filter(({ id }) => draft.pool.includes(id)).map(({ id }) => id),
+    maxConcurrency: Number(draft.maxConcurrency) };
+}
+
+function sameTeam(left: TeamConfig, right: TeamConfig) {
+  return left.astraRoleId === right.astraRoleId && (left.neonRoleId ?? "") === (right.neonRoleId ?? "") &&
+    left.maxConcurrency === right.maxConcurrency && left.subagentRoleIds.length === right.subagentRoleIds.length &&
+    left.subagentRoleIds.every((id, index) => id === right.subagentRoleIds[index]);
+}
+
+function sameDraft(left: TeamDraft, right: TeamDraft) {
+  return left.astra === right.astra && left.neon === right.neon && left.maxConcurrency === right.maxConcurrency &&
+    left.pool.length === right.pool.length && left.pool.every((id, index) => id === right.pool[index]);
+}
+
+function TeamForm({ saved, roles, actions, isDefault, locked, revision, onSave }: {
+  saved: TeamConfig; roles: RoleProfile[]; actions: FormActions; isDefault: boolean; locked: boolean; revision: number;
+  onSave(team: TeamConfig, expectedRevision: number): Promise<void>;
+}) {
+  const [base, setBase] = useState(() => teamConfig(teamDraft(saved, roles), roles));
+  const [baseRevision, setBaseRevision] = useState(revision);
+  const [draft, setDraft] = useState(() => teamDraft(saved, roles));
+  const remote = teamConfig(teamDraft(saved, roles), roles);
+  const draftConfig = teamConfig(draft, roles);
+  const dirty = !sameTeam(draftConfig, base);
+  const conflict = dirty && !sameTeam(remote, base);
+  const maxConcurrency = Number(draft.maxConcurrency);
+  const valid = !!draft.astra && draft.neon !== draft.astra && Number.isSafeInteger(maxConcurrency) && maxConcurrency > 0;
+  const update = (changes: Partial<TeamDraft>) => setDraft((current) => ({ ...current, ...changes }));
+  const save = (expectedRevision: number) => onSave(draftConfig, expectedRevision);
+  const submit = actions.submit(() => save(baseRevision));
+
+  // 未编辑时跟随远端；编辑期间保留基线与草稿，远端变化显式提示冲突。
+  useEffect(() => {
+    const nextDraft = teamDraft(saved, roles);
+    const nextBase = teamConfig(nextDraft, roles);
+    if (!dirty) {
+      if (!sameTeam(nextBase, base)) setBase(nextBase);
+      if (revision !== baseRevision) setBaseRevision(revision);
+      if (!sameDraft(nextDraft, draft)) setDraft(nextDraft);
+    } else if (sameTeam(nextBase, base) && revision !== baseRevision) {
+      setBaseRevision(revision);
+    }
+  }, [saved, revision, roles, dirty, base, baseRevision, draft]);
+
+  const owner = { label: "负责人 Astra", value: draft.astra, set: (astra: string) => update({ astra }), other: draft.neon, required: true };
+  const reception = { label: "解说与复检 Neon（可选）", value: draft.neon, set: (neon: string) => update({ neon }), other: draft.astra, required: false };
+  return <form className="mh-dialog-body" onSubmit={(event) => { if (conflict) { event.preventDefault(); return; } submit(event); }}>
     {isDefault && <p className="mh-dialog-hint">应用于之后新建的房间。</p>}
     {locked && <p className="mh-dialog-hint">当前任务和排队消息处理完后可更改房间团队。</p>}
+    {conflict && <>
+      <p role="alert" className="mh-dialog-error">远端团队配置已更新；当前编辑仍基于打开时的基线，未覆盖远端。</p>
+      <div className="mh-inline-actions">
+        <button type="button" className="button secondary" disabled={actions.pending} onClick={() => {
+          const next = teamDraft(saved, roles);
+          setBase(teamConfig(next, roles)); setBaseRevision(revision); setDraft(next); actions.clearError();
+        }}>重新载入远端</button>
+        <button type="button" className="button primary" disabled={actions.pending || locked || !valid}
+          onClick={() => actions.execute(() => save(revision))}>确认覆盖并保存</button>
+      </div>
+    </>}
     {[owner, reception].map(({ label, value, set, other, required }) =>
       <label className="mh-field" key={label}>{label}
         <select required={required} value={value} onChange={(event) => set(event.currentTarget.value)} disabled={actions.pending || locked}>
@@ -520,17 +578,18 @@ function TeamForm({ saved, roles, actions, isDefault, locked, onSave }: {
       </label>)}
     <label className="mh-field">并发实例上限
       <input name="maxConcurrency" type="number" min={1} max={Number.MAX_SAFE_INTEGER} step={1}
-        defaultValue={saved.maxConcurrency} required disabled={actions.pending || locked} />
+        value={draft.maxConcurrency} onChange={(event) => update({ maxConcurrency: event.currentTarget.value })}
+        required disabled={actions.pending || locked} />
     </label>
     <Section title="执行池（可选）">
       <p className="mh-dialog-hint">留空 = 由 astra 从全部角色中自主选择，可勾选角色限定范围。</p>
       {roles.map(({ id, handle, displayName }) => <label key={id} className="mh-checkbox">
-        <input type="checkbox" disabled={actions.pending || locked} checked={pool.includes(id)} onChange={(event) => {
+        <input type="checkbox" disabled={actions.pending || locked} checked={draft.pool.includes(id)} onChange={(event) => {
           const checked = event.currentTarget.checked;
-          setPool((ids) => checked ? [...ids, id] : ids.filter((item) => item !== id));
+          update({ pool: checked ? (draft.pool.includes(id) ? draft.pool : [...draft.pool, id]) : draft.pool.filter((item) => item !== id) });
         }} /> @{handle} · {displayName}
       </label>)}
     </Section>
-    <Footer actions={actions} label={isDefault ? "保存默认团队" : "保存团队"} disabled={locked || !astra || neon === astra} />
+    <Footer actions={actions} label={isDefault ? "保存默认团队" : "保存团队"} disabled={locked || conflict || !valid} />
   </form>;
 }

@@ -105,7 +105,8 @@ function normalizeLegacyNeonState(database: StoreDatabase): void {
       }
     }
     if (!retired) {
-      database.statement("UPDATE rooms SET task_state_json = ? WHERE id = ?").run(JSON.stringify(state), row.id);
+      database.statement("UPDATE rooms SET task_state_json = ?, state_revision = state_revision + 1 WHERE id = ?")
+        .run(JSON.stringify(state), row.id);
       continue;
     }
     state.mandateEpoch = (state.mandateEpoch ?? row.mandateEpoch) + 1;
@@ -119,7 +120,7 @@ function normalizeLegacyNeonState(database: StoreDatabase): void {
       state.inboxGroup = state.finalCommitSha && state.finalCommitSha !== state.deliveredTaskSha ? "merge" : "idle";
       delete state.pauseReason;
     }
-    database.statement("UPDATE rooms SET status = ?, mandate_epoch = ?, task_state_json = ? WHERE id = ?")
+    database.statement("UPDATE rooms SET status = ?, mandate_epoch = ?, task_state_json = ?, state_revision = state_revision + 1 WHERE id = ?")
       .run(protectedProcess ? row.status : "idle", state.mandateEpoch, JSON.stringify(state), row.id);
   }
   const queued = database.all<{ id: string; inputJson: string; neonRoleId: string | null }>(

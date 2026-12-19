@@ -154,6 +154,68 @@ async function verify(page: Page, repoRoot: string, url: string, origin: string)
   return solo;
 }
 
+async function verifyDefaultTeamConflict(first: Page, second: Page, url: string, origin: string) {
+  const response = await fetch(url + "/api/workspaces");
+  assert.equal(response.status, 200);
+  const workspaceId = ((await response.json()) as Array<{ id: string }>)[0]!.id;
+  const assertState = async (revision: number, maxConcurrency: number) => {
+    const stateResponse = await fetch(url + "/api/operator-state");
+    assert.equal(stateResponse.status, 200);
+    const state = await stateResponse.json() as OperatorState;
+    assert.equal(state.teamRevision, revision);
+    assert.equal(state.defaultTeam?.maxConcurrency, maxConcurrency);
+  };
+  const open = async (page: Page) => {
+    await page.goto(origin + "?workspace=" + workspaceId);
+    await page.getByText("Team fixture", { exact: true }).first().waitFor();
+    await page.getByRole("button", { name: "团队配置", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "团队配置" });
+    await dialog.waitFor();
+    await dialog.getByRole("button", { name: "新房间默认", exact: true }).click();
+    await dialog.getByRole("spinbutton").waitFor();
+    return dialog;
+  };
+  await assertState(1, 7);
+  const firstTeam = await open(first);
+  const firstInput = firstTeam.getByRole("spinbutton");
+  assert.equal(await firstInput.inputValue(), "7");
+  await firstInput.fill("5");
+  const secondTeam = await open(second);
+  await secondTeam.getByRole("spinbutton").fill("9");
+  await second.getByRole("button", { name: "保存默认团队", exact: true }).click();
+  await secondTeam.waitFor({ state: "hidden" });
+  await assertState(2, 9);
+  const conflict = firstTeam.getByRole("alert").filter({ hasText: "远端团队配置已更新" });
+  await conflict.waitFor();
+  assert.equal(await firstInput.inputValue(), "5");
+  assert(await first.getByRole("button", { name: "保存默认团队", exact: true }).isDisabled());
+  await firstTeam.getByRole("button", { name: "重新载入远端", exact: true }).click();
+  await first.waitForFunction(() => document.querySelector<HTMLInputElement>('dialog[open] input[name="maxConcurrency"]')?.value === "9");
+  assert.equal(await conflict.count(), 0);
+  assert.equal(await first.getByRole("button", { name: "保存默认团队", exact: true }).isDisabled(), false);
+
+  const cleanSecond = await open(second);
+  await cleanSecond.getByRole("spinbutton").fill("7");
+  await second.getByRole("button", { name: "保存默认团队", exact: true }).click();
+  await cleanSecond.waitFor({ state: "hidden" });
+  await assertState(3, 7);
+  await first.waitForFunction(() => document.querySelector<HTMLInputElement>('dialog[open] input[name="maxConcurrency"]')?.value === "7");
+  await firstTeam.waitFor();
+  assert.equal(await firstTeam.getByRole("alert").count(), 0);
+
+  await firstInput.fill("5");
+  const overwriteSecond = await open(second);
+  await overwriteSecond.getByRole("spinbutton").fill("8");
+  await second.getByRole("button", { name: "保存默认团队", exact: true }).click();
+  await overwriteSecond.waitFor({ state: "hidden" });
+  await assertState(4, 8);
+  await conflict.waitFor();
+  assert.equal(await firstInput.inputValue(), "5");
+  await firstTeam.getByRole("button", { name: "确认覆盖并保存", exact: true }).click();
+  await firstTeam.waitFor({ state: "hidden" });
+  await assertState(5, 5);
+}
+
 const root = await realpath(await mkdtemp(join(tmpdir(), "myharness-team-editor-")));
 const repo = join(root, "project");
 let browser: Awaited<ReturnType<typeof launchTestBrowser>> | undefined;
@@ -183,6 +245,17 @@ try {
     const state = await response.json() as OperatorState;
     assert.deepEqual(state.defaultTeam, solo);
     assert.equal(state.teamRevision, 1);
+    const proxy = { target: reopened.url, changeOrigin: true, headers: { origin: reopened.url } };
+    const server = await preview({ root: fileURLToPath(web), configFile: false,
+      preview: { host: "127.0.0.1", port: 0, proxy: { "/api": proxy, "/ws": { ...proxy, ws: true } } } });
+    try {
+      const context = await browser.newContext();
+      try {
+        const first = await context.newPage();
+        const second = await context.newPage();
+        await verifyDefaultTeamConflict(first, second, reopened.url, server.resolvedUrls.local[0]);
+      } finally { await context.close(); }
+    } finally { await server.close(); }
   } finally { await reopened.close(); }
   console.log("PASS V9 Astra-only defaults, dual leads and back, Unicode name, versioned worker history");
 } finally {

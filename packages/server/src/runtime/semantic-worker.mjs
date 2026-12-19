@@ -30,9 +30,13 @@ async function encode(text) {
     return [name,new ort.Tensor("int64", data, dims)];
   }));
   const hidden = (await session.run(feeds))[session.outputNames[0]];
-  const vector = new Float32Array(hidden.dims[2]);
-  for (let i = 0; i < hidden.data.length; i++) vector[i % vector.length] += hidden.data[i];
+  const width = hidden.dims[2];
+  if (!width) return null;
+  const vector = new Float32Array(width);
+  for (let i = 0; i < hidden.data.length; i++) vector[i % width] += hidden.data[i];
   const norm = Math.hypot(...vector);
+  // 零范数或非有限输出不能写入向量缓存，避免产生无效向量。
+  if (!Number.isFinite(norm) || norm === 0) return null;
   for (let i = 0; i < vector.length; i++) vector[i] /= norm;
   return vector;
 }
@@ -90,6 +94,7 @@ async function index() {
           for (const { id, text } of batch) {
             if (skip.test(text)) continue;
             const vec = await encode(text);
+            if (!vec) continue;
             entries.push({ kind: source.kind, sourceId: id, model, digest: sha256(text), dimensions: vec.length, embedding: vec });
             await yieldTurn();
           }
@@ -117,6 +122,10 @@ async function index() {
 async function search({ id, text, where, values, history }) {
   try {
     const input = await encode(text);
+    if (!input) {
+      parentPort.postMessage({ type: "query-result", id, ids: [] });
+      return;
+    }
     const from = history
       ? "events e ON e.id=v.source_id WHERE v.kind='event' AND e.room_id<>? AND e.id<=? AND " + reusableHistory
       : "memory_items item ON item.id=v.source_id WHERE v.kind='item' AND " + where +

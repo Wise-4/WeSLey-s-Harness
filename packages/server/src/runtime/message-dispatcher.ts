@@ -322,9 +322,16 @@ export class MessageDispatcher {
       conflict("执行指令不能排队套用到后续方案。请等当前回合完成后核对方案。");
     }
     if (input.mode === "work") {
-      if (!room.taskState.team || (route.kind === "direct" && ![room.taskState.team.astraRoleId, room.taskState.team.neonRoleId].includes(route.roleId)
-          && !(input.proposal && currentProposal?.event.actorId === route.roleId))) {
-        throw new HttpError(400, "该角色可以在对话中转交提案，直接执行请交给本房间的 Astra。");
+      const team = room.taskState.team;
+      if (!team) throw new HttpError(400, "该角色可以在对话中转交提案，直接执行请交给本房间的 Astra。");
+      if (route.kind === "direct" && route.roleId !== team.astraRoleId) {
+        const isNeon = route.roleId === team.neonRoleId;
+        // Neon 的条件核对保留原收件人只读验证；其余直发工作必须有提案绑定或显式委派。
+        const allowed = isNeon
+          ? intent.kind === "conditional" || !!proposalRef || (!!currentProposal && intent.kind === "authorize") ||
+            !!delegationIntent(input.text, this.core.store.roles.listRoles(), this.core.role(route.roleId))
+          : !!input.proposal && currentProposal?.event.actorId === route.roleId;
+        if (!allowed) throw new HttpError(400, "该角色可以在对话中转交提案，直接执行请交给本房间的 Astra。");
       }
     }
     if (input.sourceEventIds?.some(id => this.core.store.roomEvents.getEvent(room.workspaceId, id)?.roomId !== room.id)) throw new HttpError(400, "Source must belong to this room");

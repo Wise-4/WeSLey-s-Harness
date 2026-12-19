@@ -37,15 +37,17 @@
 - `GET /operator-state` 返回 `{readActivity,defaultTeam,teamRevision}`。已读游标按房间 ID 索引，使用属于该房间的可见活动事件 ID。默认团队未设置时为 `null`。
 - `PATCH /operator-state` 接受 `{readActivity?,defaultTeam?,expectedTeamRevision?,importLegacy?}`。常规团队变更携带期望版本，旧版本返回 409。游标只前进，当前端状态落后时不会回退服务端记录。响应包含推进的游标及当前团队和版本。
 - 首次打开可带 `importLegacy:true` 导入现有浏览器的值。已有服务端团队版本时不覆盖，旧游标按房间取最大有效值。仅在成功后清理旧浏览器键。实际变更通过 `workspaceActivity=all` 连接的 `operator.state_changed` 发出。
+- 常规已读批次返回 400 时，客户端拆分后逐步定位失效游标。其余房间分别确认，拒绝项回退到已确认值，更新中的更大游标保留。网络失败的批次在重连、刷新或下一次阅读时重试。默认团队未编辑时跟随服务端版本。编辑期间远端变更保留本地输入，用户可重新载入或明确确认覆盖，提交仍带版本检查。
 
 ### 断线补拉与通知
 
-- 房间详情和状态帧携带 `stateRevision` 与服务端投影 `mainlineView`，其中 `goal,stage,constraints,needsDecision,openReviewCount` 分别对应当前目标、阶段、有效约束、待决定标记及未决复核数。工作区活动保留原 `notice`，另带 `attention`，P0 表示需决策或失败，P1 表示阶段交付，P2 表示普通进展。
+- 房间详情和状态帧携带 `stateRevision` 与服务端投影 `mainlineView`，其中 `goal,stage,constraints,needsDecision,openReviewCount` 分别对应当前目标、阶段、有效约束、待决定标记及未决复核数。工作区活动保留原 `notice`，另带 `attention`，P0 表示需决策或失败，P1 表示阶段交付，P2 表示普通进展。存在开放方案、受阻条件或重启中断时，后续活动仍维持 P0，原事件的 notice 保留。
 - `GET /rooms/:id` 和房间 WS 可同时携带 `afterEventId` 与 `stateRevision`，均为非负安全整数。缺一、重复或非法值返回 400。房间内的事件序号用来判定连续性，事件 ID 允许与别的房间交错。版本回退、跨房间锚点、无效锚点或缺口超过 60 条时返回尾页快照。有效增量含 `sync.mode=incremental`、锚点、截止 ID 和增量事件；无变化时事件可为空。
 - Web 先订阅再以 HTTP 补拉，中间帧缓存到快照合并后按序应用。重启时内存里的 `streamSeq` 可以回到零，不能作为持久游标。切换房间、旧响应晚到、断线补拉均保留历史窗口和已有阅读锚点。
-- `workspace.rooms_changed` 带 `{workspaceId,roomId,action}`，动作包括 `created`、`updated`、`deleted`。客户端在首屏、目录变更、重连与页面恢复可见时按需加载，普通进度不触发固定频率的列表请求。
+- `workspace.rooms_changed` 带 `{workspaceId,roomId,action}`，动作包括 `created`、`updated`、`deleted`。客户端在首屏、目录变更、重连与页面恢复可见时按需加载，普通进度不触发固定频率的列表请求。远端删除当前房间时退出该房间、关闭订阅并清理搜索与记忆来源定位。刷新工作区目录时丢弃被新操作取代的响应。
 - 房间连接可发送 `{"type":"diff.watch","enabled":true}` 订阅当前受管工作树，传 `false` 取消。只在编码期间共享文件监听器。控制帧 `diff.invalidated` 使用 `seq:0` 与 `payload.mandateEpoch`，不消耗业务序号。客户端按需请求 `GET /rooms/:id/diffs?source=task`。系统无法监听时附 `unavailable:true`。仅此时前台可见的编码中 Diff 临时按 4.5 秒刷新，恢复监听、隐藏、离开或结束编码即停止。原 `diff.updated` 帧继续携带完整结果。
-- HTTP 与 WS 握手使用同一[本机访问策略](../../packages/server/src/transport/access-guard.ts)，只接受原有回环主机和同源请求。此阶段未开启局域网访问。
+- 首次连接和重连等快照合并后再订阅 Diff。补拉期间保留有效的失效通知，按任务纪元重新核对。手动刷新任务 Diff 直接读取 `/diffs?source=task`。实时更新到达后，旧手动请求的结果和错误均失效。行内草稿跨版本时只供复制或放弃，不向新版本自动提交。
+- HTTP 与 WS 握手使用同一[本机访问策略](../../packages/server/src/transport/access-guard.ts)，只接受原有回环主机和同源请求。此阶段未开启局域网访问。升级成功后若初始化失败，释放订阅和监听并关闭连接。广播隔离单个连接的发送异常。
 
 ### Web 客户端
 
@@ -99,12 +101,12 @@
 - `GET /rooms/:roomId/delivery/preflight` 对已审计的 `finalCommitSha` 和当前交付目标执行 `git merge-tree` 预检。`DeliveryPreview` 包含两端分支和提交、合并方式、冲突路径，以及可选的 `baseBranch,baseHead,originalBranch,proposedBranch,alternatives,targetVersion`。`alternatives` 的每项为 `{branch,checkedOut}`。
 - `POST /rooms/:roomId/delivery/target` 接收 `{branch,expectedBranch,expectedDefaultHead,expectedTaskHead,expectedTargetVersion?}`。成功后返回本次校正后的 `DeliveryPreview`，不合入。
 - `POST /rooms/:roomId/delivery/merge` 接收 `{expectedDefaultHead,expectedTaskHead,expectedTargetVersion?}`，核对目标版本，重复预检并核对两端 ref、索引、目标分支检出状态与本地现场，只在条件仍满足时执行本地快进或普通合并。冲突或现场变化返回 `409`，保留未提交改动。
-- `GET /rooms/:roomId/files?source=repo|task&path=<相对目录>&root=<预期根目录>&project=<绝对根>` 与 `/files/content`：只读目录与源码预览，返回共享 `RoomFileDirectory` 或 `RoomFileContent`。`project` 必须是工作区成员，缺省为房间主项目；`task` 仍只读主项目任务 worktree。响应携带 `project`（规范根身份）与 `projectName`。拒绝越界、Git 元数据、嵌套仓库、符号链接、硬链接和忽略路径。源码只读 UTF-8 文本，限制 256 KiB。
+- `GET /rooms/:roomId/files?source=repo|task&path=<相对目录>&root=<预期根目录>&project=<绝对根>` 与 `/files/content`：只读目录与源码预览。房间不存在或所属工作区已移除时，目录、文件内容和跨项目搜索均返回 404。返回共享 `RoomFileDirectory` 或 `RoomFileContent`。`project` 必须是工作区成员，缺省为房间主项目；`task` 仍只读主项目任务 worktree。响应携带 `project`（规范根身份）与 `projectName`。拒绝越界、Git 元数据、嵌套仓库、符号链接、硬链接和忽略路径。源码只读 UTF-8 文本，限制 256 KiB。
 - `GET /rooms/:roomId/files?source=repo|task&query=<子串>&project=<绝对根>`：返回 `RoomFileSearch`。`source=repo` 且省略 `project` 时跨全部成员项目搜索，`hits` 每项携带规范根 `project`、显示名 `projectName` 和相对 `path`；同名目录不会合并。文件引用使用 `{source,path,project?}`，发送时按 `project` 重新校验并读取对应根。
 - `GET /memory?scope=…&workspaceId=…&roomId=…&query=…&limit=…&offset=…&archive=active|archived|all`：无查询时返回 `{docs: KnowledgeDoc[]}`，搜索时返回 `{hits: ScopedMemoryHit[]}`。`archive` 默认 `active`，归档资料不出现在默认目录，但可切换查看或用搜索按需检索。可选分页参数，默认 20 条，最多 100 条。
 - `POST /memory/docs/:docId/archive` 与 `/restore`：归档或恢复知识库笔记和导入文档。托管偏好与项目事实（`memory-profile:` 文档）明确拒绝单独归档，不能被这两个接口修改。
 - `GET /maintenance/archive-preview?before=<ISO>&workspaceId=…`：返回一次性归档范围计数。自动范围只纳入 `createdAt` 和 `updatedAt` 都早于截止时间、尚未归档且无执行/队列/终端的房间，以及截止前未归档的非托管知识文档。可追加重复 `roomId`/`docId` 查询参数预览显式白名单。
-- `POST /maintenance/archive`：接受 `{before,workspaceId?,roomIds?,docIds?,confirm:true}`。显式数组必须是字符串数组，空数组表示零项，绝不回退为全选；未知、已归档或忙碌项返回 409。归档只写 `archived_at`，不修改任务状态、Git 绑定、偏好或项目事实。归档完成后向房间和所有工作区订阅推送 `room.state_changed`，携带新的 `archivedAt`。
+- `POST /maintenance/archive`：接受 `{before,workspaceId?,roomIds?,docIds?,confirm:true}`。显式数组必须是字符串数组，空数组表示零项，绝不回退为全选；未知、已归档或忙碌项返回 409。归档只写 `archived_at`，不修改任务状态、Git 绑定、偏好或项目事实。归档完成后向房间订阅推送带新 `archivedAt` 的 `room.state_changed`，匹配的工作区订阅收到 `workspace.room_activity` 和 `workspace.rooms_changed`（`updated`）。
 - `GET /memory/section`：接受相同的工作区/房间上下文和 `itemId` 或 `docId`（可加 `sectionPath`），返回受限的 `MemorySectionResult`。
 - `POST /memory/notes`：接收 `{scope,workspaceId?,roomId?,title,text,tags?}`，返回创建的 `KnowledgeDoc`。工作区和房间层须提供对应上下文，房间须归属于给定工作区。
 - `POST /memory/import-path`：接收 `{scope,workspaceId?,path,tags?}`，作用域限 `workspace` 或 `global`。`path` 为用户选定的绝对路径，返回 `{imported,updated,unchanged,deleted}`。支持 `.md`、`.markdown`、`.txt` 和递归目录。
