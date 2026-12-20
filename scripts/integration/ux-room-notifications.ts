@@ -44,7 +44,11 @@ async function fixture(handle: string) {
         throw new Error("Fixture room failed");
       }
       const { tools, call } = await turnTools(endpoint);
-      if (request.includes("NOTIFICATION_DECISION")) {
+      if (request.includes("NOTIFICATION_PROPOSAL")) {
+        assert(tools.includes("propose_work"));
+        await call("propose_work", { goal: "确认范围", summary: "对照两次导出", worktree: "main",
+          sourceEventIds: [], constraints: ["本地验证"] });
+      } else if (request.includes("NOTIFICATION_DECISION")) {
         assert(tools.includes("escalate_functional"), "Decision fixture must run as the engineering lead");
         await call("escalate_functional", { question: "Which option?", options: [{ id: "a", label: "A" }, { id: "b", label: "B" }] });
       } else if (tools.includes("begin_engineering")) {

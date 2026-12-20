@@ -286,7 +286,7 @@ export function App() {
         onCollapseSidebar={ui.toggleSidebar} />
       <AppHeader
         workspace={{ value: workspace, room: headerRoom, project: headerProject, root, checkout, archived: selectedArchived }}
-        room={{ detail: room, running, busy: roomActions.busy, plan, headline, connecting, connectionText }}
+        room={{ detail: room, running, stopPending: roomActions.stoppingRoom, plan, headline, connecting, connectionText }}
         layout={{ sidebarCollapsed: ui.sidebarCollapsed, nav: ui.nav, inspector: ui.inspector, terminalOpen: ui.terminalOpen, wide: ui.wide }}
         view={{ delivery: deliveryOpen, onConversation: () => { if (deliveryOpen) closeDelivery("return"); }, onOpenDelivery: openDelivery }}
         controls={{ notifications, displayControls, onToggleNav: toggleNav, onToggleSidebar: ui.toggleSidebar, onOpenPlan: ui.openPlan,

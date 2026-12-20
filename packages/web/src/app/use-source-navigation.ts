@@ -118,7 +118,7 @@ export function useSourceNavigation(deps: SourceNavigationDependencies) {
       setHistoryTarget(undefined);
       setFocusedSource(event);
       if (target !== workspaceId) setArchiveWorkspace(target);
-      setSelection({ workspaceId: target, roomId: event.roomId });
+      setSelection({ workspaceId: target, roomId: event.roomId, searchResult: true });
       if (target === workspaceId && !rooms.some(({ id: listedId }) => listedId === event.roomId)) bumpRoomsAttempt();
       setNav(false);
       if (!wide) setInspector(false);

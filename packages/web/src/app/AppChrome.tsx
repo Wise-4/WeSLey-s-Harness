@@ -102,7 +102,7 @@ interface AppHeaderProps {
   room: {
     detail?: RoomDetail;
     running: boolean;
-    busy: boolean;
+    stopPending: boolean;
     plan: ProposalView;
     headline?: ReturnType<typeof roomHeadline>;
     connecting: "online" | "connecting" | "reconnecting";
@@ -137,7 +137,7 @@ interface AppHeaderProps {
 
 export function AppHeader({ workspace, room, layout, view, controls }: AppHeaderProps) {
   const { value: workspaceValue, room: headerRoom, project: headerProject, root, checkout, archived: selectedArchived } = workspace;
-  const { detail: roomDetail, running, busy, plan, headline, connecting, connectionText } = room;
+  const { detail: roomDetail, running, stopPending, plan, headline, connecting, connectionText } = room;
   const { sidebarCollapsed, nav, inspector, terminalOpen, wide } = layout;
   const { delivery, onConversation, onOpenDelivery } = view;
   const { notifications, displayControls, onToggleNav, onToggleSidebar, onOpenPlan, onOpenMemory, onStop,
@@ -176,7 +176,7 @@ export function AppHeader({ workspace, room, layout, view, controls }: AppHeader
         aria-label={plan.proposal ? `核对方案 #${plan.proposal.seq} 和执行目标` : "查看当前方案"}>查看方案</button>}
       {workspaceValue && <button className="icon-button mh-memory-toggle" type="button" onClick={onOpenMemory}
         aria-label="搜索项目记忆" title="搜索项目记忆 (⌘K 可打开命令面板)"><Search size={17} aria-hidden="true" /></button>}
-      {running && <button className="button stop-button" type="button" aria-label="全部停止" title="全部停止" onClick={onStop} disabled={busy || headerRoom?.status === "stopping"}>
+      {running && <button className="button stop-button" type="button" aria-label="全部停止" title="全部停止" onClick={onStop} disabled={stopPending || headerRoom?.status === "stopping"}>
         <Square size={12} fill="currentColor" /><span>全部停止</span>
       </button>}
       {wide && displayControls}

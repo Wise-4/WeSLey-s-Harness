@@ -5,15 +5,16 @@ const expectedPauses = new Set(["Stopped by operator", "Turn stopped by operator
 export interface AttentionDecision {
   notice?: RoomActivityUpdate["notice"];
   attention: AttentionLevel;
-  opensProposal?: true;
+  openedProposalEventId?: number;
 }
 
 export class AttentionRouter {
   route(room: RoomRecord, event?: RoomEvent): AttentionDecision {
     const notice = this.notice(room, event);
     const proposal = room.taskState.mainline?.proposal;
-    const opensProposal = event?.kind === "agent_message" && proposal?.status === "open" && proposal.eventId === event.id;
-    return { ...(notice && { notice }), attention: this.attention(room, event, notice), ...(opensProposal && { opensProposal: true }) };
+    const opensProposal = (event?.kind === "agent_message" || event?.kind === "work_proposed") &&
+      proposal?.status === "open" && proposal.eventId === event.id;
+    return { ...(notice && { notice }), attention: this.attention(room, event, notice), ...(opensProposal && { openedProposalEventId: event.id }) };
   }
 
   private notice(room: RoomRecord, event?: RoomEvent): RoomActivityUpdate["notice"] {

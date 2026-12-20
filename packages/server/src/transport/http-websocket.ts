@@ -146,17 +146,19 @@ export function createHttpRealtime(runtime: RoomRuntime, getPort: () => number) 
       if (envelope.type === "room.state_changed" && envelope.roomId) diffWatch.reconcile(envelope.roomId);
       if (!workspaceSubscriptions.size) return;
       const event = envelope.type === "event.appended" ? envelope.payload as RoomEvent : undefined;
-      if (envelope.type !== "room.state_changed" && (!event || !isRoomActivity(event))) return;
+      const activityId = event && isRoomActivity(event) ? event.id : undefined;
+      if (envelope.type !== "room.state_changed" && !activityId && event?.kind !== "work_proposed") return;
       const room = runtime.store.rooms.getRoom(envelope.roomId);
       if (!room) return;
       const summary = envelope.type === "room.state_changed" ? envelope.payload as RoomStateChanged : runtime.roomSummary(room);
       const routed = attention.route(room, event);
+      if (event?.kind === "work_proposed" && !routed.openedProposalEventId) return;
       const activity: WsEnvelope<RoomActivityUpdate> = {
         ...envelope, type: "workspace.room_activity",
         payload: { workspaceId: room.workspaceId, title: room.title, status: room.status, inboxGroup: summary.taskState.inboxGroup, displayState: summary.displayState,
           mainlineView: summary.mainlineView ?? runtime.roomSummary(room).mainlineView,
           archivedAt: room.archivedAt ?? null, updatedAt: Math.max(room.updatedAt, event?.createdAt ?? 0),
-          lastActivityId: event?.id, ...routed },
+          lastActivityId: activityId, ...routed },
       };
       let activityFrame: string | undefined;
       for (const [client, workspaceId] of workspaceSubscriptions) {

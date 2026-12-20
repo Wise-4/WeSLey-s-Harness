@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import type {
-  AcceptanceEntry, AcceptanceFileView, CommandSpec, EngineeringAudit, EngineeringResult, GitSnapshot, RoomEvent, RoomFileSource, RoomRecord,
+  AcceptanceEntry, AcceptanceFileView, RoomAcceptanceView, CommandSpec, EngineeringAudit, EngineeringResult, GitSnapshot, RoomEvent, RoomFileSource, RoomRecord,
 } from "../../packages/shared/src/index.js";
 import { commitAudited, createTaskWorktree, diff, git, snapshot } from "../../packages/server/src/git/git-guard.js";
 import { writeProtectedManifest } from "../../packages/server/src/git/worktree-environment.js";
@@ -295,11 +295,19 @@ try {
   const restored = runtime.roomState({ ...accepted, taskState: unbound }).mainlineView?.acceptance;
   assert(restored && !restored.candidate && restored.summary.blocked && restored.summary.localPassed === 0);
   const org = unbound.organization!;
-  const failure = runtime.roomState({ ...accepted, taskState: { ...unbound, organization: { ...org,
+  const failedTask: RoomRecord["taskState"] = { ...unbound, organization: { ...org,
     engineering: { ...org.engineering!, audit: undefined, result: undefined, stage: "implement" },
     evidence: { ...org.evidence!, tree: failedSnapshot.worktreeTree, indexTree: failedSnapshot.indexTree,
       head: failedSnapshot.head, test: failedCommand, exitCode: failedVerification.check.code!, verification: failedVerification.check.output },
-  } } }).mainlineView?.acceptance;
+  } };
+  const failure = runtime.roomState({ ...accepted, taskState: failedTask }).mainlineView?.acceptance;
+  for (const current of [failedTask, { ...unbound, organization: { ...org, engineering: { ...org.engineering!, result: undefined } } }]) {
+    const reset: RoomAcceptanceView | undefined = runtime.roomState({ ...accepted, status: "paused", taskState: {
+      ...current, lastTestCommand: undefined, lastTestExitCode: undefined, pauseReason: "Checkpoint restored",
+    } }).mainlineView?.acceptance;
+    assert(reset && !reset.candidate && reset.summary.localPassed === 0 && reset.summary.blocked);
+    assert.equal(reset.failedVerificationEventId, undefined);
+  }
   assert.equal(failure?.failedVerificationEventId, failedVerification.event.id);
   assert.equal(failure?.summary.localPassed, 0);
   assert.equal(runtime.roomState(accepted).mainlineView?.acceptance?.failedVerificationEventId, undefined);

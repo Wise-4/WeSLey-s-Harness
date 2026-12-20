@@ -266,6 +266,10 @@ export class RoomProjection {
     const engine = org?.engineering;
     if (!engine) return undefined;
     const { finalCommitSha, lastAuditedTreeSha, taskSourceEventId } = room.taskState;
+    if (!engine.result && org?.evidence && room.taskState.lastTestExitCode == null &&
+        (room.taskState.pauseReason === "Checkpoint restored" || room.taskState.pauseReason === "Turn restored")) {
+      return buildAcceptanceView({ acceptance: engine.acceptance, acceptanceRevision: engine.acceptanceRevision });
+    }
     if (engine.result?.kind === "change" && (!finalCommitSha || finalCommitSha !== engine.result.commit ||
         lastAuditedTreeSha !== engine.result.snapshot?.worktreeTree)) {
       // Preserve a newly recorded candidate for diagnosis, never its predecessor's audit.

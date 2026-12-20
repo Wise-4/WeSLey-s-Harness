@@ -110,6 +110,9 @@ try {
   await waitState(front.id,room => !!room.hasActiveJob && room.liveTurns.length>0);
   const open = page.getByRole("button",{name:"打开交付验收",exact:true});
   const dialog = page.getByRole("dialog",{name:"交付验收"});
+  const chatStop = page.locator(".room-header").getByRole("button", {name: "全部停止"});
+  await chatStop.waitFor();
+  assert(await chatStop.isEnabled(), "the pending message must not block Stop in conversation");
   await open.click();
   const stop = dialog.getByRole("button",{name:/停止/u}).first();
   await stop.waitFor();
@@ -147,6 +150,14 @@ try {
   await waitState(quiet.id, r => !r.hasActiveJob && r.events.length > proposed.events.length);
   await nav("旁聊与进度").locator(".mh-room-attention").waitFor();
   assert.equal(await notifications.count(), 0, "an ordinary follow-up cannot reopen the same decision notice");
+
+  const formal = await create("结构化提案");
+  await configureTestRoom(server.url, formal.id, team);
+  await nav("结构化提案").waitFor();
+  await send(formal.id, "@dispatcher NOTIFICATION_PROPOSAL");
+  await waitState(formal.id, r => !r.hasActiveJob && r.taskState.mainline?.proposal?.status === "open");
+  await notifications.filter({hasText:"结构化提案"}).filter({hasText:"等待你拍板"}).waitFor();
+  await page.getByRole("button", { name: "关闭房间通知" }).click();
 
   await send(pending.id, "@dispatcher NOTIFICATION_FAILURE");
   await waitState(pending.id, r => !r.hasActiveJob && r.displayState?.status === "paused");

@@ -175,6 +175,7 @@ export function fileEligibility(room: RoomDetail): FileEligibility {
   if (!org && !acceptance) return { state: "no-task", message: "当前房间还没有可验收的交付任务。" };
   if (!acceptance || acceptance.rows.length === 0) return { state: "no-checklist", message: "当前任务还没有冻结验收清单。" };
   if (!hasProject && !room.taskState.deliveredTaskSha) return { state: "no-project", message: "当前房间没有关联项目，不能读取验收文件。" };
+  if (evidence && !acceptance.candidate) return { state: "stale", message: "工作树已恢复，请重新验证当前文件。" };
   if (!result) return { state: "not-accepted", message: "本轮还没有已验收结果。" };
   if (result.kind !== "change") return { state: "not-change", message: "本轮结论不是代码改动，没有可对照的交付文件。" };
   const finalCommit = room.taskState.finalCommitSha;

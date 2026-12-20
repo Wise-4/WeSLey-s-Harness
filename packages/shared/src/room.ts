@@ -68,7 +68,7 @@ export interface RoomActivityUpdate {
   lastActivityId?: number;
   notice?: "approval" | "completed" | "delivery" | "failure" | "reply" | "reply_failed";
   attention?: AttentionLevel;
-  opensProposal?: true;
+  openedProposalEventId?: number;
 }
 
 export interface RoomRenameInput {
