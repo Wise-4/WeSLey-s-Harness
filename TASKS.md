@@ -4,7 +4,18 @@
 
 ---
 
-## 当前阶段 · Phase 2
+## 当前阶段 · Phase 3
+
+[施工图](docs/plans/phase-3-workbench.md) · [界面与通知](docs/vision/PRODUCT-BLUEPRINT.md#d9)
+
+采用对话 A 为日常入口，同房间一键进入交付 B。切换视图不影响正在运行的任务。
+
+- [ ] **P3-1 · 版本证据**　按验收版本读取真实 CSV，隔离任务、修订和候选。
+- [ ] **P3-2 · 对话与交付**　默认 A，一键进入 B 检查文件、证据和决定。保留草稿、阅读位置与停止能力。
+- [ ] **P3-3 · 回到工作与低打扰**　有依据的变化摘要、长答复分层、只读追问草稿和待处理事项。
+- [ ] **审查与验收**　独立复查实际差异，浏览器与全量串行验收。
+
+## 已完成 · Phase 2
 
 [施工图](docs/plans/phase-2-review-and-acceptance.md) · [产品依据](docs/vision/PRODUCT-BLUEPRINT.md#roadmap) · [串行验收 77/77 与未测范围](docs/MILESTONES.md#phase-2-acceptance)
 
@@ -23,7 +34,6 @@
 
 ## 后续阶段
 
-- **Phase 3 · 清爽界面与低打扰通知**　按意图分层展示答复，细化提醒与进展详情。[蓝图](docs/vision/PRODUCT-BLUEPRINT.md#d9)
 - **Phase 4 · 极简三层记忆与异常自恢复**　以 SQLite 为唯一真相，收口活主线、经验证经验、偏好与项目规则，处理可恢复异常。[蓝图](docs/vision/PRODUCT-BLUEPRINT.md#d1)
 - **Phase 5 · 手机端延伸（按需）**　通过局域网或 Tailscale 看进度、收提醒与一键拍板。外部会话只读关联提前到 2C。
 

@@ -6,7 +6,7 @@
 
 | 你当前要做的事 | 先读这 1–2 份文档 |
 | --- | --- |
-| 了解眼下在做什么、接手具体任务 | [TASKS.md](TASKS.md) → 对应施工图（当前为 [Phase 2](docs/plans/phase-2-review-and-acceptance.md)） |
+| 了解眼下在做什么、接手具体任务 | [TASKS.md](TASKS.md) → 对应施工图（当前为 [Phase 3](docs/plans/phase-3-workbench.md)） |
 | 判断某项设计是否符合产品理念与取舍边界 | [docs/vision/PRODUCT-BLUEPRINT.md](docs/vision/PRODUCT-BLUEPRINT.md)（优先只读顶部「一页读懂」与「附录 B」） |
 | 查源码入口、分层边界与架构红线 | [docs/architecture/OVERVIEW.md](docs/architecture/OVERVIEW.md) |
 | 修改 HTTP/WS、MCP、状态机、ACP/Git 或表结构 | [docs/contracts/README.md](docs/contracts/README.md)（按域只读对应的 1 份分册契约） |

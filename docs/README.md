@@ -12,7 +12,8 @@
 | | [CHANGELOG.md](../CHANGELOG.md) | 按时间倒序的功能与修复变更日志 |
 | **产品与规划（Target）** | [vision/PRODUCT-BLUEPRINT.md](vision/PRODUCT-BLUEPRINT.md) | 长期产品理念、UV 协作复盘、12 个演进方向与度量标准（日常优先读开头「一页读懂」与「附录 B」） |
 | | [plans/phase-1-foundation.md](plans/phase-1-foundation.md) | 已完成的 Phase 1：地基瘦身、去环拆分、手机同步 5 条边界与验收标准 |
-| | [plans/phase-2-review-and-acceptance.md](plans/phase-2-review-and-acceptance.md) | **当前施工图**，涵盖定向复核、四字段清单与 Codex 只读关联 |
+| | [plans/phase-2-review-and-acceptance.md](plans/phase-2-review-and-acceptance.md) | Phase 2 定向复核、四字段清单与 Codex 只读关联 |
+| | [plans/phase-3-workbench.md](plans/phase-3-workbench.md) | **当前施工图** · 对话和交付视图、接续摘要与低打扰通知 |
 | **架构与记忆（As-Is + 红线）** | [architecture/OVERVIEW.md](architecture/OVERVIEW.md) | 模块源码定位表、现行数据流与已定型的 6 条目标架构红线 |
 | | [architecture/MEMORY-RETRIEVAL.md](architecture/MEMORY-RETRIEVAL.md) | 现行记忆沉淀、跨会话接手与 FTS5/本地语义检索机制 |
 | **现行契约（As-Is）** | [contracts/README.md](contracts/README.md) | **契约索引**：按域指引只读下列 4 个契约之一 |
