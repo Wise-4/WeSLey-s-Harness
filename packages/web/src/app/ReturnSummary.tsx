@@ -51,15 +51,15 @@ export function ReturnSummary({ room, captured, onLocateEvent, onProgress }: Ret
   const summary = useMemo(() => buildReturnSummary(room, captured), [room, captured]);
   if (!summary.show) return null;
   const collapsed = folded?.entry === captured ? folded.collapsed
-    : summary.changes === 0 && !room.mainlineView?.needsDecision && room.status === "idle";
+    : summary.changes === 0;
   const setCollapsed = (value: boolean) => setFolded({ entry: captured, collapsed: value });
 
   if (collapsed) {
     return <section className="mh-return-summary" aria-label="接续摘要">
       <button type="button" className="mh-return-collapsed" aria-expanded={false} onClick={() => setCollapsed(false)}>
         <History size={14} aria-hidden="true" />
-        <span>{summary.badge}</span>
-        <small>{summary.changes > 0 ? `${summary.changes} 项变化` : summary.items[0]?.text}</small>
+        <span>{summary.partial && "记录不完整 · "}{summary.badge}</span>
+        <small>{summary.changes > 0 ? `${summary.changes} 项变化` : summary.items[0]?.label}</small>
         <ChevronDown size={14} aria-hidden="true" />
       </button>
     </section>;

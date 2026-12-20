@@ -76,8 +76,9 @@ function boundVerification(event: RoomEvent, roomId: string, taskSourceEventId: 
   const payload = objectRecord(event.payload);
   if (!payload || payload.taskSourceEventId !== taskSourceEventId || payload.acceptanceRevision !== revision) return undefined;
   if (!fullObjectId(payload.tree) || payload.tree !== tree) return undefined;
-  if (!fullObjectId(payload.head) || !fullObjectId(payload.indexTree)) return undefined;
-  if (snapshot && (payload.head !== snapshot.head || payload.indexTree !== snapshot.indexTree)) return undefined;
+  // Older receipts only carry the verification tree. An explicit mismatch still rejects the receipt.
+  if (payload.head != null && (!fullObjectId(payload.head) || (snapshot && payload.head !== snapshot.head))) return undefined;
+  if (payload.indexTree != null && (!fullObjectId(payload.indexTree) || (snapshot && payload.indexTree !== snapshot.indexTree))) return undefined;
   if (!commandSpec(payload.command)) return undefined;
   if (command && !sameCommand(payload.command, command)) return undefined;
   return checkExitCode(payload) === 0 ? payload : undefined;
@@ -151,7 +152,9 @@ function bindAcceptance(runtime: RoomRuntime, roomId: string, input: AcceptanceF
 async function taskRoot(runtime: RoomRuntime, roomId: string, signal?: AbortSignal): Promise<string> {
   signal?.throwIfAborted();
   try {
-    const root = await runtime.delivery.fileRoot(roomId, "task");
+    const state = runtime.getRoom(roomId).taskState;
+    const pruned = !state.worktreePath && !!state.finalCommitSha && state.finalCommitSha === state.deliveredTaskSha;
+    const root = await runtime.delivery.fileRoot(roomId, pruned ? "repo" : "task");
     signal?.throwIfAborted();
     return root;
   } catch (error) {
@@ -222,6 +225,9 @@ function decodeText(buffer: Buffer): string {
     throw new HttpError(415, "Binary or non-UTF-8 files cannot be previewed");
   }
   if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/u.test(text)) throw new HttpError(415, "Binary files cannot be previewed");
+  if (text.startsWith("version https://git-lfs.github.com/spec/v1")) {
+    throw new HttpError(415, "Git LFS pointer, not a CSV");
+  }
   return text;
 }
 
@@ -272,7 +278,7 @@ async function assertAcceptedCommit(root: string, binding: AcceptanceBinding, si
 }
 
 async function readPreviousVersion(runtime: RoomRuntime, root: string, binding: AcceptanceBinding, path: string,
-  signal?: AbortSignal): Promise<AcceptanceFileVersion | undefined> {
+  signal?: AbortSignal): Promise<Pick<AcceptanceFileView, "previous" | "previousUnavailable">> {
   const candidates = runtime.store.roomEvents.acceptanceVerificationCandidates(binding.room.id, binding.taskSourceEventId,
     binding.revision, binding.currentEvent.id, binding.snapshot.worktreeTree);
   let selected: { event: RoomEvent; tree: string; indexTree?: string } | undefined;
@@ -286,18 +292,22 @@ async function readPreviousVersion(runtime: RoomRuntime, root: string, binding: 
     selected = { event, tree, ...(fullObjectId(indexTree) ? { indexTree } : {}) };
     break;
   }
-  if (!selected) return undefined;
+  if (!selected) return {};
+  const unavailable = (reason: NonNullable<AcceptanceFileView["previousUnavailable"]>["reason"]) =>
+    ({ previousUnavailable: { eventId: selected.event.id, reason } });
   try {
     const treeType = (await readGit(root, ["cat-file", "-t", selected.tree], 404, signal)).trim();
-    if (treeType !== "tree") return undefined;
+    if (treeType !== "tree") return unavailable("missing");
     if (hiddenPath(path)) {
-      if (!selected.indexTree) return undefined;
+      if (!selected.indexTree) return unavailable("restricted");
       await requireTracked(root, selected.indexTree, path, signal);
     }
-    return await readVersion(root, selected.tree, selected.event.id, path, signal);
+    const previous = await readVersion(root, selected.tree, selected.event.id, path, signal);
+    return previous ? { previous } : unavailable("missing");
   } catch (error) {
-    if (signal?.aborted || (error instanceof HttpError && error.message === "File request cancelled")) throw error;
-    return undefined;
+    if (signal?.aborted || !(error instanceof HttpError)) throw error;
+    return unavailable(error.status === 413 ? "too_large" : error.status === 415 ? "unsupported"
+      : error.status === 403 ? "restricted" : "missing");
   }
 }
 
@@ -323,7 +333,7 @@ export async function readAcceptanceFile(runtime: RoomRuntime, roomId: string, i
     if (!current) throw new HttpError(404, "Verified acceptance file not found");
     const previous = await readPreviousVersion(runtime, root, initial, input.path, signal);
     result = { taskSourceEventId: input.taskSourceEventId, revision: input.revision, path: input.path, current,
-      ...(previous && { previous }) };
+      ...previous };
   } catch (error) {
     failure = error;
   }

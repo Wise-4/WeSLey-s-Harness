@@ -177,6 +177,13 @@ const localOnly = acceptanceSummary(acceptance(), false);
 assert(localOnly?.text.includes("本地 2/2"));
 assert(localOnly?.text.includes("预发布 待验 1"));
 assert.notEqual(localOnly?.tone, "good");
+const back = { ...completeRoom, mainlineView: { ...pendingSummary.mainlineView!, needsDecision: false,
+  openReviewCount: 0, acceptance: acceptance() } };
+const changed = buildReturnSummary(back, captureReturnWindow(back, { [roomId]: 10 }, true));
+assert(changed.items.some(row => row.text.includes("本地 2/2") && row.text.includes("预发布 待验 1")));
+const oldMerge = summary({taskState:{roomId, mandateEpoch:1, inboxGroup:"idle", finalCommitSha:"a", deliveredTaskSha:"a"}});
+const newDelivery = mergeRoomActivity(oldMerge, observed({updatedAt: 101, notice:"delivery", received:2, inboxGroup:"merge"}));
+assert.equal(roomAttention(newDelivery).needsAttention, true);
 const blockedAcceptance = acceptanceSummary(acceptance({
   summary: { total: 2, passed: 1, failed: 1, shelved: 0, pending: 0, localTotal: 2, localPassed: 1, blocked: true, gap: "本地失败 1 项" },
 }), true);
@@ -231,6 +238,8 @@ assert.equal(replaced[0]?.notice, "failure");
 assert.notEqual(noticeKey(roomId, "failure", 40), noticeKey(roomId, "approval", 26));
 
 assert.equal(expireAttentionNotices([approval], roomId, { notice: undefined, attention: "P2", status: "idle", inboxGroup: "idle" }).length, 0);
+assert.equal(expireAttentionNotices([laterFailure], roomId, { attention: "P2", status: "idle", inboxGroup: "idle",
+  displayState: { status: "paused", inboxGroup: "decision", conversationRoleId: "astra" } }).length, 1);
 assert.equal(expireAttentionNotices([laterFailure], roomId, { notice: undefined, attention: "P2", status: "paused", inboxGroup: "decision" }).length, 1);
 assert.equal(expireAttentionNotices([deliveryNotice], roomId, { notice: undefined, attention: "P2", status: "idle", inboxGroup: "merge" }).length, 1);
 assert.equal(expireAttentionNotices([deliveryNotice], roomId, { notice: undefined, attention: "P2", status: "idle", inboxGroup: "idle" }).length, 0);

@@ -265,6 +265,13 @@ export class RoomProjection {
     const org = room.taskState.organization;
     const engine = org?.engineering;
     if (!engine) return undefined;
+    const { finalCommitSha, lastAuditedTreeSha, taskSourceEventId } = room.taskState;
+    if (engine.result?.kind === "change" && (!finalCommitSha || finalCommitSha !== engine.result.commit ||
+        lastAuditedTreeSha !== engine.result.snapshot?.worktreeTree)) {
+      // Preserve a newly recorded candidate for diagnosis, never its predecessor's audit.
+      return buildAcceptanceView({ acceptance: engine.acceptance, acceptanceRevision: engine.acceptanceRevision,
+        candidate: finalCommitSha && lastAuditedTreeSha ? engine.result.snapshot : undefined });
+    }
     const candidate: GitSnapshot | undefined = engine.result?.snapshot ?? (org?.evidence
       ? { head: org.evidence.head, indexTree: org.evidence.indexTree, worktreeTree: org.evidence.tree } : undefined);
     const resolved = engine.audit?.items && persistedAudit({ store: this.source.store, roomId: room.id, workspaceId: room.workspaceId,
@@ -274,9 +281,19 @@ export class RoomProjection {
       roomId: room.id, workspaceId: room.workspaceId, taskSourceEventId: room.taskState.taskSourceEventId,
       acceptanceRevision: engine.acceptanceRevision, candidate,
     } : undefined;
-    return buildAcceptanceView({ acceptance: engine.acceptance, acceptanceRevision: engine.acceptanceRevision,
+    const view = buildAcceptanceView({ acceptance: engine.acceptance, acceptanceRevision: engine.acceptanceRevision,
       audit: resolved?.audit, candidate, auditEventId: resolved?.event.id,
       itemsEvidenceValidated: resolved?.itemsEvidenceValidated, context, store: this.source.store });
+    const evidence = org?.evidence;
+    if (!engine.result && evidence && evidence.exitCode !== 0 && taskSourceEventId !== undefined) {
+      const event = this.source.store.roomEvents.workVerificationEvent(room.id, taskSourceEventId, evidence.tree,
+        engine.acceptanceRevision, evidence.test, undefined, evidence.head, evidence.indexTree);
+      const data = event?.payload as { code?: number; exitCode?: number; timedOut?: boolean } | undefined;
+      if (event && data && (data.timedOut ? -1 : data.exitCode ?? data.code ?? -1) === evidence.exitCode) {
+        view.failedVerificationEventId = event.id;
+      }
+    }
+    return view;
   }
 
   conversation(room: RoomRecord): RoomConversation | undefined {

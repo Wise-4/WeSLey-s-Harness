@@ -174,14 +174,14 @@ export function fileEligibility(room: RoomDetail): FileEligibility {
   const hasProject = !!(room.projectRoot || org?.target?.repoRoot || room.taskState.deliveryTarget?.repoRoot || room.taskState.worktreePath);
   if (!org && !acceptance) return { state: "no-task", message: "当前房间还没有可验收的交付任务。" };
   if (!acceptance || acceptance.rows.length === 0) return { state: "no-checklist", message: "当前任务还没有冻结验收清单。" };
-  if (!hasProject) return { state: "no-project", message: "当前房间没有关联项目，不能读取验收文件。" };
+  if (!hasProject && !room.taskState.deliveredTaskSha) return { state: "no-project", message: "当前房间没有关联项目，不能读取验收文件。" };
   if (!result) return { state: "not-accepted", message: "本轮还没有已验收结果。" };
   if (result.kind !== "change") return { state: "not-change", message: "本轮结论不是代码改动，没有可对照的交付文件。" };
   const finalCommit = room.taskState.finalCommitSha;
-  if (!result.commit || !finalCommit || result.commit !== finalCommit) {
+  if (!result.commit || !finalCommit || result.commit !== finalCommit || result.snapshot?.worktreeTree !== room.taskState.lastAuditedTreeSha) {
     return { state: "stale", message: "当前最终提交与已验收结果不一致，旧文件预览已停用。" };
   }
-  if (acceptance.summary.blocked) return { state: "stale", message: "当前验收投影仍未通过，不能把旧文件当作已验收结果。" };
+  if (acceptance.summary.blocked) return { state: "not-accepted", message: "当前清单未通过，暂时无法查看已验收文件。" };
   const taskSourceEventId = room.taskState.taskSourceEventId;
   if (taskSourceEventId === undefined || !Number.isInteger(taskSourceEventId) || !Number.isInteger(acceptance.revision) || !acceptance.candidate) {
     return { state: "stale", message: "验收版本缺少任务、修订或候选标识。" };
@@ -209,7 +209,7 @@ export function matchesFileRequest(view: AcceptanceFileView, request: { taskSour
 }
 
 export function fileErrorText(message: string, statusCode?: number): string {
-  if (statusCode === 415) return "该文件不是可预览的 UTF-8 CSV。";
+  if (statusCode === 415) return message.includes("LFS") ? "Git 仅保存了 LFS 指针，无法预览 CSV。" : "文件无法按 UTF-8 CSV 显示。";
   if (statusCode === 413) return "文件超过服务端预览上限。";
   if (statusCode === 404) return "当前验证树没有该文件，或验收版本已变化。";
   if (statusCode === 409) return "验收候选或修订已变化，请重新查看。";

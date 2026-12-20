@@ -91,16 +91,38 @@ try {
   assert.deepEqual(mutation, [], "quoting or viewing a decision should not dispatch");
   await nav("当前工作").click();
   await nav("当前工作").and(page.locator('[aria-current="page"]')).waitFor();
-  await send(front.id,"@side HOLD_NORMAL");
+  // Delay only the real acknowledgement. Even while the submit action is busy, Stop must reach the daemon.
+  let firstStop = true;
+  await page.route("**/api/rooms/" + front.id + "/stop", async route => {
+    if (!firstStop) return route.continue();
+    firstStop = false;
+    await route.abort();
+  });
+  let release!: () => void;
+  const receipt = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/rooms/" + front.id + "/messages", async route => {
+    const response = await route.fetch();
+    await receipt;
+    await route.fulfill({ response });
+  });
+  await prompt.fill("@side HOLD_NORMAL");
+  await prompt.press("Enter");
   await waitState(front.id,room => !!room.hasActiveJob && room.liveTurns.length>0);
   const open = page.getByRole("button",{name:"打开交付验收",exact:true});
   const dialog = page.getByRole("dialog",{name:"交付验收"});
   await open.click();
   const stop = dialog.getByRole("button",{name:/停止/u}).first();
   await stop.waitFor();
+  // Abort a real network request and check its error inside the modal before retrying.
+  await stop.click();
+  await dialog.getByRole("alert").filter({ hasText: "停止失败" }).waitFor();
+  assert((await read(front.id)).hasActiveJob);
   await stop.focus();
   await page.keyboard.press("Enter");
   await waitState(front.id,room => !room.hasActiveJob && room.events.some(e=>e.kind==="stopped"));
+  const acknowledged = page.waitForResponse(response => response.url().endsWith(front.id + "/messages"));
+  release();
+  assert.equal((await acknowledged).status(), 202);
   await page.keyboard.press("Escape");
   await dialog.waitFor({state:"hidden"});
   await page.reload();
@@ -116,6 +138,20 @@ try {
   }, 200);
   await page.getByRole("button", { name: /待处理，0 个房间/u }).waitFor();
   assert.equal(await nav("下载范围待确认").count(), 0);
+  await page.getByRole("button", { name: "全部", exact: true }).click();
+  await send(quiet.id, "@dispatcher NOTIFICATION_CHOICES");
+  const proposed = await waitState(quiet.id, r => !r.hasActiveJob && r.taskState.mainline?.proposal?.status === "open");
+  await notifications.filter({hasText:"旁聊与进度"}).filter({hasText:"等待你拍板"}).waitFor();
+  await page.getByRole("button", { name: "关闭房间通知" }).click();
+  await send(quiet.id, "@dispatcher 保留选择，先解释一下");
+  await waitState(quiet.id, r => !r.hasActiveJob && r.events.length > proposed.events.length);
+  await nav("旁聊与进度").locator(".mh-room-attention").waitFor();
+  assert.equal(await notifications.count(), 0, "an ordinary follow-up cannot reopen the same decision notice");
+
+  await send(pending.id, "@dispatcher NOTIFICATION_FAILURE");
+  await waitState(pending.id, r => !r.hasActiveJob && r.displayState?.status === "paused");
+  await nav("下载范围待确认").locator(".mh-room-attention").waitFor();
+  await notifications.filter({hasText:"直聊回合异常结束"}).waitFor();
   assert.deepEqual(errors,[]);
   console.log("PASS Phase 3 quiet reply, actionable notice, unresolved decision and keyboard Stop");
 } finally {

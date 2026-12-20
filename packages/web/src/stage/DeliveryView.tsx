@@ -47,6 +47,7 @@ function FilePreview({ view, onDiff, onLocateEvent }: {
   view: AcceptanceFileView; onDiff(): void; onLocateEvent(id: number): void;
 }) {
   const [version, setVersion] = useState<"current" | "previous">("current");
+  const unavailable = view.previousUnavailable;
   const previous = view.previous && view.previous.tree !== view.current.tree ? view.previous : undefined;
   const activeVersion = version === "previous" && previous ? "previous" : "current";
   const active = activeVersion === "previous" ? previous! : view.current;
@@ -95,7 +96,10 @@ function FilePreview({ view, onDiff, onLocateEvent }: {
       </div>
     </div>
     {activeVersion === "previous" && <p className="mh-delivery-history" role="status"><History size={14} aria-hidden="true" />历史版本，仅用于对照。当前验收仍为 {shortHash(view.current.tree)}。</p>}
-    {!previous && <p className="mh-delivery-muted-note">未找到同任务同修订的上次验证版本，仅显示当前版本。</p>}
+    {!previous && <p className="mh-delivery-muted-note">{unavailable
+      ? <>上次文件{{ missing: "不存在或已清理", restricted: "不可见", too_large: "超过 256 KiB", unsupported: "格式无法预览" }[unavailable.reason]}。
+        <button className="mh-delivery-link" type="button" onClick={() => onLocateEvent(unavailable.eventId)}>上次来源 #{unavailable.eventId}</button></>
+      : "同一验收修订下暂无上次验证记录。"}</p>}
     {previous && comparison && <div className="mh-delivery-diff-summary" aria-label="列变化">
       {comparison.same ? <span className="mh-delivery-diff-chip" data-kind="same"><Check size={12} aria-hidden="true" />列结构一致</span>
         : <>
@@ -136,7 +140,7 @@ function FilePreview({ view, onDiff, onLocateEvent }: {
       {table.rows.length === 0 && <p className="mh-delivery-muted-note">仅表头，没有数据行。</p>}
       <div className="mh-delivery-table-meta">
         <span>{table.totalRows} 行数据 · {table.fileColumns} 列</span>
-        <span>UTF-8{parsedActive.data.bom ? " · BOM" : ""} · {eolLabel(parsedActive.data.eol)}</span>
+        <span>Git 存档 · UTF-8{parsedActive.data.bom ? " · BOM" : ""} · {eolLabel(parsedActive.data.eol)}</span>
         {(table.truncatedRows || table.truncatedColumns) && <strong>仅显示前 {table.shownRows} 行 / 前 {table.shownColumns} 列{activeVersion === "current" && table.viewColumns !== table.fileColumns ? `（对照视图共 ${table.viewColumns} 列）` : ""}</strong>}
         {table.unevenRows > 0 && <strong>{table.unevenRows} 行与表头列数不同。预览按表头展示，请核对下载文件。</strong>}
         {table.hasFormulas && <strong>含表格公式。预览保留原文，下载副本会加前导单引号</strong>}
@@ -232,9 +236,11 @@ export default function DeliveryView(props: DeliveryViewProps) {
   const { room, roles, archived, busy, connected, onBack, onChat, onProgress, onDiff, onLocateEvent, onSend } = props;
   const org = room.taskState.organization;
   const engine = org?.engineering;
-  const acceptance = room.mainlineView?.acceptance;
-  const result = engine?.result;
-  const evidence = org?.evidence;
+  const eligibility = fileEligibility(room);
+  const stale = eligibility.state === "stale";
+  const acceptance = stale ? undefined : room.mainlineView?.acceptance;
+  const result = stale ? undefined : engine?.result;
+  const evidence = stale ? undefined : org?.evidence;
   const mainline = room.taskState.mainline;
   const audit = engine?.audit;
   const candidate = acceptance?.candidate ?? result?.snapshot?.worktreeTree;
@@ -247,11 +253,10 @@ export default function DeliveryView(props: DeliveryViewProps) {
       audit.snapshot.worktreeTree === result.snapshot.worktreeTree));
   const currentAudit = auditMatches ? audit : undefined;
   const auditEventId = currentAudit?.eventId ?? acceptance?.rows.find((row) => row.observationEventId !== undefined)?.observationEventId;
-  const overall = overallStatus(acceptance, result, finalCommitSha);
+  const overall = stale ? { tone: "warning", text: "已换版，需重新验收" } : overallStatus(acceptance, result, finalCommitSha);
   const decision = pendingDecision(room);
   const actors = actorItems(room, roles);
   const sources = sourceLinks(room, acceptance, auditEventId);
-  const eligibility = fileEligibility(room);
   const [selection, setSelection] = useState<{ candidateKey: string; path?: string }>({ candidateKey: "" });
   const [fileState, setFileState] = useState<FileLoadState>();
   const [reloadToken, setReloadToken] = useState(0);
@@ -344,6 +349,11 @@ export default function DeliveryView(props: DeliveryViewProps) {
     </header>
 
     {!connected && <p className="mh-delivery-notice" role="status">连接已断开，重连后将重新读取文件。</p>}
+    {evidence && evidence.exitCode !== 0 && <p className="mh-delivery-notice" role="status">
+      回归命令未通过 · 退出码 {evidence.exitCode}　{acceptance?.failedVerificationEventId !== undefined &&
+        <button className="mh-delivery-link" type="button" onClick={() => onLocateEvent(acceptance.failedVerificationEventId!)}>
+          查看失败原件 #{acceptance.failedVerificationEventId}</button>}
+    </p>}
     {decision && <section className="mh-delivery-decision" aria-label={readOnly ? "历史待决" : "待决定"}>
       <span className="mh-delivery-decision-icon"><CircleAlert size={18} aria-hidden="true" /></span>
       <div className="mh-delivery-decision-copy"><strong>{readOnly ? "历史待决 · " : "待决定 · "}{decision.title}</strong>

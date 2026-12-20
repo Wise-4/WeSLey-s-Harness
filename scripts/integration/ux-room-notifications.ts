@@ -55,7 +55,8 @@ async function fixture(handle: string) {
         });
       }
       await client.notify(methods.client.session.update, { sessionId, update: {
-        sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Fixture complete" },
+        sessionUpdate: "agent_message_chunk", content: { type: "text", text: request.includes("NOTIFICATION_CHOICES")
+          ? "方案 A：补监控；方案 B：新建分支" : "Fixture complete" },
       } });
       return { stopReason: "end_turn" };
     }).connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>)).closed;

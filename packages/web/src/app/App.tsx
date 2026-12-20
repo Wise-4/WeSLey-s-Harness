@@ -176,15 +176,8 @@ export function App() {
   const captured = useReturnWindow(observed, operatorState.readActivity, operatorState.ready);
   const readRoomId = !deliveryOpen && operatorState.ready ? observed?.id : undefined;
   const receivedActivity = readRoomId ? latestEvent : 0;
-  useEffect(() => {
-    if (!readRoomId || !receivedActivity) return;
-    const read = () => {
-      if (document.visibilityState !== "visible") return;
-      operatorState.markRead(readRoomId, receivedActivity);
-    };
-    read();
-    document.addEventListener("visibilitychange", read);
-    return () => document.removeEventListener("visibilitychange", read);
+  const markTailRead = useCallback(() => {
+    if (readRoomId && receivedActivity) operatorState.markRead(readRoomId, receivedActivity);
   }, [readRoomId, receivedActivity, operatorState.markRead]);
 
   useEffect(() => {
@@ -305,6 +298,7 @@ export function App() {
         onRecordsVisible={setRecordsOpen} panelChrome={panelChrome}
         timeline={{
           roles, display: ui.chatDisplay, operator: ui.profile, focusedSource: source, historyTarget,
+          onTailRead: markTailRead, onLatest: () => { setHistoryTarget(undefined); setFocusedSource(undefined); },
           onOpenSource: sourceNav.openMemoryBadge, onCancelQueued: roomActions.cancelQueued, onRecords: ui.openRecords,
           toolbar: ui.wide ? <ConversationDock right={ui.chatRight} move={ui.moveConversation} /> : displayControls,
           appearance: <button type="button" className="icon-button" aria-label="字体与阅读" title="字体与阅读"
@@ -377,6 +371,7 @@ export function App() {
     </div>
     {deliveryOpen && room && <DeliveryHost key={`${workspaceId ?? ""}:${room.id}`} room={room} roles={roles}
       archived={selectedArchived} busy={roomActions.busy} connected={connection === "online" && snapshotReady}
+      stopPending={roomActions.stoppingRoom} error={ui.alert?.tone === "error" && ui.alert.roomId === room.id ? ui.alert.text : undefined}
       onBack={() => runDelivery(() => closeDelivery("return"))}
       onChat={() => runDelivery(() => closeDelivery("composer"))}
       onProgress={() => runDelivery(() => { closeDelivery(); ui.openPlan(); })}

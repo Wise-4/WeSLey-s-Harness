@@ -50,6 +50,8 @@ export interface DeliveryHostProps {
   roles: RoleProfile[];
   archived: boolean;
   busy: boolean;
+  stopPending: boolean;
+  error?: string;
   connected: boolean;
   onBack(): void;
   onChat(): void;
@@ -121,7 +123,7 @@ export function DeliveryHost(props: DeliveryHostProps) {
     }
   }
 
-  const stopping = room.status === "stopping";
+  const stopping = props.stopPending || room.status === "stopping";
   const running = !!room.hasActiveJob || stopping;
 
   return <dialog ref={dialog} className="mh-delivery-dialog" aria-label="交付验收" tabIndex={-1}
@@ -146,6 +148,7 @@ export function DeliveryHost(props: DeliveryHostProps) {
         </button>}
       </div>
     </header>
+    {props.error && <div role="alert" className="mh-delivery-notice">{props.error}</div>}
     <div className="mh-delivery-body">
       <DeliveryErrorBoundary onBack={requestClose}>
         <Suspense fallback={<DeliveryLoading onBack={requestClose} />}>

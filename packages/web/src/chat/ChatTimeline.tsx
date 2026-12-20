@@ -30,12 +30,15 @@ export interface ChatTimelineProps extends TimelineSharedProps {
   toolbar?: ReactNode;
   appearance?: ReactNode;
   recordsOpen?: boolean;
+  inspectorOpen?: boolean;
   renderLayout?(slots: { timeline: ReactNode; workTop: ReactNode; workRecords: ReactNode }): ReactNode;
   onRecords?(): void;
   onQuote?: AnswerControls["onQuote"];
   onSend?(draft: MessageDraft): Promise<void>;
   onTaskDiff?(): void;
   onOpenDelivery?(): void;
+  onTailRead?(): void;
+  onLatest?(): void;
   proposalId?: number;
   room: RoomDetail;
   roles: RoleProfile[];
@@ -54,7 +57,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
   return <RoomTimeline key={props.room.id} {...props} />;
 }
 
-function RoomTimeline({ room, roles, onCancelQueued, toolbar, appearance, recordsOpen, renderLayout, onRecords, proposalId, onShowPlan, onQuote, onSend, onTaskDiff, onOpenDelivery, display = "briefing", operator = defaultOperatorProfile, focusedSource, historyTarget,
+function RoomTimeline({ room, roles, onCancelQueued, toolbar, appearance, recordsOpen, inspectorOpen, renderLayout, onRecords, proposalId, onShowPlan, onQuote, onSend, onTaskDiff, onOpenDelivery, onTailRead, onLatest, display = "briefing", operator = defaultOperatorProfile, focusedSource, historyTarget,
   onOpenSource, onStopTurn, stoppingTurnIds, busy, onLoadHistory, onDecide, onOpenStage, collapseAllSignal }: ChatTimelineProps) {
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [historyError, setHistoryError] = useState<{ message: string; until?: number | "after" }>();
@@ -301,6 +304,23 @@ function RoomTimeline({ room, roles, onCancelQueued, toolbar, appearance, record
   const focusMessage = workTarget ? entries.find(event => event.id > workTarget.id) ?? entries.at(-1) : target;
   const timeline = useTimelineWindow(room.id, display, entries, destinationId !== undefined ? focusMessage : undefined,
     navigation ?? workTarget);
+  // Restored anchors and explicit evidence jumps may have an unread tail below them.
+  const atTail = !timeline.showLatest && !room.history?.hasNewerEvents && destinationId === undefined;
+  const scroller = timeline.view;
+  useEffect(() => {
+    if (!atTail || !onTailRead) return;
+    const read = () => {
+      const view = scroller.current;
+      if (view && view.clientHeight && document.visibilityState === "visible" &&
+          view.scrollHeight - view.clientHeight - view.scrollTop < 64) onTailRead();
+    };
+    const frame = requestAnimationFrame(read);
+    document.addEventListener("visibilitychange", read);
+    return () => {
+      cancelAnimationFrame(frame);
+      document.removeEventListener("visibilitychange", read);
+    };
+  }, [atTail, scroller, onTailRead]);
   const destination = navigation ? navigation.id : destinationId ?? timeline.restoreEventId;
   const until = onLoadHistory && destination !== undefined && !target && (room.history || room.hasMoreEvents) &&
     !slice.events.some(event => event.id === destination) ? destination : undefined;
@@ -436,8 +456,9 @@ function RoomTimeline({ room, roles, onCancelQueued, toolbar, appearance, record
     neonId: team?.neonRoleId ?? roleByHandle.get("neon")?.id,
     astraId: team?.astraRoleId ?? roleByHandle.get("astra")?.id,
     archived: room.archivedAt != null,
+    panelCommit: inspectorOpen ? organization?.engineering?.result?.commit : undefined,
   }), [onQuote, jump, inspect, onTaskDiff, onOpenDelivery, taskSourceEventId, room.taskState.worktreePath, finalCommitSha,
-    team?.neonRoleId, team?.astraRoleId, room.archivedAt, roleByHandle]);
+    team?.neonRoleId, team?.astraRoleId, room.archivedAt, roleByHandle, inspectorOpen, organization?.engineering?.result?.commit]);
   const blocked = room.archivedAt != null || !onSend ? "房间已归档，恢复后可接手。"
     : busy || room.hasActiveJob || room.liveTurns.length || room.queue?.length || room.status !== "idle" ||
       activeCard || room.taskState.processCheck ? "房间空闲后可选择接手。" : undefined;
@@ -520,9 +541,10 @@ function RoomTimeline({ room, roles, onCancelQueued, toolbar, appearance, record
       </div>
     </div>
     {!toolbar && navigator}
-    {(timeline.showLatest || room.history?.hasNewerEvents) && <button type="button" className="button secondary mh-latest-button" aria-label="滚动到底部" title="滚动到底部" onClick={() => {
+    {!atTail && <button type="button" className="button secondary mh-latest-button" aria-label="滚动到底部" title="滚动到底部" onClick={() => {
       cancelHistory();
-      setLocalNavigation({ external });
+      setLocalNavigation({ external: onLatest ? undefined : external });
+      onLatest?.();
       if (room.history) void onLoadHistory?.("latest");
       timeline.jumpToLatest();
     }}>

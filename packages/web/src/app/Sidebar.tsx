@@ -334,7 +334,8 @@ export function Sidebar({
                   const multiProject = (workspace?.projects?.length ?? 0) > 1;
                   return <li key={item.id} className="mh-room-row" data-selected={selected || undefined} data-attention={state?.level}>
                     <button className="mh-room-link" type="button" aria-current={selected ? "page" : undefined}
-                      aria-label={`${item.title}，${multiProject && project ? project.name + "，": ""}${status}${state ? "，待处理：" + state.label : ""}${unread ? "，有未读消息" : ""}`}
+                      aria-label={`${item.title}，${multiProject && project ? project.name + "，": ""}${status}${unread ? "，有未读消息" : ""}`}
+                      aria-description={state ? "待处理 · " + state.label : undefined}
                       title={`${item.title} · ${project ? project.name + " · " + project.repoRoot + " · " : ""}${status}`}
                       onClick={() => onRoomChange(item.id)}>
                       <span className="mh-room-indicator" aria-hidden="true">

@@ -107,7 +107,7 @@ export function RoomWorkbench({ room, workspace, selectedArchived, recordsOpen, 
   );
 
   return <Suspense fallback={<main className="room-panel mh-room-panel">{panelChrome}<div className="workspace-empty" role="status"><p>正在加载房间消息…</p></div></main>}>
-    <ChatTimeline {...timeline} key={"timeline-" + room.id} room={room} recordsOpen={recordsOpen}
+    <ChatTimeline {...timeline} key={"timeline-" + room.id} room={room} recordsOpen={recordsOpen} inspectorOpen={inspectorOpen}
       onSend={selectedArchived ? undefined : timeline.onSend} onQuote={selectedArchived ? undefined : timeline.onQuote}
       renderLayout={renderLayout} />
   </Suspense>;

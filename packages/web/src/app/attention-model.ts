@@ -171,9 +171,8 @@ export function roomAttention(room: AttentionRoom, events?: readonly RoomEvent[]
     reasons.push({ key: "review", level: "P1", label: "待复核", text: `${openReviews} 条复核未决`, tone: "muted", action: "progress", eventId: reviewEventId(room) });
   }
 
-  const finalCommit = room.taskState.finalCommitSha;
-  const delivered = !!finalCommit && room.taskState.deliveredTaskSha === finalCommit;
-  const merge = !delivered && (room.taskState.inboxGroup === "merge" || room.displayState?.inboxGroup === "merge");
+  // The workspace WS replaces the inbox group, but an inactive room may still carry the prior commit IDs.
+  const merge = room.taskState.inboxGroup === "merge" || room.displayState?.inboxGroup === "merge";
   if (merge) {
     const acceptance = room.mainlineView?.acceptance;
     const blocked = !!acceptance?.summary.blocked;
@@ -427,6 +426,9 @@ export function buildReturnSummary(room: RoomDetail, window: ReturnWindow): Retu
     if (items.length >= attentionBudget) break;
     push({ key: reason.key, label: reason.label, text: reason.text, tone: reason.tone,
       ...(reason.eventId !== undefined && { eventId: reason.eventId }), ...(reason.action && { action: reason.action }) });
+  }
+  if (changed && verification && room.mainlineView?.acceptance) {
+    push({ key: "verification", label: "验收", ...verification });
   }
   for (const change of changes) {
     if (items.length >= 3) break;

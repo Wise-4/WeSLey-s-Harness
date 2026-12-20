@@ -35,6 +35,7 @@ try {
   await execGit(repo, "init", "--initial-branch=main", "--template=");
   await execGit(repo, "config", "user.name", "Fixture");
   await execGit(repo, "config", "user.email", "fixture@example.invalid");
+  await writeFile(join(repo, ".gitattributes"), "*.csv -text\nnormalized.csv text eol=crlf\n");
   await writeFile(join(repo, ".gitignore"), "ignored.csv\n");
   await writeFile(join(repo, "README.md"), "acceptance file fixture\n");
   await writeFile(join(repo, "verify.mjs"), [
@@ -127,7 +128,7 @@ try {
   const v1Snapshot = await snapshot(cwd);
 
   async function verifyTree(target: RoomRecord, refRoomId: string, taskId: number, revision: number,
-    candidate: GitSnapshot, command: CommandSpec, label: string) {
+    candidate: GitSnapshot, command: CommandSpec, label: string, legacy = false) {
     const check = await runCommand(command.command, command.args, { cwd, timeoutMs: 10_000 });
     assert.deepEqual(await snapshot(cwd), candidate, label + " must not change the candidate snapshot");
     const refId = randomUUID();
@@ -137,7 +138,7 @@ try {
       kind: "test_result", actorType: "system", actorId: "daemon",
       contentText: JSON.stringify([command.command, ...command.args]) + " exit=" + check.code + "\n" + check.output,
       payload: {
-        command, ...check, tree: candidate.worktreeTree, head: candidate.head, indexTree: candidate.indexTree,
+        command, ...check, tree: candidate.worktreeTree, ...(!legacy && { head: candidate.head }), indexTree: candidate.indexTree,
         taskSourceEventId: taskId, acceptanceRevision: revision,
         history: { refId, exitCode: check.code, nodes: [] }, audience: "progress",
       },
@@ -145,7 +146,7 @@ try {
     return { event, check, refId, commit };
   }
 
-  const v1Verification = await verifyTree(room, room.id, taskSourceEventId, acceptanceRevision, v1Snapshot, verifyCommand, "Verify v1");
+  const v1Verification = await verifyTree(room, room.id, taskSourceEventId, acceptanceRevision, v1Snapshot, verifyCommand, "Verify v1", true);
   assert.equal(v1Verification.check.code, 0);
   assert.equal(v1Verification.check.timedOut, false);
   assert.equal(v1Verification.check.output.includes("has status false"), true);
@@ -178,6 +179,8 @@ try {
   await writeFile(join(cwd, ".tracked-hidden.csv"), "tracked v2\n");
   await writeFile(join(cwd, "only-current.csv"), "only current\n");
   await writeFile(join(cwd, ".hidden-untracked.csv"), "hidden untracked\n");
+  await writeFile(join(cwd, "normalized.csv"), "id,name\r\n1,worktree\r\n");
+  await writeFile(join(cwd, "pointer.csv"), "version https://git-lfs.github.com/spec/v1\noid sha256:" + "0".repeat(64) + "\nsize 500\n");
   const currentSnapshot = await snapshot(cwd);
   const currentVerification = await verifyTree(room, room.id, taskSourceEventId, acceptanceRevision, currentSnapshot, verifyCommand, "Verify current");
   assert.equal(currentVerification.check.code, 0);
@@ -287,6 +290,19 @@ try {
     return (text ? JSON.parse(text) : undefined) as unknown;
   };
 
+  const accepted = store.rooms.getRoom(roomId)!;
+  const unbound = { ...accepted.taskState, finalCommitSha: undefined, lastAuditedTreeSha: undefined };
+  const restored = runtime.roomState({ ...accepted, taskState: unbound }).mainlineView?.acceptance;
+  assert(restored && !restored.candidate && restored.summary.blocked && restored.summary.localPassed === 0);
+  const org = unbound.organization!;
+  const failure = runtime.roomState({ ...accepted, taskState: { ...unbound, organization: { ...org,
+    engineering: { ...org.engineering!, audit: undefined, result: undefined, stage: "implement" },
+    evidence: { ...org.evidence!, tree: failedSnapshot.worktreeTree, indexTree: failedSnapshot.indexTree,
+      head: failedSnapshot.head, test: failedCommand, exitCode: failedVerification.check.code!, verification: failedVerification.check.output },
+  } } }).mainlineView?.acceptance;
+  assert.equal(failure?.failedVerificationEventId, failedVerification.event.id);
+  assert.equal(failure?.summary.localPassed, 0);
+  assert.equal(runtime.roomState(accepted).mainlineView?.acceptance?.failedVerificationEventId, undefined);
   const currentView = await requestFile(roomId, baseParams) as AcceptanceFileView;
   assert.equal(currentView.taskSourceEventId, taskSourceEventId);
   assert.equal(currentView.revision, acceptanceRevision);
@@ -300,13 +316,18 @@ try {
   assert.notEqual(currentView.previous?.tree, wrongRevisionSnapshot.worktreeTree);
   assert.notEqual(currentView.previous?.tree, lateSnapshot.worktreeTree);
 
+  const normalized = await requestFile(roomId, { ...baseParams, path: "normalized.csv" }) as AcceptanceFileView;
+  assert.equal(normalized.current.text, "id,name\n1,worktree\n", "Git attributes normalize checkout bytes for the stored tree");
+  await requestFile(roomId, { ...baseParams, path: "pointer.csv" }, 415);
   const previousTooLarge = await requestFile(roomId, { ...baseParams, path: "large-previous.csv" }) as AcceptanceFileView;
   assert.equal(previousTooLarge.current.text, "small now\n");
   assert.equal("previous" in previousTooLarge, false);
+  assert.deepEqual(previousTooLarge.previousUnavailable, { eventId: v1Verification.event.id, reason: "too_large" });
 
   const onlyCurrent = await requestFile(roomId, { ...baseParams, path: "only-current.csv" }) as AcceptanceFileView;
   assert.equal(onlyCurrent.current.text, "only current\n");
   assert.equal("previous" in onlyCurrent, false);
+  assert.deepEqual(onlyCurrent.previousUnavailable, { eventId: v1Verification.event.id, reason: "missing" });
 
   const trackedHidden = await requestFile(roomId, { ...baseParams, path: ".tracked-hidden.csv" }) as AcceptanceFileView;
   assert.equal(trackedHidden.current.text, "tracked v2\n");

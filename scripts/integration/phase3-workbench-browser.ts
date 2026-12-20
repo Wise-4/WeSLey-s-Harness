@@ -179,6 +179,47 @@ try {
   console.log("PASS Phase 3 conversation, immutable delivery and actual CSV under dark, light, narrow views");
   assert.equal(await git("rev-parse", "HEAD"), initial);
   assert.equal(await git("status", "--porcelain"), "");
+
+  // A historical source is a reading position, not a receipt for a future reply.
+  await page.setViewportSize({width: 1440, height: 900});
+  const readCursor = async () => (await api<{readActivity: Record<string, number>}>("/operator-state")).readActivity[room.id] ?? 0;
+  const checkpoint = await readCursor();
+  assert(checkpoint > 0);
+  await toggle.click();
+  await delivery.getByRole("button", { name: "上次来源 #" + bounded.previous.eventId }).click();
+  const latest = page.getByRole("button", { name: "滚动到底部", exact: true });
+  await latest.waitFor();
+  await api(path + "/messages", { text: "@astra 只读说明本地检查的范围。" }, 202);
+  const afterJump = Date.now() + 15_000;
+  let replyId = 0;
+  while (!replyId) {
+    const state = await read();
+    const answer = state.events.findLast(e => e.kind === "agent_message" && e.id > done.events.at(-1)!.id);
+    if (answer && !state.hasActiveJob) replyId = answer.id;
+    assert(Date.now() < afterJump, "missing follow-up reply");
+    await delay(80);
+  }
+  await page.waitForTimeout(300);
+  assert.equal(await readCursor(), checkpoint, "viewing an old verification cannot mark new replies read");
+  await latest.click();
+  while ((await readCursor()) < replyId) {
+    assert(Date.now() < afterJump, "jumping to latest did not resume read receipts");
+    await delay(80);
+  }
+  assert.deepEqual(errors, []);
+  assert.deepEqual(mutation, []);
+
+  // Only now explicitly merge and prune inside the disposable fixture repository.
+  const preview = await api<{defaultHead: string; taskHead: string; targetVersion?: number}>(path + "/delivery/preflight");
+  assert.equal(preview.defaultHead, initial);
+  assert.equal(preview.taskHead, done.taskState.finalCommitSha);
+  await api(path + "/delivery/merge", { expectedDefaultHead: initial, expectedTaskHead: preview.taskHead,
+    expectedTargetVersion: preview.targetVersion }, 200);
+  await api("/workspaces/" + ws.id + "/worktrees/prune", {}, 200);
+  const cleaned = await read();
+  assert.equal(cleaned.taskState.worktreePath, undefined, "the task checkout was pruned");
+  assert.equal(cleaned.taskState.deliveredTaskSha, preview.taskHead);
+  assert.deepEqual(await api(csv), bounded, "merged Git evidence survives managed cleanup");
 } finally {
   await close();
 }

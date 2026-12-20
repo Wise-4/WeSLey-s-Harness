@@ -50,7 +50,8 @@ export function expireAttentionNotices(notices: AttentionNotice[], roomId: strin
   const current = notices.find((notice) => notice.roomId === roomId);
   if (!current) return notices;
   if (activity.archivedAt != null) return notices.filter((notice) => notice.roomId !== roomId);
-  const blocking = activity.status === "paused" || activity.status === "needs_check" || activity.status === "interrupted_on_restart" ||
+  const blocking = activity.displayState?.inboxGroup === "decision" || activity.inboxGroup === "decision" ||
+    activity.status === "paused" || activity.status === "needs_check" || activity.status === "interrupted_on_restart" ||
     activity.status === "awaiting_approval" || activity.status === "stopping";
   if (current.level === "P0") {
     if (activity.attention === "P0" || blocking) return notices;

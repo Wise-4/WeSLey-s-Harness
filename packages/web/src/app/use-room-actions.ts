@@ -31,6 +31,7 @@ export function useRoomActions(deps: RoomActionDependencies) {
     setRoomLists, selectRoom, setDialog, setAlert, bumpRoomListRevision, bumpRoomsAttempt, deleteRoomActivity } = deps;
   const [busyRooms, setBusyRooms] = useState<ReadonlySet<string>>(() => new Set());
   const pendingRoomActions = useRef(new Set<string>());
+  const pendingStops = useRef(new Set<string>());
   const stoppingById = useRef(new Set<string>());
   const [stoppingTurns, setStoppingTurns] = useState<ReadonlySet<string>>(() => new Set());
   const visibleRoom = useRef(roomId);
@@ -39,15 +40,15 @@ export function useRoomActions(deps: RoomActionDependencies) {
   useLayoutEffect(() => { visibleRoom.current = roomId; }, [roomId]);
 
   function beginRoomAction(id: string) {
-    if (pendingRoomActions.current.has(id)) return false;
+    if (pendingRoomActions.current.has(id) || pendingStops.current.has(id)) return false;
     pendingRoomActions.current.add(id);
-    setBusyRooms(new Set(pendingRoomActions.current));
+    setBusyRooms(new Set([...pendingRoomActions.current, ...pendingStops.current]));
     return true;
   }
 
   function endRoomAction(id: string) {
     pendingRoomActions.current.delete(id);
-    setBusyRooms(new Set(pendingRoomActions.current));
+    setBusyRooms(new Set([...pendingRoomActions.current, ...pendingStops.current]));
   }
 
   const roomAction = useCallback(async (path: string, body: unknown, success?: string, method?: "DELETE") => {
@@ -93,7 +94,22 @@ export function useRoomActions(deps: RoomActionDependencies) {
   };
   const resume = (input?: RoomResumeInput) => { void roomAction("/resume", input ?? {}).catch(() => {}); };
   const dismissNotice = () => { void roomAction("/dismiss-notice", {}, "已忽略提示。").catch(() => {}); };
-  const stop = () => { void roomAction("/stop", {}).catch(() => {}); };
+  // A pending message receipt must never prevent the operator from stopping live work.
+  async function stop() {
+    if (!roomId || pendingStops.current.has(roomId)) return;
+    pendingStops.current.add(roomId);
+    setBusyRooms(new Set([...pendingRoomActions.current, ...pendingStops.current]));
+    setAlert(undefined);
+    try {
+      await api(roomPath(roomId) + "/stop", { body: {} });
+      if (visibleRoom.current === roomId) refresh();
+    } catch (error) {
+      if (visibleRoom.current === roomId) setAlert({ tone: "error", roomId, text: "停止失败，请重试。" + errorText(error) });
+    } finally {
+      pendingStops.current.delete(roomId);
+      setBusyRooms(new Set([...pendingRoomActions.current, ...pendingStops.current]));
+    }
+  }
   const revert = (expected: GitSnapshot) => { void roomAction("/revert-turn", { expected }, "已退回本轮修改前。").catch(() => {}); };
   const decide = useCallback((input: DecisionInput) => roomAction("/decision", input), [roomAction]);
 
@@ -210,7 +226,7 @@ export function useRoomActions(deps: RoomActionDependencies) {
   }
 
   return {
-    busy, roomAction, send, cancelQueued, resume, dismissNotice, stop, revert, decide,
+    busy, stoppingRoom: !!roomId && pendingStops.current.has(roomId), roomAction, send, cancelQueued, resume, dismissNotice, stop, revert, decide,
     stoppingTurns, stopTurn, renameRoom, archiveRoom, saveTeam, confirmDelivery,
     openEndTask, endTask, resetTask, deleteRoom, overrideRole, resetRoleSession,
     isRoomVisible(id: string) { return visibleRoom.current === id; },

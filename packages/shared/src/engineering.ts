@@ -69,6 +69,7 @@ export interface AcceptanceSummary {
 export interface RoomAcceptanceView {
   revision: number;
   candidate?: string;
+  failedVerificationEventId?: number;
   structured: boolean;
   rows: AcceptanceRow[];
   stages: AcceptanceStageSummary[];
@@ -87,6 +88,7 @@ export interface AcceptanceFileView {
   path: string;
   current: AcceptanceFileVersion;
   previous?: AcceptanceFileVersion;
+  previousUnavailable?: { eventId: number; reason: "missing" | "too_large" | "unsupported" | "restricted" };
 }
 
 export const acceptanceStageLabels: Record<AcceptanceStage, string> = { local: "本地", staging: "预发布", prod: "生产" };

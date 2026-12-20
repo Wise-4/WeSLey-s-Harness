@@ -15,6 +15,7 @@ export interface AnswerControls {
   archived?: boolean;
   taskSourceEventId?: number;
   diffCommit?: string;
+  panelCommit?: string;
   onTaskDiff?(): void;
   onOpenDelivery?(): void;
 }
@@ -107,6 +108,8 @@ export function Answer({ event, text, author, roles, resultEvent, focused, expan
   const hasProof = !!(sources.length || brief?.verification || original && result || tree);
   const currentDiff = commit && commit === controls?.diffCommit && controls.taskSourceEventId &&
     controls.taskSourceEventId === (result?.taskSourceEventId ?? brief?.taskSourceEventId) && controls.onTaskDiff;
+  const panelShowsLimits = !!commit && controls?.panelCommit === commit &&
+    controls.taskSourceEventId === (result?.taskSourceEventId ?? brief?.taskSourceEventId);
   const artifact = currentDiff && controls?.onOpenDelivery && files.find(file => /\.csv$/iu.test(file));
   const exit = brief?.verification.match(/^\[.*\] exit=(-?\d+)/u)?.[1];
   const ordinary = !report && event.kind === "agent_message" && !result;
@@ -150,9 +153,11 @@ export function Answer({ event, text, author, roles, resultEvent, focused, expan
       <span>核对交付</span><ArrowUpRight aria-hidden="true" size={15} />
     </button>}
     {(limits.length > 0 || primarySource) && <div className="mh-answer-facts" data-warning={limits.length > 0 || undefined}>
-      {limits.length > 0 && <ul className="mh-answer-limits" aria-label="关键限制">
+      {limits.length > 0 && (panelShowsLimits ? <button type="button" className="mh-answer-source" onClick={() => controls.onRecords?.(event.id)}>
+        <Info size={13} aria-hidden="true" />未验证 {limits.length} 项 · 查看限制
+      </button> : <ul className="mh-answer-limits" aria-label="关键限制">
         {limits.map((item, index) => <li key={index}><Info size={13} aria-hidden="true" /><span>未验证 · {item}</span></li>)}
-      </ul>}
+      </ul>)}
       {primarySource && <button type="button" className="mh-answer-source" onClick={() => controls?.onLocate(primarySource.id)}>
         <ArrowUpRight size={13} aria-hidden="true" />{primarySource.label} #{primarySource.id}
       </button>}

@@ -150,7 +150,8 @@ export function useRoomNotifications(roomId: string | undefined, baseTitle: stri
   }
 
   function observe(id: string, activity: RoomActivityUpdate) {
-    const { workspaceId, title, lastActivityId, notice } = activity;
+    const { workspaceId, title, lastActivityId } = activity;
+    const notice = activity.opensProposal ? "approval" : activity.notice;
     const eventId = typeof lastActivityId === "number" && Number.isSafeInteger(lastActivityId) && lastActivityId > 0 ? lastActivityId : undefined;
     const level = noticeLevel(notice);
     if (!eventId || !notice || notice === "reply" || !level) {
