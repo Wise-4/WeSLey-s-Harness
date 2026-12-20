@@ -35,6 +35,7 @@ export interface ChatTimelineProps extends TimelineSharedProps {
   onQuote?: AnswerControls["onQuote"];
   onSend?(draft: MessageDraft): Promise<void>;
   onTaskDiff?(): void;
+  onOpenDelivery?(): void;
   proposalId?: number;
   room: RoomDetail;
   roles: RoleProfile[];
@@ -53,7 +54,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
   return <RoomTimeline key={props.room.id} {...props} />;
 }
 
-function RoomTimeline({ room, roles, onCancelQueued, toolbar, appearance, recordsOpen, renderLayout, onRecords, proposalId, onShowPlan, onQuote, onSend, onTaskDiff, display = "briefing", operator = defaultOperatorProfile, focusedSource, historyTarget,
+function RoomTimeline({ room, roles, onCancelQueued, toolbar, appearance, recordsOpen, renderLayout, onRecords, proposalId, onShowPlan, onQuote, onSend, onTaskDiff, onOpenDelivery, display = "briefing", operator = defaultOperatorProfile, focusedSource, historyTarget,
   onOpenSource, onStopTurn, stoppingTurnIds, busy, onLoadHistory, onDecide, onOpenStage, collapseAllSignal }: ChatTimelineProps) {
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [historyError, setHistoryError] = useState<{ message: string; until?: number | "after" }>();
@@ -431,9 +432,12 @@ function RoomTimeline({ room, roles, onCancelQueued, toolbar, appearance, record
     (inBackground ? background : foreground).push(turn);
   }
   const controls = useMemo<AnswerControls>(() => ({
-    onQuote, onLocate: jump, onRecords: inspect, onTaskDiff, taskSourceEventId, diffCommit: room.taskState.worktreePath ? finalCommitSha : undefined,
+    onQuote, onLocate: jump, onRecords: inspect, onTaskDiff, onOpenDelivery, taskSourceEventId, diffCommit: room.taskState.worktreePath ? finalCommitSha : undefined,
     neonId: team?.neonRoleId ?? roleByHandle.get("neon")?.id,
-  }), [onQuote, jump, inspect, onTaskDiff, taskSourceEventId, room.taskState.worktreePath, finalCommitSha, team?.neonRoleId, roleByHandle]);
+    astraId: team?.astraRoleId ?? roleByHandle.get("astra")?.id,
+    archived: room.archivedAt != null,
+  }), [onQuote, jump, inspect, onTaskDiff, onOpenDelivery, taskSourceEventId, room.taskState.worktreePath, finalCommitSha,
+    team?.neonRoleId, team?.astraRoleId, room.archivedAt, roleByHandle]);
   const blocked = room.archivedAt != null || !onSend ? "房间已归档，恢复后可接手。"
     : busy || room.hasActiveJob || room.liveTurns.length || room.queue?.length || room.status !== "idle" ||
       activeCard || room.taskState.processCheck ? "房间空闲后可选择接手。" : undefined;

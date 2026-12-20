@@ -60,10 +60,33 @@ export function mergeRoomActivity(room: RoomSummary, activity: ObservedActivity 
   if (!activity) return room;
   // Finishing a direct turn can change the foreground without touching the stored room timestamp.
   const fresh = activity.received > after;
+  const current = fresh && activity.updatedAt >= room.updatedAt;
+  const reply = activity.notice === "reply";
+  const hasDecision = !!room.mainlineView?.needsDecision || !!room.taskState.organization?.decision ||
+    room.taskState.mainline?.proposal?.status === "open" || room.taskState.mainline?.pendingConditional?.status === "blocked" ||
+    room.status === "awaiting_approval";
+  const hasReview = (room.mainlineView?.openReviewCount ?? 0) > 0 || !!room.taskState.mainline?.reviews?.some((review) => review.status === "open");
+  const pendingDecision = reply && hasDecision;
+  const pendingReview = reply && hasReview;
+  const pendingMerge = reply && room.taskState.inboxGroup === "merge";
+  const preserveProjection = pendingDecision || pendingReview;
+  const baseMainline = room.mainlineView;
+  const mainlineView = current && activity.mainlineView
+    ? preserveProjection && baseMainline
+      ? {
+          ...baseMainline,
+          ...activity.mainlineView,
+          ...(pendingDecision && { needsDecision: true }),
+          ...(pendingReview && { openReviewCount: Math.max(baseMainline.openReviewCount, activity.mainlineView.openReviewCount) }),
+        }
+      : activity.mainlineView
+    : baseMainline;
+  const inboxGroup = pendingDecision ? "decision" : pendingMerge ? "merge" : activity.inboxGroup;
   return { ...room, ...(fresh && { displayState: activity.displayState }),
-    ...(fresh && activity.updatedAt >= room.updatedAt && { title: activity.title, status: activity.status, updatedAt: activity.updatedAt,
+    ...(current && { title: activity.title, status: activity.status, updatedAt: activity.updatedAt,
     ...(activity.archivedAt !== undefined && { archivedAt: activity.archivedAt }),
-    taskState: { ...room.taskState, inboxGroup: activity.inboxGroup } }),
+    ...(mainlineView && { mainlineView }),
+    taskState: { ...room.taskState, inboxGroup } }),
     lastActivityId: Math.max(room.lastActivityId ?? 0, activity.lastActivityId ?? 0) };
 }
 

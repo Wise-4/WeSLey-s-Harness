@@ -5,6 +5,7 @@ import { api, errorText, roomPath } from "../shared/api.js";
 import { AppHeader, ConversationDock, DisplayControls } from "./AppChrome.js";
 import { Notices, RoomPanelStatus, WorkspaceEmpty } from "./AppNotices.js";
 import { RoomWorkbench } from "./AppWorkbench.js";
+import { ReturnSummary, useReturnWindow } from "./ReturnSummary.js";
 import { DeliveryHost } from "./DeliveryHost.js";
 import { mergeRoomActivity, storeSelection, type HistoryTarget } from "./app-model.js";
 import type { ComposerHandle } from "../chat/Composer.js";
@@ -47,7 +48,7 @@ export function App() {
   const ui = useAppUi({ roomId });
   const { recordsOpen, setRecordsOpen } = ui;
   const [historyTarget, setHistoryTarget] = useState<HistoryTarget>();
-  const { room, connection, error: roomError, refresh, forgetRoom, loadHistory, terminalUpdate } =
+  const { room, connection, snapshotReady, error: roomError, refresh, forgetRoom, loadHistory, terminalUpdate } =
     useRoom(roomId, ui.inspector && ui.diffVisible, historyTarget ?? source);
   const plan = useProposal(room?.openingHistory ? undefined : room);
   const operatorState = useOperatorState();
@@ -95,12 +96,13 @@ export function App() {
     deliveryReturnFocus.current = undefined;
     if (focus === "return" && target?.isConnected) target.focus({ preventScroll: true });
   }, [deliveryTarget]);
+  const currentRoomId = room?.id;
   const openDelivery = useCallback(() => {
-    if (!room || room.id !== roomId || !workspaceId) return;
+    if (!currentRoomId || currentRoomId !== roomId || !workspaceId) return;
     deliveryFocus.current = undefined;
     deliveryReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
-    setDeliveryTarget({ workspaceId, roomId: room.id, routeKey: deliveryRouteKey });
-  }, [deliveryRouteKey, room, roomId, workspaceId]);
+    setDeliveryTarget({ workspaceId, roomId: currentRoomId, routeKey: deliveryRouteKey });
+  }, [deliveryRouteKey, currentRoomId, roomId, workspaceId]);
   const closeDelivery = useCallback((focus?: "return" | "composer") => {
     deliveryFocus.current = focus;
     if (focus !== "return") deliveryReturnFocus.current = undefined;
@@ -169,7 +171,10 @@ export function App() {
   const latestEvent = useMemo(() => events?.findLast(isRoomActivity)?.id ?? 0, [events]);
   // 只推进当前已加载房间实际收到的活动；目录游标可能领先详情，历史定位也不推进已读。
   const locatedHistory = !!source || historyTarget?.roomId === roomId;
-  const readRoomId = room && room.id === roomId && !room.openingHistory && !locatedHistory && !deliveryOpen && operatorState.ready ? room.id : undefined;
+  // Cached data can paint immediately. Wait for this room's WS catch-up before recording a return or advancing read state.
+  const observed = snapshotReady && room && room.id === roomId && !room.openingHistory && !locatedHistory ? room : undefined;
+  const captured = useReturnWindow(observed, operatorState.readActivity, operatorState.ready);
+  const readRoomId = !deliveryOpen && operatorState.ready ? observed?.id : undefined;
   const receivedActivity = readRoomId ? latestEvent : 0;
   useEffect(() => {
     if (!readRoomId || !receivedActivity) return;
@@ -269,6 +274,7 @@ export function App() {
         else if (roomsError) workspaceData.bumpRoomsAttempt();
         else refresh();
       }} alert={ui.alert} notifications={notifications} busy={roomActions.busy} onDismissAlert={() => ui.setAlert(undefined)} />
+    {captured && room && <ReturnSummary room={room} captured={captured} onLocateEvent={locateEvent} onProgress={ui.openPlan} />}
   </>;
 
   return <>
@@ -306,7 +312,7 @@ export function App() {
           stoppingTurnIds: roomActions.stoppingTurns, onStopTurn: roomActions.stopTurn, busy: roomActions.busy,
           onLoadHistory: loadHistory, onDecide: room.taskState.processCheck ? undefined : roomActions.decide,
           onOpenStage: ui.openTimelineStage, collapseAllSignal: ui.collapseAll, proposalId: plan.eventId,
-          onShowPlan: ui.openPlan, onTaskDiff: ui.openTaskDiff, onSend: roomActions.send, onQuote: quoteReply,
+          onShowPlan: ui.openPlan, onTaskDiff: ui.openTaskDiff, onOpenDelivery: openDelivery, onSend: roomActions.send, onQuote: quoteReply,
         }}
         inspector={{
           open: ui.inspector, chatRight: ui.chatRight, collapsedSidebar: ui.sidebarCollapsed, connection,
@@ -370,7 +376,7 @@ export function App() {
       </Suspense>
     </div>
     {deliveryOpen && room && <DeliveryHost key={`${workspaceId ?? ""}:${room.id}`} room={room} roles={roles}
-      archived={selectedArchived} busy={roomActions.busy} connected={connection === "online"}
+      archived={selectedArchived} busy={roomActions.busy} connected={connection === "online" && snapshotReady}
       onBack={() => runDelivery(() => closeDelivery("return"))}
       onChat={() => runDelivery(() => closeDelivery("composer"))}
       onProgress={() => runDelivery(() => { closeDelivery(); ui.openPlan(); })}

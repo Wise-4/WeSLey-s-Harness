@@ -92,6 +92,8 @@ try {
   await toggle.waitFor();
   assert.equal(await delivery.count(), 0);
   assert.deepEqual(reads, [], "conversation must not read file data");
+  const inlineFile = page.getByRole("button", { name: /export\.csv.*核对交付/u });
+  await inlineFile.waitFor();
   await capture("conversation");
   const draft = "这轮只在本地，保留这条未发送的草稿。";
   await editor.fill(draft);
@@ -144,6 +146,12 @@ try {
   assert(await saved?.evaluate(el => el.isConnected), "view switching cannot remount the draft editor");
   assert((await editor.innerText()).includes(draft));
   assert(Math.abs((await scroll.evaluate(node => node.scrollTop)) - offset) <= 2, "view switching shifted the reading position");
+  await inlineFile.click();
+  await delivery.getByText("alpha", { exact: true }).first().waitFor();
+  await delivery.getByRole("button", { name: "追问本轮" }).click();
+  await delivery.waitFor({ state: "hidden" });
+  assert((await editor.innerText()).includes(draft));
+  assert(await editor.evaluate(el => el.contains(document.activeElement)));
   await page.evaluate(() => localStorage.setItem("myharness.theme", "dark"));
   await page.reload();
   await editor.waitFor();

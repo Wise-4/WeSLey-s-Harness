@@ -2,24 +2,16 @@ import { Bell, BellOff, Volume2, VolumeX, X } from "lucide-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import type { RoomActivityUpdate } from "@myharness/shared";
 import { readPreference, savePreference } from "../shared/preferences.js";
+import {
+  expireAttentionNotices, noticeKey, noticeLevel, noticeTexts, upsertAttentionNotice,
+  type AttentionNotice,
+} from "./attention-notices.js";
+import "../styles/attention.css";
 
 const desktopMuteKey = "myharness.notifications.muted";
 const soundMuteKey = "myharness.notifications.sound-muted";
-const messages: Record<NonNullable<RoomActivityUpdate["notice"]>, string> = {
-  approval: "等待你拍板",
-  completed: "任务已完成",
-  delivery: "任务已通过终审，等待合入",
-  failure: "任务遇到异常，等待处理",
-  reply: "直聊有新回复",
-  reply_failed: "直聊回合异常结束",
-};
 
-interface RoomNotice {
-  roomId: string;
-  workspaceId: string;
-  title: string;
-  text: string;
-}
+type RoomNotice = AttentionNotice;
 
 function permission() {
   return typeof Notification === "undefined" ? undefined : Notification.permission;
@@ -49,7 +41,8 @@ export function useRoomNotifications(roomId: string | undefined, baseTitle: stri
   const [state, setPermission] = useState(permission);
   const [requesting, setRequesting] = useState(false);
   const [pending, setPending] = useState<RoomNotice[]>([]);
-  const seen = useRef(new Map<string, number>());
+  const seen = useRef(new Set<string>());
+  const order = useRef(0);
   const desktop = useRef(new Map<string, Notification>());
   const audio = useRef<AudioContext>(undefined);
   const openFromDesktop = useEffectEvent((notice: RoomNotice) => open(notice));
@@ -57,7 +50,8 @@ export function useRoomNotifications(roomId: string | undefined, baseTitle: stri
   function clear(id: string) {
     desktop.current.get(id)?.close();
     desktop.current.delete(id);
-    setPending((current) => current.some(({ roomId }) => roomId === id) ? current.filter(({ roomId }) => roomId !== id) : current);
+    setPending((current) => current.some(({ roomId: pendingRoomId }) => pendingRoomId === id)
+      ? current.filter(({ roomId: pendingRoomId }) => pendingRoomId !== id) : current);
   }
 
   function open(notice: RoomNotice) {
@@ -118,6 +112,15 @@ export function useRoomNotifications(roomId: string | undefined, baseTitle: stri
     document.title = pending.length ? `(${pending.length}) ${baseTitle}` : baseTitle;
   }, [baseTitle, pending.length]);
 
+  useEffect(() => {
+    const rooms = new Set(pending.map(({ roomId: pendingRoomId }) => pendingRoomId));
+    for (const [id, toast] of desktop.current) {
+      if (rooms.has(id)) continue;
+      toast.close();
+      desktop.current.delete(id);
+    }
+  }, [pending]);
+
   async function toggleDesktop() {
     const current = permission();
     if (current === "granted") {
@@ -148,16 +151,30 @@ export function useRoomNotifications(roomId: string | undefined, baseTitle: stri
 
   function observe(id: string, activity: RoomActivityUpdate) {
     const { workspaceId, title, lastActivityId, notice } = activity;
-    if (!notice || !lastActivityId || lastActivityId <= Math.max(seen.current.get(id) ?? 0, readActivity[id] ?? 0)) return;
-    seen.current.set(id, lastActivityId);
-    if (id === roomId && document.visibilityState === "visible") return;
+    const eventId = typeof lastActivityId === "number" && Number.isSafeInteger(lastActivityId) && lastActivityId > 0 ? lastActivityId : undefined;
+    const level = noticeLevel(notice);
+    if (!eventId || !notice || notice === "reply" || !level) {
+      setPending((current) => expireAttentionNotices(current, id, activity));
+      return;
+    }
+    const key = noticeKey(id, notice, eventId);
+    // Reading a room silences duplicate pings. Pending actions live in the room projection.
+    if (eventId <= (readActivity[id] ?? 0) || seen.current.has(key) || activity.archivedAt != null) return;
+    seen.current.add(key);
+    if (seen.current.size > 512) seen.current.delete(seen.current.values().next().value!);
+    if (id === roomId && document.visibilityState === "visible") {
+      clear(id);
+      return;
+    }
 
-    const incoming = { roomId: id, workspaceId, title, text: messages[notice] };
-    setPending((current) => [incoming, ...current.filter(({ roomId }) => roomId !== id)]);
+    if (level === "P1" && pending.some(n => n.roomId === id && n.level === "P0")) return;
+    const incoming: RoomNotice = { roomId: id, workspaceId, title, text: noticeTexts[notice], level, notice, eventId, order: ++order.current };
+    setPending((current) => upsertAttentionNotice(current, incoming));
     if (!soundMuted) playNotice(audio.current);
     if (desktopMuted || permission() !== "granted") return;
     try {
-      const toast = new Notification(title, { body: incoming.text, tag: `myharness:${id}`, silent: true });
+      desktop.current.get(id)?.close();
+      const toast = new Notification(title, { body: incoming.text, tag: `myharness:${id}:${notice}:${eventId}`, silent: true });
       desktop.current.set(id, toast);
       toast.onclose = () => { if (desktop.current.get(id) === toast) desktop.current.delete(id); };
       toast.onclick = () => {
@@ -185,16 +202,17 @@ export function RoomNotificationButtons({ controls, menu }: { controls: Controls
       <DesktopIcon size={menu ? 15 : 18} aria-hidden="true" />{menu && desktopLabel}
     </button>}
     {typeof AudioContext !== "undefined" && <button type="button" className={menu ? undefined : "icon-button"} role={menu ? "menuitem" : undefined} aria-label={soundLabel} title={soundLabel}
-      onClick={toggleSound}><SoundIcon size={menu ? 15 : 18} aria-hidden="true" />{menu && soundLabel}</button>}
+      onClick={toggleSound}><SoundIcon size={menu ? 15 : 18} aria-hidden="true" />{menu && soundLabel}
+    </button>}
   </>;
 }
 
 export function RoomNotificationToast({ controls }: { controls: Controls }) {
   const { latest, open, clear } = controls;
   if (!latest) return null;
-  return <div className="mh-toast">
+  return <div className="mh-toast" data-level={latest.level}>
     <Bell size={16} aria-hidden="true" />
-    <span role="status"><strong>{latest.title}</strong> {latest.text}</span>
+    <span role={latest.level === "P0" ? "alert" : "status"}><strong>{latest.title}</strong> {latest.text}</span>
     <button type="button" className="button secondary" onClick={() => open(latest)}>打开房间</button>
     <button type="button" className="icon-button" aria-label="关闭房间通知" onClick={() => clear(latest.roomId)}><X size={14} /></button>
   </div>;

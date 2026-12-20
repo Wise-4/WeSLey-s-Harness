@@ -1,5 +1,5 @@
 import {
-  Archive, ArchiveRestore, Check, ChevronDown, Ellipsis, FolderGit2, GitMerge, Layers, Network, Palette, PanelLeftClose, Pencil, Plus, Search, Settings2,
+  Archive, ArchiveRestore, Check, ChevronDown, CircleAlert, Ellipsis, FolderGit2, GitMerge, Layers, Network, Palette, PanelLeftClose, Pencil, Plus, Search, Settings2,
   SlidersHorizontal, SquarePen, Trash2, Type, type LucideIcon,
 } from "lucide-react";
 import { useCallback, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
@@ -10,7 +10,9 @@ import { RoomSearch, type SearchSelection } from "./RoomSearch.js";
 import { type OperatorProfile } from "../shared/preferences.js";
 import { themes, type Theme } from "../shared/themes.js";
 import { roomHeadline, type RoomSummary, type Workspace } from "../shared/types.js";
+import { attentionRooms } from "./attention-model.js";
 import "../styles/navigation.css";
+import "../styles/attention.css";
 
 interface SidebarProps {
   workspaces: Workspace[];
@@ -224,6 +226,7 @@ export function Sidebar({
 }: SidebarProps) {
   const [menu, setMenu] = useState<OpenMenu>();
   const [searchWorkspace, setSearchWorkspace] = useState<string>();
+  const [attentionOnly, setAttentionOnly] = useState(false);
   const searchButton = useRef<HTMLButtonElement>(null);
   const closeMenu = useCallback(() => setMenu(undefined), []);
   const workspace = workspaces.find(({ id }) => id === workspaceId);
@@ -232,6 +235,9 @@ export function Sidebar({
   const themeName = themes.find(({ id }) => id === theme)?.label;
   const grouped: Record<InboxGroup | "archived", RoomSummary[]> = { decision: [], running: [], merge: [], idle: [], archived: [] };
   for (const item of rooms) grouped[item.archivedAt != null ? "archived" : item.displayState?.inboxGroup ?? item.taskState.inboxGroup ?? "idle"].push(item);
+  const attention = attentionRooms(rooms);
+  const attentionCount = attention.size;
+  const hasVisibleInbox = inboxGroups.some(({ id }) => grouped[id].some((item) => !attentionOnly || attention.has(item.id)));
 
   function toggle(next: OpenMenu) {
     setMenu((current) => current?.anchor === next.anchor ? undefined : next);
@@ -300,13 +306,20 @@ export function Sidebar({
             <Plus size={16} aria-hidden="true" />
           </button>
         </header>
+        {!searchOpen && <div className="mh-inbox-tools" role="group" aria-label="房间筛选">
+          <button type="button" aria-pressed={!attentionOnly} onClick={() => setAttentionOnly(false)}>全部</button>
+          <button type="button" aria-pressed={attentionOnly} aria-label={`待处理，${attentionCount} 个房间`} onClick={() => setAttentionOnly(true)}>
+            <CircleAlert size={13} aria-hidden="true" /><span>待处理</span>
+            <small className="mh-attention-count">{attentionCount}</small>
+          </button>
+        </div>}
         {searchOpen ? <RoomSearch key={workspaceId} workspaceId={workspaceId} currentRoomId={roomId}
           onClose={() => { setSearchWorkspace(undefined); searchButton.current?.focus(); }} onSelect={(hit) => {
           setSearchWorkspace(undefined);
           onSearchResult(hit);
         }} /> : <div className="mh-inbox">
-          {(archivesOpen ? [...inboxGroups, archiveGroup] : inboxGroups).map(({ id, label }) => {
-            const entries = grouped[id];
+          {(archivesOpen && !attentionOnly ? [...inboxGroups, archiveGroup] : inboxGroups).map(({ id, label }) => {
+            const entries = attentionOnly ? grouped[id].filter((item) => attention.has(item.id)) : grouped[id];
             if (id === "archived" && !entries.length) return <p key={id} className="mh-sidebar-empty">暂无归档房间。</p>;
             if (!entries.length) return null;
             return <section key={id} className="mh-inbox-group" data-group={id} aria-labelledby={`inbox-${id}`}>
@@ -316,11 +329,12 @@ export function Sidebar({
                   const selected = item.id === roomId;
                   const unread = !selected && readActivity !== undefined && (item.lastActivityId ?? 0) > (readActivity[item.id] ?? 0);
                   const { label: status } = roomHeadline(item, roles);
+                  const state = attention.get(item.id);
                   const project = workspace?.projects?.find(({ repoRoot }) => repoRoot === item.projectRoot);
                   const multiProject = (workspace?.projects?.length ?? 0) > 1;
-                  return <li key={item.id} className="mh-room-row" data-selected={selected || undefined}>
+                  return <li key={item.id} className="mh-room-row" data-selected={selected || undefined} data-attention={state?.level}>
                     <button className="mh-room-link" type="button" aria-current={selected ? "page" : undefined}
-                      aria-label={`${item.title}，${multiProject && project ? project.name + "，": ""}${status}${unread ? "，有未读消息" : ""}`}
+                      aria-label={`${item.title}，${multiProject && project ? project.name + "，": ""}${status}${state ? "，待处理：" + state.label : ""}${unread ? "，有未读消息" : ""}`}
                       title={`${item.title} · ${project ? project.name + " · " + project.repoRoot + " · " : ""}${status}`}
                       onClick={() => onRoomChange(item.id)}>
                       <span className="mh-room-indicator" aria-hidden="true">
@@ -328,6 +342,7 @@ export function Sidebar({
                       </span>
                       <span className="mh-room-caption"><strong>{item.title}</strong>
                         {multiProject && project && <small className="mh-room-project" title={project.repoRoot}>{project.name}</small>}
+                        {state && <small className="mh-room-attention" data-level={state.level} data-tone={state.reasons[0]?.tone}>{state.label}</small>}
                       </span>
                       {unread && <i className="mh-room-unread" aria-hidden="true" />}
                     </button>
@@ -341,8 +356,8 @@ export function Sidebar({
               </ul>
             </section>;
           })}
-          {!inboxGroups.some(({ id }) => grouped[id].length) && !archivesOpen && <p className="mh-sidebar-empty">
-            {workspaceId ? "暂无会话。点击 + 新建房间。" : "添加本地 Git 仓库后即可新建房间。"}
+          {!hasVisibleInbox && (attentionOnly || !archivesOpen) && <p className="mh-sidebar-empty">
+            {attentionOnly ? "暂无待处理房间。" : workspaceId ? "暂无会话。点击 + 新建房间。" : "添加本地 Git 仓库后即可新建房间。"}
           </p>}
         </div>}
       </section>

@@ -9,7 +9,7 @@ import { RoleAvatar, roleTone } from "../shared/Avatar.js";
 import { ApiError, errorText } from "../shared/api.js";
 import { AddImagesButton, DraftMedia, encodeDraftImages, fileSourceLabel, projectRefLabel, useComposerMedia,
   useFileSuggestions } from "./MessageMedia.js";
-import { roomDraft, type DraftQuote } from "./room-drafts.js";
+import { applyQuoteReply, roomDraft, type DraftQuote } from "./room-drafts.js";
 import type { ProposalView } from "../shared/use-proposal.js";
 import type { MessageDraft, RoomDetail } from "../shared/types.js";
 import "../styles/chat.css";
@@ -198,15 +198,14 @@ function RoomComposer({ room, roles, sending, onSend, ref, plan, showPlanLink, o
   }
 
   function quoteReply(next: DraftQuote, explainWith?: string) {
-    const { content } = draftStore.read();
-    if (explainWith && hasExplicitRecipient(content.text)) {
-      draftStore.update({ error: "草稿已指定收件人。请先处理草稿，再请 Neon 解释。" });
-      return;
-    }
-    draftStore.update({ content: { ...content, quote: next, ...(explainWith && {
-      recipient: undefined, recipientRoleId: explainWith,
-      text: content.text || "请用通俗的话解释这条答复，说明依据和还没验证的地方。",
-    }) }, error: undefined });
+    if (room.archivedAt != null) return;
+    const current = draftStore.read();
+    const result = applyQuoteReply({
+      content: current.content,
+      hasMedia: current.images.length > 0 || current.references.length > 0,
+    }, next, { explainWith, explicitRecipient: hasExplicitRecipient(current.content.text) });
+    if (result.content) draftStore.update({ content: result.content, error: result.error });
+    else if (result.error) draftStore.update({ error: result.error });
     editor.current?.focus();
   }
 

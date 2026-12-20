@@ -221,6 +221,7 @@ export function roomUpdate(view: RoomDetail, envelope: WsEnvelope): RoomDetail {
 export function useRoom(id: string | undefined, watchDiff: boolean, target?: { roomId: string; id: number; opening?: RoomDetail }) {
   const [view, setView] = useState<RoomDetail>();
   const [connection, setConnection] = useState<Connection>("connecting");
+  const [syncedId, setSyncedId] = useState<string>();
   const [error, setError] = useState("");
   const [terminalUpdate, setTerminalUpdate] = useState<TerminalUpdate>();
   const cache = useRef(new Map<string, RoomDetail>());
@@ -247,6 +248,7 @@ export function useRoom(id: string | undefined, watchDiff: boolean, target?: { r
 
   useLayoutEffect(() => {
     setConnection("connecting");
+    setSyncedId(undefined);
     setError("");
     setTerminalUpdate(undefined);
     let current = initial;
@@ -273,7 +275,10 @@ export function useRoom(id: string | undefined, watchDiff: boolean, target?: { r
       if (paint !== undefined) return;
       paint = window.requestAnimationFrame(() => {
         paint = undefined;
-        if (!disposed && current) setView(current);
+        if (!disposed && current) {
+          setView(current);
+          setSyncedId(synced ? id : undefined);
+        }
       });
     }
 
@@ -527,6 +532,7 @@ export function useRoom(id: string | undefined, watchDiff: boolean, target?: { r
         pendingInvalidation = undefined;
         setTerminalUpdate(undefined);
         setConnection("reconnecting");
+        setSyncedId(undefined);
         replaceSnapshot(true);
         retry = window.setTimeout(connect, delay);
         delay = Math.min(delay * 2, 5000);
@@ -586,6 +592,6 @@ export function useRoom(id: string | undefined, watchDiff: boolean, target?: { r
     liveDiffRef.current?.sync();
   }, [id, room?.status, room?.taskState.worktreePath, watchDiff]);
 
-  return { room, connection, error, refresh, forgetRoom, loadHistory,
+  return { room, connection, snapshotReady: !!id && syncedId === id, error, refresh, forgetRoom, loadHistory,
     terminalUpdate: terminalUpdate?.roomId === id ? terminalUpdate : undefined };
 }

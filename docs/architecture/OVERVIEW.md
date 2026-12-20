@@ -63,7 +63,8 @@ flowchart LR
 1. **房间主线与授权闭环**：[mainline-state.ts](../../packages/server/src/runtime/mainline-state.ts) 与来源事件在同一 SQLite 事务写入 `TaskState.mainline`（保存目标、有效约束、现行方案、未决复核、当轮授权和条件核对）。[work-proposals.ts](../../packages/server/src/runtime/work-proposals.ts) 校验候选版本与 Git 基线；正式执行由授权纪元（`mandateEpoch`）和验收版本（`acceptanceRevision`）双重保护，防止过期回执或旧操作越权写入。
 2. **隔离执行与真实交付**：[delivery-service.ts](../../packages/server/src/runtime/delivery-service.ts) 与 [git-guard.ts](../../packages/server/src/git/git-guard.ts) 为任务创建受管 worktree，并行子任务从冻结基线独立执行后收回本地 Git 对象合并；守护进程核验验证前后的 HEAD、索引与工作树快照一致，独立审查在私有检出上进行，本地合入默认分支必须经 `git merge-tree` 预检与用户显式确认。
 3. **会话与恢复**：直聊会话记在 `room_dialogue_sessions`，工程写者记在 `room_role_sessions`；独立审查与并行子实例使用隔离会话，不污染写者检查点。主动停止先撤销当轮 MCP 令牌，再通过 [process-supervisor.ts](../../packages/server/src/process/process-supervisor.ts) 核验进程树退出（POSIX 独立进程组 / Windows `taskkill /T /F`）。
-4. **前端渲染与状态同步**：[use-timeline-window.ts](../../packages/web/src/chat/use-timeline-window.ts) 维护虚拟滚动与像素锚点；房间与工作区各用独立 WS 接收增量帧。断线后使用事件 ID 和持久状态版本补拉；目录变化与可见任务 Diff 通过订阅通知。已读与默认团队由服务端存储。详见 [api-and-ws.md](../contracts/api-and-ws.md)。
+4. **对话与验收**　[交付视图](../../packages/web/src/stage/DeliveryView.tsx)按需加载，保留同房间对话实例。[验收文件](../../packages/server/src/runtime/acceptance-file.ts)校验本轮审查与验证事件，从 Git 验证树取 CSV，保留当前和上一版来源。断线时隐藏原件，补拉后重读。[接续摘要](../../packages/web/src/app/ReturnSummary.tsx)使用房间补拉后的区间，待办和已读分开计算。
+5. **前端渲染与状态同步**：[use-timeline-window.ts](../../packages/web/src/chat/use-timeline-window.ts) 维护虚拟滚动与像素锚点；房间与工作区各用独立 WS 接收增量帧。断线后使用事件 ID 和持久状态版本补拉；目录变化与可见任务 Diff 通过订阅通知。已读与默认团队由服务端存储。详见 [api-and-ws.md](../contracts/api-and-ws.md)。
 
 ---
 
@@ -84,7 +85,7 @@ flowchart LR
 4. **SQLite 唯一真相的极简三层记忆演进**
    - 记忆演进收敛为三层：**L1 活主线（目标/约束/验收矩阵/证据指针）**、**L2 经验证经验（仅在验收或分歧裁决后沉淀）**、**L3 偏好与项目规则（数据库表行历史替代磁盘字节偏移撤销）**。逐步淘汰磁盘 Markdown 双写真相。
 5. **面向未来手机同步的 5 条低成本地基约束**
-   - **业务态迁出 `localStorage`**：房间已读游标、默认团队、通知偏好与待决状态存服务端 SQLite；浏览器本地仅保留纯视口偏好（栏宽、折叠、字体、输入草稿）。
+   - **业务态迁出 `localStorage`**：房间已读游标、默认团队与待决状态存服务端 SQLite。浏览器本地保留视口偏好、输入草稿与本设备静音选项。
    - **服务端 ViewModel（瘦客户端）**：主线摘要卡片、待决事项、验收矩阵由服务端统一投影下发，前端不重复推导状态机逻辑。
    - **事件游标流替代轮询**：移除前端定时轮询（房间列表/Diff），WS 补齐断线增量同步能力。
    - **隔离 `transport/` 访问与鉴权薄层**：把监听地址策略与 Token/Cookie 鉴权抽离为独立中间件（默认仍为本地 `127.0.0.1` 免登；未来开启 LAN/Tailscale 时零业务改动）。

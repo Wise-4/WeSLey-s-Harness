@@ -12,6 +12,7 @@ pnpm p2:accept
 
 | 入口 | 验证内容 |
 | --- | --- |
+| `phase3-reading.ts` · `phase3-attention.ts` · `phase3-activity-browser.ts` | 长回复与只读引用草稿、已读区间与缺页、后台直聊静默、未决提醒、真实切房后接续与决定关闭、交付页键盘停止。 |
 | `phase3-csv.ts` · `phase3-workbench-browser.ts` | CSV 的转义、异常与预览限制。用真实临时 Git、ACP 和 Chrome 检查版本、下载、草稿、焦点、键盘、主题和窄屏。浏览器专项先构建 Web。 |
 | `phase3-acceptance-file.ts` | Git 验证原件、同任务上一版与命令失败、跨房与切版、过大和不可见文件、归档与工作区移除。 |
 | `node --import tsx scripts/integration/ux-command-policy.ts` | 明确指令与否定/条件句、推送和发布授权作用域、Git 元数据与只读门禁。测试仅请求权限 |
