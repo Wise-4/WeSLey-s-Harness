@@ -75,6 +75,20 @@ export interface RoomAcceptanceView {
   summary: AcceptanceSummary;
 }
 
+export interface AcceptanceFileVersion {
+  tree: string;
+  eventId: number;
+  text: string;
+}
+
+export interface AcceptanceFileView {
+  taskSourceEventId: number;
+  revision: number;
+  path: string;
+  current: AcceptanceFileVersion;
+  previous?: AcceptanceFileVersion;
+}
+
 export const acceptanceStageLabels: Record<AcceptanceStage, string> = { local: "本地", staging: "预发布", prod: "生产" };
 export const acceptanceStatusLabels: Record<AcceptanceStatus, string> = { pending: "待验", passed: "通过", failed: "失败", shelved: "搁置" };
 

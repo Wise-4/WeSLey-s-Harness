@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { HttpError } from "../errors.js";
+import { readAcceptanceFile } from "../runtime/acceptance-file.js";
 import type { RoomRuntime } from "../runtime/room-runtime.js";
 import { decisionInput, diffReviewCreateInput, diffReviewDeleteInput, diffReviewDispatchInput, diffReviewResolveInput,
   diffReviewUpdateInput, endTaskInput, messageInput, overrideInput, processAcknowledgementInput, roomResumeInput,
@@ -127,6 +128,30 @@ async function handleRoomReadRoutes(
   const [, , id, action, key, subAction] = parts;
   if (!id) return false;
   const get = request.method === "GET";
+  if (get && action === "acceptance-file" && parts.length === 4) {
+    const query = (name: string) => {
+      const values = url.searchParams.getAll(name);
+      if (values.length !== 1) throw new HttpError(400, "Expected " + name);
+      return values[0]!;
+    };
+    const input = {
+      taskSourceEventId: httpNumber(query("taskSourceEventId"), "taskSourceEventId", 1),
+      revision: httpNumber(query("revision"), "revision", 0),
+      candidate: query("candidate"),
+      path: query("path"),
+    };
+    const controller = new AbortController();
+    const cancel = () => { if (!response.writableEnded) controller.abort(new HttpError(409, "File request cancelled")); };
+    response.once("close", cancel);
+    try {
+      return respond(response, 200, await readAcceptanceFile(runtime, id, input, controller.signal));
+    } catch (error) {
+      roomFileError(error);
+      return false;
+    } finally {
+      response.off("close", cancel);
+    }
+  }
   if (get && action === "proposal" && parts.length === 4) {
     return respond(response, 200, { proposal: await runtime.pendingProposal(id) });
   }
@@ -315,7 +340,7 @@ export async function handleRoomRoutes(
   if (action === "external-session") return handleExternalSessionRoutes(runtime, request, response, url, parts);
   if (action === "diff-review") return handleDiffReviewRoutes(runtime, request, response, parts);
   if (action === "queue" || action === "terminal") return handleRoomQueueRoutes(runtime, request, response, parts);
-  if (action === "files" || action === "proposal" || action === "handoff" || action === "history-context" ||
+  if (action === "acceptance-file" || action === "files" || action === "proposal" || action === "handoff" || action === "history-context" ||
       action === "events" || action === "agent-history" || action === "milestones" || action === "attachments" ||
       parts.length === 3 && request.method === "GET") {
     return handleRoomReadRoutes(runtime, request, response, url, parts);

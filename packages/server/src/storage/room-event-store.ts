@@ -437,6 +437,22 @@ export class RoomEventStore {
     return row && decodeEvent(row);
   }
 
+  /** Successful command records for earlier verified trees on the same room, task and acceptance revision. */
+  acceptanceVerificationCandidates(roomId: string, taskSourceEventId: number, acceptanceRevision: number,
+    beforeId: number, excludeTree: string, limit = 64): RoomEvent[] {
+    return this.database.all<EventRow>(`SELECT ${eventColumns} FROM events WHERE room_id = ? AND id < ?
+      AND kind = 'test_result'
+      AND json_extract(payload_json, '$.taskSourceEventId') = ?
+      AND json_extract(payload_json, '$.acceptanceRevision') = ?
+      AND json_extract(payload_json, '$.tree') IS NOT NULL
+      AND json_extract(payload_json, '$.tree') <> ?
+      AND json_extract(payload_json, '$.command.command') IS NOT NULL
+      AND json_extract(payload_json, '$.command.args') IS NOT NULL
+      AND coalesce(json_extract(payload_json, '$.timedOut'), 0) = 0
+      AND coalesce(json_extract(payload_json, '$.exitCode'), json_extract(payload_json, '$.code')) = 0
+      ORDER BY id DESC LIMIT ?`, roomId, beforeId, taskSourceEventId, acceptanceRevision, excludeTree, limit).map(decodeEvent);
+  }
+
   /** Receipt identity comes from the original reply; current node summaries never enrich history. */
   taskAttemptReceipts(roomId: string, taskSourceEventId: number, throughEventId: number, limit = 24): WorkAttemptReceipt[] {
     const replies = this.database.all<{

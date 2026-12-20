@@ -45,6 +45,14 @@
 
 `mainlineView.reviews` 仅为排队中、核实中或上次缺证的开放意见下发 `{eventId,checking,canRecheck}`。`checking` 包含排队与运行中的核实，`canRecheck` 表示上次缺证后出现可查的新材料。其余意见沿用原主线记录。`room.queue_changed` 仍只包含 `{queue}`。有开放意见时，排队状态变化通过 `room.state_changed` 更新 `mainlineView`。网页无需扫描最近 60 条消息或等待定时器。核实过期时，`work_progress.stage=review_stale` 提示原因，不替代复核结论。
 
+### 验收文件
+
+`GET /api/rooms/:id/acceptance-file?taskSourceEventId=…&revision=…&candidate=…&path=…` 只读一个任务的 CSV。前两项是本房间的任务事件号和验收修订号。`candidate` 是当前验收投影的完整工作树对象号，`path` 必须在这次受验收的文件清单里。
+
+响应 `{taskSourceEventId, revision, path, current, previous?}`。每份文件包含 `{tree, eventId, text}`，事件号指向记录该候选的验证事件。服务端在同一房间、任务和验收修订内选择本次验证之前最近一次命令成功、树号不同的验证记录。上一版命令成功不说明文件验收通过。没有可用历史时省略 `previous`。查看旧版本不会改变当前候选的结论或授权。
+
+普通文件浏览器反映当前磁盘，验收文件来自当时 Git 树中可读的普通文件。仅接受有界 UTF-8 CSV，每个版本最多 256 KiB。路径、候选、任务或可见性失配时拒绝读取，不退回当前磁盘冒充验收原件。归档房间可只读回看，已移除工作区不可访问。
+
 ### 外部会话
 
 以 `/api/rooms/:id/external-session` 为基址。一个房间最多关联一条线程。入口只接受指定标识，不接受外部命令、地址、凭据或任意适配器。

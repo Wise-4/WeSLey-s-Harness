@@ -12,6 +12,7 @@ pnpm p2:accept
 
 | 入口 | 验证内容 |
 | --- | --- |
+| `phase3-acceptance-file.ts` | Git 验证原件、同任务上一版与命令失败、跨房与切版、过大和不可见文件、归档与工作区移除。 |
 | `node --import tsx scripts/integration/ux-command-policy.ts` | 明确指令与否定/条件句、推送和发布授权作用域、Git 元数据与只读门禁。测试仅请求权限 |
 | `node --import tsx scripts/integration/ux-multi-project-workspace.ts` | 多项目工作区原子保存、规范根去重、同名跨目录文件身份、房间主项目绑定、软删除/恢复、归档白名单 |
 | `node --import tsx scripts/integration/ux-multi-project-browser.ts` | 同名工作区菜单显示不同规范路径、会话项目来源、删除确认、主项目选择，以及 320/390px 无横向溢出 |
