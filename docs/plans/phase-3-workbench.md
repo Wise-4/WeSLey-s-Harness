@@ -1,6 +1,6 @@
 # Phase 3 · 一间房，两种工作方式
 
-起点 `d926480`。[产品蓝图](../vision/PRODUCT-BLUEPRINT.md#d9) · [状态和接口](../contracts/api-and-ws.md) · [任务](../../TASKS.md)
+起点 `d926480`。已完成[本地串行验收](../MILESTONES.md#phase-3-acceptance)。[产品蓝图](../vision/PRODUCT-BLUEPRINT.md#d9) · [状态和接口](../contracts/api-and-ws.md) · [任务](../../TASKS.md)
 
 ## 验收目标
 
