@@ -5,6 +5,7 @@ import { api, errorText, roomPath } from "../shared/api.js";
 import { AppHeader, ConversationDock, DisplayControls } from "./AppChrome.js";
 import { Notices, RoomPanelStatus, WorkspaceEmpty } from "./AppNotices.js";
 import { RoomWorkbench } from "./AppWorkbench.js";
+import { DeliveryHost } from "./DeliveryHost.js";
 import { mergeRoomActivity, storeSelection, type HistoryTarget } from "./app-model.js";
 import type { ComposerHandle } from "../chat/Composer.js";
 import { forgetRoomDraft } from "../chat/room-drafts.js";
@@ -21,6 +22,7 @@ import { useSourceNavigation } from "./use-source-navigation.js";
 import { useWorkspaceActions } from "./use-workspace-actions.js";
 import { useWorkspaceActivity } from "./use-workspace-activity.js";
 import { useBranchCheckout, useWorkspaceData } from "./use-workspace-data.js";
+import "../styles/workbench.css";
 
 const Dialogs = lazy(() => import("../settings/Dialogs.js").then(({ Dialogs }) => ({ default: Dialogs })));
 const MemorySearch = lazy(() => import("../memory/Memory.js").then(({ MemorySearch }) => ({ default: MemorySearch })));
@@ -49,6 +51,61 @@ export function App() {
     useRoom(roomId, ui.inspector && ui.diffVisible, historyTarget ?? source);
   const plan = useProposal(room?.openingHistory ? undefined : room);
   const operatorState = useOperatorState();
+  const composer = useRef<ComposerHandle>(null);
+  const [deliveryTarget, setDeliveryTarget] = useState<{ workspaceId: string; roomId: string; routeKey: string }>();
+  const deliveryReturnFocus = useRef<HTMLElement | undefined>(undefined);
+  const deliveryFocus = useRef<"return" | "composer" | undefined>(undefined);
+  const deliveryTargetRef = useRef<typeof deliveryTarget>(undefined);
+  deliveryTargetRef.current = deliveryTarget;
+  const activeRoom = useRef({ workspaceId, roomId: room?.id });
+  activeRoom.current = { workspaceId, roomId: room?.id };
+  const deliveryRouteKey = [
+    workspaceId ?? "",
+    roomId ?? "",
+    selection.searchResult ? "search" : "room",
+    source?.id ?? "",
+    historyTarget?.roomId ?? "",
+    historyTarget?.id ?? "",
+  ].join(":");
+  const deliveryOpen = !!room && room.id === roomId && !!deliveryTarget && deliveryTarget.workspaceId === workspaceId &&
+    deliveryTarget.roomId === room.id && deliveryTarget.routeKey === deliveryRouteKey;
+  useEffect(() => {
+    if (!deliveryTarget || deliveryOpen) return;
+    deliveryFocus.current = "return";
+    setDeliveryTarget(undefined);
+  }, [deliveryOpen, deliveryTarget]);
+  useEffect(() => {
+    if (deliveryTarget) return;
+    const focus = deliveryFocus.current;
+    deliveryFocus.current = undefined;
+    if (focus === "composer") {
+      deliveryReturnFocus.current = undefined;
+      const targetRoomId = activeRoom.current.roomId;
+      const focusComposer = () => {
+        if (composer.current) composer.current.focus();
+        else document.querySelector<HTMLElement>(".room-panel .mh-composer-input")?.focus({ preventScroll: true });
+      };
+      focusComposer();
+      window.requestAnimationFrame(() => {
+        if (activeRoom.current.roomId === targetRoomId && document.activeElement === document.body) focusComposer();
+      });
+      return;
+    }
+    const target = deliveryReturnFocus.current;
+    deliveryReturnFocus.current = undefined;
+    if (focus === "return" && target?.isConnected) target.focus({ preventScroll: true });
+  }, [deliveryTarget]);
+  const openDelivery = useCallback(() => {
+    if (!room || room.id !== roomId || !workspaceId) return;
+    deliveryFocus.current = undefined;
+    deliveryReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
+    setDeliveryTarget({ workspaceId, roomId: room.id, routeKey: deliveryRouteKey });
+  }, [deliveryRouteKey, room, roomId, workspaceId]);
+  const closeDelivery = useCallback((focus?: "return" | "composer") => {
+    deliveryFocus.current = focus;
+    if (focus !== "return") deliveryReturnFocus.current = undefined;
+    setDeliveryTarget(undefined);
+  }, []);
   const listedRoom = rooms.find(({ id }) => id === roomId);
   const selectedArchived = (room && (!listedRoom || room.updatedAt > listedRoom.updatedAt) ? room : listedRoom)?.archivedAt != null;
   const documentTitle = room?.title ?? selectedRoom?.title;
@@ -110,17 +167,20 @@ export function App() {
 
   const events = room?.events;
   const latestEvent = useMemo(() => events?.findLast(isRoomActivity)?.id ?? 0, [events]);
-  const observedActivity = Math.max(room?.lastActivityId ?? 0, selectedRoom?.id === roomId ? selectedRoom?.lastActivityId ?? 0 : 0, latestEvent);
+  // 只推进当前已加载房间实际收到的活动；目录游标可能领先详情，历史定位也不推进已读。
+  const locatedHistory = !!source || historyTarget?.roomId === roomId;
+  const readRoomId = room && room.id === roomId && !room.openingHistory && !locatedHistory && !deliveryOpen && operatorState.ready ? room.id : undefined;
+  const receivedActivity = readRoomId ? latestEvent : 0;
   useEffect(() => {
-    if (!roomId || !observedActivity) return;
+    if (!readRoomId || !receivedActivity) return;
     const read = () => {
-      if (document.visibilityState === "hidden") return;
-      operatorState.markRead(roomId, observedActivity);
+      if (document.visibilityState !== "visible") return;
+      operatorState.markRead(readRoomId, receivedActivity);
     };
     read();
     document.addEventListener("visibilitychange", read);
     return () => document.removeEventListener("visibilitychange", read);
-  }, [roomId, observedActivity, operatorState.markRead]);
+  }, [readRoomId, receivedActivity, operatorState.markRead]);
 
   useEffect(() => {
     if (catalogReady && !missingWorkspace && !archivedSelectionLoading && (!workspaceId || roomListReady)) {
@@ -143,7 +203,6 @@ export function App() {
   const connectionText = { online: "本地已连接", connecting: "连接中", reconnecting: "重连中" }[connecting];
   const displayControls = room && <DisplayControls chatDisplay={ui.chatDisplay} collapseAll={ui.collapseAll}
     onChange={ui.changeChatDisplay} onToggleCollapse={ui.toggleCollapseAll} />;
-  const composer = useRef<ComposerHandle>(null);
   const quoteReply = useCallback<ComposerHandle["quoteReply"]>((quote, explainWith) => {
     composer.current?.quoteReply(quote, explainWith);
   }, []);
@@ -176,6 +235,18 @@ export function App() {
     if (room) sourceNav.locateEvent(room.id, id);
   }
 
+  function isCurrentDelivery(target: typeof deliveryTarget) {
+    const current = deliveryTargetRef.current;
+    return !!target && current?.workspaceId === target.workspaceId && current.roomId === target.roomId &&
+      current.routeKey === target.routeKey && activeRoom.current.workspaceId === target.workspaceId &&
+      activeRoom.current.roomId === target.roomId;
+  }
+
+  function runDelivery(action: () => void) {
+    if (!isCurrentDelivery(deliveryTarget)) return;
+    action();
+  }
+
   const navigation = {
     workspaces, workspaceId, roomId, roles, theme: ui.theme,
     onWorkspaceChange(id: string) {
@@ -190,15 +261,17 @@ export function App() {
     onOpenProfile: () => ui.setProfileOpen(true),
     onManageRoles: () => ui.setDialog({ kind: "roles" }),
   };
-  const panelChrome = <RoomPanelStatus sourceReturn={sourceNav.sourceReturn} workspaceId={workspaceId} source={source}
-    onReturnFromSource={sourceNav.returnFromSource} loadError={loadError}
-    onRetryLoad={() => {
-      if (catalogError) workspaceData.bumpCatalogAttempt();
-      else if (roomsError) workspaceData.bumpRoomsAttempt();
-      else refresh();
-    }} alert={ui.alert} notifications={notifications} busy={roomActions.busy} onDismissAlert={() => ui.setAlert(undefined)} />;
+  const panelChrome = <>
+    <RoomPanelStatus sourceReturn={sourceNav.sourceReturn} workspaceId={workspaceId} source={source}
+      onReturnFromSource={sourceNav.returnFromSource} loadError={loadError}
+      onRetryLoad={() => {
+        if (catalogError) workspaceData.bumpCatalogAttempt();
+        else if (roomsError) workspaceData.bumpRoomsAttempt();
+        else refresh();
+      }} alert={ui.alert} notifications={notifications} busy={roomActions.busy} onDismissAlert={() => ui.setAlert(undefined)} />
+  </>;
 
-  return (
+  return <>
     <div data-chat-right={ui.chatRight && !!room || undefined}
       className={"workspace-shell" + (ui.sidebarCollapsed ? " sidebar-collapsed" : "") + (ui.inspector && room ? " inspector-open" : "") + (ui.nav ? " nav-open" : "")}>
       <Sidebar {...navigation} rooms={sidebarRooms} archivesOpen={archivesOpen} readActivity={operatorState.readActivity} profile={ui.profile}
@@ -216,6 +289,7 @@ export function App() {
         workspace={{ value: workspace, room: headerRoom, project: headerProject, root, checkout, archived: selectedArchived }}
         room={{ detail: room, running, busy: roomActions.busy, plan, headline, connecting, connectionText }}
         layout={{ sidebarCollapsed: ui.sidebarCollapsed, nav: ui.nav, inspector: ui.inspector, terminalOpen: ui.terminalOpen, wide: ui.wide }}
+        view={{ delivery: deliveryOpen, onConversation: () => { if (deliveryOpen) closeDelivery("return"); }, onOpenDelivery: openDelivery }}
         controls={{ notifications, displayControls, onToggleNav: toggleNav, onToggleSidebar: ui.toggleSidebar, onOpenPlan: ui.openPlan,
           onOpenMemory: () => ui.setMemoryOpen(true), onStop: roomActions.stop, onOpenTeam: openTeam,
           onOpenPalette: () => ui.setPaletteOpen(true), onToggleTerminal: ui.toggleTerminal, onToggleInspector: toggleInspector }} />
@@ -295,5 +369,18 @@ export function App() {
           onLoadRemovedWorkspaces={workspaceActions.loadRemovedWorkspaces} removedWorkspaces={removedWorkspaces} />}
       </Suspense>
     </div>
-  );
+    {deliveryOpen && room && <DeliveryHost key={`${workspaceId ?? ""}:${room.id}`} room={room} roles={roles}
+      archived={selectedArchived} busy={roomActions.busy} connected={connection === "online"}
+      onBack={() => runDelivery(() => closeDelivery("return"))}
+      onChat={() => runDelivery(() => closeDelivery("composer"))}
+      onProgress={() => runDelivery(() => { closeDelivery(); ui.openPlan(); })}
+      onDiff={() => runDelivery(() => { closeDelivery(); ui.openTaskDiff(); })}
+      onLocateEvent={(id) => runDelivery(() => { closeDelivery(); locateEvent(id); })}
+      onStop={() => runDelivery(roomActions.stop)}
+      onSend={(draft) => {
+        const target = deliveryTarget;
+        if (!isCurrentDelivery(target)) return Promise.reject(new Error("会话已切换，请回到原会话重试。"));
+        return roomActions.send(draft);
+      }} />}
+  </>;
 }

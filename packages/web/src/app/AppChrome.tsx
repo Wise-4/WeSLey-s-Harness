@@ -115,6 +115,11 @@ interface AppHeaderProps {
     terminalOpen: boolean;
     wide: boolean;
   };
+  view: {
+    delivery: boolean;
+    onConversation(): void;
+    onOpenDelivery(): void;
+  };
   controls: {
     notifications: ReturnType<typeof useRoomNotifications>;
     displayControls?: ReactNode;
@@ -130,10 +135,11 @@ interface AppHeaderProps {
   };
 }
 
-export function AppHeader({ workspace, room, layout, controls }: AppHeaderProps) {
+export function AppHeader({ workspace, room, layout, view, controls }: AppHeaderProps) {
   const { value: workspaceValue, room: headerRoom, project: headerProject, root, checkout, archived: selectedArchived } = workspace;
   const { detail: roomDetail, running, busy, plan, headline, connecting, connectionText } = room;
   const { sidebarCollapsed, nav, inspector, terminalOpen, wide } = layout;
+  const { delivery, onConversation, onOpenDelivery } = view;
   const { notifications, displayControls, onToggleNav, onToggleSidebar, onOpenPlan, onOpenMemory, onStop,
     onOpenTeam, onOpenPalette, onToggleTerminal, onToggleInspector } = controls;
   const projectName = workspaceValue ? headerProject?.name ?? workspaceValue.name : "";
@@ -158,6 +164,10 @@ export function AppHeader({ workspace, room, layout, controls }: AppHeaderProps)
       {selectedArchived && <span className="room-path">已归档</span>}
     </div>
     <div className="header-controls">
+      {roomDetail && <div className="mh-mode-switch mh-room-mode" role="group" aria-label="工作台视图">
+        <button type="button" aria-pressed={!delivery} onClick={onConversation}>对话</button>
+        <button type="button" aria-pressed={delivery} aria-label="打开交付验收" onClick={onOpenDelivery}>交付</button>
+      </div>}
       <span className="connection" data-connected={connecting === "online"} role="status" title={connectionText}><i /><span>{connectionText}</span></span>
       {headline && <button className="status-badge" type="button" aria-label="查看房间状态" title="查看进展和待处理事项" onClick={onOpenPlan} data-status={headline.status}>
         <i className="status-dot" /><span role="status" aria-label="房间状态" data-status={headline.status}>{headline.label}</span>

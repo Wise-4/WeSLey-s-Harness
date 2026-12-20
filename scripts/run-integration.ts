@@ -20,7 +20,7 @@ const tests = [
   "v9-first-response", "astra-workbench-browser", "astra-memory-browser", "astra-recall",
   "astra-preferences", "astra-handoff", "astra-handoff-browser", "astra-reading-browser", "ux-room-switch-browser", "ux-chat-timeline-browser",
   "directed-review",
-  "acceptance-checklist", "phase3-acceptance-file",
+  "acceptance-checklist", "phase3-acceptance-file", "phase3-csv", "phase3-workbench-browser",
   "external-session",
   "operator-state", "room-sync", "live-diff-watch", "review-web-browser", "vector-single-writer",
 ];

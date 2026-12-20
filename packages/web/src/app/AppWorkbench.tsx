@@ -87,7 +87,7 @@ export function RoomWorkbench({ room, workspace, selectedArchived, recordsOpen, 
     onOpenDirectory, onOpenWorktrees, onResetTask, ...inspectorProps } = inspector;
   const renderLayout = ({ timeline: timelineNode, workTop, workRecords }: LayoutSlots) => (
     <>
-      <main className="room-panel">
+      <main className="room-panel mh-room-panel">
         {panelChrome}
         {timelineNode}
         {selectedArchived ? <ArchivedComposer busy={composerBusy} onRestore={onRestore} /> : (
@@ -106,7 +106,7 @@ export function RoomWorkbench({ room, workspace, selectedArchived, recordsOpen, 
     </>
   );
 
-  return <Suspense fallback={<main className="room-panel">{panelChrome}<div className="workspace-empty" role="status"><p>正在加载房间消息…</p></div></main>}>
+  return <Suspense fallback={<main className="room-panel mh-room-panel">{panelChrome}<div className="workspace-empty" role="status"><p>正在加载房间消息…</p></div></main>}>
     <ChatTimeline {...timeline} key={"timeline-" + room.id} room={room} recordsOpen={recordsOpen}
       onSend={selectedArchived ? undefined : timeline.onSend} onQuote={selectedArchived ? undefined : timeline.onQuote}
       renderLayout={renderLayout} />
