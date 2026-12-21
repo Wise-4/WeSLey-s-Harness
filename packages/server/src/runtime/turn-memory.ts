@@ -1,4 +1,4 @@
-import type { RoomRecord } from "@myharness/shared";
+import type { RoomRecord, TaskMemory } from "@myharness/shared";
 import type { MemoryHit, Store } from "../storage/store.js";
 import type { TurnTools } from "./mcp-actions.js";
 import { HttpError } from "../errors.js";
@@ -12,7 +12,7 @@ export function turnMemory(store: Store, recall: Recall, current: () => RoomReco
   const sources = new Map<number, MemoryHit>();
   const expanded = new Set<number>();
   const historyIds = new Set<number>();
-  const turn = { through: 0, historyIds, sources, expanded };
+  const turn = { through: 0, historyIds, sources, expanded, handoffSources: undefined as (() => TaskMemory[]) | undefined };
   function context() {
     const { workspaceId, id: roomId } = current();
     return { workspaceId, roomId };
@@ -80,7 +80,8 @@ export function turnMemory(store: Store, recall: Recall, current: () => RoomReco
     },
   };
   function checkHandoff(value: unknown) {
-    if (!historyIds.size) return;
+    const handoffs = turn.handoffSources?.() ?? [];
+    if (!historyIds.size && !handoffs.length) return;
     const live = store.memory.historyByIds(current().id,[...historyIds],turn.through);
     if (live.length !== historyIds.size) throw new Error("History changed during this turn. Recheck the available evidence.");
     const fields: string[] = [];
@@ -88,8 +89,12 @@ export function turnMemory(store: Store, recall: Recall, current: () => RoomReco
       if (typeof field === "string" && !["type","roleId","nodeId","command","action","target","key"].includes(key)) fields.push(field.trim());
       return field;
     });
-    for (const {snippet} of live) {
-      const excerpt = snippet.trim();
+    const fragments = handoffs.flatMap(item => [
+      item.goal, item.summary, item.cause, item.reuse, item.next, ...item.attempts,
+      ...item.corrections, ...item.limitations, ...(item.progress ?? []),
+    ]);
+    for (const snippet of [...live.map(hit => hit.snippet), ...fragments]) {
+      const excerpt = snippet?.trim();
       if (excerpt && fields.some(field => field === excerpt || excerpt.length >= 8 && field.includes(excerpt))) {
         throw new Error("Summarize the relevant finding without forwarding the original history");
       }

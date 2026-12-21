@@ -17,6 +17,7 @@ export interface RoomRoleSessionRecord {
   lastSeenEventId?: number;
   routingContext?: string;
   memoryDigest?: string;
+  handoffSourceEventIds?: number[];
   sessionStatus: string;
   updatedAt: number;
 }

@@ -90,6 +90,7 @@ id, workspaceId: template.workspaceId, title: "新会话", status: "idle", updat
     };
     const local = blank(foreign), named = blank(foreign), unrelated = blank(), ordinary = blank(), second = blank(foreign);
     const question = blank(foreign), separate = blank(), short = blank(), repeated = blank(), privateRoom = blank(foreign);
+    const missedHistory = blank(foreign), ambiguousHistory = blank(), responsibility = blank(), dateReference = blank(), shortQuestion = blank();
     const legacy = blank();
     const user = (text: string, payload: object = {}) => seed.roomEvents.appendEvent(legacy, {
 kind: "human_message", actorType: "human", actorId: "operator",
@@ -315,6 +316,38 @@ text: "只读接手我选中的任务", recipientRoleId: role.id, requestId: "se
     assert.equal((await view(named.id, hit.response.id)).kind, "stale");
     assert(!db.prepare("SELECT rowid FROM task_memory_fts WHERE rowid=?").get(learned.taskEventId));
     assert(!db.prepare("PRAGMA foreign_key_check").get());
+
+    function assertOrdinary(turn: Awaited<ReturnType<typeof send>>) {
+      assert.equal(data(turn.request).directAccess, "edit");
+      assert(!turn.receipt && !data(turn.response).externalHistory);
+      assert.equal(turn.attempt.mode, "edit");
+      assert.equal(turn.attempt.servers, 1);
+      assert(!turn.attempt.prompt.includes("<task_handoff>"));
+      assert(!turn.room.hasProposal && !turn.room.taskState.organization && !turn.room.taskState.taskSourceEventId);
+    }
+    for (const { room, query, kind, correction } of [
+      { room: missedHistory, query: "继续之前的 ZEBRA_X9897 任务", kind: "missing", correction: "新的 oncall" },
+      { room: ambiguousHistory, query: "重启恢复，接着上次做", kind: "ambiguous", correction: "不是之前的，单独排查这个新问题" },
+    ]) {
+      const history = await send(room.id, query);
+      assert.equal(history.receipt?.kind, kind);
+      assert.equal(history.attempt.mode, "readonly");
+      assert.equal(history.attempt.servers, 0);
+      const corrected = await send(room.id, correction);
+      const project = await send(room.id, "crux");
+      const followUp = await send(room.id, "先从告警上下文查起");
+      for (const turn of [corrected, project, followUp]) {
+        assertOrdinary(turn);
+        assert(!turn.attempt.prompt.includes(history.response.contentText!));
+        assert.equal(turn.attempt.sessionId, corrected.attempt.sessionId);
+      }
+      assert.notEqual(corrected.attempt.sessionId, history.attempt.sessionId);
+      assert(followUp.room.events.some(event => event.id === history.request.id && event.contentText === query));
+    }
+    assertOrdinary(await send(responsibility.id, "排查当前告警，上次是谁处理的？"));
+    assertOrdinary(await send(unrelated.id, "接着看刚才那个报错"));
+    assertOrdinary(await send(shortQuestion.id, "看一下这个 oncall，上次是谁处理的？卡在哪？"));
+    assertOrdinary(await send(dateReference.id, "排查当前告警，昨天的日志里有没有同样的错误？"));
     console.log("PASS 10/10 source bindings over fresh ACP sessions, 0 tools or dispatches. Handoff selection, scope, recheck, exclusion, restart and deletion passed.");
   } finally {
     try { await daemon?.close(); } finally { audit?.close(); await rm(root, { recursive: true, force: true, maxRetries: 3 }); }

@@ -32,7 +32,7 @@
 - `search_history` 仅向本次负责的 Astra 主脑开放，在工作台其他房间和工作区查找公开记录，命中项包含来源工作区、房间与事件 ID。跨工作区原文通过 `get_memory_source` 按本次命中读取，不能靠枚举 ID 获取。外部材料仅供参考，不得用作本次批准或验收。执行者与审查者只得到必要摘要。跨房命中为 `sourceKind:message`。记录来源时不保存外部正文片段，涉及外部资料的回复附 `externalHistory:true` 和 `historyIds`。续接前复核原始来源，失效时重建会话。相关回复不会进入其他角色的普通上下文、执行回执和原文展开路径。转交任务或写回前核对本轮和已续接的历史来源，拦截整段照搬。受限普通答复也不可回退为可批准的提案。助手负责按任务需要概括，程序无法判断任意改写是否足够精简。
 - `provenance:{kind,sourceEventId,quote?}` 绑定当前房间。`explicit` 要求本轮人类原话，写入内容须为准确摘录。只有对话主脑可写全局偏好。偏好要求明确的长期表达，不能截取否定句中的片段。删除偏好或项目事实要引用本轮完整的移除要求，范围必须一致。原话明确指定条目键时也要匹配。`observed` 由服务端从成功测试或已验收提交生成受限描述，不采用模型自行扩大的结论。`inferred` 仅可提交项目建议，用户确认前不进入生效档案。只读、私有检查及工具失败后的补答不能写记忆。
 - `memory_candidates` 按目标、工作区、键和正文去重。`memory_vectors` 是可重建的 BLOB 缓存，按来源类别和 ID 定位，记录模型、内容摘要和维数。向量维数为零、范数为零或非有限时跳过该次写入，无效查询向量返回空的语义候选。推理与排序在后台执行，记录变更使旧向量失效，旧权限不能通过命中缓存恢复。删除房间会移除仍与来源一致的托管条目，保留人工改写。同键撤销时若上一版本依赖已删除的来源，只移除当前版本。
-- `memory.undone` 与条目更正使旧原生回合失效。经验证的新版本回执只适用于它自己的版本。新会话更改读写模式或从主脑调为普通角色时，不能接续先前权限下的原生会话。
+- `memory.undone` 与条目更正使旧原生回合失效。经验证的新版本回执只适用于它自己的版本。角色降级时不能继承主脑会话。能在加载后重新配置并核对当轮授权的 Codex Astra 直聊可以保留原线程，其他适配器仍按读写模式隔离。
 
 `workspaces,workspace_projects,roles,rooms,events,room_role_sessions` 保存工作区、成员项目、角色、房间和消息。`workspace_projects` 以 `(workspace_id,repo_root)` 为主键保存规范成员根、显示名、默认分支、设置与顺序；`workspaces.repo_root` 对多项目工作区使用内部唯一键，公开记录由默认主项目回填 `repoRoot/defaultBranch/settings`。`workspaces.deleted_at` 是可恢复移除标记。`rooms.project_root` 持久化每个房间的主项目，旧库按原工作区根回填。`rooms.task_state_json` 保存团队槽位、组织阶段、节点、验证证据、Git 绑定及卡片。隔离子工作树沿用工作区的 `symlinkFiles` 副本和 `setupCommand`。节点可选 `workerSetup` 记录初始化状态、退出码及诊断。已完成初始化的节点沿原树恢复。重试未完成的初始化前核对冻结基线和暂存区。新波次复用目录时从主仓更新已核验的受保护副本。同一任务内，子树从主任务树复制这些文件，主仓其后的变化随下一波生效。子实例拥有独立 ACP 会话，避免覆盖同角色持久会话的游标。V7 数据原位迁移，保留事件、Git 绑定、角色覆盖、附件、已采纳方案的历史事件与记忆来源；旧工具信任和方案工作流表退役。
 
@@ -50,13 +50,13 @@
 
 ## 只读接手
 
-发给 Astra 的新会话追问可按线索查找其他房间。`human_message.payload` 记 `directAccess:"readonly"` 和 `handoff:true` 或所选来源，限定本项目时记 `handoffWorkspaceOnly:true`。后续补关键词和选择沿用限制，用户明确放宽后才可跨项目。新执行、补充、纠偏、媒体和引用不作为自动接手选择。已有待恢复的本房间工作仍走原入口。
+明确请求继续或回顾历史工作时，Astra 可按线索查找其他房间。当前工单提到日期、上次处理人等信息不足以触发接手。用户明确改为新问题或拒绝历史候选后，后续消息沿用当前直聊。`human_message.payload` 记 `directAccess:"readonly"` 和 `handoff:true` 或所选来源，限定本项目时记 `handoffWorkspaceOnly:true`。后续补关键词和选择沿用限制，用户明确放宽后才可跨项目。新执行、补充、纠偏、媒体和引用不作为自动接手选择。已有待恢复的本房间工作仍走原入口。
 
 - 选择同名任务使用 `POST /rooms/:id/messages`，正文仅含 `{text,recipientRoleId,requestId,handoff:{replyEventId,sourceEventId}}`。两个事件号均为正整数。原回复须属于当前房间、当前 Astra 的成功歧义回执，所选来源须仍可读。不能排队。参数组合错误返回 400，角色变更、来源失效、重复消费或同请求键不同内容返回 409。相同请求键和内容返回原接收结果。
 - 活动中的 `LiveTurn.handoff` 由 `{kind,sourceEventIds,preparedEventId}` 组成。`preparedEventId` 取这次请求的人类事件号。`GET /rooms/:id/handoff?preparedId=…` 仅供该房间当前 Astra 的活动回合预览。回合结束后返回 `stale`。不能同时指定 `replyId`。预览不可用于选择或执行。
 - `context_prepared` 和 `agent_message` 都带 `handoff:{kind,sourceEventIds}`。`kind` 取 `matched`、`ambiguous` 或 `missing`。`contextDelivery.handoffBytes` 记录编码后的历史 JSON 字节，计入 `inputBytes`。`promptTextBytes` 包含交接指令。交付以 8 KiB 为预算，超出时缩短字段并标记 `truncated`。模型只得到汇总的来源号和 `evidenceTypes`，子回执的链接由界面从原房间查询。答复记 `externalHistory:true`，无原文阅读凭据，不可成为本房间的可执行提案。
 - `GET /rooms/:id/handoff?replyId=…` 按当前来源与版本重新生成 `{kind,cases}`。来源被替换、排除、撤销、删除或主脑变更时返回 `{kind:"stale",cases:[]}`。版本 `same` 要求同一工作区的 HEAD、提交树和原验收匹配，且工作区干净。`changed`、`unverified`、`other-workspace` 均需重新核实。
-- 只读接手使用独立 ACP 会话，无 MCP、检查点复用、自动续跑或写档案。回执只引用原件。接手之后较早的本房提案附 `requireExplicitReview:true`，不能凭 `go` 等短句自动批准。手动核对后仍按原始事件、分支和 HEAD 校验。
+- 只读接手不挂载 MCP，不自动续跑或写档案。支持按轮重新配置的 Codex Astra 使用本房间已有直聊线程，投递前将接手来源号写入 `room_dialogue_sessions` 的 JSON 检查点。后续复用前重新核对可见性和访问范围，撤销或排除后不再加载，可主动重置。其他适配器的接手仍使用独立 ACP 会话。回执只引用原件。接手之后较早的本房提案附 `requireExplicitReview:true`，不能凭 `go` 等短句自动批准。手动核对后仍按原始事件、分支和 HEAD 校验。
 
 ## 个人指令与记忆统计
 

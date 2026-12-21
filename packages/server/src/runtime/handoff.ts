@@ -1,5 +1,5 @@
 import {
-  conversationApproval, type HandoffCase, type HandoffReceipt, type HandoffSelection, type HandoffView,
+  conversationApproval, dialogueText, type HandoffCase, type HandoffReceipt, type HandoffSelection, type HandoffView,
   type RoomConversation, type RoomRecord, type TaskMemory
 } from "@myharness/shared";
 import { git } from "../git/git-guard.js";
@@ -21,10 +21,18 @@ export function historyScope(text: string) {
 
 const startsNewWork = /^(?:请|现在|帮我|麻烦)?(?:继续|直接|开始)?(?:实现|编写|新建|创建|修复|修改|重构|开发|提交|部署|执行)|直接(?:改代码|实施|执行|修改)|(?:换个|另一个|新的)(?:问题|任务)|^(?:implement|write|create|fix|refactor)\b/iu;
 
+// “上次是谁处理的”在问当前问题的背景。转入历史接手需要继续或回顾一项工作的意图。
+const newTopic = /^(?:请|这次|现在|这是|这次是|就当|是|换个|另一个|我说的是)?\s*(?:新的?\s*(?:问题|任务|工单|需求|告警|故障|事件|on[ -]?call\b|issue\b|case\b|ticket\b)|独立排查|单独排查|不是(?:旧|之前|上次|历史)|(?:别|不要|不用|不再)(?:查|看|接手|继续)(?:之前|上次|历史))|^new\s+(?:issue|task|case|on[ -]?call)\b/iu;
+const resumePast = /(?:继续|接着|接手|接上|续上|回顾|复盘|回到|恢复)\s*(?:看|查|一下|我|我们)?\s*(?:昨天|昨日|上次|之前|上回|前天|上周|那次|上个)|\b(?:resume|pick up|continue|handoff)\s+(?:our |the )?(?:yesterday|last|previous|earlier)\b/iu;
+
 function asksForHandoff(text: string, fresh: boolean) {
   if (text.length > 1200 || sensitive(text) || historyScope(text) === "room" || startsNewWork.test(text)) return false;
   if (/(?:另一个|之前的|上一个|其他|跨)(?:房间|对话|会话|工作区|项目)|上次的任务|接手(?:昨天|上次|之前)|previous (?:chat|session|workspace)/iu.test(text)) return true;
-  return fresh && /上次|上回|那次|昨天|昨日|前天|之前|上周|上个|原来|先前|刚才|继续|接着|接上|接手|续上|做到哪|进展到|还记得|(?:那件|那个|那项)|\b(?:resume|yesterday|last time|pick up|continue|handoff)\b/iu.test(text);
+  if (resumePast.test(text)) return true;
+  if (!fresh) return false;
+  if (/(?:^|[，,。！!？?]\s*)(?:请|帮我)?(?:接着|接手|继续|接上|续上|还记得|做到哪|进展到)|\b(?:resume|pick up|handoff)\b/iu.test(text)) return true;
+  if (/(?:上次|上回|之前|昨天|上周)[^。！？?!\n]{0,12}(?:谁|负责人|处理人)/u.test(text)) return false;
+  return /(?:上次|上回|那次|昨天|昨日|前天|之前|上周|上个|原来|先前|刚才|那件|那项|\b(?:yesterday|last time)\b)[^。？！!?；;\n]{0,90}(?:复盘|回顾|接着|接上|接手|续上|做到哪|查到哪|进展到|卡在哪|中断在哪|接下来|下一步|还记得|\b(?:continue|progress|left off)\b)/iu.test(text);
 }
 
 function topics(query: string) {
@@ -144,6 +152,17 @@ export class Handoffs {
     if (row && row.roomId !== room.id && !row.excluded && row.sourceEventId <= through && this.usable(row)) return row;
   }
 
+  // Codex 保留直聊中的历史材料。复用前逐一复核原件，不能仅凭旧回执继续。
+  retainedSources(room: RoomRecord, ids: number[], scope: ReturnType<typeof historyScope>) {
+    return ids.map(id => {
+      const item = this.lookup(room, id, id);
+      if (!item || scope === "room" || scope === "workspace" && item.workspaceId !== room.workspaceId) {
+        throw new Error("接手来源已失效或超出当前范围，已保留原线程。请核对来源或手动重置会话。");
+      }
+      return item;
+    });
+  }
+
   private receipt(room: RoomRecord, replyId: number) {
     const reply = this.store.roomEvents.getEvent(room.workspaceId, replyId);
     const info = reply?.payload as { handoff?: HandoffReceipt; stopReason?: string; emptyFailure?: unknown } | undefined;
@@ -152,8 +171,17 @@ export class Handoffs {
     return info.handoff;
   }
 
+  // 修复上线前已误入接手的房间。仅重判曾被自动路由的首句，显式点选不受影响。
+  private mistakenStart(room: RoomRecord, focus: RoomConversation) {
+    const first = this.store.roomEvents.getEvent(room.workspaceId, focus.anchorEventId);
+    if (first?.roomId !== room.id || (first.payload as { handoff?: unknown })?.handoff !== true) return false;
+    const role = this.store.roles.getRole(focus.roleId);
+    return !!role && !asksForHandoff(dialogueText(first.contentText ?? "", role.handle), true);
+  }
+
   // 后续追问只沿用来源号，每一轮都重读状态并重新查验版本。
   forMessage(room: RoomRecord, text: string, focus?: RoomConversation | null): true | HandoffSelection | undefined {
+    if (newTopic.test(text)) return;
     if (asksForHandoff(text, !room.taskState.taskSourceEventId && !focus)) return true;
     if (!focus || focus.roleId !== room.taskState.team?.astraRoleId || text.length > 320 ||
       startsNewWork.test(text) && !conversationApproval(text) || historyScope(text) === "room" || sensitive(text)) return;
@@ -162,12 +190,12 @@ export class Handoffs {
     const reply = this.store.roomEvents.conversationReplies(room.id, focus).find(r => r.requestEventId === focus.requestEventId);
     const receipt = reply && this.receipt(room, reply.id);
     if (!reply || !receipt) return;
-    if (receipt.kind === "missing") return true;
-    if (receipt.kind === "ambiguous") {
+    if (receipt.kind !== "matched") {
       const choice = /^(?:选|是|就|要|我说的是|继续)?第?([123一二三])(?:个|项|条|件)?[。!！]?$/u.exec(text)?.[1];
       const index = choice && (Number(choice) || "一二三".indexOf(choice) + 1);
-      const id = index && receipt.sourceEventIds[index - 1];
+      const id = receipt.kind === "ambiguous" && index && receipt.sourceEventIds[index - 1];
       if (id && !this.store.tasks.alreadySelected(room.id, reply.id)) return { replyEventId: reply.id, sourceEventId: id };
+      if (!choice && !conversationApproval(text) && this.mistakenStart(room, focus)) return;
       return true;
     }
     if (conversationApproval(text) || /^(?:再|那|这个|它|接着|继续|还有|为什么|然后|具体|下一步|现在|之前|当时|上面|哪|怎么|如何|证据|当前版本|能否|是否|刚才|未完成|展开|what|how|why|next)|[?？呢吗]$/iu.test(text)) {

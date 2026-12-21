@@ -18,7 +18,7 @@ const tests = [
   "v9-addressed-resume", "v9-conversation-browser", "v9-tool-continuation", "v9-operator-instructions",
   "v9-single-lead", "v9-team-editor-browser", "v9-acp-recovery", "v9-model-picker-browser",
   "v9-first-response", "astra-workbench-browser", "astra-memory-browser", "astra-recall",
-  "astra-preferences", "astra-handoff", "astra-handoff-browser", "astra-reading-browser", "ux-room-switch-browser", "ux-chat-timeline-browser",
+  "astra-preferences", "astra-handoff", "astra-dialogue", "astra-handoff-browser", "astra-reading-browser", "ux-room-switch-browser", "ux-chat-timeline-browser",
   "directed-review",
   "acceptance-checklist", "phase3-acceptance-file", "phase3-csv", "phase3-workbench-browser",
   "phase3-reading", "phase3-attention", "phase3-activity-browser",

@@ -46,6 +46,9 @@ export interface TurnOptions {
   };
 }
 
+const codexThreadKey = "codex-astra-v3";
+const isBound = (session?: RoomRoleSessionRecord) => session?.routingContext?.startsWith(`["${codexThreadKey}",`);
+
 export const acpConfigKeys = ["model", "effort", "speedTier"] as const;
 
 export function acpConfig(role: RoleProfile, override?: OverrideInput): OverrideInput {
@@ -113,6 +116,7 @@ export interface SessionIdentity {
   settings?: RoomRoleSessionRecord;
   roleSession?: RoomRoleSessionRecord;
   persistentSession: boolean;
+  singleDialogue?: boolean;
   owner: boolean;
   lead: boolean;
   personal: string;
@@ -122,6 +126,7 @@ export interface SessionIdentity {
   route?: string;
   dialogue?: string;
   instructionKey: (identity?: string) => string | undefined;
+  priorDialogueContext?: string;
   routingContext?: string;
   dialogueContext?: string;
   permittedMcpTools: string[];
@@ -198,14 +203,14 @@ export async function acquireTurnLease(deps: AcquireTurnDeps, request: AcquireTu
   const room = deps.room.current(job);
   const state = room.taskState;
   const settings = deps.store.sessions.getRoomRoleSession(room.id, role.id);
-  const roleSession = options.dialogueSession ? readRoleSession(deps.store, room.id, role.id, true) : settings;
+  const roleSession = options.reviewBinding ? undefined : options.dialogueSession ? readRoleSession(deps.store, room.id, role.id, true) : settings;
   const tier = options.tier ?? "direct";
   const cwd = await realpath(request.cwd);
   // 首次诊断可以续接主仓会话，但不能覆盖其他目录中仍有效的工程写者检查点。
   const keepWriter = tier === "astra" && options.checkout !== "task" && roleSession?.acpSessionId &&
     roleSession.profileVersion === role.profileVersion && roleSession.cwd !== cwd;
   const scopedTask = tier==="astra" && !deps.room.handoffs.allowExternal(room,job.sourceEventId);
-  const persistentSession = !job.handoff && !scopedTask && !options.instanceId && !keepWriter;
+  const persistentSession = !options.reviewBinding && !job.handoff && !scopedTask && !options.instanceId && !keepWriter;
   // 读取外部原件的能力绑定这次职责，不能由角色昵称或同一模型继承。
   const owner = !options.reviewBinding && role.id === state.team?.astraRoleId && (tier === "astra" && !scopedTask ||
     tier === "direct" && !!options.dialogueSession && (!!job.handoff || historyScope(text)==="all"));
@@ -217,16 +222,26 @@ export async function acquireTurnLease(deps: AcquireTurnDeps, request: AcquireTu
   const route = options.dialogueSession ? JSON.stringify([model, effort, speedTier]) :
     options.astraRouting ? "astra-routing-v1" : undefined;
   // First-turn-only adapters keep the original prompt on load, even if the role is no longer a lead.
-  const instructionKey = (identity?: string) =>
-    operator.revision ? JSON.stringify([identity, operator.revision, personal ? mode : "off"]) : identity;
-  const contextKey = (identity?: string) => options.dialogueSession
-    ? JSON.stringify([owner ? "astra" : "local-only", instructionKey(identity), mode])
+  const instructionKey = (identity?: string, access = mode) =>
+    operator.revision ? JSON.stringify([identity, operator.revision, personal ? access : "off"]) : identity;
+  const contextKey = (identity?: string, access = mode) => options.dialogueSession
+    ? JSON.stringify([owner ? "astra" : "local-only", instructionKey(identity, access), access])
     : instructionKey(identity);
   const routingContext = contextKey(route);
-  const dialogue = options.dialogueSession && model ? JSON.stringify(["codex-dialogue-v2", mode, !!effort, !!speedTier]) : undefined;
+  const dialogueKey = (access: typeof mode) => options.dialogueSession && model
+    ? JSON.stringify(["codex-dialogue-v2", access, !!effort, !!speedTier]) : undefined;
+  const dialogue = dialogueKey(mode);
+  const priorMode = mode === "edit" ? "readonly" : "edit";
+  const priorDialogueContext = options.dialogueSession && owner ? contextKey(dialogueKey(priorMode) ?? route, priorMode) : undefined;
   const dialogueContext = dialogue && contextKey(dialogue);
   const key: AcpPoolKey = { roomId: room.id, roleId: role.id, instanceId: options.instanceId, tier, cwd, profileVersion: role.profileVersion,
     mode, model, effort, speedTier, routingContext, dialogueContext };
+  // A mode switch changes the pool key. Release the old subscription before the same thread moves to another process.
+  if (options.dialogueSession && isBound(roleSession)) {
+    const retired = await deps.pool.invalidate(other => other.roomId === room.id && other.roleId === role.id &&
+      other.tier === "direct" && other.mode !== mode);
+    if (!retired) throw new Error("旧的 Astra 进程尚未退出，已保留原线程。");
+  }
   let acquireSignal = job.controller.signal;
   let waitTimer: NodeJS.Timeout | undefined;
   if (retry) {
@@ -264,7 +279,7 @@ export async function acquireTurnLease(deps: AcquireTurnDeps, request: AcquireTu
   return {
     job, role, cwd, mode, text, options, retry, requestedAt, room, state,
     identity: { operator, tier, settings, roleSession, persistentSession, owner, lead, personal,
-      model, effort, speedTier, route, dialogue, instructionKey, routingContext, dialogueContext, permittedMcpTools },
+      model, effort, speedTier, route, dialogue, instructionKey, routingContext, dialogueContext, priorDialogueContext, permittedMcpTools },
     lease, client, turnId, attemptStarted, active, signal, finishActive, acquiredMs,
   };
 }
@@ -300,23 +315,44 @@ export interface OpenedSession {
 export async function openTurnSession(deps: OpenSessionDeps, input: OpenSessionInput): Promise<OpenedSession> {
   const { acquired, capabilities, interrupted, currentTurn, progress } = input;
   const { job, role, cwd, mode, options, room, state, identity, lease, client, active, turnId } = acquired;
-  const { tier, settings, roleSession, persistentSession, owner, lead, personal, model, effort, speedTier,
+  const { tier, settings, roleSession, owner, lead, personal, model, effort, speedTier,
     route, dialogue, dialogueContext, routingContext, instructionKey } = identity;
   const uniqueMcpName = capabilities.systemPromptStrategy === "antigravity_meta";
   // Codex rebinds MCP and reapplies explicit model controls after loading a thread.
   // Removing an explicit setting must still discard the host's previous value.
   const configurable = capabilities.closeBeforeLoad && dialogueContext;
-  const sessionContext = configurable || routingContext;
+  // Mode and MCP are per-turn controls. Only the reloadable Codex lead can move between them in one native dialogue.
+  const primary = options.dialogueSession && !options.reviewBinding && (state.team ? role.id === state.team.astraRoleId : role.handle === "astra");
+  const pinned = !!options.dialogueSession && isBound(roleSession);
+  const singleDialogue = !!primary && !!capabilities.closeBeforeLoad;
+  if (singleDialogue) {
+    if (!capabilities.supportsLoadSession) throw new Error("Codex 当前不支持恢复会话，本轮未发送。");
+    identity.persistentSession = true;
+    identity.singleDialogue = true;
+  }
+  const sessionContext = singleDialogue
+    ? JSON.stringify([codexThreadKey, identity.operator.revision, !!model, !!effort, !!speedTier])
+    : configurable || routingContext;
   const memoryPreview = memoryProfileContext(deps.memoryProfiles, room.workspaceId,
     lead && !!state.team && (tier === "astra" || !!options.dialogueSession));
   const memoryDigest = options.dialogueSession ? createHash("sha256").update(memoryPreview).digest("hex") : undefined;
-  const inheritedHistory = owner && roleSession?.lastSeenEventId
+  const inheritedHistory = (owner || pinned || singleDialogue) && roleSession?.lastSeenEventId
     ? deps.store.roomEvents.historyReadAt(room.id, role.id, roleSession.lastSeenEventId) : [];
   const matchesSession = (saved: RoomRoleSessionRecord) => {
-    if (inheritedHistory.length && !deps.store.memory.visibleHistory(room.id,inheritedHistory,saved.lastSeenEventId!)) return false;
+    if (inheritedHistory.length) {
+      const sources = deps.store.memory.historyByIds(room.id, inheritedHistory, saved.lastSeenEventId!);
+      if (!owner || sources.length !== inheritedHistory.length ||
+          job.handoff?.workspaceOnly && sources.some(item => item.workspaceId !== room.workspaceId)) return false;
+    }
+    if (saved.handoffSourceEventIds?.length) retainedSources(deps.room, acquired, saved.handoffSourceEventIds);
     if (saved.lastSeenEventId && deps.store.memory.revokedSince(room.workspaceId, saved.lastSeenEventId)) return false;
-    if (saved.memoryDigest && saved.memoryDigest !== memoryDigest) return false;
+    // A new preference is delivered below. Deletions and corrections are rejected by revokedSince.
+    if (!singleDialogue && saved.memoryDigest && saved.memoryDigest !== memoryDigest) return false;
     if (saved.routingContext === sessionContext) return true;
+    if (pinned) return false;
+    // Import a scoped v2 checkpoint only when every component except the reconfigurable mode still matches.
+    if (singleDialogue && saved.routingContext &&
+        (saved.routingContext === (configurable || routingContext) || saved.routingContext === identity.priorDialogueContext)) return true;
     // V9 used to key direct checkpoints by exact settings, omitting access without personal rules.
     if (!options.dialogueSession || !owner || !saved.routingContext || saved.sessionStatus !== "idle" || !saved.lastSeenEventId ||
         deps.store.sessions.dialogueAccessAt(room.id, role.id, saved.lastSeenEventId) !== mode) return false;
@@ -329,16 +365,20 @@ export async function openTurnSession(deps: OpenSessionDeps, input: OpenSessionI
     return prior.length === 3 && !!prior[0] && !!prior[1] === !!effort && !!prior[2] === !!speedTier &&
       instructionKey(JSON.stringify(prior)) === saved.routingContext;
   };
-  let resumed = persistentSession && (capabilities.supportsLoadSession || acquired.retry?.stage === "session/load") &&
+  let resumed = identity.persistentSession && (capabilities.supportsLoadSession || acquired.retry?.stage === "session/load") &&
     roleSession?.profileVersion === role.profileVersion && roleSession.cwd === cwd && matchesSession(roleSession)
     ? roleSession.acpSessionId : undefined;
+  const priorScoped = singleDialogue && roleSession?.acpSessionId && /^\["(?:astra|local-only)",/u.test(roleSession.routingContext ?? "");
+  if ((pinned || priorScoped) && (!singleDialogue || !resumed)) {
+    throw new Error("原 Astra 线程的配置或可用历史已变化。本轮未发送，请核对后重试，或手动重置会话。");
+  }
   let binding: ReturnType<McpBridgeContract["bind"]> | undefined;
   if (!job.handoff) binding = input.bindMcp(capabilities.supportsMcpHttp, uniqueMcpName);
   const mcpServer = binding?.server;
   const rolePrompt = composeRolePrompt(role.rolePrompt, role.handle, mode, personal) +
     (owner && !job.handoff ? " When local evidence is insufficient, search_history can find related public messages across projects. " +
       "Use external cases as leads only. Cite the source, share only a short non-sensitive summary and validate in this workspace." : "") +
-    (job.handoff ? " Use only the supplied task handoff. No tools, delegation or changes are authorized." : mode === "readonly"
+    (job.handoff ? " For this turn only, use only the supplied task handoff. No tools, delegation or changes are authorized." : mode === "readonly"
     ? " Use native read/search tools or standalone read-only commands. To check a configured remote branch, use git ls-remote <remote> refs/heads/<branch> without shell or SSH environment overrides. If a tool fails, continue with available evidence and identify what is unverified."
     : "");
   const override = settings?.override;
@@ -353,6 +393,7 @@ export async function openTurnSession(deps: OpenSessionDeps, input: OpenSessionI
     const status = error instanceof AcpProviderError && error.recovery?.status;
     if (status !== -32601 && !(status === -32002 && !lease.hot)) throw error;
     currentTurn();
+    if (singleDialogue) throw new Error("无法恢复已绑定的 Astra 线程。本轮未发送，请重试或手动重置会话。");
     resumed = undefined;
     progress("opening");
     return create();
@@ -368,6 +409,12 @@ export async function openTurnSession(deps: OpenSessionDeps, input: OpenSessionI
     deps.store.workers.recordWorkerExecution(turnId, execution);
   }
   return { capabilities, uniqueMcpName, sessionContext, memoryPreview, memoryDigest, inheritedHistory, resumed, created, binding, configuredMs };
+}
+
+function retainedSources(runtime: TurnContext, acquired: AcquiredTurn, ids: number[]) {
+  const { room, job, text } = acquired;
+  const scope = !acquired.identity.owner ? "room" : job.handoff?.workspaceOnly ? "workspace" : historyScope(text);
+  return runtime.handoffs.retainedSources(room, ids, scope);
 }
 
 export interface PromptDeps {
@@ -491,7 +538,7 @@ export async function prepareTurnPrompt(deps: PromptDeps, input: PreparePromptIn
   const retainedContext = redact ? redact(workContext.prompt) : workContext.prompt;
   const dialogueAccess = !options.personalDialogue ? "" : mode === "readonly"
     ? "This turn is read-only. Do not modify files or execute mutating commands.\n\n"
-    : "This conversation has edit access to the registered project. Use its files and tools for the local changes or investigation requested by the operator. If the operator requests analysis or a plan, explain your findings and wait for authorization before changing project files.\n\n";
+    : "Use the current request and its clarifications, not earlier handoff choices or permissions. This conversation has edit access to the registered project. Use its files and tools for the local changes or investigation requested by the operator. If the operator requests analysis or a plan, explain your findings and wait for authorization before changing project files.\n\n";
   const handoff = selection && await Promise.race([
     deps.room.handoffs.prepare(currentTurn(),selection,job.sourceEventId!),interrupted,
   ]);
@@ -511,8 +558,17 @@ export async function prepareTurnPrompt(deps: PromptDeps, input: PreparePromptIn
     handoff: handoff?.receipt,
     taskSourceEventId: state.taskSourceEventId, ...delivery, access: mode, checkout: options.checkout ?? "project", tier,
   }));
+  // Persist exposure before session/prompt, including a turn that later fails or is stopped.
+  const handoffIds = identity.singleDialogue ? [...new Set([
+    ...(resumed ? roleSession?.handoffSourceEventIds ?? [] : []), ...(handoff?.receipt.sourceEventIds ?? []),
+  ])] : [];
+  if (handoffIds.length) {
+    retainedSources(deps.room, acquired, handoffIds);
+    memoryTurn.handoffSources = () => retainedSources(deps.room, acquired, handoffIds);
+  }
   const checkpoint: RoomRoleSessionRecord = {
     ...roleSession, roomId: room.id, roleId: role.id, profileVersion: role.profileVersion,
+    handoffSourceEventIds: handoffIds.length ? handoffIds : undefined,
     acpSessionId: created.sessionId, cwd, routingContext: sessionContext, memoryDigest, sessionStatus: "running", updatedAt: Date.now(),
   };
   if (persistentSession) saveRoleSession(deps.store, checkpoint, !!options.dialogueSession);

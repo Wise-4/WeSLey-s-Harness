@@ -4,6 +4,10 @@
 
 ---
 
+## 已完成 · Astra 对话连续性
+
+- [x] 同房间同 Astra 的 Codex 直聊沿用一个原生线程，提到上次处理人不自动接手历史。加载失败保留绑定，只有用户主动重置才更换。见[使用说明](docs/guides/OPERATIONS.md#astra-对话)。
+
 ## 已完成 · Phase 3
 
 [施工图](docs/plans/phase-3-workbench.md) · [界面与通知](docs/vision/PRODUCT-BLUEPRINT.md#d9)

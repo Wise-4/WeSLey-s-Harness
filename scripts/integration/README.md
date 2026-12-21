@@ -110,6 +110,7 @@ node --import tsx scripts/integration/history-jump-benchmark.ts --primary --size
 | astra-memory-browser | 候选确认、改写、忽略和撤销。检查跨项目归档原话、返回锚点、编辑时的版本冲突与索引状态。 |
 | astra-recall | 可写直聊自动沉淀、临时与只读反例、撤销后重放、推断需确认、同一角色降级、跨项目只读、续接后不得把外部原件变成提案、删除后撤销不得复活。 |
 | astra-preferences | 分句长期偏好、临时与否定反例、同义重复、替换前版本核对、旧库迁移、跨房确认与删除后重放。 |
+| `astra-dialogue` | 确定性 Codex ACP 子进程、临时 Git 与 SQLite。相同房间内的追问、接手、退出接手、权限切换和重启沿用同一原生 ID。校验加载失败、空答、材料撤销和主动重置。支持普通文件夹的版本另运行 `node --import tsx scripts/integration/astra-dialogue.ts --folder`。 |
 | astra-handoff | [十个历史任务](fixtures/handoff-tasks.ts) 的原件、只读 ACP 新会话、零工具、同名选择与重试、工作区范围、提交和脏树、旧库回填、排除与删除。此项验证交付的事实和状态，回答质量另用[真实模型探针](../probes/README.md#十个跨会话任务)。 |
 | astra-handoff-browser | 浏览器核对卡片与原件、选择后草稿保留、503 重试、旧方案审批隔离、经验分页与恢复、候选替换和撤销、320 与 390 像素暗色窄屏。 |
 | v9-model-picker-browser | 在 Chrome 中阻塞探测，验证房间历史、空房间的同版本选项、适配器隔离、旧请求失效、部分目录、422 后刷新失败以及最终保存内容。 |

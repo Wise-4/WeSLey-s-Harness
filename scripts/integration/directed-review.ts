@@ -125,6 +125,7 @@ async function fixture(handle: string, root: string) {
       while (!(await readFile(join(root, `wait-release-${roomId}`), "utf8").catch(() => ""))) await delay(25);
       reply = "已释放等待。";
     } else if (handle === "astra" && prompt.includes("directed read-only review")) {
+      await writeFile(join(root, `review-thread-${roomId}`), sessionId);
       assert.equal(currentMode, "readonly");
       assert(!tools.includes("search_history"), "directed reviews must not search other rooms");
       assert(tools.includes("report") && !tools.includes("explore") && !tools.includes("propose_work") &&
@@ -266,12 +267,19 @@ async function verify() {
 
     const valid = await prepareRoom("Valid adopt", "other_column\nvalue\n", "旧链路可能漏数 <review-boundary>");
     await writeFile(join(root, `review-mode-${valid.room.id}`), "adopt");
+    await api(valid.path + "/messages", 202, "POST", { text: "@astra 核对当前目标" });
+    await settleRoom(valid.room.id, "ordinary Astra conversation did not settle");
+    const dialogue = () => daemon!.store.sessions.getDialogueSession(valid.room.id, roles.astra!.id)?.acpSessionId;
+    const originalDialogue = dialogue();
+    assert(originalDialogue);
     const first = await api<RoomEvent>(valid.path + "/messages", 202, "POST", requestFor(valid, "review-adopt"));
     const duplicate = await api<RoomEvent>(valid.path + "/messages", 202, "POST", requestFor(valid, "review-adopt"));
     assert.equal(duplicate.id, first.id, "same request must return the original event");
     const adopted = await until(() => view(valid.room.id), current =>
       current.taskState.mainline?.reviews.find(item => item.eventId === valid.review.eventId)?.resolution?.verdict === "adopt",
     "adopt resolution did not settle");
+    assert.notEqual(await readFile(join(root, `review-thread-${valid.room.id}`), "utf8"), originalDialogue);
+    assert.equal(dialogue(), originalDialogue, "a directed review cannot replace the ordinary chat checkpoint");
     const adoptedReview = adopted.taskState.mainline!.reviews.find(item => item.eventId === valid.review.eventId)!;
     assert.equal(adoptedReview.verdict, "disagree", "resolution must preserve original verdict");
     assert.equal(adoptedReview.status, "adopted");
@@ -287,6 +295,7 @@ async function verify() {
     await api(valid.path + "/messages", 400, "POST", { ...requestFor(valid, "mixed"), mode: "work" });
     await api(valid.path + "/messages", 202, "POST", { text: "@astra TRY_REVIEW_RESOLUTION" });
     const normal = await settleRoom(valid.room.id, "normal report rejection did not settle");
+    assert.equal(dialogue(), originalDialogue);
     assert(normal.events.some(event => event.kind === "agent_message" && event.actorId === roles.astra!.id &&
       event.contentText?.includes("通用回合拒绝定向复核字段")), "normal turn must receive the MCP rejection and finish");
     const normalResolutions = normal.events.filter(event => event.kind === "work_audit" &&

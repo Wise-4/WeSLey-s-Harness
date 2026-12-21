@@ -392,7 +392,9 @@ class TurnAttempt {
           hot: lease.hot, resumed: !!resumed },
         requestEventId: job.sourceEventId, configOptions: created.configOptions, memorySources: [...this.memory.turn.sources.values()],
         ...(this.memory.turn.historyIds.size > 0 && { externalHistory: true, historyIds: [...this.memory.turn.historyIds] }),
-        ...(handoff && { externalHistory:true, handoff:handoff.receipt }),
+        // A reply on this thread can refer to retained handoff data, even on an ordinary follow-up.
+        ...((handoff || checkpoint.handoffSourceEventIds?.length) && { externalHistory: true }),
+        ...(handoff && { handoff: handoff.receipt }),
         ...(job.side && tier==="direct" && identity.lead && !!state.team && mode==="edit" && complete && {leadReply:true}),
         contextDelivery: { ...workContext.delivery,
           expandedEventIds: [...this.memory.turn.expanded],
@@ -407,7 +409,7 @@ class TurnAttempt {
         ...(blocks?.length || tool.length ? { activity: { thought, tool, toolActivity, toolCount, toolCounts, blocks } } : {}) } };
     if (identity.persistentSession && this.deps.room.active(job)) saveRoleSession(this.deps.store, {
       ...checkpoint, lastSeenEventId: checkpointCursor || cursor || undefined,
-      ...(empty && { acpSessionId: undefined }),
+      ...(empty && !identity.singleDialogue && { acpSessionId: undefined }),
       sessionStatus: complete ? "idle" : "interrupted", updatedAt: Date.now(),
     }, !!options.dialogueSession);
     this.deps.room.append(current, event, options.conclusion && complete && mode !== "readonly");
