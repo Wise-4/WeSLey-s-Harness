@@ -2,15 +2,7 @@ import { lstat, readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { HttpError } from "../errors.js";
-
-async function hasGitMarker(path: string): Promise<boolean> {
-  try {
-    const entry = await lstat(join(path, ".git"));
-    return entry.isDirectory() || entry.isFile();
-  } catch {
-    return false;
-  }
-}
+import { hasGitMarker } from "../runtime/workspace-root.js";
 
 function directoryError(error: unknown): never {
   switch ((error as NodeJS.ErrnoException).code) {
@@ -31,7 +23,8 @@ function directoryError(error: unknown): never {
 }
 
 export async function workspaceDirectories(input: string | null) {
-  const requested = input ?? homedir();
+  const requested = input === null || input === "~" ? homedir()
+    : /^~[\\/]/u.test(input) ? join(homedir(), input.slice(2)) : input;
   if (!isAbsolute(requested) || requested.includes("\0")) throw new HttpError(400, "Path must be absolute");
 
   const path = await realpath(requested).catch(directoryError);
@@ -44,14 +37,16 @@ export async function workspaceDirectories(input: string | null) {
     const batch = childDirectories.slice(offset, offset + 32);
     entries.push(...await Promise.all(batch.map(async ({ name }) => {
       const child = join(path, name);
-      return { name, path: child, isRepository: await hasGitMarker(child) };
+      return { name, path: child, isRepository: await hasGitMarker(child).catch(() => false) };
     })));
   }
 
   const parent = dirname(path);
+  const projects = join(homedir(), "Projects");
   const shortcuts = await Promise.all([
     { label: "主目录", path: homedir() },
+    ...((await lstat(projects).catch(() => undefined))?.isDirectory() ? [{ label: "Projects", path: projects }] : []),
     { label: "当前项目", path: process.cwd() },
   ].map(async (shortcut) => ({ ...shortcut, path: await realpath(shortcut.path).catch(() => shortcut.path) })));
-  return { path, name: basename(path) || path, parent: parent === path ? undefined : parent, isRepository: await hasGitMarker(path), entries, shortcuts };
+  return { path, name: basename(path) || path, parent: parent === path ? undefined : parent, isRepository: await hasGitMarker(path).catch(() => false), entries, shortcuts };
 }

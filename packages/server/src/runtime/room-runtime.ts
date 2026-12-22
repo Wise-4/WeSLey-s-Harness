@@ -6,7 +6,7 @@ import type {
   RoleProfile, WorkspaceProject, WorkspaceSettingsUpdate, WsEnvelope,
 } from "@myharness/shared";
 import { HttpError } from "../errors.js";
-import { inspectRepository } from "../git/git-guard.js";
+import { inspectWorkspaceRoot } from "./workspace-root.js";
 import type { RoomRecord, WorkspaceRecord } from "../storage/store.js";
 import type { Store } from "../storage/store.js";
 import type { McpBridgeContract } from "./mcp-actions.js";
@@ -19,7 +19,7 @@ import { requireUnarchived } from "./room-context.js";
 import { MessageDispatcher } from "./message-dispatcher.js";
 import { OperatorStateService } from "./operator-state.js";
 import { roomFileError, validateRoomFileReference } from "./room-files.js";
-import { conflict, errorMessage } from "./room-state.js";
+import { conflict } from "./room-state.js";
 import { acpConfigKeys } from "./turn-runner.js";
 import { WorkAuthorization } from "./work-authorization.js";
 import type { OverrideInput, RoleInput } from "./inputs.js";
@@ -101,14 +101,8 @@ export class RoomRuntime {
 
   async registerWorkspace(input: { name: string; repoRoot?: string; projectRoots?: string[]; primaryProjectRoot?: string }) {
     const roots = input.projectRoots ?? (input.repoRoot ? [input.repoRoot] : []);
-    if (!roots.length) throw new HttpError(400, "Select at least one Git project");
-    const inspected = await Promise.all(roots.map(async (root) => {
-      try {
-        return await inspectRepository(root);
-      } catch (error) {
-        throw new HttpError(400, `${root}: ${errorMessage(error)}`);
-      }
-    }));
+    if (!roots.length) throw new HttpError(400, "请选择至少一个文件夹");
+    const inspected = await Promise.all(roots.map(inspectWorkspaceRoot));
     const canonical = [...new Map(inspected.map(item => [item.repoRoot, item])).values()];
     const primaryRoot = input.primaryProjectRoot
       ? await realpath(input.primaryProjectRoot).catch(() => input.primaryProjectRoot!)
@@ -118,7 +112,7 @@ export class RoomRuntime {
     if (canonical.length === 1) {
       const existing = this.store.workspaces.listWorkspaces().find(workspace => workspace.projects?.length === 1 &&
         workspace.projects[0]!.repoRoot === primary.repoRoot);
-      if (existing) conflict("That Git repository is already registered as a single-project workspace");
+      if (existing) conflict("该目录已有独立工作区");
     }
     const id = randomUUID();
     const now = Date.now();
@@ -144,15 +138,13 @@ export class RoomRuntime {
     let projects = workspace.projects ?? [legacy];
     if (patch.projectRoots) {
       if (!patch.projectRoots.length) throw new HttpError(400, "Keep at least one project in the workspace");
-      const inspected = await Promise.all(patch.projectRoots.map(async (root) => {
-        try {
-          return await inspectRepository(root);
-        } catch (error) {
-          throw new HttpError(400, `${root}: ${errorMessage(error)}`);
-        }
-      }));
+      const inspected = await Promise.all(patch.projectRoots.map(inspectWorkspaceRoot));
       const canonical = [...new Map(inspected.map(item => [item.repoRoot, item])).values()];
       const previous = new Map(projects.map(project => [project.repoRoot, project]));
+      for (const next of canonical) {
+        const prior = previous.get(next.repoRoot);
+        if (prior?.defaultBranch && !next.defaultBranch) conflict("原 Git 仓库已不可用，请核对工作区路径");
+      }
       const removed = projects.filter(project => !canonical.some(({ repoRoot }) => repoRoot === project.repoRoot));
       if (removed.length) {
         const rooms = this.store.rooms.listRooms(id, "all");
@@ -298,7 +290,9 @@ export class RoomRuntime {
   async validateFileReference(roomId: string, reference: RoomFileReference, signal?: AbortSignal): Promise<void> {
     try {
       const root = await this.delivery.fileRoot(roomId, reference.source, reference.project);
-      await validateRoomFileReference(root, reference.path, signal);
+      const folder = reference.source === "repo" && this.core.workspace(this.core.getRoom(roomId).workspaceId)
+        .projects?.find(project => project.repoRoot === root)?.defaultBranch === "";
+      await validateRoomFileReference(root, reference.path, signal, folder);
       signal?.throwIfAborted();
     } catch (error) {
       roomFileError(error);

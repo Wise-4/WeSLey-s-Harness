@@ -121,7 +121,7 @@ function DialogView({ dialog, roles, presets, workspaces, workspace, room, onClo
           <label className="mh-field">房间名称<input name="title" placeholder="例如 导出空表修复" required data-dialog-focus /></label>
           {projects.length > 1 && <label className="mh-field">主项目<select className="field" name="projectRoot" defaultValue={projects[0]!.repoRoot}>
             {projects.map((project) => <option key={project.repoRoot} value={project.repoRoot}>{project.name} · {project.repoRoot}</option>)}
-          </select><small>主项目负责任务工作树与 Git 交付；其他成员项目可在同一会话中检索、引用和编辑。</small></label>}
+          </select><small>会话在所选目录中工作，也可以检索和引用其他成员的文件。</small></label>}
           <Footer actions={actions} label="创建房间" />
         </form>
       </Modal>

@@ -178,6 +178,7 @@ function BrowserPane({ context, hasTask, onSource, projects, onProject }: {
     setSelected(file);
   }
 
+  const folder = projects.find(item => item.repoRoot === context.project)?.defaultBranch === "";
   const search = input.trim();
   const directory = useFileData<RoomFileDirectory>(fileUrl(context, { path: "" }), revision);
   const root = directory?.data?.root ?? context.root;
@@ -187,10 +188,10 @@ function BrowserPane({ context, hasTask, onSource, projects, onProject }: {
     <section className="mh-file-pane" hidden={!!selected} aria-label="文件目录">
       <header className="mh-file-header">
         <div className="mh-file-toolbar">
-          <div className="mh-file-sources" role="group" aria-label="文件来源">
+          {!folder && <div className="mh-file-sources" role="group" aria-label="文件来源">
             <button type="button" aria-pressed={context.source === "repo"} onClick={() => onSource("repo")}>主仓库</button>
             <button type="button" aria-pressed={context.source === "task"} onClick={() => onSource("task")} disabled={!hasTask}>任务工作区</button>
-          </div>
+          </div>}
           {context.source === "repo" && projects.length > 1 && <select className="field" aria-label="项目"
             value={context.project ?? ""} onChange={(event) => onProject(event.currentTarget.value || undefined)}>
             <option value="">全部项目（搜索）</option>

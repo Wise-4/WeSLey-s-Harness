@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
 import type { Stats } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import type { RoomFileSource } from "@myharness/shared";
 import { isProtectedPath, readProtectedManifest, WorktreeProtectionError } from "../git/worktree-environment.js";
 import { HttpError } from "../errors.js";
+import { checkFolderRoot, hasGitMarker } from "./workspace-root.js";
 
 export const roomFileLimits = { bytes: 256 * 1024, pathBytes: 4096, depth: 64, entries: 512, scanned: 4096, matches: 128, queryBytes: 512 };
 const run = promisify(execFile);
@@ -139,9 +140,40 @@ export async function visiblePaths(root: string, paths: string[], protectedPaths
   return visible;
 }
 
-export async function visibleFile(root: string, path: string, signal?: AbortSignal) {
-  const parts = roomFilePathParts(path, true);
+// 普通文件夹下遇到 Git 仓库时，转入该仓库自己的忽略和保护规则。
+export async function folderGitScope(root: string, dirs: string[]) {
+  await checkFolderRoot(root);
+  for (let parent = root; ; parent = dirname(parent)) {
+    if (await hasGitMarker(parent)) return { directory: root, prefix: "" };
+    if (parent === dirname(parent)) break;
+  }
+  let directory = root;
+  for (const [i, part] of dirs.entries()) {
+    if (part.startsWith(".")) throw new HttpError(403, "Hidden folder is not available");
+    directory = join(directory, part);
+    if (!(await lstat(directory)).isDirectory() || await realpath(directory) !== directory) {
+      throw new HttpError(403, "Only real directories are available");
+    }
+    if (await hasGitMarker(directory)) return { directory, prefix: dirs.slice(0, i + 1).join("/") };
+  }
+  return undefined;
+}
+
+export async function visibleFile(root: string, path: string, signal?: AbortSignal, folder = false) {
+  let parts = roomFilePathParts(path, true);
   signal?.throwIfAborted();
+  if (folder) {
+    const scope = await folderGitScope(root, parts.slice(0, -1));
+    if (!scope) {
+      if (hiddenPath(path)) throw new HttpError(403, "Hidden file is not available");
+      return inspectPath(root, parts, true);
+    }
+    root = scope.directory;
+    if (scope.prefix) {
+      path = path.slice(scope.prefix.length + 1);
+      parts = path.split("/");
+    }
+  }
   const file = await inspectPath(root, parts, true);
   const metadata = await metadataRoots(root, signal);
   if (inMetadata(metadata, file.target)) throw new HttpError(403, "Git metadata is not available");
@@ -150,7 +182,7 @@ export async function visibleFile(root: string, path: string, signal?: AbortSign
   return file;
 }
 
-export async function validateRoomFileReference(root: string, path: string, signal?: AbortSignal): Promise<void> {
-  await visibleFile(root, path, signal);
+export async function validateRoomFileReference(root: string, path: string, signal?: AbortSignal, folder = false): Promise<void> {
+  await visibleFile(root, path, signal, folder);
   signal?.throwIfAborted();
 }

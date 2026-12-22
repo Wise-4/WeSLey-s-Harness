@@ -46,6 +46,11 @@ export interface GitDiff {
   review?: DiffReviewVersion;
 }
 
+export function isFolderRoom(room: RoomDetail): boolean {
+  const project = room.projectRoot ? room.projects?.find(p => p.repoRoot === room.projectRoot) : room.projects?.[0];
+  return project?.defaultBranch === "";
+}
+
 export interface RoomDetail extends RoomSummary, RoomConversationRouting {
   projectRoot?: string;
   projects?: WorkspaceProject[];

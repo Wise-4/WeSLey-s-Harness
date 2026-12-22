@@ -307,6 +307,7 @@ export class DeliveryService {
     const workspace = this.room.workspace(workspaceId);
     const project = projectRoot ? workspace.projects?.find(({ repoRoot }) => repoRoot === projectRoot) : workspace.projects?.[0];
     if (!project) throw new HttpError(400, "Branch project is not a member of this workspace");
+    if (!project.defaultBranch) return { defaultBranch: "", branches: [] };
     try {
       return { defaultBranch: project.defaultBranch, ...await listLocalBranches(project.repoRoot) };
     } catch (error) {
@@ -319,6 +320,7 @@ export class DeliveryService {
     const workspace = this.room.workspace(room.workspaceId);
     const project = projectRoot ? workspace.projects?.find(({ repoRoot }) => repoRoot === projectRoot) : this.room.project(room);
     if (!project) throw new HttpError(400, "Diff project is not a member of this workspace");
+    if (!project.defaultBranch && source !== "task") conflict("普通文件夹没有 Git 差异。");
     try {
       if (source === "task") {
         const { worktreePath, baseCommitSha } = room.taskState;

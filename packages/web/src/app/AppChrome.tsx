@@ -1,4 +1,4 @@
-import { ArrowLeftRight, ChevronRight, ChevronsDownUp, ChevronsUpDown, Command, Ellipsis, GitBranch, GripVertical, Menu, Network, PanelLeftOpen, PanelRight, Search, Square, Terminal } from "lucide-react";
+import { ArrowLeftRight, ChevronRight, ChevronsDownUp, ChevronsUpDown, Command, Ellipsis, Folder, GitBranch, GripVertical, Menu, Network, PanelLeftOpen, PanelRight, Search, Square, Terminal } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { RoomNotificationButtons, useRoomNotifications } from "./RoomNotifications.js";
 import { chatDisplays } from "./app-model.js";
@@ -144,6 +144,7 @@ export function AppHeader({ workspace, room, layout, view, controls }: AppHeader
     onOpenTeam, onOpenPalette, onToggleTerminal, onToggleInspector } = controls;
   const projectName = workspaceValue ? headerProject?.name ?? workspaceValue.name : "";
   const projectPrefix = (workspaceValue?.projects?.length ?? 0) > 1 ? projectName + " · " : "";
+  const folder = (headerProject ?? workspaceValue)?.defaultBranch === "";
   const branch = checkout && checkout.root === root ? checkout.branch : headerProject?.defaultBranch ?? workspaceValue?.defaultBranch;
   return <header className="room-header">
     <button type="button" className="icon-button nav-toggle" aria-label="切换工作区导航" aria-expanded={nav}
@@ -154,7 +155,9 @@ export function AppHeader({ workspace, room, layout, view, controls }: AppHeader
     </button>}
     <div className="room-heading">
       {workspaceValue && <span className="room-path" title={`${headerProject?.repoRoot ?? workspaceValue.repoRoot} · ${headerProject?.name ?? workspaceValue.name}`}>
-        {sidebarCollapsed ? workspaceValue.name : <>
+        {sidebarCollapsed ? workspaceValue.name : folder ? <>
+          <Folder size={13} aria-hidden="true" /><span>{projectName}</span>
+        </> : <>
           <GitBranch size={13} aria-hidden="true" />
           <code aria-label={`项目 ${projectName}`}>{projectPrefix}{branch}</code>
         </>}
@@ -164,7 +167,7 @@ export function AppHeader({ workspace, room, layout, view, controls }: AppHeader
       {selectedArchived && <span className="room-path">已归档</span>}
     </div>
     <div className="header-controls">
-      {roomDetail && <div className="mh-mode-switch mh-room-mode" role="group" aria-label="工作台视图">
+      {roomDetail && !folder && <div className="mh-mode-switch mh-room-mode" role="group" aria-label="工作台视图">
         <button type="button" aria-pressed={!delivery} onClick={onConversation}>对话</button>
         <button type="button" aria-pressed={delivery} aria-label="打开交付验收" onClick={onOpenDelivery}>交付</button>
       </div>}

@@ -140,7 +140,7 @@ export function workspaceInput(value: unknown) {
   const data = object(value);
   const repoRoot = data.repoRoot === undefined ? undefined : required(data.repoRoot, "repoRoot");
   const projectRoots = data.projectRoots === undefined ? undefined : strings(data.projectRoots, "projectRoots");
-  if (!repoRoot && !projectRoots?.length) throw new HttpError(400, "Select at least one Git project");
+  if (!repoRoot && !projectRoots?.length) throw new HttpError(400, "请选择至少一个文件夹");
   return { name: required(data.name, "name"), repoRoot, projectRoots,
     primaryProjectRoot: optional(data.primaryProjectRoot, "primaryProjectRoot") };
 }

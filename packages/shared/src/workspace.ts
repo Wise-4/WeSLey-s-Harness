@@ -6,6 +6,7 @@ export interface WorkspaceSettings {
   opener?: "system" | "code" | "agy";
 }
 
+/** defaultBranch 为空表示普通文件夹，沿用 repoRoot 保存实际工作目录。 */
 export interface WorkspaceRecord {
   id: string;
   name: string;
@@ -17,6 +18,7 @@ export interface WorkspaceRecord {
   deletedAt?: number | null;
 }
 
+/** 每个成员独立判断 Git 能力。普通文件夹的 defaultBranch 为空。 */
 export interface WorkspaceProject {
   repoRoot: string;
   name: string;

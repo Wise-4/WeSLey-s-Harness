@@ -146,9 +146,11 @@ export class RoomLifecycle {
     try {
       await this.core.turns.retirePool((key) => key.roomId === roomId);
       if (this.core.getRoom(roomId).taskState.ownedProcessIds?.some(processIdMayBeActive)) conflict("Room processes still need verification");
-      const releaseChildren = await this.core.organization.retainedChildren(roomId);
-      await this.core.delivery.removeWorktrees(room);
-      await releaseChildren();
+      if (this.core.project(room).defaultBranch) {
+        const releaseChildren = await this.core.organization.retainedChildren(roomId);
+        await this.core.delivery.removeWorktrees(room);
+        await releaseChildren();
+      }
       await this.core.attachments.deleteRoom(roomId);
       return await this.core.queue.run(roomId, () => {
         const current = this.core.getRoom(roomId);

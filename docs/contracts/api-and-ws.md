@@ -109,14 +109,16 @@ Web 客户端在房间补拉合并完成后，先记录进入前的已读游标�
 
 ## 其他工作台入口
 
-- `GET /workspaces` 默认列出未移除工作区；`?includeDeleted=1` 同时返回软删除项及其 `deletedAt`。`POST /workspaces` 接受 `{name,projectRoots,primaryProjectRoot}`，一次事务保存一个多项目工作区；单项目仍兼容 `{name,repoRoot}`。所有根先规范化、去重并验证，任一失败不写入任何工作区。
+普通文件夹作为房间主目录时，直接对话和终端在该目录运行。工作区不自动建仓或选定子仓。分支和工作树枚举跳过无 Git 的成员。显式 Git 工程委托与该成员的分支、工作区差异请求返回 409。会话与删除操作保留原有权限和忙碌检查。
+
+- `GET /workspaces` 默认列出未移除工作区；`?includeDeleted=1` 同时返回软删除项及其 `deletedAt`。`POST /workspaces` 接受 `{name,projectRoots,primaryProjectRoot}`，一次事务保存一个多项目工作区；单项目仍兼容 `{name,repoRoot}`。所有根先规范化、去重并验证，任一失败不写入任何工作区。普通目录沿用 `repoRoot` 保存所选绝对路径，`defaultBranch` 为空字符串。工作区和成员均使用同一约定。选择仓库子目录时不扩大到父仓。Git 根目录仍验证 HEAD。
 - `PATCH /workspaces/:wsId` 接受 `{name?,projectRoots?,primaryProjectRoot?,symlinkFiles?,setupCommand?,opener?}`。成员增删在一次事务内完成；仍被房间绑定的成员不能移除；默认主项目只影响新房间，已有房间的 `projectRoot` 不变。项目设置按成员保存，切换默认主项目不会把原主项目的初始化命令或环境文件复制给新主项目。异步校验期间工作区被移除时返回 404，不复活。
 - `DELETE /workspaces/:wsId` 为可恢复软删除。存在执行、队列或运行中终端时返回 409。保留房间、事件、任务状态、Git 绑定、记忆与本地目录。`POST /workspaces/:wsId/restore` 恢复。已移除工作区的房间读取和写入统一返回 404。
-- `POST /workspaces/:wsId/open`：接收 `{worktreeId?}`，只打开该工作区的注册仓库或已验证的任务工作树，按工作区的 `opener` 选择系统打开器、`code` 或 `agy`。无需传入客户端路径或命令。
+- `POST /workspaces/:wsId/open`：接收 `{worktreeId?}`，只打开该工作区的注册目录或已验证的任务工作树，按工作区的 `opener` 选择系统打开器、`code` 或 `agy`。无需传入客户端路径或命令。
 - `GET /workspaces/:wsId/worktrees`：返回 `ManagedWorktree[]`，包含 ID、路径、分支、HEAD、状态与关联房间。只纳入 Git 注册、所有权和目录均一致的持久任务工作树。
-- `GET /workspaces/:wsId/branches?project=<绝对根>`：只读列出指定成员项目的本地分支，返回 `{defaultBranch, current?, branches: string[]}`。缺省使用默认主项目。`current` 是当前检出的本地分支；命令使用隔离 Git 环境变量，不经过 shell。
+- `GET /workspaces/:wsId/branches?project=<绝对根>`：普通文件夹返回空的 `defaultBranch` 和 `branches: []`，Git 成员列出本地分支，返回 `{defaultBranch, current?, branches: string[]}`。缺省使用默认主项目。`current` 是当前检出的本地分支；命令使用隔离 Git 环境变量，不经过 shell。
 - `DELETE /workspaces/:wsId/worktrees/:id`：接收 `{expectedHead, confirmDirty?}`，清理已完成或废弃且无活跃进程的工作树，保留分支与记录。脏工作树二次确认后移至 daemon 同卷归档，返回 `{id, removed, archivePath?}`。
-- `GET /workspaces/directories?path=<绝对路径>`：工作区选择器列出当前目录的可见子目录和 Git 标识，默认浏览用户主目录。返回 `{path, name, parent?, isRepository, entries:[{name,path,isRepository}], shortcuts:[{label,path}]}`，选择结果仍由注册接口验证。
+- `GET /workspaces/directories?path=<绝对路径>`：工作区选择器接受绝对路径、`~` 和 `~/` 前缀，默认浏览用户主目录。可见子目录均可选择，Git 标识只辅助显示。返回 `{path, name, parent?, isRepository, entries:[{name,path,isRepository}], shortcuts:[{label,path}]}`，选择结果仍由注册接口验证。
 - `GET/POST /roles` 列出或创建角色。通过 `PUT /roles/:roleId` 更新配置。
 - `DELETE /roles/:roleId`：删除未被运行任务或待续写任务使用的角色及其会话配置。历史事件保留原 actorId。
 - `GET /roles/presets` 返回本机角色预设 `[{id,label,acpCommand,acpArgs,recent}]`。可用 ID 为 `agy`、`codex-acp`、`claude-agent-acp`，npm 适配器使用已安装的 Node 入口。`recent` 为同一启动命令和参数下各注册角色最近回复中的 `{roleId,profileVersion,configOptions}[]`，仅含匹配当前版本的模型、深度和速度。新回复、实时回合和首个流式分片带 `profileVersion`，缺版本的历史仅匹配初始版本 1。选项按型号匹配，HTTP 422 后该型号失去确认，直到重新探测成功或由用户显式改为手工设置。提交提示词之前按最终 ACP 回执校验实际生效的配置。
@@ -134,7 +136,7 @@ Web 客户端在房间补拉合并完成后，先记录进入前的已读游标�
 - `GET /rooms/:roomId/delivery/preflight` 对已审计的 `finalCommitSha` 和当前交付目标执行 `git merge-tree` 预检。`DeliveryPreview` 包含两端分支和提交、合并方式、冲突路径，以及可选的 `baseBranch,baseHead,originalBranch,proposedBranch,alternatives,targetVersion`。`alternatives` 的每项为 `{branch,checkedOut}`。
 - `POST /rooms/:roomId/delivery/target` 接收 `{branch,expectedBranch,expectedDefaultHead,expectedTaskHead,expectedTargetVersion?}`。成功后返回本次校正后的 `DeliveryPreview`，不合入。
 - `POST /rooms/:roomId/delivery/merge` 接收 `{expectedDefaultHead,expectedTaskHead,expectedTargetVersion?}`，核对目标版本，重复预检并核对两端 ref、索引、目标分支检出状态与本地现场，只在条件仍满足时执行本地快进或普通合并。冲突或现场变化返回 `409`，保留未提交改动。
-- `GET /rooms/:roomId/files?source=repo|task&path=<相对目录>&root=<预期根目录>&project=<绝对根>` 与 `/files/content`：只读目录与源码预览。房间不存在或所属工作区已移除时，目录、文件内容和跨项目搜索均返回 404。返回共享 `RoomFileDirectory` 或 `RoomFileContent`。`project` 必须是工作区成员，缺省为房间主项目；`task` 仍只读主项目任务 worktree。响应携带 `project`（规范根身份）与 `projectName`。拒绝越界、Git 元数据、嵌套仓库、符号链接、硬链接和忽略路径。源码只读 UTF-8 文本，限制 256 KiB。
+- `GET /rooms/:roomId/files?source=repo|task&path=<相对目录>&root=<预期根目录>&project=<绝对根>` 与 `/files/content`：只读目录与源码预览。房间不存在或所属工作区已移除时，目录、文件内容和跨项目搜索均返回 404。返回共享 `RoomFileDirectory` 或 `RoomFileContent`。`project` 必须是工作区成员，缺省为房间主项目；`task` 仍只读主项目任务 worktree。响应携带 `project`（规范根身份）与 `projectName`。拒绝越界、Git 元数据、符号链接、硬链接和 Git 忽略路径。普通文件夹按需枚举非隐藏文件，进入子仓后按该仓的规则判断可见性，返回路径仍相对所选目录。Git 项目内继续拒绝嵌套仓库。源码只读 UTF-8 文本，限制 256 KiB。
 - `GET /rooms/:roomId/files?source=repo|task&query=<子串>&project=<绝对根>`：返回 `RoomFileSearch`。`source=repo` 且省略 `project` 时跨全部成员项目搜索，`hits` 每项携带规范根 `project`、显示名 `projectName` 和相对 `path`；同名目录不会合并。文件引用使用 `{source,path,project?}`，发送时按 `project` 重新校验并读取对应根。
 - `GET /memory?scope=…&workspaceId=…&roomId=…&query=…&limit=…&offset=…&archive=active|archived|all`：无查询时返回 `{docs: KnowledgeDoc[]}`，搜索时返回 `{hits: ScopedMemoryHit[]}`。`archive` 默认 `active`，归档资料不出现在默认目录，但可切换查看或用搜索按需检索。可选分页参数，默认 20 条，最多 100 条。
 - `POST /memory/docs/:docId/archive` 与 `/restore`：归档或恢复知识库笔记和导入文档。托管偏好与项目事实（`memory-profile:` 文档）明确拒绝单独归档，不能被这两个接口修改。

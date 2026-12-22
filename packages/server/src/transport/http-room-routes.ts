@@ -101,16 +101,18 @@ async function handleRoomFileRead(
     let root: string;
     let result;
     if (query !== null && !projectParam && source === "repo") {
-      result = await searchRoomFilesAcross((workspace.projects ?? []).map(({ name: projectName, repoRoot: project }) => ({ project, projectName, root: project })),
+      result = await searchRoomFilesAcross((workspace.projects ?? []).map(({ name: projectName, repoRoot: project, defaultBranch }) =>
+        ({ project, projectName, root: project, folder: !defaultBranch })),
         source, query, controller.signal);
       root = result.root;
     } else {
       root = await runtime.delivery.fileRoot(id, source, projectParam);
       if (expected !== null && expected !== root) throw new HttpError(409, "Room file root changed; refresh the file browser");
-      result = query !== null ? await searchRoomFiles(root, source, query, controller.signal)
-        : key === "content" ? await readRoomFile(root, source, path, controller.signal)
-        : await readRoomDirectory(root, source, path, controller.signal);
       const member = workspace.projects?.find(({ repoRoot }) => repoRoot === root);
+      const folder = source === "repo" && member?.defaultBranch === "";
+      result = query !== null ? await searchRoomFiles(root, source, query, controller.signal, folder)
+        : key === "content" ? await readRoomFile(root, source, path, controller.signal, folder)
+        : await readRoomDirectory(root, source, path, controller.signal, folder);
       result = { ...result, ...(member && { project: member.repoRoot, projectName: member.name }) };
     }
     return respond(response, 200, result);

@@ -190,7 +190,8 @@ export function App() {
   const headerRoom = room ?? (selectedRoom?.id === roomId ? selectedRoom : undefined);
   const headerProject = workspace?.projects?.find(({ repoRoot }) => repoRoot === (headerRoom?.projectRoot ?? room?.projectRoot ?? workspace.repoRoot));
   const root = headerProject?.repoRoot ?? workspace?.repoRoot;
-  const checkout = useBranchCheckout(workspaceId, root);
+  const folder = (headerProject ?? workspace)?.defaultBranch === "";
+  const checkout = useBranchCheckout(workspaceId, folder ? undefined : root);
   const running = room?.hasActiveJob || headerRoom?.status === "stopping";
   const headline = headerRoom && roomHeadline(headerRoom, roles);
   const sidebarRooms = room && !rooms.some(({ id }) => id === room.id)
@@ -337,7 +338,7 @@ export function App() {
         </main>}
 
       <Suspense fallback={null}>
-        {ui.paletteOpen && <CommandPalette {...navigation} rooms={activeSidebarRooms}
+        {ui.paletteOpen && <CommandPalette {...navigation} rooms={activeSidebarRooms} showGit={!folder}
           inspector={ui.inspector && !!room} sidebarCollapsed={ui.sidebarCollapsed}
           onClose={() => ui.setPaletteOpen(false)} onNewRoom={() => ui.setDialog({ kind: "room" })}
           onToggleInspector={() => { if (roomId) ui.setInspector(!ui.inspector); }}

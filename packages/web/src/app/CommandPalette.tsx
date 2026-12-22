@@ -23,11 +23,12 @@ const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/u.test(naviga
 const mod = isMac ? "⌘" : "Ctrl";
 
 export default function CommandPalette({
-  workspaces, workspaceId, rooms, roomId, theme, inspector, sidebarCollapsed, roles,
+  workspaces, workspaceId, rooms, roomId, theme, inspector, sidebarCollapsed, roles, showGit = true,
   onClose, onWorkspaceChange, onRoomChange, onNewRoom, onToggleInspector, onToggleSidebar, onThemeChange,
   onFocusComposer, onOpenMemory, onManageRoles, onOpenProfile, onDiffSource, onConfigureTeam, onOverrideRole,
 }: {
   workspaces: Workspace[];
+  showGit?: boolean;
   workspaceId?: string;
   rooms: RoomSummary[];
   roomId?: string;
@@ -73,7 +74,7 @@ export default function CommandPalette({
       { id: "team", group: "操作", label: "团队配置", keywords: "team neon astra subagents", Icon: Network, run: onConfigureTeam },
       { id: "roles", group: "操作", label: "角色管理", keywords: "role manage 团队 角色", Icon: SlidersHorizontal, run: onManageRoles },
       { id: "profile", group: "操作", label: "个人资料", keywords: "profile 昵称 头像", Icon: UserRound, run: onOpenProfile },
-      ...(roomId ? [
+      ...(roomId && showGit ? [
         { id: "diff-task", group: "Diff 来源", label: "Diff：任务工作树", keywords: "diff task worktree 工作树", Icon: Terminal,
           run: () => onDiffSource("task") },
         { id: "diff-working", group: "Diff 来源", label: "Diff：主仓库未提交改动", keywords: "diff working tree 未提交", Icon: Layers,
@@ -95,7 +96,7 @@ export default function CommandPalette({
       hint: role.displayName, keywords: "role model reset 切换模型 重置会话", Icon: SlidersHorizontal, run: () => onOverrideRole(role.id),
     })) : [];
     return [...actions, ...roomCommands, ...workspaceCommands, ...modelCommands];
-  }, [workspaces, workspaceId, rooms, roomId, theme, inspector, sidebarCollapsed, roles,
+  }, [workspaces, workspaceId, rooms, roomId, theme, inspector, sidebarCollapsed, roles, showGit,
     onNewRoom, onToggleInspector, onToggleSidebar, onThemeChange, onFocusComposer, onOpenMemory, onManageRoles, onOpenProfile, onDiffSource, onConfigureTeam, onOverrideRole, onRoomChange, onWorkspaceChange]);
 
   const matches = useMemo(() => {

@@ -32,7 +32,7 @@ export function WorkspacePicker({ actions, onSave, workspaces }: {
   const [directory, setDirectory] = useState<DirectoryListing>();
   const [loading, setLoading] = useState(true);
   const [browseError, setBrowseError] = useState("");
-  const [name, setName] = useState("");
+  const [name, setName] = useState<string>();
   const [selected, setSelected] = useState<Array<{ repoRoot: string; name: string }>>([]);
   const [primary, setPrimary] = useState("");
   const selectedPaths = new Set(selected.map(({ repoRoot }) => repoRoot));
@@ -55,7 +55,6 @@ export function WorkspacePicker({ actions, onSave, workspaces }: {
     void api<DirectoryListing>("/workspaces/directories" + query, { signal: controller.signal }).then((listing) => {
       if (controller.signal.aborted) return;
       setDirectory(listing);
-      setName((current) => current || listing.name);
     }).catch((cause: unknown) => {
       if (!controller.signal.aborted) setBrowseError(errorText(cause));
     }).finally(() => {
@@ -81,10 +80,12 @@ export function WorkspacePicker({ actions, onSave, workspaces }: {
     });
   }
 
-  const ready = directory?.isRepository && !loading && !browseError;
+  const ready = !loading && !browseError;
+  const current = ready && request.path && !selected.length ? directory : undefined;
+  const title = name ?? selected[0]?.name ?? current?.name ?? "";
   return (
     <div className="mh-dialog-body mh-directory-picker">
-      <p className="mh-dialog-hint">一个工作区可以包含多个 Git 项目。勾选可跨目录保留，保存时一次提交。</p>
+      <p className="mh-dialog-hint">进入文件夹即可打开。也可以勾选多个目录，跨目录保留选择。</p>
       {known.size > 0 && <section className="mh-folder-selected" aria-label="已注册项目">
         <h3>复用已注册项目</h3>
         <ul>{[...known.values()].map((project) => <li key={project.repoRoot}>
@@ -126,8 +127,8 @@ export function WorkspacePicker({ actions, onSave, workspaces }: {
             <ul>
               {directory.entries.map(({ name: folder, path, isRepository }) => (
                 <li key={path}>
-                  {isRepository && <input type="checkbox" aria-label={`选择仓库 ${folder}`} disabled={actions.pending}
-                    checked={selectedPaths.has(path)} onChange={(event) => toggle(path, folder, event.currentTarget.checked)} />}
+                  <input type="checkbox" aria-label={(isRepository ? "选择仓库 " : "选择文件夹 ") + folder} disabled={actions.pending}
+                    checked={selectedPaths.has(path)} onChange={(event) => toggle(path, folder, event.currentTarget.checked)} />
                   <button type="button" aria-label={folder} onClick={() => browse(path)} disabled={actions.pending}>
                     {isRepository ? <FolderGit2 size={17} aria-hidden="true" /> : <Folder size={17} aria-hidden="true" />}
                     <span>{folder}</span>
@@ -154,40 +155,38 @@ export function WorkspacePicker({ actions, onSave, workspaces }: {
         }}>
           <label className="mh-field">
             目录绝对路径
-            <input name="directoryPath" className="mh-mono" required />
+            <input name="directoryPath" className="mh-mono" placeholder="~/Projects" required />
           </label>
           <button type="submit" className="button secondary" disabled={actions.pending}>前往</button>
         </form>
       </details>
       <form className="mh-folder-confirm" onSubmit={(event) => {
         event.preventDefault();
-        if (!selected.length) return;
-        actions.execute(async () => {
-          await onSave({ name: name.trim() || "项目工作区", projectRoots: selected.map(({ repoRoot }) => repoRoot),
-            primaryProjectRoot: primary || selected[0]!.repoRoot });
-        });
+        const roots = current ? [current.path] : selected.map(({ repoRoot }) => repoRoot);
+        if (!roots.length || !title.trim()) return;
+        actions.execute(() => onSave({ name: title.trim(), projectRoots: roots, primaryProjectRoot: primary || roots[0]! }));
       }}>
         {ready && directory && <label className="mh-folder-multiselect">
-          <input type="checkbox" aria-label="选择当前仓库" disabled={actions.pending}
+          <input type="checkbox" aria-label={directory.isRepository ? "选择当前仓库" : "选择当前文件夹"} disabled={actions.pending}
             checked={selectedPaths.has(directory.path)}
             onChange={(event) => toggle(directory.path, directory.name, event.currentTarget.checked)} />
-          {known.has(directory.path) ? "复用当前仓库" : "选择当前仓库"} {directory.name}
+          {directory.isRepository ? "选择当前仓库" : "选择当前文件夹"} {directory.name}
         </label>}
-        <label className="mh-field">工作区名称<input value={name} disabled={actions.pending} onChange={(event) => setName(event.currentTarget.value)} /></label>
+        <label className="mh-field">工作区名称<input value={title} placeholder="默认使用文件夹名" disabled={actions.pending} onChange={(event) => setName(event.currentTarget.value)} /></label>
         <ul className="mh-folder-selected" aria-label="工作区项目">
           {selected.map((item) => <li key={item.repoRoot}>
             <label>
               <input type="radio" name="primary" aria-label={`设为主项目 ${item.name}`} checked={primary === item.repoRoot}
                 disabled={actions.pending} onChange={() => setPrimary(item.repoRoot)} />
-              <span title={item.repoRoot}><strong>{item.name}{primary === item.repoRoot ? " · 主项目" : ""}</strong><small title={item.repoRoot}>{projectPathTail(item.repoRoot)}</small></span>
+              <span title={item.repoRoot}><strong>{item.name}{selected.length > 1 && primary === item.repoRoot ? " · 主目录" : ""}</strong><small title={item.repoRoot}>{projectPathTail(item.repoRoot)}</small></span>
             </label>
             <button type="button" className="icon-button" aria-label={`移除选择 ${item.name}`} disabled={actions.pending}
               onClick={() => toggle(item.repoRoot, item.name, false)}><X size={14} aria-hidden="true" /></button>
           </li>)}
-          {!selected.length && <li className="mh-dialog-hint">勾选一个或多个 Git 项目。主项目负责工作树与 Git 交付。</li>}
+          {!selected.length && !current && <li className="mh-dialog-hint">选择要打开的文件夹，也可以直接输入绝对路径。</li>}
         </ul>
-        <Footer actions={actions} label={selected.length > 1 ? `创建 ${selected.length} 项目工作区` : "创建工作区"}
-          disabled={!selected.length || !name.trim()} />
+        <Footer actions={actions} label={selected.length > 1 ? `创建 ${selected.length} 项目工作区` : current ? "打开当前文件夹" : "创建工作区"}
+          disabled={(!current && !selected.length) || !title.trim()} />
       </form>
     </div>
   );
@@ -262,17 +261,17 @@ export function WorkspaceSettingsForm({ workspace, actions, onSave, onOpen, onMa
     name: field(data, "workspaceName").trim(),
     projectRoots: members.map(({ repoRoot }) => repoRoot),
     primaryProjectRoot: primary,
-    ...(switchingPrimary ? {} : {
+    ...(!switchingPrimary && workspace.defaultBranch ? {
       symlinkFiles: [...new Set([...data.getAll("commonFiles"), ...field(data, "extraFiles").split(/\r?\n/u).map((path) => path.trim())]
         .filter((path): path is string => typeof path === "string" && !!path))],
       setupCommand: command.trim() ? { command: command.trim(), args: argv(args), timeoutMs: settings?.setupCommand?.timeoutMs } : null,
-      opener: field(data, "opener") as WorkspaceSettingsUpdate["opener"],
-    }),
+    } : {}),
+    ...(!switchingPrimary && { opener: field(data, "opener") as WorkspaceSettingsUpdate["opener"] }),
   }))}>
     <label className="mh-field">工作区名称<input name="workspaceName" defaultValue={workspace.name} required /></label>
     <fieldset className="mh-settings-group">
       <legend>项目成员与主项目</legend>
-      <p className="mh-dialog-hint">主项目负责任务工作树、预检、合并与提交。成员项目可在同一会话中检索、引用、编辑并查看 Diff。已有会话的 Git 落点保持不变。</p>
+      <p className="mh-dialog-hint">会话在自己的主目录中工作。更改默认目录只影响新会话。选择 Git 仓库时可额外使用分支和交付功能。</p>
       <ul className="mh-folder-selected" aria-label="项目成员">
         {members.map((project) => <li key={project.repoRoot}>
           <label>
@@ -286,12 +285,13 @@ export function WorkspaceSettingsForm({ workspace, actions, onSave, onOpen, onMa
         </li>)}
       </ul>
       <div className="mh-inline-actions">
-        <input className="field mh-mono" aria-label="添加项目路径" placeholder="Git 项目绝对路径" value={addedPath}
+        <input className="field mh-mono" aria-label="添加项目路径" placeholder="文件夹绝对路径" value={addedPath}
           disabled={actions.pending} onChange={(event) => setAddedPath(event.currentTarget.value)} />
         <button type="button" className="button secondary" disabled={actions.pending || !addedPath.trim()} onClick={addMember}>添加项目</button>
       </div>
     </fieldset>
     {switchingPrimary ? <p className="mh-dialog-hint" role="status">默认主项目已切换。保存后重新打开设置，再编辑新主项目的初始化命令和环境文件；原主项目配置保持不变。</p> : <>
+    {workspace.defaultBranch && <>
     <fieldset className="mh-settings-group">
       <legend>复制到新 Worktree 的环境文件</legend>
       <div className="mh-inline-actions">{commonFiles.map((path) => <label key={path}>
@@ -310,6 +310,7 @@ export function WorkspaceSettingsForm({ workspace, actions, onSave, onOpen, onMa
       <label className="mh-field">可执行命令<input value={command} onChange={({ target }) => setCommand(target.value)} placeholder="留空则跳过" /></label>
       {command.trim() && <label className="mh-field">命令参数<textarea value={args} rows={2} onChange={({ target }) => setArgs(target.value)} placeholder="每行一个参数" /></label>}
     </fieldset>
+    </>}
     <label className="mh-field">目录打开方式<select className="field" name="opener" defaultValue={settings?.opener ?? "system"}>
       <option value="system">系统文件管理器</option><option value="code">VS Code</option><option value="agy">Antigravity</option>
     </select></label>
@@ -331,7 +332,8 @@ export function WorkspaceSettingsForm({ workspace, actions, onSave, onOpen, onMa
       <button type="button" className="button secondary" disabled={actions.pending} onClick={() => actions.execute(() => onOpen(workspace.id), true)}>
         在本地打开目录
       </button>
-      <button type="button" className="button secondary" disabled={actions.pending} onClick={() => onManage(workspace)}>Worktree 管理</button>
+      {members.some(member => member.defaultBranch) &&
+        <button type="button" className="button secondary" disabled={actions.pending} onClick={() => onManage(workspace)}>Worktree 管理</button>}
     </div>
     <Footer actions={actions} label="保存设置" />
   </form>;

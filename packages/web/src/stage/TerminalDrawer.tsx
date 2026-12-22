@@ -171,7 +171,7 @@ export default function TerminalDrawer({ roomId, connected, repoPath, worktreePa
     </div>
     <header>
       <Terminal size={15} aria-hidden="true" /><strong>终端</strong>
-      <span className="mh-terminal-cwd" title={cwd}>{source === "task" ? "任务 Worktree" : "主仓库"}</span>
+      <span className="mh-terminal-cwd" title={cwd}>{source === "task" ? "任务 Worktree" : "工作目录"}</span>
       {status && <span className="mh-terminal-status" role="status">{status}</span>}
       <div className="mh-terminal-actions">
         <button type="button" className="icon-button" onClick={() => {

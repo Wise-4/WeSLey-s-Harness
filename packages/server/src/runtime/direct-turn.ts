@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { checkFolderRoot } from "./workspace-root.js";
 import type { ReviewRequestBinding, ReviewResolutionInput, RoleProfile, WorkAudit, WorkProposedPayload } from "@myharness/shared";
 import { createExperimentWorktree, git, snapshot } from "../git/git-guard.js";
 import type { DeliveryService } from "./delivery-service.js";
@@ -25,7 +26,10 @@ export class DirectTurn extends OrganizationContext {
     await this.delivery.checkTaskWorktree(job);
     const room = this.rooms.current(job);
     const team = room.taskState.team;
-    const canPropose = allowActions && !!team;
+    const workspace = this.rooms.projectWorkspace(room);
+    const folder = workspace.defaultBranch === "";
+    if (folder) await checkFolderRoot(workspace.repoRoot);
+    const canPropose = allowActions && !!team && !folder;
     const lead = team?.astraRoleId === role.id || team?.neonRoleId === role.id;
     const canProposeWork = !reviewBinding && canPropose && (lead || access === "edit");
     const reviewable = (status?: string) => status === "open" || status === "accepted";
@@ -39,7 +43,6 @@ export class DirectTurn extends OrganizationContext {
       return result;
     };
     const actions = turnActions(true, room.taskState.mainline?.proposal?.status);
-    const workspace = this.rooms.projectWorkspace(room);
     const cwd = workspace.repoRoot;
     const options: TurnOptions = { tier: "direct", conclusion: true, personalDialogue: true, dialogueSession: true,
       ...(reviewBinding && { reviewBinding }) };
@@ -88,8 +91,12 @@ export class DirectTurn extends OrganizationContext {
     const investigators = canPropose ? this.store.roles.listRoles()
       .filter(entry => !team!.subagentRoleIds.length || team!.subagentRoleIds.includes(entry.id))
       .map(({ id, handle }) => ({ roleId: id, handle })) : [];
-    const members = this.rooms.workspace(room.workspaceId).projects ?? [];
-    const projectContext = members.length > 1
+    const members = workspace.projects ?? [];
+    const projectContext = folder
+      ? "The operator selected a local folder. Work directly in that folder within the granted access. " +
+        "Do not initialize Git, create a worktree or claim Git delivery. " +
+        "Workspace folders: " + members.map(member => member.repoRoot).join("; ") + ".\n\n"
+      : members.length > 1
       ? "Workspace projects. The primary project owns the task worktree and every Git delivery operation (preflight, merge, commit): " +
         cwd + ". Member projects are available for search, reference and, only in an authorized edit turn, direct edits by absolute path. " +
         "Read-only turns must not modify any project. Projects: " +

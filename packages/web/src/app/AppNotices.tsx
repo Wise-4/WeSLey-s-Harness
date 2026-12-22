@@ -147,7 +147,7 @@ export function WorkspaceEmpty({ roomId, missingWorkspace, workspace, workspaces
     <div className="empty-icon">{workspace ? <MessageSquare size={29} /> : <FolderGit2 size={29} />}</div>
     <h2>{roomId ? "正在加载房间" : missingWorkspace ? "工作区不可用" : workspace ? "新建协作房间" : "添加本地工作区"}</h2>
     {!roomId && <p>{missingWorkspace ? "这个链接指向的工作区已被移除或不存在。请选择现有工作区，或恢复已移除的工作区。"
-      : workspace ? "一个房间讨论一件事，方案、执行和验证都会留在这里。" : "选择一个本地 Git 仓库，为任务建立独立的工作树。"}</p>}
+      : workspace ? "一个房间讨论一件事，方案、执行和验证都会留在这里。" : "选择本地文件夹即可开始对话和处理文件。"}</p>}
     {!roomId && (missingWorkspace ? <div className="mh-inline-actions">
       {workspaces[0] && <button type="button" className="button primary" onClick={() => onOpenWorkspace(workspaces[0]!.id)}>打开 {workspaces[0]!.name}</button>}
       <button type="button" className="button secondary" onClick={onLoadRemovedWorkspaces}>恢复已移除工作区</button>

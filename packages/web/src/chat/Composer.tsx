@@ -11,7 +11,7 @@ import { AddImagesButton, DraftMedia, encodeDraftImages, fileSourceLabel, projec
   useFileSuggestions } from "./MessageMedia.js";
 import { applyQuoteReply, roomDraft, type DraftQuote } from "./room-drafts.js";
 import type { ProposalView } from "../shared/use-proposal.js";
-import type { MessageDraft, RoomDetail } from "../shared/types.js";
+import { isFolderRoom, type MessageDraft, type RoomDetail } from "../shared/types.js";
 import "../styles/chat.css";
 
 interface Mention {
@@ -91,7 +91,8 @@ function RoomComposer({ room, roles, sending, onSend, ref, plan, showPlanLink, o
   const others = useMemo(() => roles.filter(role => !leads.includes(role)), [roles, leads]);
   const invalidRoute = route.kind === "invalid";
   const astraRole = leads.find(({ id }) => id === team?.astraRoleId);
-  const workTarget = astraRole && route.kind !== "invalid" &&
+  const folder = isFolderRoom(room);
+  const workTarget = !folder && astraRole && route.kind !== "invalid" &&
     (!(explicitRecipient || recipientRoleId) || route.roleId === astraRole.id);
   const canStartWork = !!workTarget && (!org || org.phase === "done") &&
     !room.taskState.processCheck && !room.hasActiveJob && room.status === "idle";
@@ -104,7 +105,7 @@ function RoomComposer({ room, roles, sending, onSend, ref, plan, showPlanLink, o
   const sendDisabled = sending || !!phase || composing || !hasContent || invalidRoute || room.status === "stopping";
   const recipient = route.kind !== "invalid" ? roles.find(({ id }) => id === route.roleId) : undefined;
   const model = recipient && (room.sessions.find(item => item.roleId === recipient.id)?.override?.model ?? recipient.model);
-  const intent = recipient && team && !composing && !room.hasActiveJob && delegationIntent(text,roles,recipient);
+  const intent = !folder && recipient && team && !composing && !room.hasActiveJob && delegationIntent(text,roles,recipient);
   const mention = (id: string) => "@" + roles.find(role => role.id === id)?.handle;
   const assignment = intent && intent.delegation;
   const candidate = plan?.preview ?? plan?.proposal;

@@ -1,4 +1,5 @@
 import { basename } from "node:path";
+import { checkFolderRoot } from "./workspace-root.js";
 import type { ManagedWorktree } from "@myharness/shared";
 import { cleanOwnedWorktree, isGitAncestor, ownedWorktrees, registeredDefaultHead, type OwnedWorktree } from "../git/delivery.js";
 import { GitConflictError, inspectRepository } from "../git/git-guard.js";
@@ -35,7 +36,8 @@ export async function lookupWorktree(workspaceId: string, id: string, ctx: Workt
   const workspace = ctx.room.workspace(workspaceId);
   if (!/^[a-z0-9_-]+-\d+$/iu.test(id)) throw new HttpError(400, "Invalid managed worktree ID");
   const primary = workspace.projects?.[0]?.repoRoot ?? workspace.repoRoot;
-  for (const project of workspace.projects ?? [{ repoRoot: workspace.repoRoot }]) {
+  for (const project of workspace.projects ?? [workspace]) {
+    if (!project.defaultBranch) continue;
     const [target] = await ownedWorktrees(project.repoRoot, ctx.dataDir, id).catch(() => []);
     if (!target) continue;
     const room = ctx.store.getRoom(target.roomId);
@@ -52,7 +54,7 @@ export async function listManagedWorktrees(workspaceId: string, ctx: WorktreeCon
   const primary = workspace.projects?.[0]?.repoRoot ?? workspace.repoRoot;
   const projects = workspace.projects ?? [{ repoRoot: workspace.repoRoot, defaultBranch: workspace.defaultBranch }];
   try {
-    const groups = await Promise.allSettled(projects.map(async (project) => {
+    const groups = await Promise.allSettled(projects.filter(project => project.defaultBranch).map(async (project) => {
       const projectView = projectWorkspace(workspace, project.repoRoot);
       const [targets, defaultHead] = await Promise.all([ownedWorktrees(project.repoRoot, ctx.dataDir), registeredDefaultHead(projectView)]);
       return Promise.all(targets.map(async (target): Promise<ManagedWorktree | undefined> => {
@@ -89,6 +91,10 @@ export async function resolveWorkspaceOpenPath(workspace: WorkspaceRecord, workt
   ctx: WorktreeContext): Promise<string> {
   const target = worktreeId ? await lookupWorktree(workspace.id, worktreeId, ctx) : undefined;
   if (target && ctx.maintenance.has(target.roomId)) conflict("Worktree is waiting for Git maintenance");
+  if (!target && !workspace.defaultBranch) {
+    await checkFolderRoot(workspace.repoRoot);
+    return workspace.repoRoot;
+  }
   const path = target?.path ?? (await inspectRepository(workspace.repoRoot)).repoRoot;
   if (!worktreeId && path !== workspace.repoRoot) conflict("Registered repository root changed");
   return path;

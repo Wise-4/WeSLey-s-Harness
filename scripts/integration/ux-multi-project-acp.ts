@@ -94,14 +94,14 @@ async function main(): Promise<void> {
       acpCommand: process.execPath, acpArgs: ["--import", import.meta.resolve("tsx"), fileURLToPath(import.meta.url), flag, control],
     });
     await request(`/rooms/${room.id}`, "PATCH", 200, { team: { astraRoleId: role.id, subagentRoleIds: [], maxConcurrency: 1 } });
-    const waitFor = async (label: string, predicate: (event: { kind: string; contentText?: string }) => boolean) => {
+    const waitFor = async (label: string, predicate: (event: { kind: string; contentText?: string }) => boolean, roomId = room.id) => {
       const deadline = Date.now() + 20_000;
       while (Date.now() < deadline) {
-        const view = await request<{ status: string; events: Array<{ kind: string; contentText?: string }>; taskState: { finalCommitSha?: string; worktreePath?: string } }>(`/rooms/${room.id}?diff=0`);
+        const view = await request<{ status: string; events: Array<{ kind: string; contentText?: string }>; taskState: { finalCommitSha?: string; worktreePath?: string } }>(`/rooms/${roomId}?diff=0`);
         if (view.events.some(predicate)) return view;
         await new Promise((resolve) => setTimeout(resolve, 80));
       }
-      const view = await request<{ status: string; events: Array<{ kind: string; contentText?: string; payload?: unknown }> }>(`/rooms/${room.id}?diff=0`);
+      const view = await request<{ status: string; events: Array<{ kind: string; contentText?: string; payload?: unknown }> }>(`/rooms/${roomId}?diff=0`);
       throw new Error("Timed out waiting for " + label + "\n" + JSON.stringify({ status: view.status, events: view.events.slice(-8) }, null, 2));
     };
 
@@ -122,7 +122,24 @@ async function main(): Promise<void> {
     const denied = await waitFor("read-only tool denial", (event) => event.kind === "tool_denied");
     assert.equal(await readFile(join(member, "src", "member.txt"), "utf8"), "member edited by deterministic ACP\n", "read-only turn leaves member file untouched");
     assert.equal(denied.events.some(({ kind }) => kind === "tool_denied"), true, "denied member write is recorded");
-    console.log("Cross-project ACP: authorized member edit, read-only denial, primary-only Git task state and per-project Diff passed.");
+    await mkdir(join(root, "ordinary"));
+    const folder = await realpath(join(root, "ordinary"));
+    const target = join(folder, "direct.txt");
+    await writeFile(target, "before\n");
+    await writeFile(join(control, "target.txt"), target);
+    const local = await request<WorkspaceRecord>("/workspaces", "POST", 201, { name: "本地目录", projectRoots: [folder] });
+    const plain = await request<RoomRecord>("/workspaces/" + local.id + "/rooms", "POST", 201, { title: "普通文件夹直聊" });
+    const route = "/rooms/" + plain.id;
+    await request(route, "PATCH", 200, { team: { astraRoleId: role.id, subagentRoleIds: [], maxConcurrency: 1 } });
+    await request(route + "/messages", "POST", 202, { text: "@astra 修改这个文件 EDIT_TARGET_NOW" });
+    const reply = await waitFor("folder edit", e => e.kind === "agent_message" && e.contentText === "EDIT_DONE", plain.id);
+    assert.equal(reply.taskState.worktreePath, undefined);
+    assert.equal(await readFile(join(control, "cwd.txt"), "utf8"), folder);
+    assert.equal(await readFile(target, "utf8"), "member edited by deterministic ACP\n");
+    await request(route + "/messages", "POST", 202, { text: "@astra 只读检查 READONLY_TARGET_NOW" });
+    await waitFor("folder read-only denial", e => e.kind === "tool_denied", plain.id);
+    await assert.rejects(readFile(join(folder, ".git")), { code: "ENOENT" });
+    console.log("Cross-project and plain-folder ACP: cwd, authorized edit, read-only denial and Git isolation passed.");
   } finally {
     if (daemon) await daemon.close().catch(() => undefined);
     await rm(root, { recursive: true, force: true });

@@ -8,6 +8,10 @@
 
 - [x] 同房间同 Astra 的 Codex 直聊沿用一个原生线程，提到上次处理人不自动接手历史。加载失败保留绑定，只有用户主动重置才更换。见[使用说明](docs/guides/OPERATIONS.md#astra-对话)。
 
+## 已完成 · 普通文件夹工作区
+
+- 工作区可直接打开本地目录。对话和终端使用所选目录，文件搜索、预览与引用支持其下的 Git 子仓。已有 Git 工作区的隔离开发与交付方式保留。
+
 ## 已完成 · Phase 3
 
 [施工图](docs/plans/phase-3-workbench.md) · [界面与通知](docs/vision/PRODUCT-BLUEPRINT.md#d9)

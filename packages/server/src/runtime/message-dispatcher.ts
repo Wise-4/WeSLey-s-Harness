@@ -190,7 +190,7 @@ export class MessageDispatcher {
         return this.work.dispatchDialogue(room, input, media, workIntent, { current: proposal, resume, queuedId, queuedConversation, onRecord });
       }
     }
-    if (room.taskState.team && !queuedId && !input.reviewTaskHead && !handoff &&
+    if (room.taskState.team && !queuedId && !input.reviewTaskHead && !handoff && this.core.project(room).defaultBranch &&
         (input.mode === undefined || input.mode === "work")) {
       const recipient = input.mode === "work" && !hasExplicitRecipient(input.text) && !input.recipient && !input.recipientRoleId && before
         ? this.core.role(before.roleId) : role;
@@ -315,6 +315,9 @@ export class MessageDispatcher {
 
   private messageRoute(room: RoomRecord, input: MessageInput, queuedRoute?: MessageRoute,
     queuedReviewBinding?: ReviewRequestBinding): RoutedMessage {
+    if ((input.mode === "work" || input.proposal || input.reviewTaskHead) && !this.core.project(room).defaultBranch) {
+      conflict("文件夹工作区可直接发送消息和修改文件。工程委托需要选择 Git 仓库作为主项目。");
+    }
     if (input.reviewEventId !== undefined) return this.reviewRoute(room, input, queuedReviewBinding);
     let route = queuedRoute ?? this.preview(room, input);
     if (queuedRoute && !this.core.store.roles.getRole(queuedRoute.roleId)) conflict("排队消息的接收角色已更改，请重新选择。");

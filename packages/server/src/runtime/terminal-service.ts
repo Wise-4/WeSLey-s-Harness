@@ -4,6 +4,7 @@ import { StringDecoder } from "node:string_decoder";
 import { setTimeout as delay } from "node:timers/promises";
 import type { RoomFileSource, TerminalState } from "@myharness/shared";
 import { inspectRepository } from "../git/git-guard.js";
+import { checkFolderRoot } from "./workspace-root.js";
 import { ProcessExitUnconfirmedError, ProcessSupervisor } from "../process/process-supervisor.js";
 import { HttpError } from "../errors.js";
 import { prohibitedCommand } from "./permission-policy.js";
@@ -12,7 +13,7 @@ import { conflict, errorMessage, type RoomStateOperations } from "./room-state.j
 const outputLimit = 200 * 1024;
 const chunkLimit = 512;
 
-type TerminalContext = Pick<RoomStateOperations, "getRoom" | "job" | "available" | "emit" | "releaseMaintenance"> & {
+type TerminalContext = Pick<RoomStateOperations, "getRoom" | "project" | "job" | "available" | "emit" | "releaseMaintenance"> & {
   fileRoot(roomId: string, source: RoomFileSource): Promise<string>;
 };
 
@@ -77,8 +78,9 @@ export class TerminalService {
       source = "repo";
       cwd = await this.room.fileRoot(roomId, source);
     }
-    if (source === "repo" && (await inspectRepository(cwd)).repoRoot !== cwd) {
-      conflict("Registered repository root changed");
+    if (source === "repo") {
+      if (!this.room.project(this.room.getRoom(roomId)).defaultBranch) await checkFolderRoot(cwd);
+      else if ((await inspectRepository(cwd)).repoRoot !== cwd) conflict("Registered repository root changed");
     }
     if (activity.cancelled) conflict("Terminal command was stopped before starting");
     const { executable, args, windowsVerbatimArguments } = shell(command);

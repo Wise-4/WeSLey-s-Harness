@@ -8,7 +8,7 @@ import { AgentHistory, ExecutionTree, NodeDetails, ParticipantDetails, roomParti
 import { DiffPanel, DiffSourcePicker, LazyStageDiff, TaskCheckpoints } from "./InspectorDiff.js";
 import { MemorySourceBadges, memorySources } from "../memory/MemorySourceBadges.js";
 import { readPreference, savePreference } from "../shared/preferences.js";
-import { type MemorySource, type MessageDraft, type RoomDetail, type Workspace } from "../shared/types.js";
+import { isFolderRoom, type MemorySource, type MessageDraft, type RoomDetail, type Workspace } from "../shared/types.js";
 import { RoomProgress } from "./RoomProgress.js";
 import type { ProposalView } from "../shared/use-proposal.js";
 import { useRoomDirectory } from "../shared/use-room-directory.js";
@@ -24,14 +24,15 @@ export interface StageRequest { roomId: string; source?: DiffSourceKind; nodeId?
 const widthStorageKey = "myharness.inspector.width";
 const chatWidthKey = "myharness.conversation.width";
 const minimumWidth = 340;
-const tabs = [
+const allTabs = [
   { id: "progress", label: "进展", Icon: ListTree },
   { id: "records", label: "记录", Icon: History },
   { id: "diff", label: "变更", Icon: GitCompareArrows },
   { id: "files", label: "文件", Icon: Files },
   { id: "memory", label: "记忆", Icon: BookOpen },
 ] as const;
-type Tab = typeof tabs[number]["id"];
+const folderTabs = allTabs.filter(tab => tab.id !== "diff");
+type Tab = typeof allTabs[number]["id"];
 
 function savedWidth(key: string): number | undefined {
   const width = Number(readPreference(key));
@@ -72,6 +73,8 @@ function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, o
   workTop, workRecords, onRecordsVisible }: StageProps) {
   const id = useId();
   const scroller = useRef<HTMLDivElement>(null);
+  const folder = isFolderRoom(room);
+  const tabs = folder ? folderTabs : allTabs;
   const tabButtons = useRef<Array<HTMLButtonElement | null>>([]);
   const [view, setView] = useState<Tab | { nodeId: string; roleId?: string } | { roleId: string }>(tabs[0].id);
   // 从记忆跳到本房间证据后仍可返回原来的编辑区和撤销回执。
@@ -120,7 +123,7 @@ function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, o
     return () => onDiffVisible(false);
   }, [tab, onDiffVisible]);
   const hasTask = !!(task.worktreePath && task.baseCommitSha);
-  const projects = room.projects ?? [];
+  const projects = (room.projects ?? []).filter(project => project.defaultBranch);
   const [preferredSource, setSource] = useState<DiffSourceKind>();
   const source = preferredSource && (preferredSource !== "task" || hasTask) ? preferredSource : hasTask ? "task" : "working_tree";
   const [projectRoot, setProjectRoot] = useState<string | undefined>(room.projectRoot ?? projects[0]?.repoRoot);
@@ -164,14 +167,14 @@ function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, o
   useEffect(() => {
     if (stageRequest?.roomId !== room.id) return;
     setView(stageRequest.nodeId ? { nodeId: stageRequest.nodeId } : stageRequest.records ? "records"
-      : stageRequest.progress ? "progress" : stageRequest.memory ? "memory" : "diff");
+      : stageRequest.progress ? "progress" : stageRequest.memory ? "memory" : folder ? "files" : "diff");
     if (stageRequest.progress) {
       setTimelineTask(undefined);
       positions.current.tasks = 0;
       if (scroller.current) scroller.current.scrollTop = 0;
     }
     if (stageRequest.source) setSource(stageRequest.source);
-  }, [stageRequest, room.id]);
+  }, [stageRequest, room.id, folder]);
 
   useEffect(() => {
     if (tab !== "diff" || source !== "branch" || branches) return;
@@ -275,7 +278,7 @@ function InspectorTabs({ room, workspaces, archived = room.archivedAt != null, o
           <RoomProgress room={room} plan={plan} onEndTask={onEndTask} roles={roles} busy={busy} onModel={onModel} onSend={onSend} onResume={onResume}
             onRecords={() => setView("records")}
             timeline={timeline} milestones={milestones} onTimeline={show => setTimelineTask(show ? task.taskSourceEventId : undefined)}
-            onLocateEvent={onLocateEvent} onDiff={() => setView("diff")} onDelivery={onDelivery}
+            onLocateEvent={onLocateEvent} onDiff={() => setView(folder ? "files" : "diff")} onDelivery={folder ? undefined : onDelivery}
             onNode={node => setView({ nodeId: node.id, roleId: node.roleId })}
             onParticipant={roleId => {
               const node = nodes.find(item => item.roleId === roleId && item.tier !== "subagent");

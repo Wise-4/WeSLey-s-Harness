@@ -1,5 +1,5 @@
 import {
-  Archive, ArchiveRestore, Check, ChevronDown, CircleAlert, Ellipsis, FolderGit2, GitMerge, Layers, Network, Palette, PanelLeftClose, Pencil, Plus, Search, Settings2,
+  Archive, ArchiveRestore, Check, ChevronDown, CircleAlert, Ellipsis, Folder, FolderGit2, GitMerge, Layers, Network, Palette, PanelLeftClose, Pencil, Plus, Search, Settings2,
   SlidersHorizontal, SquarePen, Trash2, Type, type LucideIcon,
 } from "lucide-react";
 import { useCallback, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
@@ -115,7 +115,7 @@ function WorkspaceSwitcher({ workspaces, workspaceId, onWorkspaceChange, onAddWo
             className="mh-navigation-item" title={w.repoRoot} onClick={()=>{
               dismiss(); if(manage) onWorkspaceSettings(w); else onWorkspaceChange(w.id);
             }}>
-            <Icon size={16}/><span><strong>{w.name}</strong>
+            {multi || w.defaultBranch ? <Icon size={16}/> : <Folder size={16}/>}<span><strong>{w.name}</strong>
               <small>{multi && w.projects!.length + " 个项目 · "}{directory}</small>
               {multi && <small className="mh-ws-members">{w.projects!.map(p=><span key={p.repoRoot}>{p.name}</span>)}</small>}
             </span>
@@ -358,7 +358,7 @@ export function Sidebar({
             </section>;
           })}
           {!hasVisibleInbox && (attentionOnly || !archivesOpen) && <p className="mh-sidebar-empty">
-            {attentionOnly ? "暂无待处理房间。" : workspaceId ? "暂无会话。点击 + 新建房间。" : "添加本地 Git 仓库后即可新建房间。"}
+            {attentionOnly ? "暂无待处理房间。" : workspaceId ? "暂无会话。点击 + 新建房间。" : "添加本地文件夹后即可新建房间。"}
           </p>}
         </div>}
       </section>

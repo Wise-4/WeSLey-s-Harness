@@ -6,6 +6,8 @@
 
 ---
 
+[目录识别](../../packages/server/src/runtime/workspace-root.ts)按选中目录区分普通文件夹与 Git 项目。会话绑定的主目录决定是否提供隔离交付。普通目录复用既有对话和终端，文件预览、搜索和引用在子仓边界复用 Git 可见性判断，无需新增数据库表。
+
 ## 1. 系统总览与数据流（As-Is）
 
 Straw 是本地运行的个人多 Agent 工程工作台（Node.js `>= 22.13` + TypeScript ESM + 内置 `node:sqlite` + `@agentclientprotocol/sdk` + React/Vite）。守护进程独占本地数据目录并作为控制面真相源。
